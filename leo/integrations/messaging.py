@@ -515,7 +515,12 @@ class MessagingAdapter:
 
     def _http(self) -> httpx.AsyncClient:
         if self.client is None:
-            self.client = httpx.AsyncClient(timeout=self.timeout, follow_redirects=False)
+            # trust_env=False: environment proxies break httpx before any
+            # request is sent (IPv6 NO_PROXY entries fail URL parsing), and
+            # LEO never routes adapter traffic through an env proxy.
+            self.client = httpx.AsyncClient(
+                timeout=self.timeout, follow_redirects=False, trust_env=False
+            )
         return self.client
 
     async def aclose(self) -> None:

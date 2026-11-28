@@ -21,7 +21,7 @@ dependencies = [
 
 [project.optional-dependencies]
 browser = ["playwright>=1.48"]
-dev = ["pytest>=8", "pytest-asyncio>=0.24", "pytest-timeout>=2.3"]
+dev = ["pytest>=8", "pytest-asyncio>=0.24", "pytest-timeout>=2.3", "pytest-xdist>=3"]
 
 [project.scripts]
 leo = "leo.interfaces.cli:main"
@@ -36,8 +36,13 @@ packages = ["leo"]
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 testpaths = ["tests"]
-addopts = "-q"
+addopts = "-q --basetemp=.pytest-tmp"
 filterwarnings = ["ignore::DeprecationWarning"]
+# Temp files live in the repo, not /tmp: a full suite writes ~512M of per-test
+# temp dirs, and a 512M /tmp tmpfs fills up and fails the run with "disk is
+# full". The --basetemp flag (not the basetemp ini key, which pytest 9
+# ignores) points them at .pytest-tmp next to the checkout, where there is
+# room. It is gitignored below.
 # Every test runs under a per-test ceiling. Without one a slow or deadlocked
 # test simply consumes the runner: a full suite that normally takes minutes once
 # sat for 34 minutes and looked identical to a healthy run. Failures here are
