@@ -77,11 +77,19 @@ def _write_transcript(
 
 @pytest.fixture
 def transcript_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    root = tmp_path / "transcripts"
-    root.mkdir()
-    monkeypatch.setenv("LEO_AGENT_TRANSCRIPT_DIR", str(root))
-    activity._cache.clear()
-    return root
+    # _owner_trusted rejects group/world-writable transcript material. The
+    # ambient umask on some runners is 007, which makes fresh dirs 770 and
+    # files 660, so the sync would find nothing. Pin a private umask for the
+    # test so the transcripts it writes pass the trust check.
+    old_umask = os.umask(0o022)
+    try:
+        root = tmp_path / "transcripts"
+        root.mkdir()
+        monkeypatch.setenv("LEO_AGENT_TRANSCRIPT_DIR", str(root))
+        activity._cache.clear()
+        yield root
+    finally:
+        os.umask(old_umask)
 
 
 async def test_sync_extracts_roles_status_findings_and_redaction(transcript_dir: Path) -> None:

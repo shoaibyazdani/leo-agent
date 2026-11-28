@@ -932,6 +932,7 @@ async def test_health_summary_distinguishes_proposed_from_verified_applied() -> 
     assert stored["verification_status"] == "verified"
 
 
+@pytest.mark.slow  # ~176s: 300 failures through the bounded evidence lists
 async def test_incident_evidence_lists_are_bounded_over_300_failures() -> None:
     bus, _permissions, engine, _clock, _sleeps, _captured = fixture()
     first_event = await fail(bus)

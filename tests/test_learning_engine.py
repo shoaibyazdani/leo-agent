@@ -742,6 +742,7 @@ async def test_structured_auto_note_can_be_promoted_but_chat_fact_needs_approval
 
 
 # ------------------------------------- F6-equivalent: bounded indexes, kv and lists
+@pytest.mark.slow  # ~44s: long run through the bounded kv rows and indexes
 async def test_kv_rows_and_indexes_are_bounded_over_a_long_run(env):
     for index in range(MAX_PROPOSAL_ROWS + 3):
         await env.engine.propose(NoteDraft(
@@ -803,6 +804,7 @@ async def test_oversized_duplicate_cluster_is_refused_before_approval(env):
 
 
 # -------------------------------- F7: bounded pendings, batching and TTL expiry
+@pytest.mark.slow  # ~84s: 400 drafts through the bounded pending cap
 async def test_400_drafts_are_bounded_to_the_pending_cap_without_approval_flood(env):
     proposals = [
         await env.engine.propose(NoteDraft(

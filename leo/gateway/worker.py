@@ -47,6 +47,7 @@ class GatewayClient:
             self._client = httpx.AsyncClient(
                 base_url=self.base_url,
                 timeout=httpx.Timeout(60.0, connect=5.0),
+                trust_env=False,
             )
         # Set per call, not at construction: a worker's token changes from the
         # placeholder it boots with to the session token it exchanges for.

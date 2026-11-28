@@ -260,7 +260,8 @@ def gateway_attach(
             raise SystemExit(2)
         async with httpx.AsyncClient(base_url=url.rstrip("/"),
                                      headers={"Authorization": f"Bearer {bearer}"},
-                                     timeout=httpx.Timeout(20.0, connect=5.0)) as http:
+                                     timeout=httpx.Timeout(20.0, connect=5.0),
+                                     trust_env=False) as http:
             response = await http.post("/v1/attach", params={"ttl_seconds": ttl})
         if response.status_code != 200:
             raise RuntimeError(f"attach failed: HTTP {response.status_code}")
@@ -328,7 +329,8 @@ def gateway_list() -> None:
         except GatewayClientError:
             return None
         async with httpx.AsyncClient(base_url=url, headers={"Authorization": f"Bearer {bearer}"},
-                                     timeout=httpx.Timeout(10.0, connect=3.0)) as http:
+                                     timeout=httpx.Timeout(10.0, connect=3.0),
+                                     trust_env=False) as http:
             response = await http.get("/health")
         return response.json() if response.status_code == 200 else None
 
