@@ -524,6 +524,7 @@ async def test_400_harness_completions_produce_no_proposals_or_approvals(
     assert await _learning_approval_count() == 0
 
 
+@pytest.mark.slow  # ~131s: 400 completions throttled into few digest approvals
 async def test_400_real_completions_are_throttled_into_few_digest_approvals(
     app: LeoApp,
 ) -> None:
@@ -578,6 +579,7 @@ async def test_pending_learning_hints_queue_is_bounded(app: LeoApp) -> None:
     assert len(app._evolution_learning_pending) == 0
 
 
+@pytest.mark.slow  # ~44s: explicit opt-in through the harness learning path
 async def test_explicit_opt_in_allows_harness_learning(app: LeoApp, monkeypatch) -> None:
     """The harness exclusion is the default, not a permanent prohibition."""
     monkeypatch.setenv("LEO_LEARNING_ALLOW_HARNESS", "1")

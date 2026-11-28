@@ -43,10 +43,9 @@ filterwarnings = ["ignore::DeprecationWarning"]
 # full". The --basetemp flag (not the basetemp ini key, which pytest 9
 # ignores) points them at .pytest-tmp next to the checkout, where there is
 # room. It is gitignored below.
-# Every test runs under a per-test ceiling. Without one a slow or deadlocked
-# test simply consumes the runner: a full suite that normally takes minutes once
-# sat for 34 minutes and looked identical to a healthy run. Failures here are
-# attribution, not flakiness - raise the ceiling for a genuinely slow test rather
-# than removing it.
+# Slow tests (over ~30s each) are marked so a fast pass can skip them:
+#   pytest -m "not slow"
+# CI runs plain `pytest` and still runs everything.
+markers = ["slow: a test that takes over ~30s (bounded-capacity/stress test)"]
 timeout = 180
 timeout_method = "signal"

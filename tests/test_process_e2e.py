@@ -13,6 +13,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -41,6 +43,7 @@ def _cli(tmp_path: Path, *args: str) -> str:
     return completed.stdout
 
 
+@pytest.mark.slow  # ~33s: full CLI restart cycle in a fresh HOME
 def test_fresh_home_cli_chat_memory_and_tasks_survive_restart(tmp_path: Path) -> None:
     (tmp_path / "data").mkdir()
     (tmp_path / "logs").mkdir()
