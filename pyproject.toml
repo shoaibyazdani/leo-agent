@@ -36,13 +36,13 @@ packages = ["leo"]
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 testpaths = ["tests"]
-addopts = "-q --basetemp=.pytest-tmp"
+addopts = "-q"
 filterwarnings = ["ignore::DeprecationWarning"]
-# Temp files live in the repo, not /tmp: a full suite writes ~512M of per-test
-# temp dirs, and a 512M /tmp tmpfs fills up and fails the run with "disk is
-# full". The --basetemp flag (not the basetemp ini key, which pytest 9
-# ignores) points them at .pytest-tmp next to the checkout, where there is
-# room. It is gitignored below.
+# Temp files live in a sibling of the checkout (see tests/conftest.py), not
+# /tmp: a full suite writes ~512M of per-test temp dirs, and a 512M /tmp
+# tmpfs fills up and fails the run with "disk is full". They must stay
+# OUTSIDE the repo: tests assume tmp_path is not inside a git checkout.
+# (The basetemp ini key is ignored by pytest 9, so the conftest sets TMPDIR.)
 # Slow tests (over ~30s each) are marked so a fast pass can skip them:
 #   pytest -m "not slow"
 # CI runs plain `pytest` and still runs everything.
