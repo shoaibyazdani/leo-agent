@@ -538,7 +538,13 @@ class ProgressReporter:
                 if self._iteration and idle >= self.idle_seconds:
                     await self.end("done")
                     return
-                self._last_flush = 0.0  # the heartbeat is always worth a flush
+                if self._can_edit:
+                    # The heartbeat is always worth a flush on a channel that
+                    # edits in place: the elapsed time moves every tick. On a
+                    # channel that cannot edit, resetting here would defeat
+                    # the heartbeat interval and send a fresh message per
+                    # tick instead of one per interval.
+                    self._last_flush = 0.0
                 await self._flush(force=True)
         except asyncio.CancelledError:  # normal shutdown of the ticker
             raise
