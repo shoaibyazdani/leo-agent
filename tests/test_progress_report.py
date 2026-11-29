@@ -439,10 +439,11 @@ class SendOnlyAdapter:
         return {"message_id": str(len(self.sent))}
 
 
-async def test_a_channel_that_cannot_edit_gets_one_message_per_turn(env) -> None:
-    """WhatsApp cannot edit in place, so every intermediate flush used to open
-    a fresh message — one per interval for the whole turn. Only the final
-    flush sends, so the turn gets one message instead of one per interval."""
+async def test_a_channel_that_cannot_edit_gets_heartbeats_not_a_log(env) -> None:
+    """WhatsApp cannot edit in place, so a message per interval would flood
+    the chat. Mid-turn it gets a short heartbeat on a long interval, and the
+    turn's end sends the full summary — a few small steps, like Claude, not
+    a log and not silence."""
     adapter = SendOnlyAdapter()
     gateway = FakeGateway({"whatsapp_web": adapter})
     reporter = ProgressReporter(gateway, env.settings)
@@ -450,9 +451,18 @@ async def test_a_channel_that_cannot_edit_gets_one_message_per_turn(env) -> None
     assert await reporter.begin("whatsapp_web", "259721185489091@lid") is True
     for index in range(5):
         reporter.note("shell", {"command": f"step {index}"})
-        await reporter._flush()  # the ticker: must not open a message
-    assert adapter.sent == [], "an intermediate flush must not send where it cannot edit"
+        await reporter._flush()  # the ticker: at most one heartbeat per interval
+    assert len(adapter.sent) == 1, "one short heartbeat, not one message per interval"
+    assert adapter.sent[0][1].count("\n") <= 1, "a heartbeat is a line or two, not the log"
+    assert "step 0" in adapter.sent[0][1], "the heartbeat shows the work so far"
+    # The next heartbeat (once the long interval has passed) shows the newest
+    # state, not the old one.
+    reporter._last_flush = 0.0
+    await reporter._flush()
+    assert len(adapter.sent) == 2, "a second heartbeat after the interval"
+    assert "step 4" in adapter.sent[1][1]
 
-    await reporter.end("done")  # the final forced flush: exactly one message
-    assert len(adapter.sent) == 1, "one message per turn, not one per interval"
-    assert "step 4" in adapter.sent[0][1], "the one message carries the latest state"
+    await reporter.end("done")  # the final flush: the full summary
+    assert len(adapter.sent) == 3, "heartbeats plus the final summary"
+    assert "step 4" in adapter.sent[2][1]
+    assert "done" in adapter.sent[2][1]

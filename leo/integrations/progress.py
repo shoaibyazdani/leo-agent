@@ -37,6 +37,7 @@ from ..logging import get_logger
 _LOG = get_logger("integrations.progress")
 
 DEFAULT_INTERVAL_SECONDS = 4.0
+DEFAULT_HEARTBEAT_INTERVAL_SECONDS = 30.0
 DEFAULT_IDLE_SECONDS = 20.0
 DEFAULT_MAX_STEPS = 3
 DEFAULT_MIN_STEPS = 6
@@ -173,6 +174,13 @@ class ProgressReporter:
         self.interval = float(
             getattr(cfg, "min_interval_seconds", DEFAULT_INTERVAL_SECONDS) or DEFAULT_INTERVAL_SECONDS
         )
+        # A channel that cannot edit a message in place (WhatsApp) gets a
+        # heartbeat instead of a stream: a short status every so often, so the
+        # operator sees work happening without a message per interval.
+        self.heartbeat_interval = float(
+            getattr(cfg, "heartbeat_interval_seconds", DEFAULT_HEARTBEAT_INTERVAL_SECONDS)
+            or DEFAULT_HEARTBEAT_INTERVAL_SECONDS
+        )
         self.max_steps = int(getattr(cfg, "max_steps", DEFAULT_MAX_STEPS) or DEFAULT_MAX_STEPS)
         self.idle_seconds = float(
             getattr(cfg, "idle_seconds", DEFAULT_IDLE_SECONDS) or DEFAULT_IDLE_SECONDS
@@ -225,7 +233,8 @@ class ProgressReporter:
         # A channel that cannot edit a message in place (WhatsApp) cannot
         # stream: every intermediate flush would open a fresh message, one per
         # interval, instead of the one edited message this reporter promises.
-        # Remember it here; _flush only sends the final state on such a channel.
+        # Remember it here; _flush sends a short heartbeat on a long interval
+        # on such a channel, and the full summary when the turn ends.
         self._can_edit = callable(getattr(adapter, "edit_message_text", None))
         self._channel, self._target = str(channel), str(target)
         self._budget = int(budget or 0)
@@ -431,24 +440,35 @@ class ProgressReporter:
     async def _flush(self, *, force: bool = False) -> None:
         if not (self._active or force) or not self._target:
             return
-        if not force and not self._can_edit:
-            # No edit support on this channel: an intermediate flush opens a
-            # fresh message every interval. Only the final forced flush sends,
-            # so the turn gets one message instead of one per interval.
-            return
         # One flush at a time. Two concurrent flushes both saw an empty
         # `_message_id` and each opened its own message, which is the duplicate
         # a reader sees as the same turn posted twice.
         if self._flushing:
             return
         now = time.monotonic()
-        if not force and now - self._last_flush < self.interval:
+        if not self._can_edit and self._active:
+            # No edit support on this channel: a fresh message per flush would
+            # flood the chat. Mid-turn, only a short heartbeat on a long
+            # interval; the turn's end (end() clears _active) always flushes.
+            if now - self._last_flush < self.heartbeat_interval:
+                return
+        elif not force and now - self._last_flush < self.interval:
             return
         self._flushing = True
         try:
             await self._flush_once(force=force)
         finally:
             self._flushing = False
+
+    def _heartbeat_text(self) -> str:
+        """One short line for a channel that cannot edit: elapsed time and the
+        latest step, so the operator sees work happening without a log."""
+        steps = self._coalesced()
+        head = self._status_line(steps)
+        latest = steps[-1] if steps else ""
+        if latest and latest not in head:
+            return f"{head}\n{latest}"
+        return head
 
     async def _flush_once(self, *, force: bool) -> None:
         now = time.monotonic()
@@ -458,7 +478,9 @@ class ProgressReporter:
         if not self._message_id and not self._worth_opening():
             return
         self._last_flush = now
-        text = self.render()
+        # Mid-turn on a channel that cannot edit, the message is a short
+        # heartbeat, not the full log; the turn's end sends the full summary.
+        text = self._heartbeat_text() if (self._active and not self._can_edit) else self.render()
         if text == self._last_text and self._message_id:
             # Nothing new to say, and the message already shows this text.
             # Re-editing identical text is what Telegram answers with
@@ -467,7 +489,9 @@ class ProgressReporter:
             return
         try:
             adapter = self.gateway._adapter(self._channel)  # noqa: SLF001 - same package
-            if not self._message_id:
+            if not self._message_id or not self._can_edit:
+                # No message yet, or this channel cannot edit one in place:
+                # a fresh message is the only way to show the new state.
                 result = await adapter.send(self._target, text, silent=True)
                 if isinstance(result, dict):
                     self._message_id = str(result.get("message_id") or "")
