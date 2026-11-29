@@ -561,11 +561,23 @@ async def test_400_real_completions_are_throttled_into_few_digest_approvals(
     assert learning["accepted_notes"] == 0
     assert evolution["applied_by_app"] is False
 
-    # No digest writes memory until a human consumes its HIGH-risk approval.
+    # A human approval is consumed by the app: the linked digest is written
+    # exactly once, and the card is spent rather than left pending.
     before = len(await app.memory.list(limit=100))
     approval = await _approval("learning.note")
+    linked = [
+        item for item in await app.learning.proposals()
+        if item.get("approval_id") == approval["id"]
+    ]
+    assert len(linked) == 1
+    assert linked[0]["status"] == "awaiting_approval"
     await app.operator_resolve_approval(approval["id"], True)
-    assert len(await app.memory.list(limit=100)) == before
+    assert len(await app.memory.list(limit=100)) == before + 1
+    assert (await app.learning.proposal(linked[0]["id"]))["status"] == "accepted"
+
+    # A second resolve must not write the same note again.
+    await app.operator_resolve_approval(approval["id"], True)
+    assert len(await app.memory.list(limit=100)) == before + 1
 
 
 async def test_pending_learning_hints_queue_is_bounded(app: LeoApp) -> None:
