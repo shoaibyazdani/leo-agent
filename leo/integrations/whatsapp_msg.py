@@ -368,6 +368,20 @@ async def run_message_agent(
         result = MessageServeResult(state=CONNECTED)
         seen_diagnostics: set[str] = set()
 
+        # Tell the operator the restart landed. This process is the one that
+        # actually hosts the whatsapp_web adapter, so the agent's own boot-time
+        # attempt defers to here; it must not stamp the boot time itself, and the
+        # agent's fresh stamp would read as a crash loop, so the age is ignored
+        # and the marker's TTL bounds a stale announcement instead.
+        from ..core.restart_notice import announce_restart_if_pending
+
+        asyncio.create_task(
+            announce_restart_if_pending(
+                app, wait_seconds=30, ignore_boot_age=True,
+                only_marker_channel="whatsapp_web",
+            )
+        )
+
         def dump_diagnostics() -> None:
             if not debug:
                 return

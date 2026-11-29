@@ -55,6 +55,12 @@ def _app_with_notify(
     )
 
 
+async def _marker_exists() -> bool:
+    return await db.fetchone(
+        "SELECT 1 FROM kv WHERE key=?", (RESTART_MARKER_KEY,)
+    ) is not None
+
+
 async def _add_conversation(channel: str, subject: str, minutes_ago: int) -> None:
     stamp = (datetime.now(timezone.utc) - timedelta(minutes=minutes_ago)).isoformat()
     await db.execute(
@@ -145,11 +151,20 @@ async def test_a_stale_marker_is_dropped_instead_of_announced(notice_db) -> None
 
 
 @pytest.mark.asyncio
-async def test_a_missing_adapter_does_not_leave_the_marker_behind(notice_db) -> None:
+async def test_a_missing_adapter_leaves_the_marker_for_the_process_that_hosts_it(
+    notice_db,
+) -> None:
+    """The marker is the only record of what to say to whom.
+
+    This test used to demand the opposite — that a boot without the adapter delete
+    the marker — which is exactly what silenced every WhatsApp restart notice: the
+    agent hosts no whatsapp_web adapter, spent the claim, and the serve loop that
+    could have sent it found nothing left. The TTL, not the deletion, is what
+    stops a stale notice from firing on a later boot (see the stale test above).
+    """
     await mark_restart_pending("telegram", "525083981", units=["leo-agent"])
     assert await announce_restart_if_pending(_app(None)) is None
-    row = await db.fetchone("SELECT value FROM kv WHERE key=?", (RESTART_MARKER_KEY,))
-    assert row is None
+    assert await _marker_exists(), "an expired-but-unread marker is dropped, not deleted here"
 
 
 @pytest.mark.asyncio
@@ -337,4 +352,97 @@ async def test_a_transport_that_never_accepts_gives_up_without_raising(notice_db
     ) is None
     assert adapter.attempts == 3, "bounded: a boot must not retry forever"
     assert adapter.sent == []
+
+
+@pytest.mark.asyncio
+async def test_a_boot_without_the_channel_leaves_the_marker_for_its_sibling(notice_db) -> None:
+    """The live bug: the agent hosts no WhatsApp adapter and spent the claim.
+
+    The marker was deleted before the adapter check, so the boot that could not
+    deliver also destroyed the only record of what to say, and the serve loop
+    that does host whatsapp_web had nothing left to send.
+    """
+    adapter = _Adapter()  # telegram only: this process cannot reach WhatsApp
+    await mark_restart_pending("whatsapp_web", "923066163246", units=["leo-agent.service"])
+
+    text = await announce_restart_if_pending(_app(adapter, channel="telegram"))
+
+    assert text is None
+    assert adapter.sent == []
+    assert await _marker_exists(), "the claim must survive a boot that cannot deliver"
+
+
+@pytest.mark.asyncio
+async def test_the_sibling_that_hosts_the_channel_delivers_it(notice_db) -> None:
+    """The serve loop shares the database and does host the adapter."""
+    await mark_restart_pending("whatsapp_web", "923066163246", units=["leo-agent.service"])
+    adapter = _Adapter()
+
+    text = await announce_restart_if_pending(
+        _app(adapter, channel="whatsapp_web"),
+        ignore_boot_age=True,
+        only_marker_channel="whatsapp_web",
+    )
+
+    assert text == RESTART_ANNOUNCEMENT
+    assert adapter.sent == [("923066163246", RESTART_ANNOUNCEMENT)]
+    assert not await _marker_exists(), "a delivered notice spends the claim"
+
+
+@pytest.mark.asyncio
+async def test_one_marker_is_announced_once_across_two_processes(notice_db) -> None:
+    """Both processes run this at boot; the operator must not get two notices."""
+    await mark_restart_pending("whatsapp_web", "923066163246", units=["leo-agent.service"])
+    app = _app(_Adapter(), channel="whatsapp_web")
+
+    first = await announce_restart_if_pending(
+        app, ignore_boot_age=True, only_marker_channel="whatsapp_web"
+    )
+    second = await announce_restart_if_pending(
+        app, ignore_boot_age=True, only_marker_channel="whatsapp_web"
+    )
+
+    assert first == RESTART_ANNOUNCEMENT
+    assert second is None
+    assert app.gateway.adapters["whatsapp_web"].sent == [
+        ("923066163246", RESTART_ANNOUNCEMENT)
+    ]
+
+
+@pytest.mark.asyncio
+async def test_the_sibling_ignores_a_marker_for_another_channel(notice_db) -> None:
+    """A Telegram restart is not the serve loop's to answer."""
+    await mark_restart_pending("telegram", "525083981", units=["leo-agent.service"])
+
+    assert await announce_restart_if_pending(
+        _app(_Adapter(), channel="whatsapp_web"),
+        ignore_boot_age=True,
+        only_marker_channel="whatsapp_web",
+    ) is None
+    assert await _marker_exists(), "another process's marker must not be spent"
+
+
+@pytest.mark.asyncio
+async def test_a_failed_send_hands_the_claim_back(notice_db) -> None:
+    """If nothing can deliver, a later boot should still try.
+
+    The marker's own TTL stops that from announcing a restart long after the fact.
+    """
+    await mark_restart_pending("whatsapp_web", "923066163246", units=["leo-agent.service"])
+    broken = _FlakyAdapter(failures=99)
+
+    assert await announce_restart_if_pending(
+        _app(broken, channel="whatsapp_web"),
+        ignore_boot_age=True, only_marker_channel="whatsapp_web", poll_seconds=0.01,
+    ) is None
+    assert await _marker_exists(), "an undelivered claim is restored, not lost"
+
+    working = _Adapter()
+    text = await announce_restart_if_pending(
+        _app(working, channel="whatsapp_web"),
+        ignore_boot_age=True, only_marker_channel="whatsapp_web",
+    )
+    assert text == RESTART_ANNOUNCEMENT
+    assert working.sent == [("923066163246", RESTART_ANNOUNCEMENT)]
+
 
