@@ -653,6 +653,28 @@ async def test_command_approval_goes_to_origin_chat_when_answerable(monkeypatch)
     assert notifier.stats()["sent"] == 1
 
 
+def test_friendly_what_says_what_leo_wants_to_do():
+    """The friendly approval sentence is plain English: the action as a
+    phrase, a file tool naming the file, a shell command carrying the risk
+    reason. The raw command is never shown."""
+    from leo.security.notifier import _friendly_what
+
+    assert _friendly_what({
+        "action": "tool:shell", "risk_reason": "git history or remote rewrite",
+    }) == "LEO wants to run a shell command — git history or remote rewrite."
+    assert _friendly_what({
+        "action": "tool:shell",
+    }) == "LEO wants to run a shell command."
+    assert _friendly_what({
+        "action": "tool:patch",
+        "resource": "/root/hermes-workspace/leo-agent-import/leo/security/notifier.py",
+    }) == "LEO wants to change a file leo/security/notifier.py."
+    assert _friendly_what({
+        "action": "tool:memory_forget",
+        "risk_reason": "deletes a stored memory row; there is no undelete",
+    }) == "LEO wants to delete a stored memory — deletes a stored memory row; there is no undelete."
+
+
 @pytest.mark.asyncio
 async def test_command_approval_falls_back_to_operator_for_whatsapp_origin(monkeypatch) -> None:
     """WhatsApp cannot carry a card: the operator DM gets it, and WhatsApp gets
@@ -820,5 +842,10 @@ async def test_whatsapp_origin_gets_the_full_plaintext_approval() -> None:
     assert "apr_wa" in wa_text
     assert "APPROVE apr_wa" in wa_text
     assert "DENY apr_wa" in wa_text
-    assert "rm -rf /tmp/x" in wa_text
+    # Friendly, not a log line: plain English, no raw command, no action code.
+    assert "LEO wants to run a shell command" in wa_text
+    assert "rm -rf /tmp/x" not in wa_text
+    assert "tool:shell" not in wa_text
+    assert "Risk: high" in wa_text
+    assert "Tap Approve or Deny in the poll below" in wa_text
     assert "Answer it on telegram" not in wa_text

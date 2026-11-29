@@ -85,6 +85,53 @@ MAX_NAMED_STAGED = 3
 MAX_NAMED_CREATED = 3
 
 
+# Plain-English readings of a tool action, for the friendly WhatsApp
+# approval message. The raw action (tool:shell) and the raw command mean
+# nothing to a reader; the sentence says what LEO wants to do.
+_FRIENDLY_ACTIONS = {
+    "tool:shell": "run a shell command",
+    "tool:terminal": "run a shell command",
+    "tool:read_file": "read a file",
+    "tool:write_file": "change a file",
+    "tool:patch": "change a file",
+    "tool:file_move": "move a file",
+    "tool:file_copy": "copy a file",
+    "tool:memory_forget": "delete a stored memory",
+    "tool:skill_manage": "change a skill",
+    "tool:channel_send": "send a message",
+    "tool:gateway.send": "send a message",
+    "tool:send_message": "send a message",
+}
+
+
+def _friendly_what(payload: dict[str, Any]) -> str:
+    """One plain-English sentence: what LEO wants to do.
+
+    The action becomes a plain phrase, a file tool names the file, and a
+    shell command carries the risk reason — the system's own plain-English
+    explanation of what is risky about it. The raw command is never shown:
+    a reader cannot judge a 300-character shell line, and the poll is the
+    decision now, not the text.
+    """
+    action = str(payload.get("action") or "").strip()
+    phrase = _FRIENDLY_ACTIONS.get(action) or (
+        f"use {action[5:]}" if action.startswith("tool:") else (action or "do something")
+    )
+    reason = str(payload.get("risk_reason") or "").strip()
+    resource = str(payload.get("resource") or "").strip()
+    if action in {"tool:write_file", "tool:patch", "tool:file_move", "tool:file_copy",
+                  "tool:read_file"} and resource:
+        short = resource
+        for marker in ("/leo-agent-import/", "/hermes-workspace/"):
+            if marker in short:
+                short = short.split(marker, 1)[1]
+                break
+        return f"LEO wants to {phrase} {short}."
+    if reason:
+        return f"LEO wants to {phrase} — {reason}."
+    return f"LEO wants to {phrase}."
+
+
 class ApprovalNotifier:
     """Subscribe to approval requests and mirror them to the operator."""
 
@@ -401,36 +448,28 @@ class ApprovalNotifier:
             )
 
     def _plaintext_approval_message(self, payload: dict[str, Any]) -> str:
-        """The full approval as plain text, answerable by replying in the chat.
+        """The approval as plain English, not a log line.
 
         WhatsApp cannot render a button card, so the origin chat gets the
-        approval itself — action, command, risk and id — with reply steps
-        instead of buttons. The serve loop resolves APPROVE <id> /
-        DENY <id> replies. Kept short enough for one bridge message.
+        approval itself. The poll that follows is the decision, so this
+        message only needs to say what LEO wants to do and why it is risky —
+        the raw command and the long id move out of the way. The id stays as
+        one compact line at the end, so the text reply still works if the
+        poll ever fails to send.
         """
         approval_id = str(payload.get("approval_id") or "?")
-        action = str(payload.get("action") or "?")
-        command = str(payload.get("command") or "").strip()
-        reason = str(payload.get("risk_reason") or "").strip()
         risk = str(payload.get("risk") or "?")
         timeout = int(getattr(self.settings.security, "approval_timeout_seconds", 900))
         minutes = max(1, timeout // 60)
         lines = [
             APPROVAL_PREFIX,
-            f"action: {action}",
-        ]
-        if command:
-            lines.append("command: `" + command[:400] + "`")
-        if reason:
-            lines.append(f"why: {reason[:200]}")
-        lines += [
-            f"risk: {risk}",
-            f"id: {approval_id}",
-            f"expires: {minutes} min after creation",
             "",
-            "Tap Approve or Deny in the poll below, or reply in this chat:",
-            f"APPROVE {approval_id}",
-            f"DENY {approval_id}",
+            _friendly_what(payload),
+            "",
+            f"Risk: {risk}. Expires in {minutes} min.",
+            "",
+            "Tap Approve or Deny in the poll below.",
+            f"Or reply: APPROVE {approval_id} / DENY {approval_id}",
         ]
         return "\n".join(lines)
 
