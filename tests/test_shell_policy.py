@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import shutil
+import subprocess
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -386,10 +389,11 @@ def test_git_dash_c_alone_is_still_the_only_skipped_pair() -> None:
 def test_git_attached_scope_value_still_checks_the_workspace() -> None:
     """`git -C/etc status` must read like `git -C /etc status`, not like `-C .`.
 
-    git accepts the -C value attached with no separator. Only the spaced and
-    the `=` forms were split, so the attached form parsed as an unknown flag and
-    the command kept the in-workspace read-only verdict: a repository outside
-    the workspace was inspected without the MEDIUM prompt.
+    Only the spaced and the `=` forms were split, so the attached form parsed as
+    an unknown flag and the command kept the in-workspace read-only verdict.
+    The verdict is over-cautious rather than load-bearing — see
+    ``test_git_rejects_attached_short_option_values`` — but an unrecognised
+    spelling of a repository-relocating option must never read as harmless.
     """
     settings = _settings()
     for command in ("git -C/etc status", "git -C=/etc status"):
@@ -413,7 +417,10 @@ def test_git_attached_config_value_is_high() -> None:
     """`git -ccore.fsmonitor=<cmd>` is the attached form of config injection.
 
     It parses as an unknown global flag, so the command kept a non-read-only but
-    non-HIGH tier while still executing the injected config value.
+    non-HIGH tier. Real git rejects the token instead of executing it, so this
+    is the conservative direction on a config-injecting spelling; the reason it
+    must stay HIGH is that a parser gap here would be a live hole the moment git
+    started accepting the form.
     """
     settings = _settings()
     for command in (
@@ -424,3 +431,34 @@ def test_git_attached_config_value_is_high() -> None:
         tier, reason = assess_command(command, settings)
         assert tier is RiskLevel.HIGH, (command, tier, reason)
         assert "global option" in reason.lower(), (command, reason)
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="git not installed")
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ("-C/etc", "status"),
+        ("-C=/etc", "status"),
+        ("-C.", "status"),
+        ("-ccore.fsmonitor=true", "status"),
+    ],
+)
+def test_git_rejects_attached_short_option_values(argv: tuple[str, ...]) -> None:
+    """The attached short-option spellings are refused by git, not honoured.
+
+    This is the test that keeps the classifier honest about *why* the attached
+    forms are unsafe: `-C`/`-c` take a separated value, so git exits non-zero
+    with "unknown option" before reading a repository or a config value. The
+    MEDIUM/HIGH verdicts on those tokens are therefore over-cautious, and the
+    suite must not be read as evidence that an attached value was ever executed.
+    """
+    result = subprocess.run(
+        ["git", *argv],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        cwd=Path(__file__).resolve().parent,
+    )
+
+    assert result.returncode != 0, (argv, result.stdout, result.stderr)
+    assert "unknown option" in result.stderr.lower(), (argv, result.stderr)

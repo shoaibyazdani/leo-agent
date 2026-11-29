@@ -623,10 +623,14 @@ _REMOTE_WRITE = {
 def _git_global_option(arg: str) -> tuple[str, bool] | None:
     """Split a global git option token into ``(name, carries_own_value)``.
 
-    git accepts the value of a short global option attached with no separator,
-    so ``-C/tmp``, ``-C=/tmp`` and ``-ccore.fsmonitor=<cmd>`` are all valid and
-    mean the same as their spaced forms. Only the exact ``-C``/``-c`` token
-    consumes the next argument. Returns ``None`` for anything that is not a
+    Only the exact ``-C``/``-c`` token consumes the next argument; those two
+    take a separated value. The attached spellings (``-C/tmp``, ``-C=/tmp``,
+    ``-ccore.fsmonitor=<cmd>``) are handled too, but defensively: git 2.43
+    rejects all of them with "unknown option" and exits 129 before touching a
+    repository, so classifying them as unsafe is over-cautious by design rather
+    than evidence of a live escape. Attached values are a real convention for
+    the long options (``--git-dir=/x``, ``--exec-path=/y``), which is why the
+    parser accepts them uniformly. Returns ``None`` for anything that is not a
     known global option taking a value.
     """
     if not arg.startswith("-"):
