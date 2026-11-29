@@ -424,3 +424,35 @@ async def test_repeated_calls_collapse_into_one_row(env) -> None:
     assert "×3" in text, text
     assert "python -m leo serve" in text, "the newest call is the one shown"
     assert text.count("`shell`") == 1, "collapsed calls must be one row"
+
+
+class SendOnlyAdapter:
+    """Can send but cannot edit a message in place — the WhatsApp bridge."""
+
+    channel = "whatsapp_web"
+
+    def __init__(self) -> None:
+        self.sent: list[tuple[str, str]] = []
+
+    async def send(self, target: str, text: str, *, reply_markup=None, silent=False):
+        self.sent.append((str(target), text))
+        return {"message_id": str(len(self.sent))}
+
+
+async def test_a_channel_that_cannot_edit_gets_one_message_per_turn(env) -> None:
+    """WhatsApp cannot edit in place, so every intermediate flush used to open
+    a fresh message — one per interval for the whole turn. Only the final
+    flush sends, so the turn gets one message instead of one per interval."""
+    adapter = SendOnlyAdapter()
+    gateway = FakeGateway({"whatsapp_web": adapter})
+    reporter = ProgressReporter(gateway, env.settings)
+
+    assert await reporter.begin("whatsapp_web", "259721185489091@lid") is True
+    for index in range(5):
+        reporter.note("shell", {"command": f"step {index}"})
+        await reporter._flush()  # the ticker: must not open a message
+    assert adapter.sent == [], "an intermediate flush must not send where it cannot edit"
+
+    await reporter.end("done")  # the final forced flush: exactly one message
+    assert len(adapter.sent) == 1, "one message per turn, not one per interval"
+    assert "step 4" in adapter.sent[0][1], "the one message carries the latest state"

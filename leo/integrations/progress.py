@@ -196,6 +196,7 @@ class ProgressReporter:
         self._last_text = ""
         self._active = False
         self._flushing = False
+        self._can_edit = True
         self._verdict = "done"
         self._ticker: asyncio.Task[Any] | None = None
         self.sent = 0
@@ -221,6 +222,11 @@ class ProgressReporter:
             return False
         if not hasattr(adapter, "send"):
             return False
+        # A channel that cannot edit a message in place (WhatsApp) cannot
+        # stream: every intermediate flush would open a fresh message, one per
+        # interval, instead of the one edited message this reporter promises.
+        # Remember it here; _flush only sends the final state on such a channel.
+        self._can_edit = callable(getattr(adapter, "edit_message_text", None))
         self._channel, self._target = str(channel), str(target)
         self._budget = int(budget or 0)
         self._iteration = 0
@@ -424,6 +430,11 @@ class ProgressReporter:
 
     async def _flush(self, *, force: bool = False) -> None:
         if not (self._active or force) or not self._target:
+            return
+        if not force and not self._can_edit:
+            # No edit support on this channel: an intermediate flush opens a
+            # fresh message every interval. Only the final forced flush sends,
+            # so the turn gets one message instead of one per interval.
             return
         # One flush at a time. Two concurrent flushes both saw an empty
         # `_message_id` and each opened its own message, which is the duplicate
