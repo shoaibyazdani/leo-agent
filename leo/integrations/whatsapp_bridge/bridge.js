@@ -159,6 +159,13 @@ let mediaSequence = 0;
 let messageSequence = 0;
 let tokenBytes = Buffer.from(token, 'utf8');
 let socket = null;
+// Imported once and reused: downloadMediaMessage lives here, and a dynamic
+// import per photo would re-resolve the whole package on every media message.
+let baileysPromise = null;
+const baileysModule = () => {
+  if (!baileysPromise) baileysPromise = import('@whiskeysockets/baileys');
+  return baileysPromise;
+};
 let attempt = 0;
 let qrTimer = null;
 let qrWatchdog = null;
@@ -331,11 +338,25 @@ async function downloadMedia(mediaKey, messageId) {
     mediaStore.delete(mediaKey);
     throw new Error('media_expired');
   }
-  const sock = socket;
-  if (!sock || typeof sock.updateMediaMessage !== 'function') throw new Error('media_unavailable');
+  // The bytes come from WhatsApp's CDN with the media key already in the
+  // message: no round trip to the phone. `updateMediaMessage` is NOT a
+  // downloader - it asks the sender to re-upload, which is why using it here
+  // returned a message object instead of bytes and every fetch came back empty.
+  // It is passed as `reuploadRequest` instead, so Baileys only asks for a fresh
+  // copy when the CDN URL has actually expired (404), then downloads again.
+  if (!socket) throw new Error('media_unavailable');
+  const baileys = await baileysModule();
   const raw = await withTimeout(
-    sock.updateMediaMessage({ key: item.key, message: item.message }),
-    30_000,
+    baileys.downloadMediaMessage(
+      { key: item.key, message: item.message },
+      'buffer',
+      {},
+      {
+        logger: { info() {}, debug() {}, warn() {}, error() {} },
+        reuploadRequest: (message) => socket.updateMediaMessage(message),
+      },
+    ),
+    45_000,
   );
   const buffer = Buffer.isBuffer(raw) ? raw : Buffer.from(raw ?? []);
   if (!buffer.length) throw new Error('media_empty');
