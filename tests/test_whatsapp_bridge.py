@@ -1222,6 +1222,16 @@ const baileysStub = {
     sockets.push(sock);
     return sock;
   },
+  // Test doubles for the poll-vote path: the real decryptPollVote is Baileys
+  // crypto; the harness only proves the bridge calls it with the right
+  // context and forwards the decrypted selection.
+  decryptCalls: [],
+  getKeyAuthor: (key, meId) => (key?.fromMe ? meId : key?.participant || key?.remoteJid) || '',
+  decryptPollVote: ({ encPayload, encIv }, { pollCreatorJid, pollMsgId, pollEncKey, voterJid }) => {
+    baileysStub.decryptCalls.push({ pollCreatorJid, pollMsgId, pollEncKey, voterJid, encPayload, encIv });
+    if (!pollCreatorJid || !pollMsgId || !pollEncKey || !voterJid) throw new Error('missing decrypt context');
+    return { selectedOptions: ['Approve'] };
+  },
 };
 """
 
@@ -1788,6 +1798,130 @@ def test_inbound_messages_are_marked_read(tmp_path: Path):
     )
     assert result.returncode == 0, result.stderr + result.stdout
     assert "READ_RECEIPTS_OK" in result.stdout, result.stdout + result.stderr
+
+
+# --- Poll votes are decrypted in the bridge -----------------------------------
+
+_BRIDGE_HARNESS_POLL_VOTE_EPILOGUE = r"""
+// Baileys 7.0.0-rc13 never emits poll votes as messages.update — the branch
+// that decrypts them is commented out — so the bridge decrypts the
+// pollUpdateMessage itself. A vote on an approval poll must reach the queue
+// as a poll_vote, and a vote on any other poll must be ignored.
+const secret = new Uint8Array(32).fill(7);
+socket = {
+  ev: makeEv(), end() {}, user: { id: '971505828347:12@s.whatsapp.net' },
+  sendMessage: async (to, _content) => ({
+    key: { id: 'POLL1', remoteJid: to, fromMe: true },
+    messageContextInfo: { messageSecret: secret },
+  }),
+};
+state.phase = 'connected';
+state.linked = true;
+// Send the approval poll through the real route so sentPolls holds the
+// secret that decrypts its votes.
+const pollRes = { status(c) { this.code = c; return this; }, json(p) { this.payload = p; return this; } };
+await routes.get('POST /send-poll')(
+  { body: { to: '923066163246@s.whatsapp.net', question: 'Run a shell command?', options: ['Approve', 'Deny'] } },
+  pollRes, (err) => { throw err; },
+);
+if (!pollRes.payload || pollRes.payload.id !== 'POLL1') throw new Error('poll was not sent, got ' + JSON.stringify(pollRes.payload));
+// A vote on the approval poll: decrypt and forward as poll_vote.
+const vote = {
+  type: 'notify',
+  messages: [{
+    key: { id: 'VOTE1', remoteJid: '923066163246@s.whatsapp.net', fromMe: false },
+    message: {
+      pollUpdateMessage: {
+        pollCreationMessageKey: { id: 'POLL1', remoteJid: '923066163246@s.whatsapp.net', fromMe: true },
+        vote: { encPayload: new Uint8Array([1, 2, 3]), encIv: new Uint8Array([4, 5, 6]) },
+      },
+    },
+    messageTimestamp: 1700000000,
+  }],
+};
+handleMessagesUpsert(vote);
+await new Promise((resolve) => setTimeout(resolve, 50));
+const votes = messageQueue.filter((m) => m.type === 'poll_vote');
+if (votes.length !== 1) throw new Error('expected one poll_vote, got ' + votes.length);
+const forwarded = votes[0];
+if (forwarded.poll_id !== 'POLL1') throw new Error('poll_vote carried the wrong poll id');
+if (forwarded.option !== 'Approve') throw new Error('poll_vote carried the wrong option');
+if (forwarded.sender !== '923066163246@s.whatsapp.net') throw new Error('poll_vote carried the wrong sender');
+if (forwarded.chat !== '923066163246@s.whatsapp.net') throw new Error('poll_vote carried the wrong chat');
+if (baileysStub.decryptCalls.length !== 1) throw new Error('expected one decrypt call, got ' + baileysStub.decryptCalls.length);
+const call = baileysStub.decryptCalls[0];
+if (call.pollMsgId !== 'POLL1') throw new Error('decrypt called with the wrong poll id');
+if (call.pollCreatorJid !== '971505828347@s.whatsapp.net') throw new Error('decrypt called with the wrong creator, got ' + call.pollCreatorJid);
+if (call.voterJid !== '923066163246@s.whatsapp.net') throw new Error('decrypt called with the wrong voter');
+if (call.pollEncKey !== secret) throw new Error('decrypt called without the poll secret');
+// A vote on a poll this device never sent: ignored, never decrypted.
+const stranger = {
+  type: 'notify',
+  messages: [{
+    key: { id: 'VOTE2', remoteJid: '923066163246@s.whatsapp.net', fromMe: false },
+    message: {
+      pollUpdateMessage: {
+        pollCreationMessageKey: { id: 'POLL9', remoteJid: '923066163246@s.whatsapp.net', fromMe: true },
+        vote: { encPayload: new Uint8Array([9]), encIv: new Uint8Array([9]) },
+      },
+    },
+    messageTimestamp: 1700000001,
+  }],
+};
+handleMessagesUpsert(stranger);
+await new Promise((resolve) => setTimeout(resolve, 50));
+if (messageQueue.filter((m) => m.type === 'poll_vote').length !== 1) throw new Error('a vote on an unknown poll was forwarded');
+if (baileysStub.decryptCalls.length !== 1) throw new Error('a vote on an unknown poll was decrypted');
+process.stdout.write('POLL_VOTE_OK\\n');
+"""
+
+
+def test_poll_vote_is_decrypted_and_forwarded(tmp_path: Path):
+    """A vote on an approval poll must reach the queue as a poll_vote.
+
+    Baileys never emits poll votes as messages.update in 7.0.0-rc13 (the
+    decrypt branch is commented out), so the bridge decrypts the
+    pollUpdateMessage itself with the secret captured at send time. This is
+    the live failure from 30 Nov 2026: the poll went out, the user tapped
+    Approve, and nothing came back.
+    """
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node is not installed")
+    session_dir = tmp_path / "alice"
+    session_dir.mkdir(parents=True, exist_ok=True)
+    (session_dir / "owner.json").write_text(json.dumps({"owner_id": "alice"}), encoding="utf-8")
+
+    source = (BRIDGE_DIR / "bridge.js").read_text(encoding="utf-8")
+    if source.startswith("#!"):
+        source = source.split("\n", 1)[1]
+    source = re.sub(r"^import .*;\s*$", "", source, flags=re.MULTILINE)
+    # Both forms must be stubbed: the vote path resolves the module through
+    # the cached baileysModule() helper, whose import is not awaited inline,
+    # so rewriting only "await import(" would leave a real package import.
+    source = source.replace("import('@whiskeysockets/baileys')", "Promise.resolve(baileysStub)")
+    assert "import('@whiskeysockets/baileys')" not in source
+    harness = tmp_path / "bridge_poll_vote_harness.mjs"
+    harness.write_text(
+        _BRIDGE_HARNESS_PRELUDE + source + _BRIDGE_HARNESS_POLL_VOTE_EPILOGUE,
+        encoding="utf-8",
+    )
+
+    env = {
+        "PATH": os.environ.get("PATH", ""),
+        "LEO_WHATSAPP_BRIDGE_TOKEN": "a" * 40,
+        "LEO_WHATSAPP_ACTOR": "alice",
+        "LEO_WHATSAPP_SESSION_ROOT": str(tmp_path),
+        "LEO_WHATSAPP_SESSION_DIR": str(session_dir),
+        "LEO_WHATSAPP_BRIDGE_FD": "3",
+        "LEO_WHATSAPP_BRIDGE_PORT": "12345",
+    }
+    result = subprocess.run(
+        [node, str(harness)], cwd=str(tmp_path), env=env,
+        capture_output=True, text=True, timeout=30,
+    )
+    assert result.returncode == 0, result.stderr + result.stdout
+    assert "POLL_VOTE_OK" in result.stdout, result.stdout + result.stderr
 
 
 # --- Inbound media keeps its real MIME type --------------------------------

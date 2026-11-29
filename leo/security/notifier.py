@@ -132,6 +132,22 @@ def _friendly_what(payload: dict[str, Any]) -> str:
     return f"LEO wants to {phrase}."
 
 
+def _poll_question(payload: dict[str, Any]) -> str:
+    """The poll question, naming the action in plain words.
+
+    The raw payload action is a tool identifier (\"tool:shell\"), which says
+    nothing to a reader. The poll question reuses the friendly sentence and
+    turns it into a question, so the poll names what is being decided.
+    """
+    what = _friendly_what(payload)
+    if what.startswith("LEO wants to "):
+        what = what[len("LEO wants to "):]
+    what = what.rstrip(".").strip()
+    if not what:
+        return "Approve this action?"
+    return f"{what[0].upper()}{what[1:]}?"
+
+
 class ApprovalNotifier:
     """Subscribe to approval requests and mirror them to the operator."""
 
@@ -404,8 +420,7 @@ class ApprovalNotifier:
         approval_id = str(payload.get("approval_id") or "")
         if not approval_id:
             return
-        action = str(payload.get("action") or "this action").strip()
-        question = f"Approve: {action}?"
+        question = _poll_question(payload)
         if len(question) > 255:
             question = question[:254] + "?"
         try:
