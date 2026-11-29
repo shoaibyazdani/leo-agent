@@ -246,3 +246,96 @@ def test_the_guard_applies_on_any_channel(monkeypatch) -> None:
     ):
         reason = preflight("shell", {"command": command}, Settings())
         assert reason and "inside a chat turn" in reason, command
+
+
+def test_parse_approval_reply_accepts_only_a_bare_decision():
+    from leo.integrations.whatsapp_msg import parse_approval_reply
+
+    assert parse_approval_reply("APPROVE apr_abc123") == (True, "apr_abc123")
+    assert parse_approval_reply("deny apr_xyz") == (False, "apr_xyz")
+    assert parse_approval_reply("  Approve   apr_1  ") == (True, "apr_1")
+    # A message that merely mentions an approval is never a decision.
+    assert parse_approval_reply("APPROVE apr_abc extra") is None
+    assert parse_approval_reply("please approve apr_abc") is None
+    assert parse_approval_reply("APPROVE") is None
+    assert parse_approval_reply("") is None
+
+
+@pytest.mark.asyncio
+async def test_whatsapp_web_adapter_sends_through_the_bridge():
+    from leo.integrations.whatsapp_msg import WhatsAppWebAdapter
+
+    sent: list[tuple[str, str, str]] = []
+
+    class FakeManager:
+        async def send(self, *, owner_id, to, text, auth=None):
+            sent.append((owner_id, to, text))
+            return {"id": "wamid.1"}
+
+    adapter = WhatsAppWebAdapter(manager=FakeManager(), owner_id="owner", auth="tok")
+    assert adapter.channel == "whatsapp_web"
+
+    await adapter.send("259721185489091@lid", "hello")
+    assert sent == [("owner", "259721185489091@lid", "hello")]
+
+    # A bare sender key is normalised to a JID: a long opaque id is a LID,
+    # a shorter one a phone number.
+    await adapter.send("259721185489091", "hi")
+    assert sent[-1][1] == "259721185489091@lid"
+    await adapter.send("923066163246", "hi")
+    assert sent[-1][1] == "923066163246@s.whatsapp.net"
+
+    # Long text is chunked under the bridge cap.
+    before = len(sent)
+    await adapter.send("259721185489091@lid", "x" * 2500)
+    assert len(sent) - before == 2
+    assert all(len(text) <= 1900 for _, _, text in sent[before:])
+
+
+@pytest.mark.asyncio
+async def test_resolve_whatsapp_approval_checks_the_origin_chat():
+    import json
+
+    from leo import db
+    from leo.contracts import Decision, RiskLevel, utcnow
+    from leo.integrations.whatsapp_msg import resolve_whatsapp_approval
+
+    await db.execute(
+        "INSERT INTO approvals(id,created_at,status,actor,action,resource,risk,"
+        "reason,requested_by,metadata) VALUES(?,?,?,?,?,?,?,?,?,?)",
+        ("apr_origin", utcnow(), "pending", "chat:whatsapp_web", "tool:shell", None,
+         "high", "test", "chat:whatsapp_web",
+         json.dumps({"origin_channel": "whatsapp_web", "origin_target": "111@lid"})),
+    )
+
+    calls: list[tuple[str, bool, str]] = []
+
+    class FakePermissions:
+        async def resolve_approval(self, approval_id, approved, resolver="user"):
+            calls.append((approval_id, approved, resolver))
+            return Decision(allowed=approved, reason="ok", risk=RiskLevel.HIGH,
+                            approval_id=approval_id)
+
+    class FakeApp:
+        permissions = FakePermissions()
+
+    # The chat that raised it: resolves, and the resolver names WhatsApp.
+    outcome = await resolve_whatsapp_approval(
+        FakeApp(), approval_id="apr_origin", approved=True, sender="111", reply_to="111@lid"
+    )
+    assert outcome == "approved: apr_origin"
+    assert calls == [("apr_origin", True, "whatsapp:111")]
+
+    # Another chat: refused, and nothing is resolved.
+    calls.clear()
+    outcome = await resolve_whatsapp_approval(
+        FakeApp(), approval_id="apr_origin", approved=True, sender="222", reply_to="222@lid"
+    )
+    assert "another chat" in outcome
+    assert calls == []
+
+    # Unknown id.
+    outcome = await resolve_whatsapp_approval(
+        FakeApp(), approval_id="apr_nope", approved=True, sender="111", reply_to="111@lid"
+    )
+    assert "Unknown approval" in outcome

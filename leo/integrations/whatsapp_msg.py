@@ -20,6 +20,7 @@ Safety posture:
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import re
 from dataclasses import dataclass
@@ -27,6 +28,7 @@ from typing import Any, Callable
 
 from ..config import Settings
 from ..core import LeoApp
+from .messaging import MessagingAdapter
 from .whatsapp_bridge import BridgeConfig, BridgeError, BridgeTimeout, WhatsAppBridgeManager
 from .whatsapp_link import CONNECTED, LinkUnavailable, bridge_status, ensure_ready
 
@@ -162,6 +164,119 @@ def split_text(text: str, limit: int = MAX_REPLY_CHARS) -> list[str]:
     return chunks
 
 
+class WhatsAppWebAdapter(MessagingAdapter):
+    """Send through the linked Baileys session, under the ``whatsapp_web`` name.
+
+    The gateway only knows ``whatsapp`` (the Cloud API adapter), but the serve
+    loop's channel is ``whatsapp_web``. Without an adapter under that name the
+    approval notifier's origin notice fails with "no adapter registered" and
+    WhatsApp hears nothing — the card lands on Telegram and the chat that
+    raised the approval gets no word at all. This adapter wraps the bridge
+    manager the serve loop already owns, so a plain-text approval can reach
+    the chat it started in. It carries no credentials of its own: the bridge
+    session is the transport.
+    """
+
+    channel = "whatsapp_web"
+    credential_env: tuple[str, ...] = ()
+    verification_env: tuple[str, ...] = ()
+    supports_webhook = False
+    supports_polling = False
+
+    def __init__(
+        self,
+        *,
+        manager: WhatsAppBridgeManager,
+        owner_id: str,
+        auth: str | None = None,
+    ) -> None:
+        super().__init__(require_verification=False)
+        self._manager = manager
+        self._owner_id = owner_id
+        self._auth = auth
+
+    @staticmethod
+    def _to_jid(target: str) -> str:
+        """A bare sender key is not a JID; the bridge requires an @domain."""
+        target = str(target or "").strip()
+        if "@" in target:
+            return target
+        digits = _digits(target)
+        if not digits:
+            raise BridgeError("Invalid WhatsApp target.", code="invalid_target")
+        # The serve loop passes the full JID, so this is only a fallback for
+        # approvals raised before that change. A LID is a long opaque id; a
+        # phone number is shorter.
+        domain = "lid" if len(digits) >= 15 else "s.whatsapp.net"
+        return f"{digits}@{domain}"
+
+    async def send(self, target: str, text: str, **kwargs: Any) -> dict[str, Any]:
+        jid = self._to_jid(target)
+        last: dict[str, Any] = {}
+        for chunk in split_text(text):
+            last = await self._manager.send(
+                owner_id=self._owner_id, to=jid, text=chunk, auth=self._auth
+            )
+        return last or {"to": jid, "text": ""}
+
+
+_APPROVAL_REPLY_RE = re.compile(r"^\s*(APPROVE|DENY)\s+(apr_[A-Za-z0-9]+)\s*$", re.IGNORECASE)
+
+
+def parse_approval_reply(text: str) -> tuple[bool, str] | None:
+    """Parse a plain-text approval reply: ``APPROVE apr_...`` / ``DENY apr_...``.
+
+    Returns (approved, approval_id), or None when the text is not an approval
+    reply. The match is anchored so a chat message that merely mentions an
+    approval id is never treated as a decision.
+    """
+    match = _APPROVAL_REPLY_RE.match(str(text or ""))
+    if not match:
+        return None
+    return (match.group(1).upper() == "APPROVE", match.group(2))
+
+
+async def resolve_whatsapp_approval(
+    app: LeoApp,
+    *,
+    approval_id: str,
+    approved: bool,
+    sender: str,
+    reply_to: str,
+) -> str:
+    """Resolve a pending approval from a WhatsApp APPROVE/DENY reply.
+
+    Only the operator (an allowlisted sender) reaches this function — the
+    serve loop filters by allowlist before it is called. The approval must
+    still be pending, and when it records an origin chat it must be this one,
+    so a reply in one chat cannot resolve an approval raised in another.
+    Returns a short human-readable outcome for the chat.
+    """
+    from .. import db  # local import: db is initialised after this module loads
+
+    row = await db.fetchone("SELECT metadata FROM approvals WHERE id=?", (approval_id,))
+    if row is None:
+        return f"Unknown approval: {approval_id}"
+    try:
+        origin_target = str((json.loads(row[0] or "{}") or {}).get("origin_target") or "")
+    except Exception:  # noqa: BLE001 - a corrupt metadata blob must not end the turn
+        origin_target = ""
+    if origin_target and origin_target not in {str(reply_to), str(sender)}:
+        return f"That approval belongs to another chat — not resolving {approval_id}."
+    try:
+        decision = await app.permissions.resolve_approval(
+            approval_id, approved, resolver=f"whatsapp:{sender}"
+        )
+    except KeyError:
+        return f"Unknown approval: {approval_id}"
+    except ValueError as exc:
+        return f"Already resolved: {approval_id} ({exc})"
+    except PermissionError as exc:
+        return f"Cannot resolve: {exc}"
+    verdict = "approved" if decision.allowed else "denied"
+    return f"{verdict}: {approval_id}"
+
+
 async def run_message_agent(
     owner: str = "owner",
     *,
@@ -207,6 +322,14 @@ async def run_message_agent(
         if missing:
             emit("warning", {"missing": missing})
         await manager.start(owner_id=owner, auth=auth)
+        # The gateway only knows the Cloud API "whatsapp" adapter. Register the
+        # Baileys bridge under "whatsapp_web" so the approval notifier can reach
+        # this chat: without it the origin notice fails and WhatsApp hears nothing.
+        # Defensive: test doubles of the app may not carry a gateway.
+        gateway = getattr(app, "gateway", None)
+        register = getattr(gateway, "register", None)
+        if callable(register):
+            register(WhatsAppWebAdapter(manager=manager, owner_id=owner, auth=auth))
         async def wait_connected() -> dict[str, Any]:
             return await manager.wait_for_connection(
                 owner_id=owner, timeout=CONNECT_TIMEOUT, auth=auth
@@ -284,10 +407,28 @@ async def run_message_agent(
                 presence = _TypingKeepalive(manager, owner, auth, reply_to)
                 await presence.start()
                 try:
+                    # A plain-text approval reply is a decision, not a chat
+                    # message: resolve it here and never hand it to the agent.
+                    # Only allowlisted senders reach this point.
+                    parsed = parse_approval_reply(str(message.get("text") or ""))
+                    if parsed is not None:
+                        approved, approval_id = parsed
+                        outcome = await resolve_whatsapp_approval(
+                            app, approval_id=approval_id, approved=approved,
+                            sender=sender, reply_to=reply_to,
+                        )
+                        for chunk in split_text(outcome):
+                            await manager.send(owner_id=owner, to=reply_to, text=chunk, auth=auth)
+                        result.replied += 1
+                        emit("replied", {"sender": sender, "chars": len(outcome)})
+                        continue
+                    # The subject is the full chat JID (not the bare sender key)
+                    # so the turn's origin target is a sendable address: the
+                    # approval notifier uses it to reach this chat.
                     answer = await app.ask(
                         str(message.get("text") or ""),
                         channel=CHANNEL,
-                        subject=reply_to if message.get("is_group") else sender,
+                        subject=reply_to,
                         conversation_id=f"wa-web:{reply_to if message.get('is_group') else sender}",
                     )
                 except asyncio.CancelledError:
@@ -322,7 +463,10 @@ __all__ = [
     "CHANNEL",
     "MAX_REPLY_CHARS",
     "MessageServeResult",
+    "WhatsAppWebAdapter",
     "missing_model_env",
+    "parse_approval_reply",
+    "resolve_whatsapp_approval",
     "run_message_agent",
     "split_text",
 ]

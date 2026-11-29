@@ -363,6 +363,40 @@ class ApprovalNotifier:
                 extra={"target_kind": type(target).__name__},
             )
 
+    def _plaintext_approval_message(self, payload: dict[str, Any]) -> str:
+        """The full approval as plain text, answerable by replying in the chat.
+
+        WhatsApp cannot render a button card, so the origin chat gets the
+        approval itself — action, command, risk and id — with reply steps
+        instead of buttons. The serve loop resolves APPROVE <id> /
+        DENY <id> replies. Kept short enough for one bridge message.
+        """
+        approval_id = str(payload.get("approval_id") or "?")
+        action = str(payload.get("action") or "?")
+        command = str(payload.get("command") or "").strip()
+        reason = str(payload.get("risk_reason") or "").strip()
+        risk = str(payload.get("risk") or "?")
+        timeout = int(getattr(self.settings.security, "approval_timeout_seconds", 900))
+        minutes = max(1, timeout // 60)
+        lines = [
+            APPROVAL_PREFIX,
+            f"action: {action}",
+        ]
+        if command:
+            lines.append("command: `" + command[:400] + "`")
+        if reason:
+            lines.append(f"why: {reason[:200]}")
+        lines += [
+            f"risk: {risk}",
+            f"id: {approval_id}",
+            f"expires: {minutes} min after creation",
+            "",
+            "Reply in this chat to decide:",
+            f"APPROVE {approval_id}",
+            f"DENY {approval_id}",
+        ]
+        return "\n".join(lines)
+
     def _destination_for(
         self, payload: dict[str, Any], operator_channel: str, operator_target: str,
     ) -> tuple[str, str, tuple[str, str, str] | None]:
@@ -370,10 +404,12 @@ class ApprovalNotifier:
 
         The card goes to the chat the work started in when that chat can carry
         a decision (a button tap the resolver can answer). Otherwise it goes
-        to the configured operator channel, and the originating chat gets a
-        short plain-text notice so the human sees it where they are and knows
-        where to answer. A turn with no origin, or an origin that names no
-        target, is the old behaviour: operator channel only.
+        to the configured operator channel. A WhatsApp origin cannot render a
+        card, but it can answer in plain text, so it gets the full approval
+        with APPROVE/DENY reply steps instead of a pointer to Telegram. Any
+        other unanswerable origin gets a short notice. A turn with no origin,
+        or an origin that names no target, is the old behaviour: operator
+        channel only.
         """
         origin_channel = str(payload.get("origin_channel") or "").strip()
         origin_target = str(payload.get("origin_target") or "").strip()
@@ -382,13 +418,16 @@ class ApprovalNotifier:
         if self._answerable(origin_channel):
             return origin_channel, origin_target, None
         if origin_channel == operator_channel:
-            return operator_channel, operator_target, None
+            return operator_channel, origin_target, None
         approval_id = str(payload.get("approval_id") or "?")
-        notice = "\n".join([
-            "Approval needed — I can't show the buttons here.",
-            f"id: {approval_id}",
-            f"Answer it on {operator_channel}.",
-        ])
+        if origin_channel == "whatsapp_web":
+            notice = self._plaintext_approval_message(payload)
+        else:
+            notice = "\n".join([
+                "Approval needed — I can't show the buttons here.",
+                f"id: {approval_id}",
+                f"Answer it on {operator_channel}.",
+            ])
         return operator_channel, operator_target, (origin_channel, origin_target, notice)
 
     async def _on_requested(self, event: Event) -> None:
