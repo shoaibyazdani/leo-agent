@@ -254,21 +254,24 @@ def preflight(tool_name: str, arguments: dict[str, object], settings: Settings) 
     for pattern in shell.deny_commands:
         if fnmatch.fnmatch(command.strip(), pattern):
             return f"command denied by security.deny_commands: {pattern}"
-    if os.getenv("LEO_WHATSAPP_SERVE") == "1":
-        # This command runs INSIDE leo-whatsapp. Restarting that unit kills the
-        # current turn before its answer can be sent, so the operator gets silence
-        # and systemd starts a fresh listener a few seconds later. Diagnose freely,
-        # but manage this service from Telegram or a real shell.
-        for segment in _split_segments(command):
-            if (
-                re.search(r"\b(?:systemctl|service)\b", segment)
-                and re.search(r"\b(?:restart|stop|try-restart|reload-or-restart|kill)\b", segment)
-                and re.search(r"\bleo-whatsapp(?:\.service)?\b", segment)
-            ):
-                return (
-                    "refusing to stop leo-whatsapp from inside its own turn; "
-                    "restart it from Telegram or the shell"
-                )
+    # Restarting any leo-* service from inside a chat turn kills the turn
+    # before its answer can be sent, so the operator gets silence. The
+    # WhatsApp listener is bound to leo-agent (BindsTo), so restarting
+    # leo-agent restarts WhatsApp too — blocking only leo-whatsapp left the
+    # loop open. And the serve marker is only set on the whatsapp serve
+    # process, so whatsapp_web turns were never guarded at all. This applies
+    # to every shell turn, on every channel: use /restart (which delays the
+    # restart until after the reply) or a real shell.
+    for segment in _split_segments(command):
+        if (
+            re.search(r"\b(?:systemctl|service)\b", segment)
+            and re.search(r"\b(?:restart|stop|try-restart|reload-or-restart|kill)\b", segment)
+            and re.search(r"\bleo-[a-z0-9-]+(?:\.service)?\b", segment)
+        ):
+            return (
+                "refusing to restart a leo service from inside a chat turn; "
+                "use /restart or restart it from a real shell"
+            )
     return None
 
 

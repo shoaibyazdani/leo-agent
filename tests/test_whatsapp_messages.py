@@ -196,11 +196,15 @@ async def test_message_runner_refuses_an_unlinked_session(monkeypatch):
         await run_message_agent("owner", allow=["15551234567"])
 
 
-def test_the_serve_process_cannot_restart_itself(monkeypatch) -> None:
-    """A self-restart kills the WhatsApp turn before it can send its answer.
+def test_a_chat_turn_cannot_restart_any_leo_service(monkeypatch) -> None:
+    """A self-restart kills the turn before it can send its answer.
 
     Live 2026-11-28: "why not replying" → model asks shell to restart
     leo-whatsapp → systemd stops the process 5 s later → no reply, fresh listener.
+    Live 2026-11-29: the same loop via `systemctl restart leo-agent.service`
+    from a whatsapp_web turn — the guard only named leo-whatsapp and only
+    fired inside the serve process, so it never engaged. WhatsApp is bound to
+    leo-agent (BindsTo), so restarting leo-agent restarts WhatsApp too.
     """
     from leo.config import Settings
     from leo.tools.shell_policy import preflight
@@ -213,20 +217,32 @@ def test_the_serve_process_cannot_restart_itself(monkeypatch) -> None:
         "sudo systemctl restart leo-agent.service leo-whatsapp.service; sleep 6",
         "service leo-whatsapp restart",
         "systemctl try-restart leo-whatsapp",
+        # Restarting leo-agent alone is the same kill: BindsTo drags WhatsApp down.
+        "systemctl restart leo-agent.service",
+        "sudo systemctl restart leo-agent.service",
     ):
         reason = preflight("shell", {"command": command}, settings)
-        assert reason and "inside its own turn" in reason, command
+        assert reason and "inside a chat turn" in reason, command
 
-    # Diagnosis and the OTHER service stay available.
+    # Read-only diagnosis stays available.
     assert preflight("shell", {"command": "systemctl is-active leo-whatsapp.service"}, settings) is None
-    assert preflight("shell", {"command": "systemctl restart leo-agent.service"}, settings) is None
+    assert preflight("shell", {"command": "systemctl status leo-agent.service"}, settings) is None
 
 
-def test_outside_the_serve_process_the_guard_is_inactive(monkeypatch) -> None:
+def test_the_guard_applies_on_any_channel(monkeypatch) -> None:
+    """The serve marker is only set on the whatsapp serve process.
+
+    Turns on whatsapp_web (and any other channel) never had it, so the old
+    guard was inactive there and the restart loop ran straight through.
+    The guard now applies to every shell turn, marker or not.
+    """
     from leo.config import Settings
     from leo.tools.shell_policy import preflight
 
     monkeypatch.delenv("LEO_WHATSAPP_SERVE", raising=False)
-    assert preflight(
-        "shell", {"command": "systemctl restart leo-whatsapp.service"}, Settings()
-    ) is None
+    for command in (
+        "systemctl restart leo-whatsapp.service",
+        "systemctl restart leo-agent.service",
+    ):
+        reason = preflight("shell", {"command": command}, Settings())
+        assert reason and "inside a chat turn" in reason, command
