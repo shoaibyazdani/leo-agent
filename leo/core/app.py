@@ -262,9 +262,14 @@ def _task_is_shutting_down() -> bool:
 class LeoApp:
     """One LEO instance. All engines are reachable from here, never from globals."""
 
-    def __init__(self, settings: Settings | None = None) -> None:
+    def __init__(self, settings: Settings | None = None, *, announces_boot: bool = True) -> None:
         self.settings = settings or Settings.load()
         self.settings.ensure_dirs()
+        # Only the process the operator restarted answers restart notices and
+        # stamps the boot time. The WhatsApp serve loop builds a LeoApp too, and
+        # when it stamped the same shared key the main agent's boot looked
+        # seconds old and was muted as a suspected crash loop.
+        self.announces_boot = announces_boot
         # The YAML default is remembered separately: a live global /reasoning
         # write updates settings.models.reasoning_effort, and clearing it must
         # restore this value rather than leave the last live write in place.
@@ -861,6 +866,13 @@ class LeoApp:
             announce_restart_if_pending,
             record_boot,
         )
+
+        if not getattr(self, "announces_boot", True):
+            # The serve loop shares this database; only the primary agent owns
+            # the boot stamp and the restart notice.
+            _LOG.info("LEO initialized (boot announcements not owned by this process)",
+                      extra={"db": str(self.settings.db_path)})
+            return self
 
         # Measure the previous boot BEFORE overwriting the stamp: reading it
         # inside the notice task would always see zero and read as a crash loop.

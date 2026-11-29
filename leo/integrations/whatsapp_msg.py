@@ -304,6 +304,12 @@ async def run_message_agent(
     emit = notify or (lambda _kind, _data: None)
     allowed = {_digits(item) for item in allow if _digits(item)}
     app = LeoApp(Settings.load())
+    # The serve loop shares the primary agent's database, so it must not stamp
+    # runtime:last_boot or answer the restart notice: doing that made the main
+    # agent's own boot look seconds old and it muted itself as a crash loop.
+    # Set on the instance rather than passed to the constructor so test doubles
+    # that replace LeoApp keep working.
+    app.announces_boot = False
     manager = WhatsAppBridgeManager(BridgeConfig(
         owner_id=owner,
         actor="default",

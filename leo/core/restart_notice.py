@@ -219,10 +219,27 @@ async def announce_restart_if_pending(
     if adapter is None or not subject:
         _LOG.info("restart announcement skipped: no adapter", extra={"channel": channel})
         return None
-    try:
-        await adapter.send(subject, RESTART_ANNOUNCEMENT)
-    except Exception as exc:  # noqa: BLE001 - a boot must never fail on courtesy
-        _LOG.warning("restart announcement failed", extra={"channel": channel, "error": str(exc)})
-        return None
-    _LOG.info("restart announced", extra={"channel": channel, "subject": subject})
-    return RESTART_ANNOUNCEMENT
+    # An adapter can register before its transport is ready to carry a message:
+    # the WhatsApp bridge registers the whatsapp_web adapter while the session is
+    # still connecting, so the first send is rejected. A few spaced attempts turn
+    # "bridge rejected the request" into the notice the operator is waiting for.
+    attempts = 3
+    for attempt in range(1, attempts + 1):
+        try:
+            await adapter.send(subject, RESTART_ANNOUNCEMENT)
+        except Exception as exc:  # noqa: BLE001 - a boot must never fail on courtesy
+            if attempt >= attempts:
+                _LOG.warning(
+                    "restart announcement failed",
+                    extra={"channel": channel, "error": str(exc), "attempts": attempt},
+                )
+                return None
+            _LOG.info(
+                "restart announcement not accepted yet; retrying",
+                extra={"channel": channel, "attempt": attempt, "error": str(exc)},
+            )
+            await asyncio.sleep(max(0.05, poll_seconds) * 2 * attempt)
+            continue
+        _LOG.info("restart announced", extra={"channel": channel, "subject": subject})
+        return RESTART_ANNOUNCEMENT
+    return None

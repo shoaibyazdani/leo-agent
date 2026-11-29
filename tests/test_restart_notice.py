@@ -281,3 +281,60 @@ async def test_the_age_is_measured_before_the_stamp_is_overwritten(notice_db) ->
 
     assert text == RESTART_ANNOUNCEMENT, "a 5-minute-old previous boot is a restart"
     assert adapter.sent == [("525083981", RESTART_ANNOUNCEMENT)]
+
+
+class _FlakyAdapter(_Adapter):
+    """Registers before its transport can carry a message, like the bridge."""
+
+    def __init__(self, failures: int = 1) -> None:
+        super().__init__()
+        self.failures = failures
+        self.attempts = 0
+
+    async def send(self, target: str, text: str, **kwargs: Any) -> dict[str, Any]:
+        self.attempts += 1
+        if self.attempts <= self.failures:
+            raise RuntimeError("The WhatsApp bridge rejected the request.")
+        return await super().send(target, text, **kwargs)
+
+
+@pytest.mark.asyncio
+async def test_a_transport_that_is_not_ready_yet_is_retried(notice_db) -> None:
+    """The live bug: the adapter existed, the bridge behind it had not connected.
+
+    The notice was dropped on the first rejection, so the chat that asked for the
+    restart heard nothing even though the restart had worked.
+    """
+    adapter = _FlakyAdapter(failures=1)
+    await db.execute(
+        "INSERT INTO conversations(id, channel, subject, created_at, updated_at) "
+        "VALUES(?,?,?,?,?)",
+        ("conv_t5", "telegram", "525083981",
+         datetime.now(timezone.utc).isoformat(), datetime.now(timezone.utc).isoformat()),
+    )
+
+    text = await announce_restart_if_pending(
+        _app(adapter), previous_boot_age=300.0, poll_seconds=0.01
+    )
+
+    assert text == RESTART_ANNOUNCEMENT
+    assert adapter.attempts == 2
+    assert adapter.sent == [("525083981", RESTART_ANNOUNCEMENT)]
+
+
+@pytest.mark.asyncio
+async def test_a_transport_that_never_accepts_gives_up_without_raising(notice_db) -> None:
+    adapter = _FlakyAdapter(failures=99)
+    await db.execute(
+        "INSERT INTO conversations(id, channel, subject, created_at, updated_at) "
+        "VALUES(?,?,?,?,?)",
+        ("conv_t6", "telegram", "525083981",
+         datetime.now(timezone.utc).isoformat(), datetime.now(timezone.utc).isoformat()),
+    )
+
+    assert await announce_restart_if_pending(
+        _app(adapter), previous_boot_age=300.0, poll_seconds=0.01
+    ) is None
+    assert adapter.attempts == 3, "bounded: a boot must not retry forever"
+    assert adapter.sent == []
+
