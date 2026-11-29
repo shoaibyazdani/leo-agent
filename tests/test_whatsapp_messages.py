@@ -403,6 +403,62 @@ async def test_resolve_whatsapp_approval_checks_the_origin_chat():
 
 
 @pytest.mark.asyncio
+async def test_resolve_poll_vote_maps_the_poll_to_its_approval():
+    """A tap on the Approve/Deny poll resolves the approval the notifier
+    recorded under that poll message id. A vote for an unknown poll, or for
+    an option that is not Approve/Deny, is ignored silently."""
+    import json
+
+    from leo import db
+    from leo.contracts import Decision, RiskLevel, utcnow
+    from leo.integrations.whatsapp_msg import resolve_poll_vote
+
+    await db.execute(
+        "INSERT INTO approvals(id,created_at,status,actor,action,resource,risk,"
+        "reason,requested_by,metadata) VALUES(?,?,?,?,?,?,?,?,?,?)",
+        ("apr_poll", utcnow(), "pending", "chat:whatsapp_web", "tool:shell", None,
+         "high", "test", "chat:whatsapp_web",
+         json.dumps({"origin_channel": "whatsapp_web", "origin_target": "111@lid",
+                     "poll_message_id": "poll_3EB0test"})),
+    )
+
+    calls: list[tuple[str, bool, str]] = []
+
+    class FakePermissions:
+        async def resolve_approval(self, approval_id, approved, resolver="user"):
+            calls.append((approval_id, approved, resolver))
+            return Decision(allowed=approved, reason="ok", risk=RiskLevel.HIGH,
+                            approval_id=approval_id)
+
+    class FakeApp:
+        permissions = FakePermissions()
+
+    outcome = await resolve_poll_vote(
+        FakeApp(), poll_id="poll_3EB0test", option="Approve",
+        sender="111", reply_to="111@lid",
+    )
+    assert outcome == "approved: apr_poll"
+    assert calls == [("apr_poll", True, "whatsapp:111")]
+
+    # An unknown poll is not an approval poll: nothing resolves.
+    calls.clear()
+    outcome = await resolve_poll_vote(
+        FakeApp(), poll_id="poll_other", option="Approve",
+        sender="111", reply_to="111@lid",
+    )
+    assert outcome is None
+    assert calls == []
+
+    # An option that is not Approve/Deny is not a decision.
+    outcome = await resolve_poll_vote(
+        FakeApp(), poll_id="poll_3EB0test", option="Maybe",
+        sender="111", reply_to="111@lid",
+    )
+    assert outcome is None
+    assert calls == []
+
+
+@pytest.mark.asyncio
 async def test_whatsapp_web_adapter_send_returns_a_message_id():
     """The progress reporter tracks a sent message by ``message_id``; the bridge
     answers with ``id``, so the adapter maps it."""

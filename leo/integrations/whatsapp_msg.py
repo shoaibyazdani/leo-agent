@@ -279,6 +279,19 @@ class WhatsAppWebAdapter(MessagingAdapter):
             last = {**last, "message_id": last.get("id") or last.get("message_id") or ""}
         return last or {"to": jid, "text": "", "message_id": ""}
 
+    async def send_poll(
+        self, target: str, question: str, options: list[str],
+    ) -> dict[str, Any]:
+        """Send a poll — the tappable approval card on a personal account.
+        Returns the poll message id under ``message_id`` so the caller can
+        map a vote back to the approval it decides."""
+        jid = self._to_jid(target)
+        result = await self._manager.send_poll(
+            owner_id=self._owner_id, to=jid, question=question,
+            options=list(options), auth=self._auth,
+        )
+        return {**result, "message_id": result.get("id") or ""}
+
 
 _APPROVAL_REPLY_RE = re.compile(r"^\s*(APPROVE|DENY)\s+(apr_[A-Za-z0-9]+)\s*$", re.IGNORECASE)
 
@@ -335,6 +348,48 @@ async def resolve_whatsapp_approval(
         return f"Cannot resolve: {exc}"
     verdict = "approved" if decision.allowed else "denied"
     return f"{verdict}: {approval_id}"
+
+
+async def resolve_poll_vote(
+    app: LeoApp,
+    *,
+    poll_id: str,
+    option: str,
+    sender: str,
+    reply_to: str,
+) -> str | None:
+    """Resolve a pending approval from a WhatsApp poll vote.
+
+    The poll message id maps back to the approval through the
+    ``poll_message_id`` the notifier recorded in the approval's metadata
+    when it sent the poll. Only the operator (an allowlisted sender) reaches
+    this function — the serve loop filters by allowlist before it is called.
+    Returns a short human-readable outcome, or None when no pending approval
+    carries this poll (not an approval poll: ignore it silently).
+    """
+    from .. import db  # local import: db is initialised after this module loads
+
+    option = str(option or "").strip()
+    if option not in {"Approve", "Deny"}:
+        return None
+    rows = await db.fetchall(
+        "SELECT id, metadata FROM approvals WHERE status='pending'"
+    )
+    approval_id = ""
+    for row in rows:
+        try:
+            metadata = json.loads(row[1] or "{}") or {}
+        except Exception:  # noqa: BLE001 - a corrupt metadata blob is not this poll
+            continue
+        if str(metadata.get("poll_message_id") or "") == poll_id:
+            approval_id = str(row[0])
+            break
+    if not approval_id:
+        return None
+    return await resolve_whatsapp_approval(
+        app, approval_id=approval_id, approved=(option == "Approve"),
+        sender=sender, reply_to=reply_to,
+    )
 
 
 async def run_message_agent(
@@ -482,6 +537,24 @@ async def run_message_agent(
                     result.ignored += 1
                     continue
                 emit("message", {"sender": sender, "chars": len(str(message.get("text") or ""))})
+                # A poll vote is a decision, not a chat message: resolve it
+                # here and never hand it to the agent. Only allowlisted
+                # senders reach this point. A vote for a poll that is not an
+                # approval poll resolves to None and is ignored silently.
+                if message.get("type") == "poll_vote":
+                    outcome = await resolve_poll_vote(
+                        app, poll_id=str(message.get("poll_id") or ""),
+                        option=str(message.get("option") or ""),
+                        sender=sender, reply_to=reply_to,
+                    )
+                    if outcome is not None:
+                        for chunk in split_text(outcome):
+                            await manager.send(owner_id=owner, to=reply_to, text=chunk, auth=auth)
+                        result.replied += 1
+                        emit("replied", {"sender": sender, "chars": len(outcome)})
+                    else:
+                        result.ignored += 1
+                    continue
                 # A photo, voice note or document carries the payload, not the
                 # text. Fetch it once and store it as a real attachment so the
                 # turn can see it; without this the message arrived as "" and
@@ -576,6 +649,7 @@ __all__ = [
     "WhatsAppWebAdapter",
     "missing_model_env",
     "parse_approval_reply",
+    "resolve_poll_vote",
     "resolve_whatsapp_approval",
     "run_message_agent",
     "split_text",
