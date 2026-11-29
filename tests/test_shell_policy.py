@@ -381,3 +381,46 @@ def test_git_dash_c_alone_is_still_the_only_skipped_pair() -> None:
     tier, reason = assess_command("git grep -c pattern", settings)
     assert tier is RiskLevel.LOW, reason
     assert "global option" not in reason.lower(), reason
+
+
+def test_git_attached_scope_value_still_checks_the_workspace() -> None:
+    """`git -C/etc status` must read like `git -C /etc status`, not like `-C .`.
+
+    git accepts the -C value attached with no separator. Only the spaced and
+    the `=` forms were split, so the attached form parsed as an unknown flag and
+    the command kept the in-workspace read-only verdict: a repository outside
+    the workspace was inspected without the MEDIUM prompt.
+    """
+    settings = _settings()
+    for command in ("git -C/etc status", "git -C=/etc status"):
+        tier, reason = assess_command(command, settings)
+        assert tier is RiskLevel.MEDIUM, (command, tier, reason)
+        assert "outside the workspace" in reason.lower(), (command, reason)
+
+    # In-workspace spellings stay LOW.
+    for command in ("git -C . status", "git -C. status", f"git -C{settings.root} status"):
+        tier, reason = assess_command(command, settings)
+        assert tier is RiskLevel.LOW, (command, tier, reason)
+
+    # A write is still a write however the directory is spelled.
+    tier, reason = assess_command("git -C/etc push origin main", settings)
+    assert tier is RiskLevel.HIGH, reason
+    tier, reason = assess_command("git -C/etc reset --hard", settings)
+    assert tier is RiskLevel.HIGH, reason
+
+
+def test_git_attached_config_value_is_high() -> None:
+    """`git -ccore.fsmonitor=<cmd>` is the attached form of config injection.
+
+    It parses as an unknown global flag, so the command kept a non-read-only but
+    non-HIGH tier while still executing the injected config value.
+    """
+    settings = _settings()
+    for command in (
+        "git -ccore.fsmonitor=touch x status",
+        "git -C/tmp -c core.fsmonitor=touch x status",
+        "git -ccore.fsmonitor=touch x push origin main",
+    ):
+        tier, reason = assess_command(command, settings)
+        assert tier is RiskLevel.HIGH, (command, tier, reason)
+        assert "global option" in reason.lower(), (command, reason)

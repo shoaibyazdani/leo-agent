@@ -407,21 +407,17 @@ def _git_safe(args: list[str]) -> bool:
         arg = args[index]
         if not arg.startswith("-"):
             break
-        option = arg.split("=", 1)[0]
-        if option not in _GIT_VALUE_OPTIONS:
-            if option in _GIT_UNSAFE_OPTIONS or option == "-c":
-                return False
+        parsed = _git_global_option(arg)
+        if parsed is None:
             index += 1
             continue
+        option, attached = parsed
         if option not in _GIT_SAFE_SKIP_OPTIONS:
             # `-c` and the repository-relocating options consume a value, but
             # the value is itself the danger (config injection, a foreign
             # git dir). Never skip them as a harmless pair.
             return False
-        if "=" not in arg:
-            index += 2  # the option and its value, e.g. `-C /repo`
-            continue
-        index += 1
+        index += 1 if attached else 2  # `-C/repo` vs the pair `-C /repo`
     if index >= len(args):
         return False
     sub = args[index]
@@ -624,13 +620,37 @@ _REMOTE_WRITE = {
 }
 
 
+def _git_global_option(arg: str) -> tuple[str, bool] | None:
+    """Split a global git option token into ``(name, carries_own_value)``.
+
+    git accepts the value of a short global option attached with no separator,
+    so ``-C/tmp``, ``-C=/tmp`` and ``-ccore.fsmonitor=<cmd>`` are all valid and
+    mean the same as their spaced forms. Only the exact ``-C``/``-c`` token
+    consumes the next argument. Returns ``None`` for anything that is not a
+    known global option taking a value.
+    """
+    if not arg.startswith("-"):
+        return None
+    if arg in _GIT_VALUE_OPTIONS:
+        return arg, False
+    if "=" in arg:
+        option = arg.split("=", 1)[0]
+        if option in _GIT_VALUE_OPTIONS:
+            return option, True
+    for option in ("-C", "-c"):
+        if arg.startswith(option) and len(arg) > len(option):
+            return option, True
+    return None
+
+
 def _git_unsafe_option(args: list[str]) -> str | None:
     """The first unsafe git global option before the subcommand, if any.
 
     This has to scan every position, not just ``args[0]``: git accepts global
     options in any order, so ``git -C /repo -c core.fsmonitor=<cmd> status`` and
     ``git -C /repo --git-dir=/x status`` both inject configuration or relocate
-    the repository while the first token looks harmless.
+    the repository while the first token looks harmless. The value may also be
+    attached (``-ccore.fsmonitor=<cmd>``), which is caught by the shared parser.
 
     The scan stops at the subcommand, so ``git grep -c pattern`` (where ``-c`` is
     a subcommand flag, not config injection) is not caught by it.
@@ -640,14 +660,16 @@ def _git_unsafe_option(args: list[str]) -> str | None:
         arg = args[index]
         if not arg.startswith("-"):
             return None
-        option = arg.split("=", 1)[0]
+        parsed = _git_global_option(arg)
+        if parsed is None:
+            index += 1
+            continue
+        option, attached = parsed
         if option in _GIT_UNSAFE_OPTIONS or option == "-c":
             return option
-        # `-C <dir>` and its value are the only pair that may be stepped over.
-        if option in _GIT_SAFE_SKIP_OPTIONS and "=" not in arg:
-            index += 2
-            continue
-        index += 1
+        # `-C <dir>` and its attached forms are the only ones that may be
+        # stepped over.
+        index += 1 if attached else 2
     return None
 
 
@@ -663,28 +685,34 @@ def _git_subcommand(args: list[str]) -> str:
         arg = args[index]
         if not arg.startswith("-"):
             return arg
-        option = arg.split("=", 1)[0]
+        parsed = _git_global_option(arg)
+        if parsed is None:
+            index += 1
+            continue
+        option, attached = parsed
         if option in _GIT_UNSAFE_OPTIONS or option == "-c":
             # Reported by the caller as unsafe; never step over it here, or the
             # real subcommand could be read off a command git will not run.
             return ""
-        takes_value = option in _GIT_VALUE_OPTIONS or option in {"-C", "-c"}
-        if takes_value and "=" not in arg:
-            index += 2
-            continue
-        index += 1
+        index += 1 if attached else 2
     return ""
 
 
 def _git_scope_option(args: list[str]) -> str | None:
-    """The directory git was explicitly pointed at, if any (``-C <dir>``)."""
+    """The directory git was explicitly pointed at, if any (``-C <dir>``).
+
+    All three spellings count: ``-C <dir>``, ``-C=<dir>`` and ``-C<dir>``. The
+    attached form has no separator, so it must be split on the option itself and
+    not on ``=``; missing it let ``git -C/etc status`` read as an in-workspace
+    command.
+    """
     for index, arg in enumerate(args):
-        option = arg.split("=", 1)[0]
-        if option not in _GIT_SCOPE_OPTIONS:
-            continue
-        if "=" in arg:
-            return arg.split("=", 1)[1]
-        return args[index + 1] if index + 1 < len(args) else None
+        if arg == "-C":
+            return args[index + 1] if index + 1 < len(args) else None
+        if arg.startswith("-C="):
+            return arg[len("-C=") :]
+        if arg.startswith("-C"):
+            return arg[len("-C") :]
     return None
 
 
