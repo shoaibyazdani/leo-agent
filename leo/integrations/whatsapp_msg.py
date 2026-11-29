@@ -217,7 +217,11 @@ class WhatsAppWebAdapter(MessagingAdapter):
             last = await self._manager.send(
                 owner_id=self._owner_id, to=jid, text=chunk, auth=self._auth
             )
-        return last or {"to": jid, "text": ""}
+        if last:
+            # The bridge answers with ``id``; callers (the progress reporter)
+            # track a sent message by ``message_id``.
+            last = {**last, "message_id": last.get("id") or last.get("message_id") or ""}
+        return last or {"to": jid, "text": "", "message_id": ""}
 
 
 _APPROVAL_REPLY_RE = re.compile(r"^\s*(APPROVE|DENY)\s+(apr_[A-Za-z0-9]+)\s*$", re.IGNORECASE)

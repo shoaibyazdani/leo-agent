@@ -424,3 +424,45 @@ async def test_repeated_calls_collapse_into_one_row(env) -> None:
     assert "×3" in text, text
     assert "python -m leo serve" in text, "the newest call is the one shown"
     assert text.count("`shell`") == 1, "collapsed calls must be one row"
+
+
+class SendOnlyAdapter:
+    """Can send but cannot edit a message in place — the WhatsApp bridge."""
+
+    channel = "whatsapp_web"
+
+    def __init__(self) -> None:
+        self.sent: list[tuple[str, str]] = []
+
+    async def send(self, target: str, text: str, *, reply_markup=None, silent=False):
+        self.sent.append((str(target), text))
+        return {"message_id": str(len(self.sent))}
+
+
+async def test_a_channel_that_cannot_edit_gets_heartbeats_not_a_log(env) -> None:
+    """WhatsApp cannot edit in place, so a message per interval would flood
+    the chat. Mid-turn it gets a short heartbeat on a long interval, and the
+    turn's end sends the full summary — a few small steps, like Claude, not
+    a log and not silence."""
+    adapter = SendOnlyAdapter()
+    gateway = FakeGateway({"whatsapp_web": adapter})
+    reporter = ProgressReporter(gateway, env.settings)
+
+    assert await reporter.begin("whatsapp_web", "259721185489091@lid") is True
+    for index in range(5):
+        reporter.note("shell", {"command": f"step {index}"})
+        await reporter._flush()  # the ticker: at most one heartbeat per interval
+    assert len(adapter.sent) == 1, "one short heartbeat, not one message per interval"
+    assert adapter.sent[0][1].count("\n") <= 1, "a heartbeat is a line or two, not the log"
+    assert "step 0" in adapter.sent[0][1], "the heartbeat shows the work so far"
+    # The next heartbeat (once the long interval has passed) shows the newest
+    # state, not the old one.
+    reporter._last_flush = 0.0
+    await reporter._flush()
+    assert len(adapter.sent) == 2, "a second heartbeat after the interval"
+    assert "step 4" in adapter.sent[1][1]
+
+    await reporter.end("done")  # the final flush: the full summary
+    assert len(adapter.sent) == 3, "heartbeats plus the final summary"
+    assert "step 4" in adapter.sent[2][1]
+    assert "done" in adapter.sent[2][1]
