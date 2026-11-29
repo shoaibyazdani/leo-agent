@@ -439,33 +439,49 @@ class SendOnlyAdapter:
         return {"message_id": str(len(self.sent))}
 
 
-async def test_a_channel_that_cannot_edit_gets_heartbeats_not_a_log(env) -> None:
+async def test_a_channel_that_cannot_edit_gets_a_story_not_a_log(env) -> None:
     """WhatsApp cannot edit in place, so a message per interval would flood
-    the chat. Mid-turn it gets a short heartbeat on a long interval, and the
-    turn's end sends the full summary — a few small steps, like Claude, not
-    a log and not silence."""
+    the chat. Mid-turn it gets a short story line on a long interval, and the
+    turn's end sends the story's close — a few small steps, like Claude, not
+    a log and not silence. No tool names, no file paths, no step counts."""
     adapter = SendOnlyAdapter()
     gateway = FakeGateway({"whatsapp_web": adapter})
     reporter = ProgressReporter(gateway, env.settings)
 
     assert await reporter.begin("whatsapp_web", "259721185489091@lid") is True
+    reporter.narrate("Looking into why your WhatsApp images never reached the vision model")
     for index in range(5):
         reporter.note("shell", {"command": f"step {index}"})
-        await reporter._flush()  # the ticker: at most one heartbeat per interval
-    assert len(adapter.sent) == 1, "one short heartbeat, not one message per interval"
-    assert adapter.sent[0][1].count("\n") <= 1, "a heartbeat is a line or two, not the log"
-    assert "step 0" in adapter.sent[0][1], "the heartbeat shows the work so far"
-    # The next heartbeat (once the long interval has passed) shows the newest
-    # state, not the old one.
-    reporter._last_flush = 0.0
-    await reporter._flush()
-    assert len(adapter.sent) == 2, "a second heartbeat after the interval"
-    assert "step 4" in adapter.sent[1][1]
+        await reporter._flush()  # the ticker: at most one story line per interval
+    assert len(adapter.sent) == 1, "one short story line, not one message per interval"
+    story = adapter.sent[0][1]
+    assert "vision model" in story, "the story is the model's own sentence"
+    assert "shell" not in story and "step" not in story, "no tool names, no step counts"
+    assert "\n" not in story, "the story is one line"
 
-    await reporter.end("done")  # the final flush: the full summary
-    assert len(adapter.sent) == 3, "heartbeats plus the final summary"
-    assert "step 4" in adapter.sent[2][1]
-    assert "done" in adapter.sent[2][1]
+    await reporter.end("done")  # the final flush: the story's close
+    assert len(adapter.sent) == 2, "story line plus the final close"
+    assert adapter.sent[1][1].startswith("Done — "), adapter.sent[1][1]
+    assert "vision model" in adapter.sent[1][1]
+
+
+async def test_the_story_falls_back_to_plain_english_without_narration(env) -> None:
+    """When the model has not narrated yet, the story is a plain-English
+    reading of the latest step — still no tool names or file paths."""
+    adapter = SendOnlyAdapter()
+    gateway = FakeGateway({"whatsapp_web": adapter})
+    reporter = ProgressReporter(gateway, env.settings)
+
+    assert await reporter.begin("whatsapp_web", "259721185489091@lid") is True
+    reporter.note("shell", {"command": ".venv/bin/python -m pytest tests/test_foo.py"})
+    await reporter._flush(force=True)
+    assert len(adapter.sent) == 1, adapter.sent
+    story = adapter.sent[0][1]
+    assert story == "Running the tests…", story
+    assert "shell" not in story and "pytest" not in story and "test_foo" not in story
+
+    await reporter.end("done")
+    assert adapter.sent[1][1].startswith("Done — Running the tests"), adapter.sent[1][1]
 
 
 async def test_the_ticker_does_not_defeat_the_heartbeat_interval(env) -> None:
@@ -492,7 +508,7 @@ async def test_the_ticker_does_not_defeat_the_heartbeat_interval(env) -> None:
     await asyncio.sleep(0.05)  # more ticks, still inside the interval
     await reporter.end("done")
 
-    # One heartbeat while the turn ran, plus the final summary — not one
+    # One story line while the turn ran, plus the final close — not one
     # message per tick.
     assert len(adapter.sent) == 2, adapter.sent
-    assert "done" in adapter.sent[1][1]
+    assert adapter.sent[1][1].startswith("Done — "), adapter.sent[1][1]

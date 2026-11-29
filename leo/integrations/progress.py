@@ -156,6 +156,25 @@ def _command_summary(value: Any) -> str:
 
 _COALESCED_TOOLS = frozenset({"shell", "terminal", "read_file", "search_files", "list_files"})
 
+# Plain-English readings of a tool call, for WhatsApp's story line when the
+# model has not narrated yet. No tool names, no file paths — the story, not
+# the log. A shell detail that names the work (tests, a diff) picks the
+# sentence; anything else gets the tool's plain phrase.
+_PLAIN_STEP_PHRASES = {
+    "shell": "Running a command…",
+    "terminal": "Running a command…",
+    "read_file": "Reading a file…",
+    "search_files": "Searching the code…",
+    "list_files": "Looking through the files…",
+    "write_file": "Updating a file…",
+    "patch": "Updating a file…",
+    "file_move": "Moving a file…",
+    "file_copy": "Copying a file…",
+    "browser_navigate": "Checking a page…",
+    "memory_search": "Searching memory…",
+    "message": "Sending a message…",
+}
+
 
 def _row_label(row: str) -> str:
     """The tool label of a rendered row (`✓ `shell` `x`` -> `shell`), or ''."""
@@ -470,6 +489,47 @@ class ProgressReporter:
             return f"{head}\n{latest}"
         return head
 
+    def _plain_step(self) -> str:
+        """A plain-English reading of the latest step, for the story line when
+        the model has not narrated yet. A shell detail that names the work
+        (tests, a diff) picks the sentence; anything else gets the tool's
+        plain phrase."""
+        steps = self._coalesced()
+        if not steps:
+            return ""
+        row = steps[-1]
+        label = _row_label(row)
+        detail = re.sub(r"^.\s+`[a-z_]+`\s*(?:×\d+\s*·\s*)?", "", row)
+        detail = detail.strip("`").lower()
+        if label in {"shell", "terminal"}:
+            if "pytest" in detail or "test" in detail:
+                return "Running the tests…"
+            if "git diff" in detail:
+                return "Checking what changed…"
+            if detail.startswith("git"):
+                return "Checking the code…"
+        return _PLAIN_STEP_PHRASES.get(label, "")
+
+    def _story_text(self) -> str:
+        """One friendly line for WhatsApp: the model's own story sentence, or a
+        plain-English reading of the latest step when it has not narrated yet.
+        No tool names, no file paths, no step counts — the story, not the log."""
+        if self._narration:
+            line = self._narration
+        else:
+            line = self._plain_step()
+        if not line:
+            line = "Working on it…"
+        if self._active:
+            return line if line.endswith("…") else f"{line}…"
+        failed = str(getattr(self, "_verdict", "done")) not in {"done", ""}
+        line = line.rstrip("…").strip()
+        if re.match(r"(?i)^(done|finished|stopped|failed)\b", line):
+            return line
+        if failed:
+            return f"Stopped — {line}"
+        return f"Done — {line}"
+
     async def _flush_once(self, *, force: bool) -> None:
         now = time.monotonic()
         # A turn that never did enough to deserve a report must stay silent even
@@ -478,9 +538,13 @@ class ProgressReporter:
         if not self._message_id and not self._worth_opening():
             return
         self._last_flush = now
-        # Mid-turn on a channel that cannot edit, the message is a short
-        # heartbeat, not the full log; the turn's end sends the full summary.
-        text = self._heartbeat_text() if (self._active and not self._can_edit) else self.render()
+        # WhatsApp cannot edit, so its message is the story — the model's own
+        # sentence, or a plain-English reading of the latest step — not the
+        # log. Telegram keeps the full render and edits it in place.
+        if not self._can_edit:
+            text = self._story_text()
+        else:
+            text = self.render()
         if text == self._last_text and self._message_id:
             # Nothing new to say, and the message already shows this text.
             # Re-editing identical text is what Telegram answers with

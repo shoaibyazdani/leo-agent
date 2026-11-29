@@ -203,6 +203,16 @@ function safeCode(raw, fallback = 'unspecified_error') {
   return raw;
 }
 
+// A MIME type is not a code: it always contains a '/', which safeCode rejects.
+// Sanitizing one with safeCode flattened every photo to application/octet-stream,
+// and the attachment store on the Python side refuses that type - so each
+// inbound image failed as AttachmentError. Validate a real MIME shape instead.
+const MIME_PATTERN = /^[a-z0-9][a-z0-9.+-]{0,63}\/[a-z0-9][a-z0-9.+-]{0,63}$/;
+function safeMime(raw, fallback = 'application/octet-stream') {
+  const value = typeof raw === 'string' ? raw.split(';')[0].trim().toLowerCase() : '';
+  return MIME_PATTERN.test(value) ? value : fallback;
+}
+
 function emit(event, fields = {}) {
   // Allowlist: unknown fields from Baileys or callers can never reach stdout.
   const line = JSON.stringify({
@@ -309,7 +319,7 @@ function extractMediaDescriptor(message) {
     const fileLength = Number(node.fileLength);
     return {
       kind,
-      mime: safeCode(mime.split(';')[0], 'application/octet-stream'),
+      mime: safeMime(mime, 'application/octet-stream'),
       // fileLength is advisory only; the downloader enforces its own cap.
       size: Number.isFinite(fileLength) && fileLength > 0
         ? Math.min(Math.floor(fileLength), MAX_MEDIA_BYTES) : 0,
@@ -1092,7 +1102,7 @@ app.post('/media', jsonBody, async (req, res, next) => {
     }
     const { buffer, mime } = await downloadMedia(mediaId, messageId);
     res.setHeader('Content-Type', 'application/octet-stream');
-    res.setHeader('X-Media-Type', safeCode(mime, 'application/octet-stream'));
+    res.setHeader('X-Media-Type', safeMime(mime, 'application/octet-stream'));
     res.setHeader('Content-Length', String(buffer.length));
     res.send(buffer);
   } catch (error) {
