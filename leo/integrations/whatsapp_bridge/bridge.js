@@ -53,6 +53,13 @@ const MAX_MESSAGE_TEXT_CHARS = 2_000;
 const MAX_QUEUED_MESSAGES = 200;
 const MAX_MESSAGE_BATCH = 10;
 const MAX_MESSAGE_DEDUPE = 500;
+// Inbound media. A message carries only a descriptor; bytes are fetched once
+// through /media so the message queue stays small. Bounded in size, count and
+// lifetime so a media-heavy chat cannot grow the bridge without limit.
+const MAX_MEDIA_BYTES = 8 * 1024 * 1024;
+const MAX_MEDIA_ITEMS = 32;
+const MAX_MEDIA_TTL_MS = 10 * 60_000;
+const MEDIA_KINDS = new Set(['image', 'video', 'audio', 'document']);
 // WhatsApp JIDs are opaque provider ids: an account/device/group identifier
 // followed by "@domain". Accept any non-whitespace, non-control string; the
 // old strict alphabet rejected legitimate modern ids (e.g. LID/device forms).
@@ -145,6 +152,10 @@ const messageQueue = [];
 const messageWaiters = new Set();
 const messageIdOrder = [];
 const messageIds = new Set();
+// Bounded media descriptors awaiting a /media fetch, keyed by an opaque id.
+// The raw Baileys message is held in memory only, never logged or queued.
+const mediaStore = new Map();
+let mediaSequence = 0;
 let messageSequence = 0;
 let tokenBytes = Buffer.from(token, 'utf8');
 let socket = null;
@@ -267,6 +278,71 @@ function extractMessageText(message) {
   return typeof text === 'string' ? text.slice(0, MAX_MESSAGE_TEXT_CHARS) : '';
 }
 
+// A media message carries no text of its own, so it used to be dropped as
+// 'no_text' and the operator saw a silently dead bot. Describe it instead: the
+// kind and size are enough to fetch the bytes through /media later, and the
+// caption (already folded into extractMessageText) remains the message text.
+function extractMediaDescriptor(message) {
+  const content = unwrapMessage(message);
+  if (!content || typeof content !== 'object') return null;
+  const candidates = [
+    ['image', content.imageMessage],
+    ['video', content.videoMessage],
+    ['audio', content.audioMessage],
+    ['document', content.documentMessage],
+  ];
+  for (const [kind, node] of candidates) {
+    if (!node || typeof node !== 'object') continue;
+    const mime = typeof node.mimetype === 'string' ? node.mimetype : '';
+    const fileLength = Number(node.fileLength);
+    return {
+      kind,
+      mime: safeCode(mime.split(';')[0], 'application/octet-stream'),
+      // fileLength is advisory only; the downloader enforces its own cap.
+      size: Number.isFinite(fileLength) && fileLength > 0
+        ? Math.min(Math.floor(fileLength), MAX_MEDIA_BYTES) : 0,
+      name: typeof node.fileName === 'string' && node.fileName.trim()
+        ? safeCode(node.fileName.trim().slice(0, 128), 'file') : '',
+      voice: kind === 'audio' && node.ptt === true,
+    };
+  }
+  return null;
+}
+
+function pruneMedia() {
+  const now = Date.now();
+  for (const [id, item] of mediaStore) {
+    if (now - item.createdAt > MAX_MEDIA_TTL_MS) mediaStore.delete(id);
+  }
+  while (mediaStore.size > MAX_MEDIA_ITEMS) {
+    const oldest = mediaStore.keys().next().value;
+    if (oldest === undefined) break;
+    mediaStore.delete(oldest);
+  }
+}
+
+// Download the media a descriptor names. Bounded by MAX_MEDIA_BYTES both on the
+// declared length and on the actual bytes, and re-downloaded from the socket on
+// every request rather than trusted from the caller.
+async function downloadMedia(mediaKey, messageId) {
+  const item = mediaStore.get(mediaKey);
+  if (!item || item.id !== messageId) throw new Error('media_unknown');
+  if (Date.now() - item.createdAt > MAX_MEDIA_TTL_MS) {
+    mediaStore.delete(mediaKey);
+    throw new Error('media_expired');
+  }
+  const sock = socket;
+  if (!sock || typeof sock.updateMediaMessage !== 'function') throw new Error('media_unavailable');
+  const raw = await withTimeout(
+    sock.updateMediaMessage({ key: item.key, message: item.message }),
+    30_000,
+  );
+  const buffer = Buffer.isBuffer(raw) ? raw : Buffer.from(raw ?? []);
+  if (!buffer.length) throw new Error('media_empty');
+  if (buffer.length > MAX_MEDIA_BYTES) throw new Error('media_too_large');
+  return { buffer, mime: item.mime };
+}
+
 function drainMessages(after, limit) {
   const pending = [];
   for (const message of messageQueue) {
@@ -349,7 +425,8 @@ function handleMessagesUpsert(payload) {
       const id = typeof key.id === 'string' && key.id.length <= 128 ? key.id : '';
       if (!id) { stats.bad_id += 1; continue; }
       const text = extractMessageText(raw.message);
-      if (!text.trim()) { stats.no_text += 1; continue; }
+      const media = extractMediaDescriptor(raw.message);
+      if (!text.trim() && !media) { stats.no_text += 1; continue; }
       const seconds = Number(raw.messageTimestamp);
       const timestamp = Number.isFinite(seconds) && seconds >= 0 && seconds <= MAX_JSON_NUMBER
         ? Math.floor(seconds) : Math.floor(Date.now() / 1000);
@@ -359,6 +436,21 @@ function handleMessagesUpsert(payload) {
       const chatAlt = isJid(key.remoteJidAlt) ? key.remoteJidAlt : '';
       const senderAlt = isJid(key.participantAlt) ? key.participantAlt
         : (isJid(key.senderPn) ? key.senderPn : '');
+      // Register the descriptor before publishing the message so the caller can
+      // never see a media reference it cannot fetch.
+      let mediaId = '';
+      if (media) {
+        mediaSequence += 1;
+        mediaId = `m${mediaSequence}`;
+        mediaStore.set(mediaId, {
+          id,
+          key,
+          message: raw.message,
+          mime: media.mime,
+          createdAt: Date.now(),
+        });
+        pruneMedia();
+      }
       pushMessage({
         id,
         chat,
@@ -366,6 +458,7 @@ function handleMessagesUpsert(payload) {
         chat_alt: chatAlt,
         sender_alt: senderAlt,
         text,
+        ...(media ? { media: { id: mediaId, ...media } } : {}),
         timestamp,
         is_group: chat.endsWith('@g.us'),
       });
@@ -908,6 +1001,30 @@ app.post('/messages', jsonBody, (req, res) => {
     timeoutMs,
   );
   waiter.timer.unref?.();
+});
+
+app.post('/media', jsonBody, async (req, res, next) => {
+  try {
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const mediaId = body.media_id;
+    const messageId = body.message_id;
+    if (typeof mediaId !== 'string' || !/^m[0-9]{1,9}$/.test(mediaId) ||
+        typeof messageId !== 'string' || !messageId || messageId.length > 128) {
+      res.status(400).json({ error: 'invalid_request' });
+      return;
+    }
+    const { buffer, mime } = await downloadMedia(mediaId, messageId);
+    res.setHeader('Content-Type', 'application/octet-stream');
+    res.setHeader('X-Media-Type', safeCode(mime, 'application/octet-stream'));
+    res.setHeader('Content-Length', String(buffer.length));
+    res.send(buffer);
+  } catch (error) {
+    // Generic codes only: never echo a caller value or a raw provider error.
+    const code = safeCode(error?.message, 'media_failed');
+    const status = code === 'media_too_large' ? 413
+      : code === 'media_unknown' || code === 'media_expired' ? 404 : 409;
+    res.status(status).json({ error: code });
+  }
 });
 
 app.post('/send', jsonBody, async (req, res, next) => {

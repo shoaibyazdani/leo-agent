@@ -20,6 +20,7 @@ Safety posture:
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import os
 import re
@@ -139,6 +140,61 @@ def missing_model_env(app: LeoApp) -> list[str]:
         return []
     names = [provider.api_key_env, *(provider.extra_header_env or {}).values()]
     return [name for name in dict.fromkeys(names) if name and not os.getenv(name)]
+
+
+def _media_prompt(stored: dict[str, Any], media: dict[str, Any]) -> str:
+    """The text a media-only message carries into the turn."""
+    kind = str(media.get("kind") or "file")
+    name = stored.get("name") or "this file"
+    size = int(stored.get("size") or 0)
+    if kind == "image":
+        return f"[The user sent a photo: {name}, {size} bytes. It is attached.]"
+    if kind == "document":
+        return f"[The user sent a document: {name}, {size} bytes. It is attached.]"
+    return f"[The user sent a {kind}: {name}, {size} bytes. It is attached.]"
+
+
+async def _store_inbound_media(
+    app: Any,
+    manager: Any,
+    message: dict[str, Any],
+    owner: str,
+    auth: str | None,
+) -> tuple[dict[str, Any] | None, str]:
+    """Fetch one inbound media descriptor and store it as an attachment.
+
+    Returns ``(stored, failure_note)``. A media the store refuses (an
+    unsupported mime, an oversized payload) yields a note rather than an
+    exception so the rest of the turn still happens.
+    """
+    media = message.get("media")
+    if not isinstance(media, dict):
+        return None, ""
+    media_id = media.get("id")
+    message_id = message.get("id")
+    if not isinstance(media_id, str) or not isinstance(message_id, str):
+        return None, ""
+    raw, mime = await manager.download(
+        owner_id=owner, media_id=media_id, message_id=message_id, auth=auth,
+    )
+    name = str(media.get("name") or "").strip()
+    if not name:
+        extension = {
+            "image/png": "png", "image/jpeg": "jpg", "image/webp": "webp",
+            "image/gif": "gif", "application/pdf": "pdf", "audio/ogg": "ogg",
+            "audio/mpeg": "mp3", "text/plain": "txt",
+        }.get(mime, "bin")
+        name = f"whatsapp-{media.get('kind') or 'file'}.{extension}"
+    try:
+        stored = await app.attachments.save(
+            name,
+            mime,
+            base64.b64encode(raw).decode("ascii"),
+            conversation_id=f"wa-web:{message_id}",
+        )
+    except Exception as exc:
+        return None, str(getattr(exc, "code", "") or type(exc).__name__)
+    return stored, ""
 
 
 def split_text(text: str, limit: int = MAX_REPLY_CHARS) -> list[str]:
@@ -426,6 +482,35 @@ async def run_message_agent(
                     result.ignored += 1
                     continue
                 emit("message", {"sender": sender, "chars": len(str(message.get("text") or ""))})
+                # A photo, voice note or document carries the payload, not the
+                # text. Fetch it once and store it as a real attachment so the
+                # turn can see it; without this the message arrived as "" and
+                # the operator got silence.
+                body = str(message.get("text") or "")
+                attachment_ids: list[str] = []
+                failure_note = ""
+                try:
+                    stored, failure_note = await _store_inbound_media(
+                        app, manager, message, owner, auth,
+                    )
+                    attachment_ids = [stored["id"]] if stored else []
+                    if stored and not body.strip():
+                        body = _media_prompt(stored, message.get("media") or {})
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:  # a bad download must not kill the turn
+                    failure_note = type(exc).__name__
+                    emit("media_failed", {"sender": sender, "error": failure_note})
+                if not body.strip() and not attachment_ids:
+                    if failure_note:
+                        # Name the failure instead of answering nothing at all.
+                        body = (
+                            "I could not open the media you sent "
+                            f"({failure_note}). Please resend it, or paste the text."
+                        )
+                    else:
+                        result.ignored += 1
+                        continue
                 # WhatsApp expires a composing state after a few seconds, so a
                 # background task repeats it for as long as the turn is running.
                 presence = _TypingKeepalive(manager, owner, auth, reply_to)
@@ -450,10 +535,11 @@ async def run_message_agent(
                     # so the turn's origin target is a sendable address: the
                     # approval notifier uses it to reach this chat.
                     answer = await app.ask(
-                        str(message.get("text") or ""),
+                        body,
                         channel=CHANNEL,
                         subject=reply_to,
                         conversation_id=f"wa-web:{reply_to if message.get('is_group') else sender}",
+                        attachments=attachment_ids or None,
                     )
                 except asyncio.CancelledError:
                     raise
