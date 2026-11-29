@@ -584,6 +584,51 @@ def _origin_event(approval_id: str, origin_channel: str | None, origin_target: s
     return payload
 
 
+class PollAdapter(KeyboardAdapter):
+    """A WhatsApp adapter that can send a poll as the approval card."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.polls: list[tuple[str, str, list[str]]] = []
+
+    async def send_poll(self, target: str, question: str, options: list[str]) -> dict:
+        self.polls.append((target, question, list(options)))
+        return {"message_id": "poll_3EB0test"}
+
+
+@pytest.mark.asyncio
+async def test_whatsapp_origin_gets_a_tappable_poll_after_the_notice(monkeypatch) -> None:
+    """WhatsApp has no buttons, but a poll is tappable on a personal account:
+    after the plain-text approval, the origin chat gets an Approve/Deny poll,
+    and the poll message id is recorded in the approval's metadata so the
+    serve loop can map a vote back to the approval it decides."""
+    import json
+
+    from leo import db
+
+    monkeypatch.setenv("LEO_DB_PATH", str(db.get_db_path()))
+    bus = EventBus(persist=False)
+    telegram = KeyboardAdapter()
+    whatsapp = PollAdapter()
+    gateway = OriginGateway({"telegram": telegram, "whatsapp_web": whatsapp}, bus)
+    notifier = ApprovalNotifier(gateway, _settings(), events=bus)
+    assert notifier.start() is True
+
+    await _pending_approval("apr_poll", action="tool:shell")
+    await bus.emit("approval.requested", **_origin_event(
+        "apr_poll", "whatsapp_web", "923066163246@s.whatsapp.net"))
+
+    assert len(whatsapp.sent) == 1, "the plain-text approval still goes first"
+    assert len(whatsapp.polls) == 1, "then the tappable poll"
+    target, question, options = whatsapp.polls[0]
+    assert target == "923066163246@s.whatsapp.net"
+    assert "tool:shell" in question
+    assert options == ["Approve", "Deny"]
+    row = await db.fetchone("SELECT metadata FROM approvals WHERE id=?", ("apr_poll",))
+    metadata = json.loads(row[0] or "{}")
+    assert metadata.get("poll_message_id") == "poll_3EB0test"
+
+
 @pytest.mark.asyncio
 async def test_command_approval_goes_to_origin_chat_when_answerable(monkeypatch) -> None:
     """A group turn is asked in the group, not bounced to the operator DM."""

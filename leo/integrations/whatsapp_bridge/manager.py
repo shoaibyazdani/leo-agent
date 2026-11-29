@@ -81,7 +81,7 @@ PROTOCOL = "whatsapp-bridge/1"
 _APP_REPO_ROOT = Path(__file__).resolve().parents[3]
 _PACKAGE_DIR = Path(__file__).resolve().parent
 # SHA-256 of the shipped bridge.js. Recompute when bridge.js is changed.
-_BRIDGE_JS_SHA256 = "9d3749ef521db5bf34c99f4d8a67e37b6e4f141cb44a79ec9b4e641806f57df2"
+_BRIDGE_JS_SHA256 = "2e502eedd1f07f85ec98aca4116f464e1167219564d4e9b19f7de0b41545fd33"
 _BRIDGE_SCRIPT_MAX_BYTES = 1_000_000
 _NODE_COMMAND_ALLOWLIST = frozenset({"node"})
 # Only the first bytes of `node --version` are read; a hostile binary cannot
@@ -1405,6 +1405,39 @@ class WhatsAppBridgeManager:
                 code="invalid_text",
             )
         payload = await self._request("POST", "/send", {"to": to, "text": text}, timeout=20.0) or {}
+        message_id = payload.get("id")
+        return {
+            "to": to,
+            "id": message_id if isinstance(message_id, str) and len(message_id) <= MAX_MESSAGE_ID_CHARS else None,
+        }
+
+    async def send_poll(
+        self,
+        owner_id: str | None = None,
+        *,
+        to: str,
+        question: str,
+        options: list[str],
+        auth: str | None = None,
+    ) -> dict[str, Any]:
+        """Send a poll through the linked session. The poll is the tappable
+        approval card on a personal account: no business account, no
+        interactive buttons — the operator taps an option instead of typing
+        APPROVE <id>. Returns the poll message id so the caller can map a
+        vote back to the approval it decides."""
+        self._require_auth(owner_id, auth)
+        self._require_running()
+        if not _is_jid(to):
+            raise BridgeError("Invalid WhatsApp target.", code="invalid_target")
+        if not isinstance(question, str) or not question.strip() or len(question) > 255:
+            raise BridgeError("Poll question must be 1-255 characters.", code="invalid_text")
+        if not isinstance(options, list) or len(options) < 2 or len(options) > 12 or any(
+            not isinstance(item, str) or not item.strip() or len(item) > 100 for item in options
+        ):
+            raise BridgeError("A poll needs 2-12 options of 1-100 characters.", code="invalid_text")
+        payload = await self._request(
+            "POST", "/send-poll", {"to": to, "question": question, "options": options}, timeout=20.0
+        ) or {}
         message_id = payload.get("id")
         return {
             "to": to,
