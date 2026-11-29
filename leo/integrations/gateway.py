@@ -774,13 +774,21 @@ class Gateway:
                 (_OUTBOX_DELIVERY_PREFIX + outbox_id, _dump(marker), utcnow()),
             )
 
-    async def _claim_outbox(self, limit: int, channel: str | None) -> list[Any]:
-        """Atomically move retryable rows to ``processing`` for one drainer."""
+    async def _claim_outbox(
+        self, limit: int, channel: str | None, max_attempts: int = 3
+    ) -> list[Any]:
+        """Atomically move retryable rows to ``processing`` for one drainer.
+
+        The attempt cap belongs in the claim query, not only in the failure
+        path: a dead-lettered row stays ``failed``, and selecting it again here
+        re-ran a doomed turn forever while its ``attempts`` counter climbed into
+        the thousands.
+        """
         sql = (
             "SELECT id, payload, channel, attempts FROM " + GATEWAY_OUTBOX_TABLE
-            + " WHERE status IN ('pending','failed')"
+            + " WHERE status IN ('pending','failed') AND attempts < ?"
         )
-        params: list[Any] = []
+        params: list[Any] = [max(1, int(max_attempts))]
         if channel is not None:
             sql += " AND channel=?"
             params.append(channel)
@@ -946,7 +954,9 @@ class Gateway:
             raise GatewayError(
                 "no outbox reply handler: call gateway.set_reply_handler() before drain_outbox()"
             )
-        claimed = await self._claim_outbox(max(1, min(int(limit), 100)), channel)
+        claimed = await self._claim_outbox(
+            max(1, min(int(limit), 100)), channel, max_attempts
+        )
         summary = {"claimed": len(claimed), "processed": 0, "suppressed": 0, "failed": 0, "remaining": 0}
         slots = asyncio.Semaphore(
             bounded_turn_concurrency(

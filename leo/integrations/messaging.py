@@ -385,6 +385,36 @@ def _ref(value: Any) -> str | None:
     return None if value is None else str(value)
 
 
+# Telegram media that carries neither text nor a downloadable descriptor. The
+# operator still sent something, and a turn of "" makes the agent look dead, so
+# each shape is named in plain words the model can answer.
+_UNSUPPORTED_MEDIA_LABELS: tuple[tuple[str, str], ...] = (
+    ("sticker", "[sent a sticker]"),
+    ("animation", "[sent a GIF]"),
+    ("video_note", "[sent a round video message]"),
+    ("video", "[sent a video]"),
+    ("location", "[shared a location]"),
+    ("venue", "[shared a place]"),
+    ("contact", "[shared a contact]"),
+    ("poll", "[sent a poll]"),
+    ("dice", "[sent a dice]"),
+)
+
+
+def _unsupported_media_label(message: dict[str, Any]) -> str:
+    """Name media this adapter cannot download, so the turn is never empty.
+
+    Stickers, GIFs and videos were dropped as an empty message: the operator saw
+    the agent reply to nothing. Returning a short label keeps the turn real and
+    tells the model what actually arrived. Media that *is* handled elsewhere
+    (photo, document, voice, audio) is never labelled here.
+    """
+    for key, label in _UNSUPPORTED_MEDIA_LABELS:
+        if isinstance(message.get(key), dict):
+            return label
+    return ""
+
+
 def _default_ed25519_verifier(public_key: str, signature: str, timestamp: str, body: bytes) -> bool:
     """Verify Discord's Ed25519 interaction signature using an optional library.
 
@@ -968,7 +998,13 @@ class TelegramAdapter(MessagingAdapter):
             except httpx.HTTPError as exc:
                 raise MessagingError(f"telegram send failed: {type(exc).__name__}") from None
         if response.status_code >= 400:
-            raise MessagingError(f"telegram send failed: HTTP {response.status_code}")
+            # Telegram states the cause in `description` ("chat not found",
+            # "bot was kicked", "message thread not found"). Reporting only the
+            # status code hides the fix from whoever reads the failure.
+            raise MessagingError(
+                f"telegram send failed: HTTP {response.status_code}"
+                f"{self._telegram_description(response)}"
+            )
         try:
             data = response.json()
         except ValueError as exc:
@@ -982,6 +1018,24 @@ class TelegramAdapter(MessagingAdapter):
             "success": True,
             "message_id": _ref(result.get("message_id")),
         }
+
+    @staticmethod
+    def _telegram_description(response: Any) -> str:
+        """The API's own ``description``, as a ``: detail`` suffix.
+
+        Best effort and bounded: a body that is not the documented error shape
+        adds nothing rather than raising from inside error reporting.
+        """
+        try:
+            body = response.json()
+        except (ValueError, TypeError):
+            return ""
+        if not isinstance(body, dict):
+            return ""
+        description = body.get("description")
+        if not isinstance(description, str) or not description.strip():
+            return ""
+        return f": {description.strip()[:200]}"
 
     async def handle_webhook(
         self, payload: Any, headers: HeaderMap = None, *, raw_body: bytes | None = None
@@ -1035,6 +1089,14 @@ class TelegramAdapter(MessagingAdapter):
                 str(reply_sender_data.get("username") or reply_sender_data.get("first_name") or "").strip()
                 or None
             )
+            attachments = self._attachments_from_message(message)
+            body = str(message.get("text") or message.get("caption") or "")
+            if not body.strip() and not attachments:
+                # A sticker, GIF or video carries no text and no descriptor of its
+                # own, so it used to enter the gateway as "". The operator saw the
+                # agent answer nothing at all, which reads as a dead bot. Name the
+                # media instead of staying silent.
+                body = _unsupported_media_label(message)
             chat = message.get("chat") if isinstance(message.get("chat"), dict) else {}
             # The numeric id is the admission identity and the chat id is the
             # session key; the username is only a display label.
@@ -1043,7 +1105,7 @@ class TelegramAdapter(MessagingAdapter):
                 NormalizedMessage(
                     channel=self.channel,
                     sender=str(sender_data.get("username") or sender_id),
-                    text=str(message.get("text") or message.get("caption") or ""),
+                    text=body,
                     timestamp=_from_epoch(message.get("date")),
                     reply_ref=_ref(reply.get("message_id")),
                     reply_text=reply_text or None,

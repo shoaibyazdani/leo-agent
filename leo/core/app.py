@@ -1921,8 +1921,11 @@ class LeoApp:
                 if payload.get("conversation_id") else None
             ),
             thread_id=(
-                str(payload["thread_id"] or payload["thread"])
-                if payload.get("thread_id") or payload.get("thread") else None
+                # A gateway payload carries the transport's own key: Telegram
+                # forum messages arrive with ``thread`` and no ``thread_id``.
+                # Indexing ``payload["thread_id"]`` here raised KeyError for
+                # every topic message, so their replies were never delivered.
+                str(payload.get("thread_id") or payload.get("thread"))
             ),
             target=str(target),
             surface=channel,
@@ -1965,6 +1968,10 @@ class LeoApp:
             channel, str(target), str(answer.get("content") or ""),
             subject=str(subject), idempotency_key=idempotency_key,
             reply_markup=reply_markup, reply_to=reply_to,
+            # A forum topic is a destination, not decoration: without it the
+            # reply lands in the group root instead of the topic the user wrote
+            # in, so their conversation appears to lose the answer.
+            thread_id=turn.thread_id,
         )
         delivered = bool(sent.get("success", False)) if isinstance(sent, dict) else False
         if not delivered:
@@ -2132,6 +2139,13 @@ class LeoApp:
                 )
                 self._subscribe_evolution("chat.completed", self._on_chat_completed)
                 self._subscribe_evolution("run.finished", self._on_run_finished)
+                # An operator approval is a decision, not a write. Without this
+                # listener the row flips to `approved` and the linked proposal
+                # waits at `awaiting_approval` until it expires, so nobody (the
+                # app included) ever commits the note the human just approved.
+                self._subscribe_evolution(
+                    "approval.resolved", self._on_approval_resolved
+                )
 
         try:
             from ..review import ReviewEngine
@@ -2345,6 +2359,68 @@ class LeoApp:
             source=str(event.source or ""),
             kind="run",
         )
+
+    async def _on_approval_resolved(self, event: Event) -> None:
+        """Commit a learning note whose HIGH-risk approval a human just granted.
+
+        The approval row and the proposal are separate objects, so resolving the
+        card used to change only the card. This consumes the decision: only a
+        note approval that the engine itself verifies (status, binding, digest,
+        resolver, one-shot consumption) can reach ``accept``. A denied card is
+        propagated as a rejection so the proposal does not linger as pending
+        work that will silently expire. Nothing here invents an approval: an
+        unrecognised action, an unlinked proposal or a non-``approved`` status
+        returns without touching memory.
+        """
+        engine = self.learning
+        if engine is None:
+            return
+        payload = event.payload if isinstance(event.payload, dict) else {}
+        approval_id = self._safe_hook_value(payload.get("approval_id"), 120)
+        status = str(payload.get("status") or "").strip().lower()
+        if not approval_id:
+            return
+        try:
+            from ..learning import ACTION_NOTE
+        except Exception:  # noqa: BLE001 - optional module; nothing to reconcile
+            return
+        row = await db.fetchone(
+            "SELECT id, action, status FROM approvals WHERE id=?", (approval_id,)
+        )
+        if row is None or str(row["action"] or "") != ACTION_NOTE:
+            return
+
+        # Find the proposal this approval was bound to. The engine records the
+        # approval id on the proposal, so the link is durable, not inferred.
+        proposal_id = ""
+        for item in await engine.proposals(limit=100):
+            if str(item.get("approval_id") or "") == approval_id:
+                proposal_id = str(item.get("id") or "")
+                break
+        if not proposal_id:
+            return
+
+        if status != "approved":
+            # A denial is the human's answer: retire the proposal with it
+            # instead of leaving it to expire as if nobody had decided.
+            if str(row["status"] or "") in {"denied", "expired"}:
+                try:
+                    await engine.reject(proposal_id, reason=f"{approval_id} {status}")
+                except Exception as exc:  # noqa: BLE001 - never break the bus
+                    _LOG.debug(
+                        "learning rejection propagation failed",
+                        extra={"error": str(exc), "proposal_id": proposal_id},
+                    )
+            return
+
+        try:
+            await engine.accept(proposal_id, approval_id)
+        except Exception as exc:  # noqa: BLE001 - a failed commit is not a crash
+            _LOG.warning(
+                "approved learning note was not written",
+                extra={"error": str(exc), "proposal_id": proposal_id,
+                       "approval_id": approval_id},
+            )
 
     async def _learning_history_has_real_source(self) -> bool:
         """Whether durable history contains a non-harness channel at all."""
