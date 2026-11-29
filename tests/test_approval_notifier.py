@@ -610,7 +610,9 @@ async def test_command_approval_goes_to_origin_chat_when_answerable(monkeypatch)
 
 @pytest.mark.asyncio
 async def test_command_approval_falls_back_to_operator_for_whatsapp_origin(monkeypatch) -> None:
-    """WhatsApp cannot carry a card: the operator DM gets it, WhatsApp gets a notice."""
+    """WhatsApp cannot carry a card: the operator DM gets it, and WhatsApp gets
+    the full approval as plain text with APPROVE/DENY reply steps — not a
+    pointer to Telegram. The reply is the decision; there is no keyboard."""
     from leo import db
 
     monkeypatch.setenv("LEO_DB_PATH", str(db.get_db_path()))
@@ -631,8 +633,10 @@ async def test_command_approval_falls_back_to_operator_for_whatsapp_origin(monke
     assert len(whatsapp.sent) == 1
     assert whatsapp.sent[0][0] == "923066163246@s.whatsapp.net"
     assert "apr_wa" in whatsapp.sent[0][1]
-    assert "can't show the buttons here" in whatsapp.sent[0][1]
-    assert whatsapp.markups[0] is None, "the origin notice never offers a decision"
+    assert "APPROVE apr_wa" in whatsapp.sent[0][1]
+    assert "DENY apr_wa" in whatsapp.sent[0][1]
+    assert "can't show the buttons here" not in whatsapp.sent[0][1]
+    assert whatsapp.markups[0] is None, "the plain-text approval has no keyboard"
 
 
 @pytest.mark.asyncio
@@ -735,3 +739,41 @@ async def test_authorize_emits_origin_from_turn_context(monkeypatch) -> None:
     assert seen[0]["origin_channel"] == "telegram"
     assert seen[0]["origin_target"] == "-100123456"
     assert seen[0]["origin_conversation_id"] == "conv-group"
+
+
+@pytest.mark.asyncio
+async def test_whatsapp_origin_gets_the_full_plaintext_approval() -> None:
+    """A WhatsApp origin cannot render a button card, so it gets the approval
+    itself as plain text with APPROVE/DENY reply steps — not a pointer to
+    Telegram. The card still goes to the operator channel as well.
+    """
+    bus = EventBus(persist=False)
+    telegram = FakeAdapter()
+    whatsapp = FakeAdapter()
+    whatsapp.channel = "whatsapp_web"
+
+    class GatewayWithWhatsApp(FakeGateway):
+        def __init__(self) -> None:
+            super().__init__(telegram, bus)
+            self._adapters["whatsapp_web"] = whatsapp
+
+    notifier = ApprovalNotifier(GatewayWithWhatsApp(), _settings(), events=bus)
+    assert notifier.start() is True
+
+    await _pending_approval("apr_wa", action="tool:shell")
+    await bus.emit(
+        "approval.requested", approval_id="apr_wa", action="tool:shell",
+        resource="/root", risk="high", command="rm -rf /tmp/x",
+        origin_channel="whatsapp_web", origin_target="259721185489091@lid",
+        origin_conversation_id="wa-web:259721185489091",
+    )
+
+    assert len(telegram.sent) == 1
+    assert len(whatsapp.sent) == 1
+    wa_target, wa_text = whatsapp.sent[0]
+    assert wa_target == "259721185489091@lid"
+    assert "apr_wa" in wa_text
+    assert "APPROVE apr_wa" in wa_text
+    assert "DENY apr_wa" in wa_text
+    assert "rm -rf /tmp/x" in wa_text
+    assert "Answer it on telegram" not in wa_text
