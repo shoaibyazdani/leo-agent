@@ -91,6 +91,11 @@ _GIT_VALUE_OPTIONS = frozenset({"-C", "-c", *_GIT_UNSAFE_OPTIONS})
 # read-only subcommands. `-c` injects config and the rest relocate git itself,
 # so those stay unsafe.
 _GIT_SCOPE_OPTIONS = frozenset({"-C"})
+# Only these consume a value without the value itself being a risk. `-c` and
+# every repository-relocating option are excluded on purpose: skipping them as a
+# harmless pair is what let `git -C /repo -c core.fsmonitor=<cmd> status` reach a
+# read-only verdict after the up-front check only looked at `args[0]`.
+_GIT_SAFE_SKIP_OPTIONS = frozenset({"-C"})
 
 _SAFE_PY_MODULES = frozenset({"pytest", "unittest", "mypy", "ruff", "compileall"})
 _SAFE_NPM_SCRIPTS = frozenset({"test", "lint", "typecheck", "type-check"})
@@ -395,8 +400,7 @@ def _git_safe(args: list[str]) -> bool:
         return False
     if args[0] in {"--version", "version", "help"}:
         return True
-    head = args[0].split("=", 1)[0]
-    if head in _GIT_UNSAFE_OPTIONS or head == "-c":
+    if _git_unsafe_option(args) is not None:
         return False
     index = 0
     while index < len(args):
@@ -404,7 +408,17 @@ def _git_safe(args: list[str]) -> bool:
         if not arg.startswith("-"):
             break
         option = arg.split("=", 1)[0]
-        if option in _GIT_VALUE_OPTIONS and "=" not in arg:
+        if option not in _GIT_VALUE_OPTIONS:
+            if option in _GIT_UNSAFE_OPTIONS or option == "-c":
+                return False
+            index += 1
+            continue
+        if option not in _GIT_SAFE_SKIP_OPTIONS:
+            # `-c` and the repository-relocating options consume a value, but
+            # the value is itself the danger (config injection, a foreign
+            # git dir). Never skip them as a harmless pair.
+            return False
+        if "=" not in arg:
             index += 2  # the option and its value, e.g. `-C /repo`
             continue
         index += 1
@@ -610,6 +624,33 @@ _REMOTE_WRITE = {
 }
 
 
+def _git_unsafe_option(args: list[str]) -> str | None:
+    """The first unsafe git global option before the subcommand, if any.
+
+    This has to scan every position, not just ``args[0]``: git accepts global
+    options in any order, so ``git -C /repo -c core.fsmonitor=<cmd> status`` and
+    ``git -C /repo --git-dir=/x status`` both inject configuration or relocate
+    the repository while the first token looks harmless.
+
+    The scan stops at the subcommand, so ``git grep -c pattern`` (where ``-c`` is
+    a subcommand flag, not config injection) is not caught by it.
+    """
+    index = 0
+    while index < len(args):
+        arg = args[index]
+        if not arg.startswith("-"):
+            return None
+        option = arg.split("=", 1)[0]
+        if option in _GIT_UNSAFE_OPTIONS or option == "-c":
+            return option
+        # `-C <dir>` and its value are the only pair that may be stepped over.
+        if option in _GIT_SAFE_SKIP_OPTIONS and "=" not in arg:
+            index += 2
+            continue
+        index += 1
+    return None
+
+
 def _git_subcommand(args: list[str]) -> str:
     """The git subcommand, skipping global options *and* the values they take.
 
@@ -623,6 +664,10 @@ def _git_subcommand(args: list[str]) -> str:
         if not arg.startswith("-"):
             return arg
         option = arg.split("=", 1)[0]
+        if option in _GIT_UNSAFE_OPTIONS or option == "-c":
+            # Reported by the caller as unsafe; never step over it here, or the
+            # real subcommand could be read off a command git will not run.
+            return ""
         takes_value = option in _GIT_VALUE_OPTIONS or option in {"-C", "-c"}
         if takes_value and "=" not in arg:
             index += 2
@@ -961,6 +1006,17 @@ def _segment_tier(segment: str, settings: Settings) -> tuple[RiskLevel, str]:
         return RiskLevel.HIGH, f"{tokens[0]} escalates privileges"
     name = PurePath(tokens[0]).name
     args = tokens[1:]
+    # An unsafe git global option outranks the read-only verdict: `-c` injects
+    # config (e.g. core.fsmonitor, which `git status` executes) and the
+    # --git-dir/--work-tree family relocates the repository, so neither the
+    # verb nor the scope check can make the command safe.
+    if name == "git":
+        unsafe = _git_unsafe_option(args)
+        if unsafe is not None:
+            return (
+                RiskLevel.HIGH,
+                f"git global option {unsafe} injects configuration or relocates the repository",
+            )
     # A read-only git form stays low even when it names another repository with
     # `-C`, but only once that directory is inside a trusted root: a repository
     # outside the workspace is not something a silent run should inspect.

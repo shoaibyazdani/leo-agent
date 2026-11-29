@@ -332,3 +332,52 @@ def test_git_dash_C_does_not_hide_a_real_write() -> None:
 
     tier, reason = assess_command("git -C /etc reset --hard", settings)
     assert tier is RiskLevel.HIGH, reason
+
+
+def test_git_unsafe_global_option_after_benign_prefix_is_high() -> None:
+    """A poisoned global option must not be stepped over as a harmless pair.
+
+    `git status` executes core.fsmonitor, so `-c core.fsmonitor=<cmd>` is
+    arbitrary code execution. It used to be skipped as "the option and its
+    value" once any benign leading option (such as `-C <dir>`) was present,
+    leaving the whole command classified LOW behind the read-only git path.
+    """
+    settings = _settings()
+    poisoned = [
+        "git -C . -c core.fsmonitor=touch x status",
+        "git --config=core.fsmonitor=touch x status",
+        "git -c core.fsmonitor=touch x status",
+        "git -C . --git-dir=/tmp/evil status",
+        "git --git-dir=/tmp/evil status",
+        "git -C . --work-tree=/tmp/evil status",
+        "git -C . --exec-path=/tmp/evil status",
+        "git --config-env=core.fsmonitor=EVIL status",
+        "git -C . --namespace=evil status",
+        "git -C . --super-prefix=evil status",
+    ]
+    for command in poisoned:
+        tier, reason = assess_command(command, settings)
+        assert tier is RiskLevel.HIGH, (command, tier, reason)
+        assert "global option" in reason.lower(), (command, reason)
+
+    # The same options must be rejected even when the verb is a real write.
+    for command in (
+        "git -C . -c core.fsmonitor=touch x push origin main",
+        "git -C . --git-dir=/tmp/evil reset --hard",
+    ):
+        tier, reason = assess_command(command, settings)
+        assert tier is RiskLevel.HIGH, (command, tier, reason)
+
+
+def test_git_dash_c_alone_is_still_the_only_skipped_pair() -> None:
+    """Harden the fix without over-blocking legitimate git usage."""
+    settings = _settings()
+    # A bare -C <dir> stay LOW (inside the workspace) and is still read-only.
+    tier, reason = assess_command("git -C . status", settings)
+    assert tier is RiskLevel.LOW, reason
+
+    # Subcommand flags that merely look like -c must not be caught: after the
+    # subcommand, `-c` is `git grep`'s count flag, not config injection.
+    tier, reason = assess_command("git grep -c pattern", settings)
+    assert tier is RiskLevel.LOW, reason
+    assert "global option" not in reason.lower(), reason
