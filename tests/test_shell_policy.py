@@ -290,3 +290,45 @@ async def test_read_only_and_ordinary_dev_commands_do_not_ask(shell_env) -> None
         assert result.risk is not RiskLevel.HIGH, command
     row = await db.fetchone("SELECT COUNT(*) AS n FROM approvals")
     assert row is None or row["n"] == 0
+
+
+def test_test_runner_is_low_but_never_called_read_only() -> None:
+    """``pytest`` runs code and writes artifacts; the card must not claim otherwise."""
+    settings = _settings()
+    for command in ("pytest -q", "pytest", "pytest tests/ -x"):
+        tier, reason = assess_command(command, settings)
+        assert tier is RiskLevel.LOW, (command, reason)
+        assert "read-only" not in reason.lower(), (command, reason)
+        assert "artifact" in reason.lower(), (command, reason)
+
+
+def test_git_dash_C_names_the_subcommand_not_the_directory() -> None:
+    """`git -C <dir> status` is a read of <dir>, not a git write."""
+    settings = _settings()
+    inside = str(settings.root)
+    tier, reason = assess_command(f"git -C {inside} status", settings)
+    assert tier is RiskLevel.LOW, reason
+    assert "read-only" in reason.lower(), reason
+
+    tier, reason = assess_command("git -C . status", settings)
+    assert tier is RiskLevel.LOW, reason
+
+    # A repository outside the workspace is not silently inspected.
+    tier, reason = assess_command("git -C /etc status", settings)
+    assert tier is RiskLevel.MEDIUM, reason
+    assert "outside the workspace" in reason.lower(), reason
+
+
+def test_git_dash_C_does_not_hide_a_real_write() -> None:
+    """The directory value must never be mistaken for the subcommand."""
+    settings = _settings()
+    tier, reason = assess_command("git -C /etc push origin main", settings)
+    assert tier is RiskLevel.HIGH, reason
+    assert "push" in reason.lower(), reason
+
+    tier, reason = assess_command("git -C . add .", settings)
+    assert tier is RiskLevel.MEDIUM, reason
+    assert "write" in reason.lower(), reason
+
+    tier, reason = assess_command("git -C /etc reset --hard", settings)
+    assert tier is RiskLevel.HIGH, reason

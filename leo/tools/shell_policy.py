@@ -57,7 +57,7 @@ _HARDLINE: tuple[tuple[re.Pattern[str], str], ...] = (
 _SAFE_COMMANDS = frozenset(
     {
         "basename", "cat", "cd", "cut", "date", "df", "diff", "dirname", "du",
-        "echo", "false", "file", "head", "ls", "mypy", "pytest", "pwd",
+        "echo", "false", "file", "head", "ls", "mypy", "pwd",
         "readlink", "realpath", "sort", "stat", "tail", "test", "tr", "tree",
         "true", "uniq", "wc", "which", "whoami",
     }
@@ -83,6 +83,13 @@ _GIT_BRANCH_MUTATING = frozenset(
 _GIT_UNSAFE_OPTIONS = frozenset(
     {"--config", "--config-env", "--exec-path", "--git-dir", "--work-tree", "--namespace", "--super-prefix"}
 )
+# Global git options that consume the *next* argument. They must be skipped as a
+# pair, otherwise `git -C /repo push` looks like the subcommand "/repo".
+_GIT_VALUE_OPTIONS = frozenset({"-C", "-c", *_GIT_UNSAFE_OPTIONS})
+# `-C <dir>` only changes which repository is inspected; it is honoured for the
+# read-only subcommands. `-c` injects config and the rest relocate git itself,
+# so those stay unsafe.
+_GIT_SCOPE_OPTIONS = frozenset({"-C"})
 
 _SAFE_PY_MODULES = frozenset({"pytest", "unittest", "mypy", "ruff", "compileall"})
 _SAFE_NPM_SCRIPTS = frozenset({"test", "lint", "typecheck", "type-check"})
@@ -369,12 +376,18 @@ def _git_safe(args: list[str]) -> bool:
         return False
     if args[0] in {"--version", "version", "help"}:
         return True
-    if args[0].startswith("-"):
-        head = args[0].split("=", 1)[0]
-        if head in _GIT_UNSAFE_OPTIONS or head.startswith(("-c", "-C")):
-            return False
+    head = args[0].split("=", 1)[0]
+    if head in _GIT_UNSAFE_OPTIONS or head == "-c":
+        return False
     index = 0
-    while index < len(args) and args[index].startswith("-"):
+    while index < len(args):
+        arg = args[index]
+        if not arg.startswith("-"):
+            break
+        option = arg.split("=", 1)[0]
+        if option in _GIT_VALUE_OPTIONS and "=" not in arg:
+            index += 2  # the option and its value, e.g. `-C /repo`
+            continue
         index += 1
     if index >= len(args):
         return False
@@ -578,11 +591,44 @@ _REMOTE_WRITE = {
 }
 
 
+def _git_subcommand(args: list[str]) -> str:
+    """The git subcommand, skipping global options *and* the values they take.
+
+    A naive "first argument that is not an option" scan reads ``-C /etc`` as the
+    subcommand of ``git -C /etc status``, which used to mislabel a read-only
+    status as a write and hide a real ``push`` behind a directory argument.
+    """
+    index = 0
+    while index < len(args):
+        arg = args[index]
+        if not arg.startswith("-"):
+            return arg
+        option = arg.split("=", 1)[0]
+        takes_value = option in _GIT_VALUE_OPTIONS or option in {"-C", "-c"}
+        if takes_value and "=" not in arg:
+            index += 2
+            continue
+        index += 1
+    return ""
+
+
+def _git_scope_option(args: list[str]) -> str | None:
+    """The directory git was explicitly pointed at, if any (``-C <dir>``)."""
+    for index, arg in enumerate(args):
+        option = arg.split("=", 1)[0]
+        if option not in _GIT_SCOPE_OPTIONS:
+            continue
+        if "=" in arg:
+            return arg.split("=", 1)[1]
+        return args[index + 1] if index + 1 < len(args) else None
+    return None
+
+
 def _write_tier(name: str, args: list[str]) -> tuple[RiskLevel, str]:
     if name in _INTERPRETERS:
         return RiskLevel.HIGH, f"{name} runs arbitrary code"
     if name == "git":
-        sub = next((arg for arg in args if not arg.startswith("-")), "")
+        sub = _git_subcommand(args)
         if sub == "push":
             return RiskLevel.HIGH, "git push publishes a change to a remote"
         if sub.startswith("credential"):
@@ -854,7 +900,9 @@ def _dev_tool_tier(
     name: str, args: list[str], settings: Settings
 ) -> tuple[RiskLevel, str] | None:
     if name in _DEV_TEST_TOOLS:
-        return RiskLevel.LOW, f"{name} runs the test/verification suite"
+        # LOW so tests run without a prompt, but never described as read-only:
+        # the suite writes caches, artifacts and temp databases.
+        return RiskLevel.LOW, f"{name} runs the test/verification suite, which writes build artifacts"
     if name in _PACKAGE_MANAGERS:
         return _package_tier(name, args, settings)
     if name == "gh":
@@ -894,6 +942,17 @@ def _segment_tier(segment: str, settings: Settings) -> tuple[RiskLevel, str]:
         return RiskLevel.HIGH, f"{tokens[0]} escalates privileges"
     name = PurePath(tokens[0]).name
     args = tokens[1:]
+    # A read-only git form stays low even when it names another repository with
+    # `-C`, but only once that directory is inside a trusted root: a repository
+    # outside the workspace is not something a silent run should inspect.
+    if name == "git" and _reinterpreted_safe(name, args):
+        scope = _git_scope_option(args)
+        if scope is not None and _outside_path_reason([scope], settings) is not None:
+            return (
+                RiskLevel.MEDIUM,
+                f"git inspects a repository outside the workspace ({scope})",
+            )
+        return RiskLevel.LOW, "git read-only form"
     boundary = _boundary_reason(name, args, segment, settings)
     if boundary:
         return RiskLevel.HIGH, boundary
@@ -1024,17 +1083,22 @@ def _assess_command(command: str, settings: Settings) -> tuple[RiskLevel, str]:
     return decision
 
 
-def card_reason(command: str) -> str:
+def card_reason(command: str, settings: Settings | None = None) -> str:
     """Explain a stored command on an approval card without altering policy.
 
     Older approval rows carry only the generic "high-risk action" reason. The
     literal command shown on the card is enough to name a specific risk using
     the same classifier, so the operator can see what they are authorising.
+
+    ``settings`` is the live configuration the call was actually gated with.
+    Defaulting to ``Settings()`` here would explain the command under default
+    policy and could print a reason the gate never used.
     """
     text = str(command or "").strip()
     if not text:
         return "no command text was stored for this approval"
     try:
-        return assess_command(text, Settings())[1]
+        live = settings if settings is not None else Settings.load()
+        return assess_command(text, live)[1]
     except Exception:  # noqa: BLE001 - card copy must never break presentation
         return "the command was classified high risk by the shell policy"

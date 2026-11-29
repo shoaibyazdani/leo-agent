@@ -651,6 +651,37 @@ def test_command_card_derives_a_specific_reason_for_legacy_rows() -> None:
     assert len(why) > len("why: ")
 
 
+def test_card_reason_uses_the_live_settings_not_defaults(monkeypatch) -> None:
+    """A card must not explain a command under policy the gate never used."""
+    from leo.tools import shell_policy
+
+    live = shell_policy.Settings()
+    live.security.shell_mode = "manual"
+    calls: list[object] = []
+
+    def fake_assess(command: str, settings):
+        calls.append(settings)
+        return shell_policy.RiskLevel.HIGH, "manual mode: every command asks"
+
+    monkeypatch.setattr(shell_policy, "assess_command", fake_assess)
+    monkeypatch.setattr(shell_policy.Settings, "load", classmethod(lambda cls, *a, **k: live))
+
+    reason = shell_policy.card_reason("git status")
+    assert reason == "manual mode: every command asks"
+    assert calls and calls[0] is live, "card_reason must use the loaded live settings"
+
+
+def test_card_reason_never_breaks_presentation(monkeypatch) -> None:
+    from leo.tools import shell_policy
+
+    def explode(command: str, settings):
+        raise RuntimeError("classifier exploded")
+
+    monkeypatch.setattr(shell_policy, "assess_command", explode)
+    assert "classified high risk" in shell_policy.card_reason("git status")
+    assert shell_policy.card_reason("") == "no command text was stored for this approval"
+
+
 def test_schedule_callback_payloads_keep_kind_and_checksummed_locators() -> None:
     short = build_callback_data("schedule", "session", "apr_short")
     parsed = parse_callback_data(short)
