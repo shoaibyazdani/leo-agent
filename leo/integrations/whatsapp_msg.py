@@ -177,6 +177,16 @@ async def _store_inbound_media(
     raw, mime = await manager.download(
         owner_id=owner, media_id=media_id, message_id=message_id, auth=auth,
     )
+    # The descriptor's own mime was already validated against the bridge schema.
+    # Prefer it when the download response carried no usable type, otherwise the
+    # attachment store rejects a valid photo as "application/octet-stream".
+    descriptor_mime = media.get("mime")
+    if (
+        isinstance(descriptor_mime, str)
+        and descriptor_mime
+        and (not mime or mime == "application/octet-stream")
+    ):
+        mime = descriptor_mime
     name = str(media.get("name") or "").strip()
     if not name:
         extension = {
