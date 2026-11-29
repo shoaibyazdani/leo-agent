@@ -339,3 +339,19 @@ async def test_resolve_whatsapp_approval_checks_the_origin_chat():
         FakeApp(), approval_id="apr_nope", approved=True, sender="111", reply_to="111@lid"
     )
     assert "Unknown approval" in outcome
+
+
+@pytest.mark.asyncio
+async def test_whatsapp_web_adapter_send_returns_a_message_id():
+    """The progress reporter tracks a sent message by ``message_id``; the bridge
+    answers with ``id``, so the adapter maps it."""
+    from leo.integrations.whatsapp_msg import WhatsAppWebAdapter
+
+    class FakeManager:
+        async def send(self, *, owner_id, to, text, auth=None):
+            return {"to": to, "id": "wamid.123"}
+
+    adapter = WhatsAppWebAdapter(manager=FakeManager(), owner_id="owner", auth="tok")
+    result = await adapter.send("259721185489091@lid", "hello")
+    assert result["message_id"] == "wamid.123"
+    assert result["to"] == "259721185489091@lid"
