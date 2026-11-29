@@ -342,6 +342,43 @@ class ApprovalNotifier:
             return False
         return bool(chunks) and "".join(chunks) == text
 
+    async def _send_approval_poll(
+        self, adapter: Any, target: str, payload: dict[str, Any],
+    ) -> None:
+        """Send the tappable Approve/Deny poll after a WhatsApp origin notice.
+
+        Best-effort: the plain-text notice already reached the chat, so a
+        poll failure only loses the tap — the operator can still reply
+        APPROVE <id> / DENY <id> in text. The poll message id is recorded in
+        the approval's metadata so the serve loop maps a vote back to it."""
+        send_poll = getattr(adapter, "send_poll", None)
+        if not callable(send_poll):
+            return
+        approval_id = str(payload.get("approval_id") or "")
+        if not approval_id:
+            return
+        action = str(payload.get("action") or "this action").strip()
+        question = f"Approve: {action}?"
+        if len(question) > 255:
+            question = question[:254] + "?"
+        try:
+            result = await send_poll(target, question, ["Approve", "Deny"])
+            poll_id = str(result.get("message_id") or result.get("id") or "")
+            if not poll_id:
+                return
+            from .. import db  # local import: db is initialised after this module loads
+
+            await db.execute(
+                "UPDATE approvals SET metadata=json_set(COALESCE(metadata,'{}'),"
+                "'$.poll_message_id',?) WHERE id=?",
+                (poll_id, approval_id),
+            )
+        except Exception as exc:  # noqa: BLE001 - the text notice already landed
+            _LOG.warning(
+                "approval poll failed",
+                extra={"approval_id": approval_id, "error": str(exc)},
+            )
+
     async def _send_notice(
         self, adapter: Any, target: str, text: str,
         keyboard: dict[str, Any] | None, *, plain: bool,
@@ -391,7 +428,7 @@ class ApprovalNotifier:
             f"id: {approval_id}",
             f"expires: {minutes} min after creation",
             "",
-            "Reply in this chat to decide:",
+            "Tap Approve or Deny in the poll below, or reply in this chat:",
             f"APPROVE {approval_id}",
             f"DENY {approval_id}",
         ]
@@ -548,6 +585,16 @@ class ApprovalNotifier:
                         "error": str(exc),
                     },
                 )
+            else:
+                # WhatsApp has no buttons, but a poll is tappable on a
+                # personal account: the operator taps Approve or Deny
+                # instead of typing APPROVE <id>. The poll message id is
+                # recorded in the approval's metadata so the serve loop can
+                # map a vote back to the approval it decides.
+                if notice_channel == "whatsapp_web":
+                    await self._send_approval_poll(
+                        notice_adapter, notice_target, payload,
+                    )
         self._sent += 1
         if is_schedule_kind(kind) and self.events is not None:
             # Shell notification path: bounded copy, no buttons, no shown_at.

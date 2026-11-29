@@ -152,6 +152,11 @@ const messageQueue = [];
 const messageWaiters = new Set();
 const messageIdOrder = [];
 const messageIds = new Set();
+// Polls this device sent (approval cards), keyed by poll message id. Only
+// votes for a poll in this map are forwarded as poll_vote events, so a poll
+// the operator sent themself is never mistaken for an approval decision.
+const sentPolls = new Map();
+const MAX_SENT_POLLS = 50;
 // Bounded media descriptors awaiting a /media fetch, keyed by an opaque id.
 // The raw Baileys message is held in memory only, never logged or queued.
 const mediaStore = new Map();
@@ -509,6 +514,50 @@ function handleMessagesUpsert(payload) {
   emit('upsert_summary', { kind: safeCode(kind, 'unknown'), ...stats });
 }
 
+// A vote on a poll this device sent (an approval card). Baileys reports it
+// as a messages.update carrying pollUpdates on the poll message itself; the
+// voter's selection is the option text in vote.selectedOptions. Only polls
+// in sentPolls are forwarded, and only the latest selection per voter —
+// changing a vote sends another update, which supersedes the earlier one.
+function handleMessagesUpdate(updates) {
+  if (!Array.isArray(updates)) return;
+  for (const item of updates) {
+    try {
+      const key = item?.key;
+      const pollId = typeof key?.id === 'string' && key.id.length <= 128 ? key.id : '';
+      if (!pollId || !sentPolls.has(pollId)) continue;
+      const pollUpdates = item?.update?.pollUpdates;
+      if (!Array.isArray(pollUpdates)) continue;
+      const chat = isJid(key.remoteJid) ? key.remoteJid : '';
+      if (!chat) continue;
+      for (const pollUpdate of pollUpdates) {
+        const voteKey = pollUpdate?.pollUpdateMessageKey;
+        const voter = isJid(voteKey?.participant) ? voteKey.participant
+          : (isJid(voteKey?.remoteJid) ? voteKey.remoteJid : '');
+        if (!voter) continue;
+        const selected = pollUpdate?.vote?.selectedOptions;
+        if (!Array.isArray(selected) || !selected.length) continue;
+        const option = typeof selected[0] === 'string' ? selected[0] : '';
+        if (!option) continue;
+        const seconds = Number(pollUpdate?.senderTimestampMs);
+        const timestamp = Number.isFinite(seconds) && seconds >= 0
+          ? Math.floor(seconds / 1000) : Math.floor(Date.now() / 1000);
+        pushMessage({
+          type: 'poll_vote',
+          poll_id: pollId,
+          chat,
+          sender: voter,
+          option,
+          timestamp,
+          is_group: chat.endsWith('@g.us'),
+        });
+      }
+    } catch {
+      // One malformed update must never break the socket or the stream.
+    }
+  }
+}
+
 function clearMessageQueue() {
   messageQueue.length = 0;
   for (const waiter of [...messageWaiters]) {
@@ -852,6 +901,13 @@ async function openSocket(reconnect = false) {
         emit('message_handler_failed', {});
       }
     });
+    sock.ev.on('messages.update', (updates) => {
+      try {
+        handleMessagesUpdate(updates);
+      } catch {
+        emit('message_handler_failed', {});
+      }
+    });
     setPhase('waiting_for_qr');
     armQrWatchdog(thisAttempt);
   } catch (err) {
@@ -1079,6 +1135,54 @@ app.post('/send', jsonBody, async (req, res, next) => {
       id: typeof messageId === 'string' ? messageId.slice(0, 128) : null,
       to,
     });
+  } catch (err) {
+    // The generic error handler returns a code only; never echo text or JIDs.
+    next(err);
+  }
+});
+
+// A poll is the tappable approval card on a personal account: no business
+// account, no interactive buttons — the operator taps an option instead of
+// typing APPROVE <id>. One selectable option, so a vote is a decision.
+const MAX_POLL_QUESTION_CHARS = 255;
+const MAX_POLL_OPTIONS = 12;
+const MAX_POLL_OPTION_CHARS = 100;
+
+app.post('/send-poll', jsonBody, async (req, res, next) => {
+  try {
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const to = body.to;
+    const question = body.question;
+    const options = body.options;
+    if (!isJid(to) || typeof question !== 'string' || !question.trim() ||
+        question.length > MAX_POLL_QUESTION_CHARS ||
+        !Array.isArray(options) || options.length < 2 || options.length > MAX_POLL_OPTIONS ||
+        options.some((o) => typeof o !== 'string' || !o.trim() || o.length > MAX_POLL_OPTION_CHARS)) {
+      res.status(400).json({ error: 'invalid_request' });
+      return;
+    }
+    if (state.phase !== 'connected' || !state.linked || !socket) {
+      res.status(409).json({ error: 'not_connected' });
+      return;
+    }
+    const sent = await withTimeout(
+      socket.sendMessage(to, {
+        poll: {
+          name: question,
+          values: options,
+          selectableCount: 1,
+        },
+      }), 15_000,
+    );
+    const messageId = sent?.key?.id;
+    const id = typeof messageId === 'string' ? messageId.slice(0, 128) : null;
+    if (id) {
+      sentPolls.set(id, { question, options, createdAt: Date.now() });
+      while (sentPolls.size > MAX_SENT_POLLS) {
+        sentPolls.delete(sentPolls.keys().next().value);
+      }
+    }
+    res.json({ ok: true, id, to });
   } catch (err) {
     // The generic error handler returns a code only; never echo text or JIDs.
     next(err);
