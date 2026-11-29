@@ -622,11 +622,32 @@ async def test_whatsapp_origin_gets_a_tappable_poll_after_the_notice(monkeypatch
     assert len(whatsapp.polls) == 1, "then the tappable poll"
     target, question, options = whatsapp.polls[0]
     assert target == "923066163246@s.whatsapp.net"
-    assert "tool:shell" in question
+    assert question == "Run a shell command?", question
+    assert "tool:shell" not in question, "the poll names the action, not the tool id"
     assert options == ["Approve", "Deny"]
     row = await db.fetchone("SELECT metadata FROM approvals WHERE id=?", ("apr_poll",))
     metadata = json.loads(row[0] or "{}")
     assert metadata.get("poll_message_id") == "poll_3EB0test"
+
+
+def test_poll_question_names_the_action_in_plain_words() -> None:
+    """The poll question carries the friendly action name, never the tool id.
+
+    The live failure (30 Nov 2026): the poll asked \"Approve: tool:shell?\",
+    which names nothing. A shell approval names the action and its risk; a
+    file approval names the file.
+    """
+    from leo.security.notifier import _poll_question
+
+    assert _poll_question({
+        "action": "tool:shell", "risk_reason": "python runs arbitrary code",
+    }) == "Run a shell command — python runs arbitrary code?"
+    assert _poll_question({
+        "action": "tool:write_file",
+        "resource": "/root/hermes-workspace/leo-agent-import/leo/security/notifier.py",
+    }) == "Change a file leo/security/notifier.py?"
+    assert _poll_question({"action": "tool:shell"}) == "Run a shell command?"
+    assert _poll_question({}) == "Do something?"
 
 
 @pytest.mark.asyncio

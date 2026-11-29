@@ -155,6 +155,10 @@ const messageIds = new Set();
 // Polls this device sent (approval cards), keyed by poll message id. Only
 // votes for a poll in this map are forwarded as poll_vote events, so a poll
 // the operator sent themself is never mistaken for an approval decision.
+// Each entry also keeps the poll's messageSecret: Baileys never emits poll
+// votes as messages.update (its handler is commented out), so the bridge
+// decrypts the vote itself, and the secret is the key that makes that
+// possible. The secret never leaves this process.
 const sentPolls = new Map();
 const MAX_SENT_POLLS = 50;
 // Bounded media descriptors awaiting a /media fetch, keyed by an opaque id.
@@ -458,6 +462,15 @@ function handleMessagesUpsert(payload) {
       const sender = isJid(key.participant) ? key.participant : chat;
       if (raw?.messageStubType !== undefined && raw?.messageStubType !== null) { stats.stub += 1; continue; }
       if (raw?.message?.protocolMessage) { stats.protocol += 1; continue; }
+      // A vote on a poll this device sent is a decision, not a chat message:
+      // Baileys never surfaces it as messages.update, so decrypt and forward
+      // it here. Async and fire-and-forget — a bad vote must not hold up the
+      // message loop.
+      if (raw?.message?.pollUpdateMessage) {
+        void handlePollVote(raw).catch(() => {});
+        stats.poll_vote = (stats.poll_vote || 0) + 1;
+        continue;
+      }
       const id = typeof key.id === 'string' && key.id.length <= 128 ? key.id : '';
       if (!id) { stats.bad_id += 1; continue; }
       const text = extractMessageText(raw.message);
@@ -514,11 +527,78 @@ function handleMessagesUpsert(payload) {
   emit('upsert_summary', { kind: safeCode(kind, 'unknown'), ...stats });
 }
 
-// A vote on a poll this device sent (an approval card). Baileys reports it
-// as a messages.update carrying pollUpdates on the poll message itself; the
-// voter's selection is the option text in vote.selectedOptions. Only polls
-// in sentPolls are forwarded, and only the latest selection per voter —
-// changing a vote sends another update, which supersedes the earlier one.
+// A vote on a poll this device sent, arriving as a pollUpdateMessage in
+// messages.upsert. Baileys 7.0.0-rc13 never emits poll votes as
+// messages.update — the branch that decrypts them and emits the update is
+// commented out in its process-message (\"TODO: make standalone, remove
+// getMessage reference\"), so handleMessagesUpdate below can never fire.
+// The bridge decrypts the vote itself, using the messageSecret captured
+// when the poll was sent: that secret is the pollEncKey, and without it a
+// vote is unreadable. Only polls in sentPolls are forwarded, and only the
+// latest selection per voter — changing a vote sends another update, which
+// supersedes the earlier one.
+async function handlePollVote(raw) {
+  const update = raw?.message?.pollUpdateMessage;
+  if (!update) return false;
+  const creationKey = update.pollCreationMessageKey;
+  const pollId = typeof creationKey?.id === 'string' && creationKey.id.length <= 128
+    ? creationKey.id : '';
+  if (!pollId || !sentPolls.has(pollId)) return false;
+  const secret = sentPolls.get(pollId)?.secret;
+  if (!secret) return false;
+  const vote = update.vote;
+  if (!vote || !vote.encPayload || !vote.encIv) return false;
+  const chat = isJid(raw?.key?.remoteJid) ? raw.key.remoteJid : '';
+  if (!chat) return false;
+  const baileys = await baileysModule();
+  const meId = normalizeOwnJid(socket?.user?.id);
+  const voterJid = baileys.getKeyAuthor(raw.key, meId);
+  const creatorJid = baileys.getKeyAuthor(creationKey, meId);
+  if (!voterJid || !creatorJid) return false;
+  let decrypted;
+  try {
+    decrypted = baileys.decryptPollVote(
+      { encPayload: vote.encPayload, encIv: vote.encIv },
+      { pollCreatorJid: creatorJid, pollMsgId: pollId, pollEncKey: secret, voterJid },
+    );
+  } catch {
+    return false;
+  }
+  const selected = decrypted?.selectedOptions;
+  if (!Array.isArray(selected) || !selected.length) return false;
+  const option = typeof selected[0] === 'string' ? selected[0] : '';
+  if (!option) return false;
+  // The vote message's own key id dedupes re-deliveries; a changed vote
+  // arrives as a new message, so it is never mistaken for a duplicate.
+  const voteId = typeof raw?.key?.id === 'string' && raw.key.id.length <= 128
+    ? raw.key.id : '';
+  pushMessage({
+    id: voteId || `poll_vote:${pollId}:${voterJid}`,
+    type: 'poll_vote',
+    poll_id: pollId,
+    chat,
+    sender: voterJid,
+    option,
+    timestamp: Math.floor(Date.now() / 1000),
+    is_group: chat.endsWith('@g.us'),
+  });
+  return true;
+}
+
+// The socket's own user id carries a device suffix (\"971...:12@s.whatsapp.net\");
+// the poll-vote key derivation needs the bare account JID.
+function normalizeOwnJid(id) {
+  if (typeof id !== 'string' || !id.includes('@')) return '';
+  const at = id.lastIndexOf('@');
+  const user = id.slice(0, at).split(':')[0];
+  return user ? `${user}${id.slice(at)}` : '';
+}
+
+// Fallback for a future Baileys that re-enables poll votes as
+// messages.update. In 7.0.0-rc13 that branch is commented out, so votes
+// arrive only as pollUpdateMessage in messages.upsert and are handled by
+// handlePollVote above. Kept so a library upgrade that restores the update
+// path still forwards votes instead of dropping them.
 function handleMessagesUpdate(updates) {
   if (!Array.isArray(updates)) return;
   for (const item of updates) {
@@ -1177,7 +1257,15 @@ app.post('/send-poll', jsonBody, async (req, res, next) => {
     const messageId = sent?.key?.id;
     const id = typeof messageId === 'string' ? messageId.slice(0, 128) : null;
     if (id) {
-      sentPolls.set(id, { question, options, createdAt: Date.now() });
+      // The poll's messageSecret is the key that decrypts votes: Baileys
+      // never emits poll votes as messages.update, so the bridge decrypts
+      // the pollUpdateMessage itself, and without the secret a vote is
+      // unreadable. Kept in memory only, alongside the poll entry.
+      const secret = sent?.messageContextInfo?.messageSecret;
+      sentPolls.set(id, {
+        question, options, createdAt: Date.now(),
+        ...(secret ? { secret } : {}),
+      });
       while (sentPolls.size > MAX_SENT_POLLS) {
         sentPolls.delete(sentPolls.keys().next().value);
       }
