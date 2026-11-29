@@ -13,6 +13,7 @@ from leo.integrations.whatsapp_bridge import manager as bridge_manager
 from leo.integrations.whatsapp_msg import (
     MAX_REPLY_CHARS,
     _digits,
+    _media_prompt,
     _prefer_pn,
     _sender_key,
     run_message_agent,
@@ -47,6 +48,66 @@ def test_split_text_prefers_paragraphs_and_respects_limit():
     assert "".join(chunks) == hard
 
 
+def test_public_message_accepts_media_without_text():
+    """A photo with no caption must survive normalization, not vanish."""
+    base = {
+        "id": "ABCDEF123",
+        "chat": "15551234567@s.whatsapp.net",
+        "sender": "15551234567@s.whatsapp.net",
+        "text": "",
+        "timestamp": 1_700_000_000,
+        "is_group": False,
+    }
+    media = {
+        "id": "m7",
+        "kind": "image",
+        "mime": "image/jpeg",
+        "size": 2048,
+        "name": "photo.jpg",
+        "voice": False,
+    }
+    public = bridge_manager.WhatsAppBridgeManager._public_message({**base, "media": media})
+    assert public is not None
+    assert public["media"] == media
+    # Neither text nor media is still rejected.
+    assert bridge_manager.WhatsAppBridgeManager._public_message(base) is None
+    # A junk descriptor is dropped, and with no text the message goes with it.
+    for bad in (
+        {**media, "id": "../../etc/passwd"},
+        {**media, "kind": "sticker"},
+        {**media, "mime": "image/jpeg\r\nX-Evil: 1"},
+        {**media, "id": ""},
+        "not-a-dict",
+    ):
+        assert bridge_manager.WhatsAppBridgeManager._public_message({**base, "media": bad}) is None
+
+
+def test_public_media_bounds_size_and_name():
+    media = {
+        "id": "m1", "kind": "document", "mime": "application/pdf",
+        "size": 10 ** 12, "name": "x" * 400, "voice": False,
+    }
+    public = bridge_manager.WhatsAppBridgeManager._public_media(media)
+    assert public is not None
+    assert public["size"] <= bridge_manager.MAX_MEDIA_BYTES
+    assert len(public["name"]) <= bridge_manager.MAX_MEDIA_NAME_CHARS
+
+
+async def test_download_rejects_bad_ids_without_calling_the_bridge():
+    manager = object.__new__(bridge_manager.WhatsAppBridgeManager)
+    manager._owner_id = "owner"
+    manager._client = None
+    for media_id, message_id in (("../x", "id"), ("m1", ""), ("", "id"), ("m" + "9" * 40, "id")):
+        with pytest.raises(bridge_manager.BridgeError):
+            await manager.download(owner_id="owner", media_id=media_id, message_id=message_id, auth=None)
+
+
+def test_media_prompt_names_the_kind():
+    stored = {"name": "photo.jpg", "size": 12}
+    assert "photo" in _media_prompt(stored, {"kind": "image"})
+    assert "document" in _media_prompt(stored, {"kind": "document"})
+
+
 def test_public_message_rejects_malformed_payloads():
     good = {
         "id": "ABCDEF123",
@@ -58,7 +119,7 @@ def test_public_message_rejects_malformed_payloads():
         "timestamp": 1_700_000_000,
         "is_group": False,
     }
-    assert bridge_manager.WhatsAppBridgeManager._public_message(good) == good
+    assert bridge_manager.WhatsAppBridgeManager._public_message(good) == {**good, "media": None}
     # A LID-only direct chat is valid on its own (the alt fields are optional).
     lid_only = {**good, "chat": "100000000000001@lid", "chat_alt": None}
     assert bridge_manager.WhatsAppBridgeManager._public_message(lid_only) is not None
