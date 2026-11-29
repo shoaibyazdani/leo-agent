@@ -466,3 +466,33 @@ async def test_a_channel_that_cannot_edit_gets_heartbeats_not_a_log(env) -> None
     assert len(adapter.sent) == 3, "heartbeats plus the final summary"
     assert "step 4" in adapter.sent[2][1]
     assert "done" in adapter.sent[2][1]
+
+
+async def test_the_ticker_does_not_defeat_the_heartbeat_interval(env) -> None:
+    """The ticker resets _last_flush before every forced flush so the elapsed
+    time updates on Telegram. On a channel that cannot edit, that reset
+    defeated the heartbeat interval and sent a fresh message per tick — the
+    every-4-seconds flood the screenshot showed. The ticker must not reset
+    where it cannot edit."""
+    adapter = SendOnlyAdapter()
+    gateway = FakeGateway({"whatsapp_web": adapter})
+    settings = SimpleNamespace(progress=SimpleNamespace(
+        enabled=True, min_interval_seconds=0.01, heartbeat_interval_seconds=1.0,
+        max_steps=4, idle_seconds=30.0,
+    ))
+    reporter = ProgressReporter(gateway, settings)
+
+    assert await reporter.begin("whatsapp_web", "259721185489091@lid") is True
+    reporter.note("shell", {"command": "step 0"})
+    await asyncio.sleep(0.05)  # a few ticker ticks: one heartbeat goes out
+    assert len(adapter.sent) == 1, adapter.sent
+    # New work changes the heartbeat text, so the dedup cannot hide a flood:
+    # the next tick must still be throttled by the heartbeat interval.
+    reporter.note("shell", {"command": "step 1"})
+    await asyncio.sleep(0.05)  # more ticks, still inside the interval
+    await reporter.end("done")
+
+    # One heartbeat while the turn ran, plus the final summary — not one
+    # message per tick.
+    assert len(adapter.sent) == 2, adapter.sent
+    assert "done" in adapter.sent[1][1]
