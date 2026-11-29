@@ -109,15 +109,45 @@ async def record_boot() -> None:
     )
 
 
+def _adapters(app: Any) -> dict[str, Any]:
+    """The channel adapters this process actually registered."""
+    return getattr(getattr(app, "gateway", None), "adapters", {}) or {}
+
+
+def _configured_target(app: Any) -> tuple[str, str] | None:
+    """The operator's own notification address, when configured and enabled.
+
+    Resolves the same ``security.notify`` block approval notifications use, so
+    the setting stops being one that nothing reads.
+    """
+    settings = getattr(app, "settings", None)
+    cfg = getattr(getattr(settings, "security", None), "notify", None)
+    if cfg is None or not getattr(cfg, "enabled", False):
+        return None
+    channel = str(getattr(cfg, "channel", "") or "").strip()
+    target = str(getattr(cfg, "target", "") or "").strip()
+    if not channel or not target:
+        return None
+    return channel, target
+
+
 async def _last_chat(app: Any) -> tuple[str, str] | None:
     """Fallback target: the conversation most recently active on a live channel."""
-    adapters = getattr(getattr(app, "gateway", None), "adapters", {}) or {}
+    adapters = _adapters(app)
     if not adapters:
         return None
     placeholders = ",".join("?" for _ in adapters)
+    # Task-scoped deliveries are stored with a synthetic subject
+    # ("task:<id>", "correlation:...", "actor:...", see app._deliver) that is
+    # not a chat address: handing it to the adapter earns "chat not found"
+    # while a real chat sits right below it.
     row = await db.fetchone(
         f"SELECT channel, subject FROM conversations WHERE channel IN ({placeholders}) "
-        "AND subject <> '' ORDER BY updated_at DESC LIMIT 1",
+        "AND subject <> '' "
+        "AND subject NOT LIKE 'task:%' "
+        "AND subject NOT LIKE 'correlation:%' "
+        "AND subject NOT LIKE 'actor:%' "
+        "ORDER BY updated_at DESC LIMIT 1",
         tuple(adapters),
     )
     if row is None:
@@ -150,7 +180,22 @@ async def announce_restart_if_pending(
         await _take_marker()
         return None
     if payload is None:
-        target = await _last_chat(app)
+        # No /restart marker (a shell restart): the operator's configured
+        # notification address is the right target. Adapters register after
+        # this point, so wait for the advertised channel to show up before
+        # deciding; the recent-chat guess is the last resort.
+        configured = _configured_target(app)
+        if configured is not None:
+            waited = 0.0
+            while configured[0] not in _adapters(app) and waited < max(0.0, wait_seconds):
+                await asyncio.sleep(max(0.05, poll_seconds))
+                waited += poll_seconds
+            if configured[0] in _adapters(app):
+                target = configured
+            else:
+                target = await _last_chat(app)
+        else:
+            target = await _last_chat(app)
         if target is None:
             return None
         payload = {"channel": target[0], "subject": target[1], "at": datetime.now(timezone.utc).isoformat()}

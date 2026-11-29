@@ -38,6 +38,32 @@ def _app(adapter: _Adapter | None = None, channel: str = "telegram") -> SimpleNa
     return SimpleNamespace(gateway=SimpleNamespace(adapters=adapters))
 
 
+def _app_with_notify(
+    adapter: _Adapter | None = None,
+    channel: str = "telegram",
+    *,
+    notify_channel: str = "telegram",
+    notify_target: str = "525083981",
+    enabled: bool = True,
+) -> SimpleNamespace:
+    notify = SimpleNamespace(
+        enabled=enabled, channel=notify_channel, target=notify_target
+    )
+    return SimpleNamespace(
+        gateway=SimpleNamespace(adapters={channel: adapter} if adapter is not None else {}),
+        settings=SimpleNamespace(security=SimpleNamespace(notify=notify)),
+    )
+
+
+async def _add_conversation(channel: str, subject: str, minutes_ago: int) -> None:
+    stamp = (datetime.now(timezone.utc) - timedelta(minutes=minutes_ago)).isoformat()
+    await db.execute(
+        "INSERT INTO conversations(id, channel, subject, created_at, updated_at) "
+        "VALUES(?,?,?,?,?)",
+        (f"conv-{subject}-{channel}", channel, subject, stamp, stamp),
+    )
+
+
 @pytest.fixture
 async def notice_db(tmp_path):
     db.set_db_path(tmp_path / "restart.db")
@@ -64,6 +90,41 @@ async def test_a_cold_start_says_nothing(notice_db) -> None:
     adapter = _Adapter()
     assert await announce_restart_if_pending(_app(adapter)) is None
     assert adapter.sent == []
+
+
+@pytest.mark.asyncio
+async def test_the_configured_notify_target_wins_over_the_recent_chat(notice_db) -> None:
+    """A shell restart goes to the operator's own address, not the newest row.
+
+    security.notify names the operator; a recent conversation on some other
+    subject must not outrank it.
+    """
+    adapter = _Adapter()
+    await _add_conversation("telegram", "-5110336023", minutes_ago=1)
+
+    text = await announce_restart_if_pending(
+        _app_with_notify(adapter, notify_target="525083981")
+    )
+
+    assert text == RESTART_ANNOUNCEMENT
+    assert adapter.sent == [("525083981", RESTART_ANNOUNCEMENT)]
+
+
+@pytest.mark.asyncio
+async def test_a_task_scoped_subject_is_never_used_as_a_chat(notice_db) -> None:
+    """Task deliveries store subject="task:<id>", which is not an address.
+
+    Handing it to the adapter earns "chat not found" while the real chat sits
+    one row below.
+    """
+    adapter = _Adapter()
+    await _add_conversation("telegram", "task:task_4d23c7ddfa0a41a7a673dff34e4a07c7", minutes_ago=1)
+    await _add_conversation("telegram", "525083981", minutes_ago=600)
+
+    text = await announce_restart_if_pending(_app(adapter))
+
+    assert text == RESTART_ANNOUNCEMENT
+    assert adapter.sent == [("525083981", RESTART_ANNOUNCEMENT)]
 
 
 @pytest.mark.asyncio
