@@ -81,7 +81,7 @@ PROTOCOL = "whatsapp-bridge/1"
 _APP_REPO_ROOT = Path(__file__).resolve().parents[3]
 _PACKAGE_DIR = Path(__file__).resolve().parent
 # SHA-256 of the shipped bridge.js. Recompute when bridge.js is changed.
-_BRIDGE_JS_SHA256 = "b4322176717f4429be16fc8dc316e543f38e5582ab014a579bc98f8bfdb078e1"
+_BRIDGE_JS_SHA256 = "2e502eedd1f07f85ec98aca4116f464e1167219564d4e9b19f7de0b41545fd33"
 _BRIDGE_SCRIPT_MAX_BYTES = 1_000_000
 _NODE_COMMAND_ALLOWLIST = frozenset({"node"})
 # Only the first bytes of `node --version` are read; a hostile binary cannot
@@ -147,6 +147,13 @@ MAX_MESSAGE_TEXT_CHARS = 2_000
 MAX_MESSAGE_BATCH = 10
 MAX_MESSAGE_TIMEOUT = 30.0
 MAX_MESSAGE_ID_CHARS = 128
+# Inbound media: the bridge caps what it downloads, and the manager re-checks
+# both the descriptor and the downloaded bytes before handing them on.
+MAX_MEDIA_BYTES = 8 * 1024 * 1024
+MAX_MEDIA_NAME_CHARS = 128
+MEDIA_KINDS = frozenset({"image", "video", "audio", "document"})
+_MEDIA_ID_RE = re.compile(r"m[0-9]{1,9}")
+_MIME_RE = re.compile(r"[a-z0-9][a-z0-9.+-]{0,63}/[a-z0-9][a-z0-9.+-]{0,63}")
 _SECRET_ENV_KEY_RE = re.compile(r"(TOKEN|KEY|SECRET|PASSWORD|CREDENTIAL|PASSKEY)", re.IGNORECASE)
 _SECRET_FIELD_RE = re.compile(
     r'("(?:authorization|token|qr|qr_raw|data_uri|password|secret|api_key|session_auth)"\s*:\s*")[^"]{6,}(")',
@@ -1219,7 +1226,12 @@ class WhatsAppBridgeManager:
             return None
         if not _is_jid(chat) or not _is_jid(sender):
             return None
-        if not isinstance(text, str) or not text or len(text) > MAX_MESSAGE_TEXT_CHARS:
+        if not isinstance(text, str) or len(text) > MAX_MESSAGE_TEXT_CHARS:
+            return None
+        # A media-only message legitimately has no text, so it is dropped only
+        # when it carries neither text nor a usable media descriptor.
+        media = WhatsAppBridgeManager._public_media(raw.get("media"))
+        if (not text or not text.strip()) and media is None:
             return None
         timestamp = raw.get("timestamp")
         if isinstance(timestamp, bool) or not isinstance(timestamp, int):
@@ -1233,8 +1245,33 @@ class WhatsAppBridgeManager:
             "chat_alt": chat_alt if _is_jid(chat_alt) else None,
             "sender_alt": sender_alt if _is_jid(sender_alt) else None,
             "text": text,
+            "media": media,
             "timestamp": _bounded_int(timestamp),
             "is_group": raw.get("is_group") is True,
+        }
+
+    @staticmethod
+    def _public_media(raw: Any) -> dict[str, Any] | None:
+        """Validate a bridged media descriptor; anything odd is dropped."""
+        if not isinstance(raw, dict):
+            return None
+        media_id = raw.get("id")
+        kind = raw.get("kind")
+        mime = raw.get("mime")
+        if not isinstance(media_id, str) or not _MEDIA_ID_RE.fullmatch(media_id):
+            return None
+        if kind not in MEDIA_KINDS:
+            return None
+        if not isinstance(mime, str) or not _MIME_RE.fullmatch(mime):
+            return None
+        name = raw.get("name")
+        return {
+            "id": media_id,
+            "kind": kind,
+            "mime": mime,
+            "size": _bounded_int(raw.get("size"), maximum=MAX_MEDIA_BYTES),
+            "name": name if isinstance(name, str) and 0 < len(name) <= MAX_MEDIA_NAME_CHARS else "",
+            "voice": raw.get("voice") is True,
         }
 
     async def messages(
@@ -1276,6 +1313,79 @@ class WhatsAppBridgeManager:
             "sequence": _bounded_int(payload.get("sequence")),
         }
 
+    async def download(
+        self,
+        owner_id: str | None = None,
+        *,
+        media_id: str,
+        message_id: str,
+        auth: str | None = None,
+    ) -> tuple[bytes, str]:
+        """Fetch the bytes of one bridged media descriptor.
+
+        Returns ``(raw, mime)``. Bounded by ``MAX_MEDIA_BYTES`` on both the
+        declared and the received length: a bridge that streams more than it
+        promised must not be able to exhaust memory here.
+        """
+        self._require_auth(owner_id, auth)
+        self._require_running()
+        if not isinstance(media_id, str) or not _MEDIA_ID_RE.fullmatch(media_id):
+            raise BridgeError("Invalid media id.", code="invalid_request")
+        if not isinstance(message_id, str) or not 1 <= len(message_id) <= MAX_MESSAGE_ID_CHARS:
+            raise BridgeError("Invalid message id.", code="invalid_request")
+        if self._client is None:
+            raise BridgeUnavailable("The WhatsApp bridge is not running.")
+        payload = {"media_id": media_id, "message_id": message_id}
+        stream = getattr(self._client, "stream", None)
+        if callable(stream):
+            try:
+                async with stream("POST", "/media", json=payload, timeout=45.0) as response:
+                    return await self._read_media(response)
+            except (httpx.HTTPError, OSError):
+                raise BridgeUnavailable("The WhatsApp bridge is unreachable.") from None
+        try:
+            response = await self._client.request("POST", "/media", json=payload, timeout=45.0)
+        except (httpx.HTTPError, OSError):
+            raise BridgeUnavailable("The WhatsApp bridge is unreachable.") from None
+        return await self._read_media(response)
+
+    async def _read_media(self, response: Any) -> tuple[bytes, str]:
+        """Read a /media response, refusing an oversized body mid-stream."""
+        status = int(getattr(response, "status_code", 0) or 0)
+        if status != 200:
+            code = "media_unavailable"
+            try:
+                body = await _maybe_await(response.aread()) if hasattr(response, "aread") else b""
+                decoded = json.loads(body or b"{}")
+                if isinstance(decoded, dict) and isinstance(decoded.get("error"), str):
+                    code = _safe_code(decoded["error"])
+            except Exception:
+                pass
+            raise BridgeError("WhatsApp media could not be downloaded.", code=code)
+        mime = str(getattr(response, "headers", {}).get("x-media-type") or "application/octet-stream")
+        if not _MIME_RE.fullmatch(mime):
+            mime = "application/octet-stream"
+        declared = getattr(response, "headers", {}).get("content-length")
+        if isinstance(declared, str) and declared.isdigit() and int(declared) > MAX_MEDIA_BYTES:
+            raise BridgeError("WhatsApp media is too large to fetch.", code="media_too_large")
+        if hasattr(response, "aiter_bytes"):
+            chunks: list[bytes] = []
+            total = 0
+            async for chunk in response.aiter_bytes():
+                total += len(chunk)
+                if total > MAX_MEDIA_BYTES:
+                    raise BridgeError("WhatsApp media is too large to fetch.", code="media_too_large")
+                chunks.append(chunk)
+            raw = b"".join(chunks)
+        else:
+            raw = await _maybe_await(response.aread())
+            raw = raw if isinstance(raw, (bytes, bytearray)) else b""
+            if len(raw) > MAX_MEDIA_BYTES:
+                raise BridgeError("WhatsApp media is too large to fetch.", code="media_too_large")
+        if not raw:
+            raise BridgeError("WhatsApp media was empty.", code="media_empty")
+        return bytes(raw), mime
+
     async def send(
         self,
         owner_id: str | None = None,
@@ -1295,6 +1405,39 @@ class WhatsAppBridgeManager:
                 code="invalid_text",
             )
         payload = await self._request("POST", "/send", {"to": to, "text": text}, timeout=20.0) or {}
+        message_id = payload.get("id")
+        return {
+            "to": to,
+            "id": message_id if isinstance(message_id, str) and len(message_id) <= MAX_MESSAGE_ID_CHARS else None,
+        }
+
+    async def send_poll(
+        self,
+        owner_id: str | None = None,
+        *,
+        to: str,
+        question: str,
+        options: list[str],
+        auth: str | None = None,
+    ) -> dict[str, Any]:
+        """Send a poll through the linked session. The poll is the tappable
+        approval card on a personal account: no business account, no
+        interactive buttons — the operator taps an option instead of typing
+        APPROVE <id>. Returns the poll message id so the caller can map a
+        vote back to the approval it decides."""
+        self._require_auth(owner_id, auth)
+        self._require_running()
+        if not _is_jid(to):
+            raise BridgeError("Invalid WhatsApp target.", code="invalid_target")
+        if not isinstance(question, str) or not question.strip() or len(question) > 255:
+            raise BridgeError("Poll question must be 1-255 characters.", code="invalid_text")
+        if not isinstance(options, list) or len(options) < 2 or len(options) > 12 or any(
+            not isinstance(item, str) or not item.strip() or len(item) > 100 for item in options
+        ):
+            raise BridgeError("A poll needs 2-12 options of 1-100 characters.", code="invalid_text")
+        payload = await self._request(
+            "POST", "/send-poll", {"to": to, "question": question, "options": options}, timeout=20.0
+        ) or {}
         message_id = payload.get("id")
         return {
             "to": to,

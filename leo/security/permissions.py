@@ -16,7 +16,10 @@ from typing import Any
 
 from .. import db
 from ..config import Settings
-from ..contracts import Decision, RiskLevel, RiskReason, new_id, surface_capabilities
+from ..contracts import (
+    Decision, RiskLevel, RiskReason, current_turn_context, new_id,
+    surface_capabilities,
+)
 from ..logging import get_logger
 from ..events import Event, EventBus
 from ..schedules.clock import Clock, SystemClock
@@ -466,6 +469,20 @@ class PermissionManagerImpl:
                 metadata["risk_trustable"] = risk_trustable
             if command_preview:
                 metadata["command_preview"] = command_preview
+            # The chat the work started in, from the trusted turn context.
+            # Routing facts only, never a grant: the notifier uses them to ask
+            # for the decision where the human already is, falling back to the
+            # configured operator channel when the origin cannot carry a card.
+            origin: dict[str, str] = {}
+            turn = current_turn_context()
+            if turn is not None:
+                if turn.channel:
+                    origin["origin_channel"] = str(turn.channel)
+                if turn.target:
+                    origin["origin_target"] = str(turn.target)
+                if turn.conversation_id:
+                    origin["origin_conversation_id"] = str(turn.conversation_id)
+            metadata.update(origin)
             timeout = float(
                 getattr(self.settings.security, "approval_timeout_seconds", 900) or 900
             )
@@ -493,6 +510,7 @@ class PermissionManagerImpl:
                     action=action,
                     resource=resource,
                     risk=risk.value,
+                    **origin,
                     # A non-secret canonical hash: the notifier offers "Always"
                     # for shell/terminal only when it can scope the grant to the
                     # exact command shown.

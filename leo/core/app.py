@@ -264,9 +264,14 @@ def _task_is_shutting_down() -> bool:
 class LeoApp:
     """One LEO instance. All engines are reachable from here, never from globals."""
 
-    def __init__(self, settings: Settings | None = None) -> None:
+    def __init__(self, settings: Settings | None = None, *, announces_boot: bool = True) -> None:
         self.settings = settings or Settings.load()
         self.settings.ensure_dirs()
+        # Only the process the operator restarted answers restart notices and
+        # stamps the boot time. The WhatsApp serve loop builds a LeoApp too, and
+        # when it stamped the same shared key the main agent's boot looked
+        # seconds old and was muted as a suspected crash loop.
+        self.announces_boot = announces_boot
         # The YAML default is remembered separately: a live global /reasoning
         # write updates settings.models.reasoning_effort, and clearing it must
         # restore this value rather than leave the last live write in place.
@@ -756,6 +761,8 @@ class LeoApp:
             # Resolved once, here: the tool and CLI layers cannot widen the
             # attachment whitelist because they never name a root.
             outbound_media_root=self.settings.resolve(self.settings.paths.outbound_media),
+            # Config-owned fan-out; each conversation stays serial in the drain.
+            concurrency=self.settings.server.concurrency,
         )
         # Approval requests are recorded in SQLite and exposed on /approvals,
         # but nothing told the operator one was waiting: a gated action stalled
@@ -791,6 +798,11 @@ class LeoApp:
         # A reminder carries its own message: delivering it is the whole job, so
         # it never enters the agent loop where it spent tool rounds and failed.
         self.tasks.register_worker("reminder", self._reminder_worker)
+        # The watcher judges signals and only ever tells; it has no tools and
+        # never calls the agent loop, approvals or any mutating operation.
+        from ..watchers import WORKER_WATCHER
+
+        self.tasks.register_worker(WORKER_WATCHER, self._watcher_worker)
         # Phase 6 native adapters. The scheduler preflight selects these worker
         # names from persisted execution config; the default worker remains the
         # agent adapter.
@@ -852,6 +864,13 @@ class LeoApp:
             announce_restart_if_pending,
             record_boot,
         )
+
+        if not getattr(self, "announces_boot", True):
+            # The serve loop shares this database; only the primary agent owns
+            # the boot stamp and the restart notice.
+            _LOG.info("LEO initialized (boot announcements not owned by this process)",
+                      extra={"db": str(self.settings.db_path)})
+            return self
 
         # Measure the previous boot BEFORE overwriting the stamp: reading it
         # inside the notice task would always see zero and read as a crash loop.
@@ -954,6 +973,9 @@ class LeoApp:
         the dashboard.
         """
         await self.initialize()
+        # Registered at startup, after the durable DB exists, so the watcher is
+        # a normal scheduler job rather than a separate loop.
+        await self._register_watcher_job()
         if self._scheduler_task is None or self._scheduler_task.done():
             self._scheduler_task = asyncio.create_task(self._scheduler_loop(), name="leo-scheduler")
         if self._gateway_task is None or self._gateway_task.done():
@@ -1369,6 +1391,83 @@ class LeoApp:
             except Exception:  # noqa: BLE001 - the note must not fail delivery
                 _LOG.warning("schedule reminder note failed", extra={"task_id": getattr(task, "id", None)})
         return {"reminder": text}
+
+    async def _register_watcher_job(self) -> None:
+        """Put the judgment watcher on LEO's scheduler (idempotent on restart)."""
+        from ..watchers import register_watcher_schedule
+
+        config = getattr(self.settings.automation, "watcher", None)
+        if config is None:
+            return
+        await register_watcher_schedule(self.scheduler, config)
+
+    def _watcher_targets(self, config: Any) -> list[Any]:
+        """Resolve configured watcher destinations with the schedule resolver."""
+        from ..schedules.delivery import (
+            DeliveryResolutionError,
+            DeliveryResolver,
+            delivery_context_from_settings,
+        )
+
+        try:
+            context = delivery_context_from_settings(
+                self.settings,
+                adapters=getattr(getattr(self, "gateway", None), "adapters", None),
+            )
+            plan = DeliveryResolver(context).resolve_stored(config.delivery, lane="result")
+            return list(plan.targets)
+        except DeliveryResolutionError as exc:
+            _LOG.warning("watcher delivery target unresolved", extra={"error": str(exc)[:200]})
+            return []
+
+    async def _watcher_worker(self, task: Any, engine: Any, context: dict[str, Any]) -> Any:
+        """Run one watcher judgment pass through the durable task engine."""
+        from ..watchers import JudgmentWatcher, WatcherRunResult
+
+        config = getattr(self.settings.automation, "watcher", None)
+        if config is None or not bool(getattr(config, "enabled", True)):
+            result = WatcherRunResult(suppressed=True, reason="watcher disabled")
+        else:
+            targets = self._watcher_targets(config)
+            if not targets:
+                result = WatcherRunResult(suppressed=True, reason="no delivery target")
+            else:
+                watcher = JudgmentWatcher(
+                    config,
+                    model_client=self.router.complete,
+                    send=self._watcher_send(task, context, targets),
+                )
+                result = await watcher.run()
+        payload = result.as_dict()
+        evidence = [{
+            "source": "watcher", "kind": "judgment",
+            "claim": result.reason or f"sent {len(result.sent)} update(s)",
+            "task_id": getattr(task, "id", None),
+        }]
+        await engine.complete(
+            getattr(task, "id"), payload, evidence, note=result.reason or "watcher pass"
+        )
+        return payload
+
+    def _watcher_send(self, task: Any, context: dict[str, Any], targets: list[Any]) -> Any:
+        """Bind the watcher to the same channel delivery handler schedules use."""
+        async def send(text: str) -> str:
+            proofs: list[str] = []
+            for target in targets:
+                target_context = dict(context)
+                target_context.update(
+                    status="completed",
+                    delivery_lane="result",
+                    delivery_text_override=text,
+                    delivery_target=target.model_dump(mode="json"),
+                )
+                channel = str(getattr(target, "platform", "") or "")
+                address = getattr(target, "chat_id", "") or ""
+                proof = await self._channel_delivery(task, channel, address, target_context)
+                proofs.append(str(proof))
+            return ",".join(proofs)
+
+        return send
 
     async def _channel_delivery(self, task: Any, channel: str, target: Any, context: dict[str, Any]) -> Any:
         """Deliver a terminal task result to a channel target via the gateway."""
@@ -1836,8 +1935,11 @@ class LeoApp:
                 if payload.get("conversation_id") else None
             ),
             thread_id=(
-                str(payload["thread_id"] or payload["thread"])
-                if payload.get("thread_id") or payload.get("thread") else None
+                # A gateway payload carries the transport's own key: Telegram
+                # forum messages arrive with ``thread`` and no ``thread_id``.
+                # Indexing ``payload["thread_id"]`` here raised KeyError for
+                # every topic message, so their replies were never delivered.
+                str(payload.get("thread_id") or payload.get("thread"))
             ),
             target=str(target),
             surface=channel,
@@ -1880,6 +1982,10 @@ class LeoApp:
             channel, str(target), str(answer.get("content") or ""),
             subject=str(subject), idempotency_key=idempotency_key,
             reply_markup=reply_markup, reply_to=reply_to,
+            # A forum topic is a destination, not decoration: without it the
+            # reply lands in the group root instead of the topic the user wrote
+            # in, so their conversation appears to lose the answer.
+            thread_id=turn.thread_id,
         )
         delivered = bool(sent.get("success", False)) if isinstance(sent, dict) else False
         if not delivered:
@@ -2047,6 +2153,13 @@ class LeoApp:
                 )
                 self._subscribe_evolution("chat.completed", self._on_chat_completed)
                 self._subscribe_evolution("run.finished", self._on_run_finished)
+                # An operator approval is a decision, not a write. Without this
+                # listener the row flips to `approved` and the linked proposal
+                # waits at `awaiting_approval` until it expires, so nobody (the
+                # app included) ever commits the note the human just approved.
+                self._subscribe_evolution(
+                    "approval.resolved", self._on_approval_resolved
+                )
 
         try:
             from ..review import ReviewEngine
@@ -2260,6 +2373,68 @@ class LeoApp:
             source=str(event.source or ""),
             kind="run",
         )
+
+    async def _on_approval_resolved(self, event: Event) -> None:
+        """Commit a learning note whose HIGH-risk approval a human just granted.
+
+        The approval row and the proposal are separate objects, so resolving the
+        card used to change only the card. This consumes the decision: only a
+        note approval that the engine itself verifies (status, binding, digest,
+        resolver, one-shot consumption) can reach ``accept``. A denied card is
+        propagated as a rejection so the proposal does not linger as pending
+        work that will silently expire. Nothing here invents an approval: an
+        unrecognised action, an unlinked proposal or a non-``approved`` status
+        returns without touching memory.
+        """
+        engine = self.learning
+        if engine is None:
+            return
+        payload = event.payload if isinstance(event.payload, dict) else {}
+        approval_id = self._safe_hook_value(payload.get("approval_id"), 120)
+        status = str(payload.get("status") or "").strip().lower()
+        if not approval_id:
+            return
+        try:
+            from ..learning import ACTION_NOTE
+        except Exception:  # noqa: BLE001 - optional module; nothing to reconcile
+            return
+        row = await db.fetchone(
+            "SELECT id, action, status FROM approvals WHERE id=?", (approval_id,)
+        )
+        if row is None or str(row["action"] or "") != ACTION_NOTE:
+            return
+
+        # Find the proposal this approval was bound to. The engine records the
+        # approval id on the proposal, so the link is durable, not inferred.
+        proposal_id = ""
+        for item in await engine.proposals(limit=100):
+            if str(item.get("approval_id") or "") == approval_id:
+                proposal_id = str(item.get("id") or "")
+                break
+        if not proposal_id:
+            return
+
+        if status != "approved":
+            # A denial is the human's answer: retire the proposal with it
+            # instead of leaving it to expire as if nobody had decided.
+            if str(row["status"] or "") in {"denied", "expired"}:
+                try:
+                    await engine.reject(proposal_id, reason=f"{approval_id} {status}")
+                except Exception as exc:  # noqa: BLE001 - never break the bus
+                    _LOG.debug(
+                        "learning rejection propagation failed",
+                        extra={"error": str(exc), "proposal_id": proposal_id},
+                    )
+            return
+
+        try:
+            await engine.accept(proposal_id, approval_id)
+        except Exception as exc:  # noqa: BLE001 - a failed commit is not a crash
+            _LOG.warning(
+                "approved learning note was not written",
+                extra={"error": str(exc), "proposal_id": proposal_id,
+                       "approval_id": approval_id},
+            )
 
     async def _learning_history_has_real_source(self) -> bool:
         """Whether durable history contains a non-harness channel at all."""
