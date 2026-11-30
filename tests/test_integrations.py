@@ -429,8 +429,10 @@ async def test_browser_blocks_private_urls_and_paths(tmp_path: Path):
             await operator.navigate(url)
     assert await operator.navigate("http://127.0.0.1:8080", allow_private=True) == "http://127.0.0.1:8080"
 
+    confined = Settings()
+    confined.security.allowed_roots = []
     restricted = BrowserOperator(
-        PermissionManagerImpl(Settings()),
+        PermissionManagerImpl(confined),
         backend=FakeBrowserPage(),
         profile_dir=tmp_path / "profile2",
         base_dir=tmp_path,
@@ -522,6 +524,8 @@ async def test_computer_applescript_and_screenshot_use_argv():
 
 async def test_computer_permission_denial_and_approval():
     settings = Settings()
+    # Confined roots: the production default is [/] (OpenClaw-like).
+    settings.security.allowed_roots = []
     permissions = PermissionManagerImpl(settings)
     operator = ComputerOperator(
         permissions, runner=FakeRunner(), platform="darwin", dry_run=False,
