@@ -179,7 +179,12 @@ REVIEWED_ALLOWLIST: dict[str, dict[str, str]] = {
     "tests/channels/test_a2a.py": {"42": "test fixture"},
     "tests/channels/test_wechat_crypto.py": {"61": "only=long hex: synthetic hex fixture"},
     "tests/test_enrollment.py": {"35": "test fixture"},
-    "tests/test_agent_activity_dashboard.py": {"95": "test fixture", "151": "test fixture"},
+    "tests/test_agent_activity_dashboard.py": {
+        "95": "test fixture",
+        "103": "only=openai key: synthetic redaction fixture, never a credential",
+        "151": "test fixture",
+        "159": "only=openai key: assertion that the synthetic token was redacted",
+    },
     "tests/test_tools_run.py": {"156": "test fixture", "202": "test fixture"},
     "leo/integrations/whatsapp_bridge/manager.py": {
         "84": "only=long hex: SHA-256 integrity pin of the shipped bridge.js",
