@@ -318,10 +318,10 @@ REVIEWED_ALLOWLIST: dict[str, dict[str, str]] = {
         "778": "only=bearer token: synthetic header fixture in an earlier revision",
     },
     "tests/test_whatsapp_bridge.py": {
-        "1461": "test fixture: an intentionally wrong bearer header, never a real credential",
+        "1517": "test fixture: an intentionally wrong bearer header, never a real credential",
         "524": "only=bearer token: synthetic header fixture in an earlier revision",
         "1389": "only=bearer token: synthetic header fixture in an earlier revision",
-        "1853": "only=assigned secret: property access passing the minted poll key through, never a stored credential",
+        "1909": "only=assigned secret: property access passing the minted poll key through, never a stored credential",
     },
     # Historical research notes pin upstream commit SHAs; long-hex matches
     # there are integrity metadata, never provider credentials. A trailing
