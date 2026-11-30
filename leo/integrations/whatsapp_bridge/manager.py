@@ -752,14 +752,33 @@ class WhatsAppBridgeManager:
         # the outside: `leo whatsapp serve` without --debug never prints it, so a
         # dropped poll vote left no trace anywhere. Every event is one journal
         # line; the payload is already sanitized by the child and bounded here.
-        _LOG.info(
-            "whatsapp bridge event",
-            extra={
-                "event": event.get("event") or "unnamed",
-                "phase": event.get("phase") or "",
-                "error": event.get("error") or event.get("reason") or "",
-            },
-        )
+        extra = {
+            "event": event.get("event") or "unnamed",
+            "phase": event.get("phase") or "",
+            "error": event.get("error") or event.get("reason") or "",
+        }
+        if event.get("event") == "poll_vote_decrypt_debug":
+            # The bridge sanitizes these fields (JID forms, candidate lists,
+            # booleans, lengths - no secret, no ciphertext). Include them so
+            # a failed vote leaves the evidence needed to fix the decrypt.
+            for key in (
+                "poll_id",
+                "vote_key",
+                "creation_key",
+                "voter_jid",
+                "creator_jid",
+                "me_id",
+                "socket_user_id",
+                "creator_forms",
+                "voter_forms",
+                "secret_present",
+                "enc_payload_len",
+                "enc_iv_len",
+            ):
+                value = payload.get(key)
+                if value is not None:
+                    extra[key] = value
+        _LOG.info("whatsapp bridge event", extra=extra)
 
     async def _limited_body(self, response: Any) -> bytes:
         """Read a response incrementally, aborting past MAX_RESPONSE_BYTES."""

@@ -40,6 +40,7 @@ from leo.integrations.whatsapp_bridge import (
     WhatsAppBridgeManager,
 )
 from leo.integrations.whatsapp_bridge import manager as manager_module
+from leo.logging import JsonFormatter
 
 BRIDGE_DIR = Path(manager_module.__file__).resolve().parent
 LEAK_TOKEN = "fake-external-token-that-must-not-leak-1234567890"
@@ -758,6 +759,61 @@ async def test_dropped_poll_vote_is_logged_with_its_cause(h, caplog):
     # only renders its allowlisted extra keys, so `reason` rides in `error`.
     assert "unknown_option" in logged
     assert "poll_vote_dropped" in logged
+
+
+async def test_poll_vote_decrypt_debug_reaches_the_journal(h, caplog):
+    """A failed poll-vote decrypt must leave its JID evidence in the journal (#110).
+
+    The bridge emits the vote/creation key forms and the candidate lists it
+    tried, but the Python side only logged event/phase/error and the JSON
+    formatter only rendered an allowlisted key set - so the diagnostic
+    fired and its payload died on the way to the journal. Both layers now
+    carry the diagnostic fields through, and no secret or ciphertext is
+    ever among them.
+    """
+    await _started(h)
+    with caplog.at_level("INFO", logger="leo.integrations.whatsapp_bridge"):
+        h.processes[0].stdout.push(json.dumps({
+            "ts": 1,
+            "event": "poll_vote_decrypt_debug",
+            "sequence": 10,
+            "poll_id": "3EB0C87F2CE75AB86BF511",
+            "vote_key": {
+                "remoteJid": "923066163246@s.whatsapp.net",
+                "participant": "",
+                "remoteJidAlt": "923066163246@lid",
+                "participantAlt": "",
+                "fromMe": False,
+                "id": "3EB0C87F2CE75AB86BF511",
+            },
+            "creation_key": {
+                "remoteJid": "971505828347@s.whatsapp.net",
+                "participant": "",
+                "remoteJidAlt": "",
+                "participantAlt": "",
+                "fromMe": True,
+                "id": "3EB0C87F2CE75AB86BF511",
+            },
+            "voter_jid": "923066163246@lid",
+            "creator_jid": "971505828347@s.whatsapp.net",
+            "me_id": "971505828347@s.whatsapp.net",
+            "socket_user_id": "971505828347:12@s.whatsapp.net",
+            "creator_forms": ["971505828347@s.whatsapp.net"],
+            "voter_forms": ["923066163246@lid", "923066163246@s.whatsapp.net"],
+            "secret_present": True,
+            "enc_payload_len": 64,
+            "enc_iv_len": 12,
+        }))
+        await asyncio.sleep(0.05)
+
+    lines = [JsonFormatter().format(record) for record in caplog.records]
+    logged = " ".join(lines)
+    assert "poll_vote_decrypt_debug" in logged
+    assert "923066163246@lid" in logged
+    assert "923066163246@s.whatsapp.net" in logged
+    assert "971505828347@s.whatsapp.net" in logged
+    assert "secret_present" in logged
+    assert "enc_payload_len" in logged
 
 
 async def test_long_child_lines_are_redacted_before_truncation(h):
