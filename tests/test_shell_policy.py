@@ -350,6 +350,37 @@ def test_git_dash_C_does_not_hide_a_real_write() -> None:
     assert tier is RiskLevel.HIGH, reason
 
 
+def test_git_worktree_is_a_trusted_root(tmp_path, monkeypatch) -> None:
+    """A read-only command in a linked git worktree is LOW, not HIGH.
+
+    LEO reviews fix PRs in worktrees next to the main checkout
+    (e.g. leo-wt-88). A worktree is the same repository, so the
+    outside-workspace boundary must not fire there. Genuine writes in the
+    worktree are still tiered on their own merits, exactly as in the main
+    checkout, and an unrelated outside directory still trips the boundary.
+    """
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo)], check=True, timeout=30)
+    subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@t.t"], check=True, timeout=30)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "t"], check=True, timeout=30)
+    (repo / "f.txt").write_text("x\n")
+    subprocess.run(["git", "-C", str(repo), "add", "."], check=True, timeout=30)
+    subprocess.run(["git", "-C", str(repo), "commit", "-qm", "init"], check=True, timeout=30)
+    wt = tmp_path / "wt-1"
+    subprocess.run(["git", "-C", str(repo), "worktree", "add", "-q", str(wt)], check=True, timeout=30)
+    monkeypatch.chdir(repo)
+    settings = _settings()
+    tier, reason = assess_command(f"cd {wt} && git status --short", settings)
+    assert tier is RiskLevel.LOW, reason
+    tier, reason = assess_command(f"cd {wt} && git log --oneline -4", settings)
+    assert tier is RiskLevel.LOW, reason
+    tier, reason = assess_command(f"cd {wt} && git add -A && git commit -qm x", settings)
+    assert tier is RiskLevel.MEDIUM, reason
+    tier, reason = assess_command("cd /etc && git status", settings)
+    assert tier is RiskLevel.HIGH, reason
+
+
 def test_git_unsafe_global_option_after_benign_prefix_is_high() -> None:
     """A poisoned global option must not be stepped over as a harmless pair.
 
