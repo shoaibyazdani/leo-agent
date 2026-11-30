@@ -265,12 +265,30 @@ def first_objective(messages: Sequence[ChatMessage], max_chars: int = 4_000) -> 
     return ""
 
 
+def latest_objective(messages: Sequence[ChatMessage], max_chars: int = 4_000) -> str:
+    """The most recent real user ask inside the summarized span.
+
+    Compaction used to carry only the *first* ask, so a long session that moved
+    on to a second job resumed against its original objective — the operator's
+    current request was gone. The newest ask in the span is what the next turn
+    actually continues, so it is carried beside the original.
+    """
+    for message in reversed(list(messages)):
+        if message.role != "user":
+            continue
+        text = (message.content or "").strip()
+        if text:
+            return text[: max(0, int(max_chars))]
+    return ""
+
+
 def shape_summary_input(
     messages: Sequence[ChatMessage],
     budget_chars: int = DEFAULT_SUMMARY_INPUT_CHARS,
     previous_summary: str = "",
     *,
     objective: str = "",
+    latest_request: str = "",
 ) -> str:
     """Build a bounded summarizer transcript with explicit gap markers.
 
@@ -345,6 +363,13 @@ def shape_summary_input(
         lines.append(
             "OBJECTIVE (preserve verbatim; this is what the session was asked to do):\n"
             + objective.strip()[: max(0, int(budget_chars // 4))]
+        )
+        lines.append("")
+    if latest_request.strip() and latest_request.strip() != objective.strip():
+        lines.append(
+            "LATEST REQUEST in this span (preserve verbatim; the session has moved "
+            "on to this):\n"
+            + latest_request.strip()[: max(0, int(budget_chars // 4))]
         )
         lines.append("")
     if previous_summary:
@@ -462,16 +487,32 @@ def build_audit_request(
     )
 
 
-def outline_degraded(reason: str, messages: Sequence[ChatMessage]) -> str:
-    """Deterministic boundary note used when no summary could be generated."""
+def outline_degraded(
+    reason: str,
+    messages: Sequence[ChatMessage],
+    *,
+    identifiers: Sequence[str] = (),
+    latest: str = "",
+) -> str:
+    """Deterministic boundary note used when no summary could be generated.
+
+    This is the fallback that keeps a session usable when the summarizer is
+    unreachable, so it must not throw away the few things a later turn needs:
+    the latest ask and the opaque identifiers (paths, ids, URLs) that nothing
+    else in the conversation can reconstruct.
+    """
     user_turns = [m.content.strip() for m in messages if m.role == "user" and (m.content or "").strip()]
     lines = [
         "Conversation summary unavailable: " + reason + ".",
         f"{len(messages)} earlier message(s) left the model context.",
     ]
-    if user_turns:
-        latest = user_turns[-1][:500]
-        lines.append("Most recent operator request in the omitted span: " + latest)
+    if latest.strip():
+        lines.append("Most recent operator request in the omitted span: " + latest.strip()[:800])
+    elif user_turns:
+        lines.append("Most recent operator request in the omitted span: " + user_turns[-1][:500])
+    kept = [value for value in identifiers if value][:40]
+    if kept:
+        lines.append("Identifiers from the omitted span (exact): " + ", ".join(kept))
     return "\n".join(lines)
 
 
@@ -583,10 +624,28 @@ class CompactionEngine:
 
     # -- budget ------------------------------------------------------------
     @staticmethod
-    def should_compact(messages: Sequence[ChatMessage], budget: int, config: CompactionConfig) -> bool:
+    def should_compact(
+        messages: Sequence[ChatMessage],
+        budget: int,
+        config: CompactionConfig,
+        *,
+        stored_tokens: int | None = None,
+    ) -> bool:
+        """Whether this turn should compact.
+
+        ``messages`` is what the model is about to see, which callers cap hard
+        (LEO trims replay to a fixed character budget and a fixed row count). A
+        conversation can therefore grow without bound while its window stays
+        small, and a trigger measured on the window alone never fires: the
+        session silently loses its oldest turns instead of summarizing them.
+        ``stored_tokens`` is the whole durable conversation after the last
+        boundary, and it is the number that decides.
+        """
         if not config.enabled or budget <= 0:
             return False
         used = sum(estimate_tokens(m.content) for m in messages)
+        if stored_tokens is not None:
+            used = max(used, int(stored_tokens))
         return used >= int(budget * float(config.threshold))
 
     @staticmethod
@@ -686,6 +745,11 @@ class CompactionEngine:
             if self.config.protect_objective
             else ""
         )
+        latest_request = (
+            latest_objective(messages, self.config.objective_chars)
+            if self.config.protect_objective
+            else ""
+        )
 
         split = choose_split(messages, self.config.keep_recent_tokens)
         if split is None:
@@ -717,6 +781,7 @@ class CompactionEngine:
             self.config.summary_input_chars,
             previous.summary if previous else "",
             objective=objective,
+            latest_request=latest_request,
         )
         if not transcript.strip():
             return CompactionResult(False, reason="empty summarizer input", tokens_before=before)
@@ -785,7 +850,12 @@ class CompactionEngine:
                     tokens_before=before,
                     details={**flush, "attempts": attempts},
                 )
-            summary = outline_degraded(reason or "summarization failed", older)
+            summary = outline_degraded(
+                reason or "summarization failed",
+                older,
+                identifiers=identifiers,
+                latest=latest_request,
+            )
             degraded = True
 
         if audit_note is not None:
@@ -802,6 +872,7 @@ class CompactionEngine:
             "quality_degraded": degraded,
             "split_index": split,
             "original_objective": objective or None,
+            "latest_request": latest_request or None,
             "summarized_span": [0, split],
         }
 
@@ -886,9 +957,16 @@ class CompactionEngine:
                 "quality degraded — some details may be missing):"
             )
         objective = str(record.details.get("original_objective") or "").strip()
+        latest_request = str(record.details.get("latest_request") or "").strip()
         body = header + "\n"
         if objective:
             body += "Original objective (preserved verbatim):\n" + objective + "\n\n"
+        if latest_request and latest_request != objective:
+            body += (
+                "Latest request in the omitted span (preserved verbatim):\n"
+                + latest_request
+                + "\n\n"
+            )
         body += "Summary:\n" + record.summary
         return ChatMessage(role="system", content=body, name=SUMMARY_NAME)
 
@@ -907,6 +985,7 @@ __all__ = [
     "first_objective",
     "init_schema",
     "latest",
+    "latest_objective",
     "outline_degraded",
     "safe_split",
     "save",

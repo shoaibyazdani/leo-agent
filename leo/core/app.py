@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import math
 import os
 import re
 from collections import deque
@@ -26,7 +27,7 @@ from ..events import Event, EventBus
 from ..integrations.attachments import AttachmentStore
 from ..logging import configure_logging, get_logger
 from ..models import compaction
-from ..models.provider import ModelEmptyOutputError, ModelError
+from ..models.provider import CHARS_PER_TOKEN, ModelEmptyOutputError, ModelError, estimate_tokens
 from ..models.router import FINAL_ANSWER_ONLY_INSTRUCTION
 from ..security import ApprovalRequired, PermissionManagerImpl
 from ..security.permissions import arguments_digest, reason_is_trustable
@@ -2994,6 +2995,10 @@ class LeoApp:
     # of megabytes, and the model then answers from a flooded prompt (or not at
     # all). The character budget is the real ceiling.
     CONVERSATION_HISTORY_MAX_CHARS = 120_000
+    # Compaction reads the whole durable span behind a boundary, bounded by rows
+    # rather than by the replay window: a summarizer that only sees the trimmed
+    # window cannot write a summary of what it never read.
+    COMPACTION_ROW_CAP = 5_000
 
     def _compaction_config(self) -> compaction.CompactionConfig:
         """Translate ``settings.compaction`` into the engine's own config type.
@@ -3071,6 +3076,45 @@ class LeoApp:
             payload["summary"] = result.summary
         return payload
 
+    async def _compaction_rows(self, conversation_id: str) -> list[Any]:
+        """Every durable row behind the current boundary, oldest first.
+
+        Compaction must summarize what actually happened, not the trimmed replay
+        window: ``_conversation_rows`` stops at ``CONVERSATION_HISTORY_LIMIT``
+        rows and ``CONVERSATION_HISTORY_MAX_CHARS`` characters, so summarizing it
+        would drop the middle of a long session twice over. This reads the whole
+        span, bounded by ``COMPACTION_ROW_CAP`` rows.
+        """
+        boundary = await compaction.latest(conversation_id)
+        floor_id = boundary.upto_message_id if boundary is not None else 0
+        cap = max(3, int(self.COMPACTION_ROW_CAP))
+        rows = await db.fetchall(
+            "SELECT id, role, content, metadata FROM messages "
+            "WHERE conversation_id=? AND id>? ORDER BY id ASC LIMIT ?",
+            (conversation_id, floor_id, cap),
+        )
+        return list(rows)
+
+    async def _stored_chars(self, conversation_id: str) -> int:
+        """Characters in the durable span behind the boundary, without reading it.
+
+        A cheap pre-check so the per-turn path does not fetch the whole span just
+        to learn it is far under the threshold.
+        """
+        boundary = await compaction.latest(conversation_id)
+        floor_id = boundary.upto_message_id if boundary is not None else 0
+        row = await db.fetchone(
+            "SELECT COALESCE(SUM(LENGTH(content)), 0) AS chars FROM messages "
+            "WHERE conversation_id=? AND id>?",
+            (conversation_id, floor_id),
+        )
+        return int(row["chars"] or 0) if row is not None else 0
+
+    @staticmethod
+    def _stored_tokens(rows: list[Any]) -> int:
+        """Estimated tokens in durable rows (estimate only, never a tokenizer)."""
+        return sum(estimate_tokens(str(row["content"] or "")) for row in rows)
+
     async def _maybe_auto_compact(
         self,
         conversation_id: str,
@@ -3080,19 +3124,33 @@ class LeoApp:
         pending_user: ChatMessage | None = None,
         pending_user_id: int | None = None,
     ) -> list[ChatMessage]:
-        """Compact before a turn when occupancy crosses the configured threshold.
+        """Compact before a turn when stored history crosses the threshold.
 
-        Only durable rows are summarized, with their ids in lockstep; the
-        current turn's pending user message and the system prompt are carried
-        through verbatim. Returns the messages to send; a failure never blocks
-        the turn (the per-turn optimizer still bounds the request).
+        The trigger is measured on the durable conversation behind the last
+        boundary, not on ``messages``: the replay window is hard-capped by rows
+        and characters, so a session can grow for days while its window stays
+        small and a window-based trigger never fires. Everything behind the
+        boundary is summarized with its row ids in lockstep; the current turn's
+        pending user message and the system prompt are carried through verbatim.
+        A failure never blocks the turn.
         """
         config = self.compaction.config
-        if not compaction.CompactionEngine.should_compact(messages, budget, config):
+        if not config.enabled:
             return messages
-        rows = await self._conversation_rows(conversation_id)
+        # Cheap gate first: one aggregate query instead of fetching the span.
+        # Same characters/CHARS_PER_TOKEN estimate the engine uses, so the two
+        # cannot disagree about whether the threshold was crossed.
+        stored_chars = await self._stored_chars(conversation_id)
+        stored_tokens = math.ceil(stored_chars / CHARS_PER_TOKEN)
+        if stored_tokens < int(budget * float(config.threshold)):
+            return messages
+        rows = await self._compaction_rows(conversation_id)
         if pending_user_id is not None:
             rows = [row for row in rows if int(row["id"]) != int(pending_user_id)]
+        if not compaction.CompactionEngine.should_compact(
+            messages, budget, config, stored_tokens=self._stored_tokens(rows)
+        ):
+            return messages
         if len(rows) < 3:
             return messages
         durable = self._rows_to_messages(list(rows))
