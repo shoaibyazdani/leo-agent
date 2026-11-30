@@ -1110,6 +1110,7 @@ class Gateway:
         reply_markup: dict[str, Any] | None = None,
         reply_to: str | None = None,
         thread_id: str | None = None,
+        persist_message: bool = True,
     ) -> dict[str, Any]:
         """Send one outbound message through the channel's adapter.
 
@@ -1122,6 +1123,10 @@ class Gateway:
         digested arguments, so an approved text send cannot be turned into an
         approved *file* send (or one file swapped for another) by replaying the
         approval id.
+
+        ``persist_message=False`` records the idempotency receipt without
+        writing a conversation row: the agent turn that produced the text
+        already persisted it, and a second row would replay the answer.
         """
         adapter = self._adapter(channel)
         subject = subject or str(target)
@@ -1244,10 +1249,11 @@ class Gateway:
         }
         now = utcnow()
         async with db.transaction() as conn:
-            await conn.execute(
-                "INSERT INTO messages(conversation_id,role,content,metadata,created_at) VALUES(?,?,?,?,?)",
-                (conversation_id, "assistant", str(text), _dump(metadata), now),
-            )
+            if persist_message:
+                await conn.execute(
+                    "INSERT INTO messages(conversation_id,role,content,metadata,created_at) VALUES(?,?,?,?,?)",
+                    (conversation_id, "assistant", str(text), _dump(metadata), now),
+                )
             await conn.execute(
                 "UPDATE conversations SET updated_at=? WHERE id=?", (now, conversation_id)
             )
