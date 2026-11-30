@@ -37,6 +37,8 @@ server:
 security:
   workspace_only: true
   max_tool_calls_per_task: 55
+  # Confined roots: the production default is [/] (OpenClaw-like).
+  allowed_roots: []
 automation:
   max_concurrent_tasks: 3
 models:
@@ -95,7 +97,11 @@ async def env(tmp_path, monkeypatch):
     monkeypatch.setenv("ANTHROPIC_MODEL", MODEL_VALUE)
 
     settings = Settings.load(config)
+    # Confined roots: the production default is [/] (OpenClaw-like).
+    settings.security.allowed_roots = []
     executor_settings = Settings()
+    # Confined roots: the production default is [/] (OpenClaw-like).
+    executor_settings.security.allowed_roots = []
     executor_settings.security.high_risk_requires_approval = False
     events = EventBus()
     permissions = PermissionManagerImpl(executor_settings, events)

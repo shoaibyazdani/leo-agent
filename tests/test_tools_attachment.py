@@ -30,6 +30,8 @@ ENCODED = base64.b64encode(PAYLOAD).decode("ascii")
 def _env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, *, inject: bool = True,
          injected: object | None = None) -> SimpleNamespace:
     settings = Settings()
+    # Confined roots: the production default is [/] (OpenClaw-like).
+    settings.security.allowed_roots = []
     settings.paths.workspaces = tmp_path / "workspaces"  # absolute -> real temp root
     events = EventBus()
     permissions = PermissionManagerImpl(settings, events)
@@ -231,6 +233,7 @@ async def test_lazy_store_fallback_and_missing_service(monkeypatch, tmp_path) ->
 
 async def test_injected_store_is_honoured(monkeypatch, tmp_path) -> None:
     injected_settings = Settings()
+    injected_settings.security.allowed_roots = []
     injected_settings.paths.workspaces = tmp_path / "workspaces"
     real = AttachmentStore(injected_settings)
 

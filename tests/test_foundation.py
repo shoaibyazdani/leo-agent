@@ -74,6 +74,8 @@ async def test_event_bus_history_and_wait() -> None:
 @pytest.mark.asyncio
 async def test_permissions_allow_deny_approve() -> None:
     settings = Settings()
+    # Confined roots: the production default is [/] (OpenClaw-like).
+    settings.security.allowed_roots = []
     bus = EventBus()
     manager = PermissionManagerImpl(settings, bus)
     low = await manager.authorize("test", "tool:read_file", "project/file.txt", RiskLevel.LOW)
