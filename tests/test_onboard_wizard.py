@@ -410,6 +410,43 @@ def test_rerun_migrates_a_preserved_fallback_to_a_per_tier_env(tmp_path: Any) ->
     assert env["OPENROUTER_FALLBACK_1_API_KEY"] == "old-value"
 
 
+def test_advanced_rerun_migrates_a_preserved_vision_env(tmp_path: Any) -> None:
+    """N8: vision analog of N7 for an Advanced re-run with no vision model."""
+    config = tmp_path / "leo.yaml"
+    shared = {
+        "kind": "openai-compatible",
+        "base_url": "https://example.invalid/v1",
+        "api_key_env": "OPENROUTER_API_KEY",
+        "capabilities": ["text", "vision"],
+    }
+    config.write_text(yaml.safe_dump({
+        "models": {
+            "default": "openrouter",
+            "providers": {
+                "openrouter": {**shared, "model": "model-a"},
+                "openrouter-vision": {**shared, "model": "vision-1"},
+            },
+            "vision": {"enabled": True, "provider": "openrouter-vision"},
+        },
+    }))
+    env_file = tmp_path / "env"
+    env_file.write_text("OPENROUTER_API_KEY=old-value\n")
+    result = run_wizard(
+        _answers(mode="advanced", api_key=None, vision_model=None),
+        config_path=config, env_file=env_file,
+        probe=_ok_probe, service_installer=_installer,
+    )
+    assert result.ok, result.error
+    data = yaml.safe_load(config.read_text())
+    assert data["models"]["vision"]["provider"] == "openrouter-vision"
+    assert (
+        data["models"]["providers"]["openrouter-vision"]["api_key_env"]
+        == "OPENROUTER_VISION_API_KEY"
+    )
+    env = load_env_file(env_file)
+    assert env["OPENROUTER_VISION_API_KEY"] == "old-value"
+
+
 def test_configure_changes_one_model_without_the_wizard(tmp_path: Any) -> None:
     config, env_file = _configured_setup(tmp_path)
     cli_mod._state.clear()

@@ -468,6 +468,26 @@ def run_wizard(
         else:
             models_cfg["fallback"] = None
 
+        # N8: an Advanced re-run that names no vision model preserves the
+        # existing vision slot verbatim, including a pre-fix shared env. Give
+        # that slot the derived per-tier name and seed it, like the fallback.
+        if not vision_model:
+            existing_vision = (
+                existing_models.get("vision")
+                if isinstance(existing_models.get("vision"), dict) else {}
+            )
+            preserved_name = str(existing_vision.get("provider") or "")
+            preserved = providers.get(preserved_name) if preserved_name else None
+            if (
+                isinstance(preserved, dict)
+                and env_name and key
+                and preserved.get("api_key_env") in (None, "", env_name)
+            ):
+                slot_env = _tier_env(env_name, "vision")
+                if slot_env and _ENV_NAME.match(slot_env):
+                    preserved["api_key_env"] = slot_env
+                    updates[slot_env] = key
+
         channels_cfg = data.setdefault("channels", {})
         if not isinstance(channels_cfg, dict):
             raise ValueError("channels config must be a mapping")
