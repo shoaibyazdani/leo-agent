@@ -79,6 +79,10 @@ def test_smart_risk_classification() -> None:
         "sqlite3 db 'SELECT count(*) FROM kv'", "ps aux", "ss -lntp",
         "curl -s https://127.0.0.1:8765/health", "find leo -name '*.py'",
         "sed -n '1,20p' leo/core/app.py", "rg -n selfheal leo",
+        # a /pattern/ address range is a script, not an absolute path:
+        # it used to classify HIGH as "path outside the workspace"
+        "sed -n '/TODO/p' leo/core/app.py",
+        "sed -n '/<<<<<<</,/>>>>>>>/p' scripts/check-secrets.py | cut -c1-90",
         "cd /tmp && pytest -q",
         # ordinary dev tools with bounded read-only forms
         "gh pr list", "gh issue view 12", "uv pip list", "pip list",
@@ -95,6 +99,11 @@ def test_smart_risk_classification() -> None:
         "bash scripts/deploy.sh", "uv run pytest",
         "pip install -r requirements.txt", "npm run build",
         "custom-dev-tool --check",
+        # awk/sed programs are evaluated, not path-checked: a /pattern/
+        # address or $1 field used to read as an outside/computed path
+        "awk '/tests\\/test_harden_config.py/,/},/' scripts/check-secrets.py",
+        "awk -F: '$1>1455 && $1<1500' scripts/check-secrets.py",
+        "sed -i '/foo/d' file.txt",
     ):
         assert risk("shell", {"command": command}, settings) is RiskLevel.MEDIUM, command
     for command in (
@@ -111,6 +120,10 @@ def test_smart_risk_classification() -> None:
         "echo $API_KEY", "find . -delete", "xargs rm -rf build",
         "chmod u+s script.sh", "mytool --force", "env",
         "cd /etc && custom-dev-tool",
+        # but a real file operand outside the workspace still asks,
+        # even when the program itself looks like a path
+        "awk 'program' /etc/passwd", "awk -f /etc/passwd",
+        "sed -i 's/a/b/' /etc/hosts",
     ):
         assert risk("shell", {"command": command}, settings) is RiskLevel.HIGH, command
 

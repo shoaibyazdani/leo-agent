@@ -866,9 +866,85 @@ def _is_write_command(name: str, args: list[str]) -> bool:
         return True
     if name in _PACKAGE_MANAGERS:
         return True
-    if name in {"tee", "sed", "awk", "gawk", "sqlite3", "systemctl", "service"}:
+    if name in {"tee", "awk", "gawk", "sqlite3", "systemctl", "service"}:
         return True
+    if name == "sed":
+        # sed only writes with -i/--in-place. Without it the command only
+        # prints, so the boundary must not run the outside-path check over
+        # the script: a /pattern/ address range looks like an absolute path
+        # and was misread as one (apr_a57d6ed7). Mirrors _reinterpreted_safe.
+        return any(
+            arg in {"-i", "--in-place"} or arg.startswith("--in-place=")
+            for arg in args
+        )
     return any(arg in {"-i", "--in-place", "-o", "--output", "-d", "--data"} for arg in args)
+
+
+def _path_check_args(name: str, args: list[str]) -> list[str]:
+    """Arguments the boundary path check should inspect.
+
+    A sed script or awk program is not a path: a `/pattern/` address looks
+    absolute and `$1` looks computed, so checking the program as a path
+    misfires (apr_63e53138, apr_c976bac1). The program is the first
+    non-option argument unless -e/-f supplies it; -f names a real script
+    file and stays checked. When in doubt an argument is kept, so a real
+    file operand is still confined.
+    """
+    if name not in {"sed", "awk", "gawk"}:
+        return list(args)
+    out: list[str] = []
+    i = 0
+    script_from_option = False
+    script_skipped = False
+    while i < len(args):
+        arg = args[i]
+        if arg == "--":
+            out.extend(args[i + 1:])
+            break
+        if arg.startswith("--"):
+            opt, _, val = arg.partition("=")
+            if opt == "--file":
+                if val:
+                    out.append(val)
+                elif i + 1 < len(args):
+                    out.append(args[i + 1])
+                    i += 1
+                script_from_option = True
+            elif opt == "--expression":
+                script_from_option = True
+                if not val:
+                    i += 1  # skip the script value in the next arg
+            # other long options (--field-separator, --assign, ...) carry
+            # values that are not paths
+            i += 1
+            continue
+        if arg.startswith("-") and arg != "-":
+            if arg in {"-e", "-f", "-F", "-v"}:
+                if arg == "-f" and i + 1 < len(args):
+                    out.append(args[i + 1])
+                if arg in {"-e", "-f"}:
+                    script_from_option = True
+                i += 2
+                continue
+            if len(arg) > 2 and arg[1] in {"e", "f"}:
+                # attached -eSCRIPT / -fFILE supplies the script
+                script_from_option = True
+                i += 1
+                continue
+            if name == "sed" and arg.endswith("e"):
+                # cluster ending in -e, e.g. -ne: next arg is the script
+                script_from_option = True
+                i += 2
+                continue
+            i += 1
+            continue
+        if not script_from_option and not script_skipped:
+            script_skipped = True
+            i += 1
+            continue
+        out.append(arg)
+        i += 1
+    return out
 
 
 def _boundary_reason(
@@ -903,10 +979,11 @@ def _boundary_reason(
         return outbound
     write = _is_write_command(name, args)
     if write:
-        outside = _outside_path_reason(args, settings)
+        check_args = _path_check_args(name, args)
+        outside = _outside_path_reason(check_args, settings)
         if outside:
             return outside
-        for arg in args:
+        for arg in check_args:
             candidate = _path_arg(arg)
             if candidate and PurePath(candidate).name.lower() in _SELF_MODIFY_NAMES:
                 return f"{name} changes LEO's own configuration ({PurePath(candidate).name})"
