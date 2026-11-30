@@ -599,7 +599,41 @@ async function handlePollVote(raw) {
     }
     if (matched) break;
   }
-  if (!matched) return dropPollVote('decrypt_failed');
+  if (!matched) {
+    // Diagnostic: the live vote still fails after trying every JID form we
+    // could think of. Dump the exact key fields so the next fix uses the
+    // forms the phone actually sends instead of guessing. No secret, no
+    // ciphertext — only the JID forms and the candidate lists.
+    emit('poll_vote_decrypt_debug', {
+      poll_id: pollId,
+      vote_key: {
+        remoteJid: raw?.key?.remoteJid || '',
+        participant: raw?.key?.participant || '',
+        remoteJidAlt: raw?.key?.remoteJidAlt || '',
+        participantAlt: raw?.key?.participantAlt || '',
+        fromMe: !!raw?.key?.fromMe,
+        id: raw?.key?.id || '',
+      },
+      creation_key: {
+        remoteJid: creationKey?.remoteJid || '',
+        participant: creationKey?.participant || '',
+        remoteJidAlt: creationKey?.remoteJidAlt || '',
+        participantAlt: creationKey?.participantAlt || '',
+        fromMe: !!creationKey?.fromMe,
+        id: creationKey?.id || '',
+      },
+      voter_jid: voterJid,
+      creator_jid: creatorJid,
+      me_id: meId,
+      socket_user_id: socket?.user?.id || '',
+      creator_forms: creatorForms,
+      voter_forms: voterForms,
+      secret_present: !!secret,
+      enc_payload_len: vote.encPayload?.length ?? 0,
+      enc_iv_len: vote.encIv?.length ?? 0,
+    });
+    return dropPollVote('decrypt_failed');
+  }
   const selected = decrypted?.selectedOptions;
   if (!Array.isArray(selected) || !selected.length) return dropPollVote('no_selection');
   // A decrypted poll vote carries SHA-256 hashes of the option names, not the

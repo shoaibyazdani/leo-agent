@@ -185,7 +185,7 @@ REVIEWED_ALLOWLIST: dict[str, dict[str, str]] = {
         "84": "only=long hex: SHA-256 integrity pin of the shipped bridge.js",
     },
     "leo/integrations/whatsapp_bridge/bridge.js": {
-        "1331": "only=assigned secret: randomBytes call minting the poll key at runtime, never a stored credential",
+        "1365": "only=assigned secret: randomBytes call minting the poll key at runtime, never a stored credential",
     },
     "scripts/leo_conversation_observer.py": {
         "1607": "synthetic leak-token fixture used to verify redaction on disk",
