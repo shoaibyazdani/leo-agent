@@ -1292,26 +1292,30 @@ app.post('/send-poll', jsonBody, async (req, res, next) => {
       res.status(409).json({ error: 'not_connected' });
       return;
     }
+    // The poll's messageSecret is the key that decrypts votes: Baileys never
+    // emits poll votes as messages.update, so the bridge decrypts the
+    // pollUpdateMessage itself, and without the secret a vote is unreadable.
+    // The bridge mints the key and hands it to Baileys instead of reading it
+    // back off the sent message: sendMessage resolves to a WebMessageInfo, so
+    // the secret lives at sent.message.messageContextInfo, and reading the
+    // wrong depth quietly gave undefined for every poll (#110). Owning the key
+    // removes that whole class of mistake. Kept in memory only.
+    const secret = crypto.randomBytes(32);
     const sent = await withTimeout(
       socket.sendMessage(to, {
         poll: {
           name: question,
           values: options,
           selectableCount: 1,
+          messageSecret: secret,
         },
       }), 15_000,
     );
     const messageId = sent?.key?.id;
     const id = typeof messageId === 'string' ? messageId.slice(0, 128) : null;
     if (id) {
-      // The poll's messageSecret is the key that decrypts votes: Baileys
-      // never emits poll votes as messages.update, so the bridge decrypts
-      // the pollUpdateMessage itself, and without the secret a vote is
-      // unreadable. Kept in memory only, alongside the poll entry.
-      const secret = sent?.messageContextInfo?.messageSecret;
       sentPolls.set(id, {
-        question, options, createdAt: Date.now(),
-        ...(secret ? { secret } : {}),
+        question, options, createdAt: Date.now(), secret,
       });
       while (sentPolls.size > MAX_SENT_POLLS) {
         sentPolls.delete(sentPolls.keys().next().value);
