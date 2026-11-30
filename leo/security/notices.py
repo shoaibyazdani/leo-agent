@@ -13,6 +13,7 @@ APPROVAL_PREFIX = "🔐 Approval needed"
 REVIEW_CREATED_PREFIX = "✨ Skill created"
 REVIEW_STAGED_PREFIX = "📝 Skill write staged"
 REVIEW_FAILED_PREFIX = "⚠️ Post-turn review failed"
+REVIEW_CAPPED_PREFIX = "⏸️ Post-turn review stopped early"
 
 # Every prefix a channel must refuse to ingest as a human turn.
 SELF_NOTICE_PREFIXES = (
@@ -20,10 +21,12 @@ SELF_NOTICE_PREFIXES = (
     REVIEW_CREATED_PREFIX,
     REVIEW_STAGED_PREFIX,
     REVIEW_FAILED_PREFIX,
+    REVIEW_CAPPED_PREFIX,
 )
 
 __all__ = [
     "APPROVAL_PREFIX",
+    "REVIEW_CAPPED_PREFIX",
     "REVIEW_CREATED_PREFIX",
     "REVIEW_FAILED_PREFIX",
     "REVIEW_STAGED_PREFIX",

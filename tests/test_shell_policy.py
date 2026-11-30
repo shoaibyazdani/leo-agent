@@ -398,12 +398,13 @@ def test_command_substitution_is_only_as_safe_as_its_inner_command() -> None:
     MEDIUM, and a destructive or outbound inner command stays HIGH.
     """
     settings = _settings()
+    workspace = str(settings.root)
     for command in (
         "echo $(whoami)",
         "echo $(date +%Y)",
         "echo `whoami`",
         "gh api repos/$(gh repo view --json nameWithOwner -q .nameWithOwner)/pulls/89/reviews --jq '.[-1].body' | sed -n '20,90p'",
-        "cd /root/hermes-workspace/leo-agent-import && gh api repos/$(gh repo view --json nameWithOwner -q .nameWithOwner)/pulls/89/reviews --jq '.[-1].body' | sed -n '20,90p'",
+        f"cd {workspace} && gh api repos/$(gh repo view --json nameWithOwner -q .nameWithOwner)/pulls/89/reviews --jq '.[-1].body' | sed -n '20,90p'",
     ):
         tier, reason = assess_command(command, settings)
         assert tier is RiskLevel.LOW, (command, tier, reason)
