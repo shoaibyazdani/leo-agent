@@ -20,6 +20,7 @@ import fnmatch
 import os
 import re
 import shlex
+import subprocess
 from pathlib import Path, PurePath
 
 from ..config import Settings
@@ -753,6 +754,38 @@ def _write_tier(name: str, args: list[str]) -> tuple[RiskLevel, str]:
     return RiskLevel.MEDIUM, f"{name} writes"
 
 
+def _git_worktree_roots(settings: Settings) -> list[Path]:
+    """Linked git worktrees of the workspace repo, resolved live.
+
+    LEO does review and fix work in git worktrees that live next to the main
+    checkout (e.g. /root/hermes-workspace/leo-wt-88). A worktree is the same
+    repository, just another checkout, so a read-only command there is as
+    reviewable as one in the main checkout. New worktrees appear per PR, so
+    they are resolved from `git worktree list` instead of being listed in
+    config. A failure to list them (not a repo, git missing) yields nothing.
+    """
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(settings.root), "worktree", "list", "--porcelain"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+        return []
+    if proc.returncode != 0:
+        return []
+    roots: list[Path] = []
+    for line in proc.stdout.splitlines():
+        if not line.startswith("worktree "):
+            continue
+        try:
+            roots.append(Path(line[len("worktree "):].strip()).resolve())
+        except (OSError, RuntimeError, ValueError):
+            continue
+    return roots
+
+
 def _allowed_roots(settings: Settings) -> list[Path]:
     roots = [settings.root.resolve()]
     try:
@@ -760,6 +793,7 @@ def _allowed_roots(settings: Settings) -> list[Path]:
         roots.append(settings.resolve(settings.paths.workspaces).resolve())
     except (OSError, RuntimeError, ValueError):
         pass
+    roots.extend(_git_worktree_roots(settings))
     roots.append(Path("/tmp").resolve())
     return roots
 
@@ -1206,6 +1240,7 @@ def _redirect_is_bounded(text: str, settings: Settings) -> bool:
     roots = [settings.root.resolve()]
     roots.extend(settings.resolve(p).resolve() for p in settings.security.allowed_roots)
     roots.append(settings.resolve(settings.paths.workspaces).resolve())
+    roots.extend(_git_worktree_roots(settings))
     for raw in _redirect_targets(text):
         target = raw.strip("'\"")
         if not target or target.startswith("&"):
