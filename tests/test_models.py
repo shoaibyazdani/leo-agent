@@ -791,7 +791,7 @@ def test_provider_scrubs_extra_header_env_values_at_call_time(monkeypatch):
     config = _anthropic_config(
         extra_header_env={"x-opencode-session": "LEO_TEST_SESSION_SECRET"}
     )
-    provider = AnthropicProvider(config, name="hy4-flash", client=httpx.AsyncClient())
+    provider = AnthropicProvider(config, name="hy4-flash", client=httpx.AsyncClient(trust_env=False))
     text = "gateway echoed session-secret-value-xyz in its body"
     assert "session-secret-value-xyz" not in provider._redact(text)
     response = httpx.Response(400, json={"error": {"message": "bad session-secret-value-xyz"}})

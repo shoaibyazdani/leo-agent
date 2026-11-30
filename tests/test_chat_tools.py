@@ -1613,6 +1613,7 @@ class _SixteenTurnRepeatingRouter:
         )
 
 
+@pytest.mark.slow  # ~42s: sixteen turns through the same tool id
 async def test_sixteen_turns_same_tool_id_leave_no_unanswered_tool_use() -> None:
     settings = _settings()
     settings.models.providers["mock"].context_window = 1024

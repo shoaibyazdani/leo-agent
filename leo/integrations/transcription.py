@@ -209,7 +209,7 @@ async def transcribe_audio(
     headers = {**headers, "Content-Type": "application/json"}
 
     owns_client = client is None
-    http = client or httpx.AsyncClient(timeout=TIMEOUT_SECONDS)
+    http = client or httpx.AsyncClient(timeout=TIMEOUT_SECONDS, trust_env=False)
     try:
         response = await http.post(
             _chat_url(endpoint), json=payload, headers=headers

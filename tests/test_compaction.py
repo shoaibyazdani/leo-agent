@@ -419,6 +419,41 @@ def test_should_compact_respects_threshold():
     assert not CompactionEngine.should_compact(messages, budget=100, config=disabled)
 
 
+def test_should_compact_counts_stored_history_behind_a_capped_window():
+    """A trigger measured only on the window never fires on a long session.
+
+    Callers hard-cap what the model sees, so the window stops growing while the
+    conversation does not. stored_tokens is the whole durable span and must be
+    what decides.
+    """
+    window = [ChatMessage(role="user", content="x" * 400)]  # ~100 tokens
+    config = CompactionConfig(threshold=0.5)
+
+    # The window alone is far under the threshold: this is the pre-fix state.
+    assert not CompactionEngine.should_compact(window, budget=10_000, config=config)
+    # The same window, with a session that has outgrown the budget behind it.
+    assert CompactionEngine.should_compact(
+        window,
+        budget=10_000,
+        config=config,
+        stored_tokens=9_000,
+    )
+    # A small stored span does not force compaction.
+    assert not CompactionEngine.should_compact(
+        window,
+        budget=10_000,
+        config=config,
+        stored_tokens=10,
+    )
+    # Disabled still wins over any stored size.
+    assert not CompactionEngine.should_compact(
+        window,
+        budget=10_000,
+        config=CompactionConfig(enabled=False),
+        stored_tokens=9_000,
+    )
+
+
 def test_config_rejects_invalid_values():
     with pytest.raises(ValueError):
         CompactionConfig(threshold=0)
@@ -607,3 +642,74 @@ async def test_compact_records_the_objective_and_shapes_the_summarizer_input(tes
     summarizer_input = provider.requests[0].messages[1].content
     assert "OBJECTIVE (preserve verbatim" in summarizer_input
     assert "implement the parser end to end" in summarizer_input
+
+
+def test_summary_message_carries_the_latest_request_beside_the_objective():
+    """A session that moved on must resume against its current ask.
+
+    Only the first ask was carried, so after a compaction the next turns knew
+    the original job and not the one the operator had actually switched to.
+    """
+    record = compaction.CompactionRecord(
+        id=2,
+        conversation_id="conv-latest",
+        summary="summary body",
+        upto_message_id=10,
+        messages_summarized=3,
+        details={
+            "original_objective": "implement the parser",
+            "latest_request": "now fix the compaction trigger",
+            "quality_degraded": False,
+        },
+        created_at="2026-01-01T00:00:00+00:00",
+    )
+    message = CompactionEngine.summary_message(record)
+    assert "implement the parser" in message.content
+    assert "now fix the compaction trigger" in message.content
+    assert message.content.index("implement the parser") < message.content.index(
+        "now fix the compaction trigger"
+    ), "the latest ask must be the more recent statement"
+
+
+def test_summary_message_omits_a_latest_request_that_repeats_the_objective():
+    record = compaction.CompactionRecord(
+        id=3,
+        conversation_id="conv-same",
+        summary="summary body",
+        upto_message_id=10,
+        messages_summarized=3,
+        details={"original_objective": "one job", "latest_request": "one job"},
+        created_at="2026-01-01T00:00:00+00:00",
+    )
+    message = CompactionEngine.summary_message(record)
+    assert message.content.count("one job") == 1
+
+
+def test_latest_objective_skips_system_and_tool_rows():
+    messages = [
+        ChatMessage(role="user", content="first ask"),
+        ChatMessage(role="assistant", content="working"),
+        ChatMessage(role="user", content="second ask"),
+        ChatMessage(role="tool", content="tool output"),
+    ]
+    assert compaction.latest_objective(messages) == "second ask"
+    assert compaction.first_objective(messages) == "first ask"
+    assert compaction.latest_objective([]) == ""
+
+
+def test_outline_degraded_keeps_the_identifiers_a_summary_would_have_lost():
+    """The fallback boundary is all a later turn has: it must keep the ids."""
+    messages = [
+        ChatMessage(role="user", content="edit /home/leo/app/core/app.py"),
+        ChatMessage(role="user", content="and the trigger in leo/core/app.py"),
+    ]
+    body = compaction.outline_degraded(
+        "summarizer error: ModelValidationError",
+        messages,
+        identifiers=["/home/leo/app/core/app.py", "leo/core/app.py"],
+        latest="and the trigger in leo/core/app.py",
+    )
+    assert "summarizer error: ModelValidationError" in body
+    assert "/home/leo/app/core/app.py" in body
+    assert "leo/core/app.py" in body
+    assert "Most recent operator request" in body

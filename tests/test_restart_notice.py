@@ -38,6 +38,38 @@ def _app(adapter: _Adapter | None = None, channel: str = "telegram") -> SimpleNa
     return SimpleNamespace(gateway=SimpleNamespace(adapters=adapters))
 
 
+def _app_with_notify(
+    adapter: _Adapter | None = None,
+    channel: str = "telegram",
+    *,
+    notify_channel: str = "telegram",
+    notify_target: str = "525083981",
+    enabled: bool = True,
+) -> SimpleNamespace:
+    notify = SimpleNamespace(
+        enabled=enabled, channel=notify_channel, target=notify_target
+    )
+    return SimpleNamespace(
+        gateway=SimpleNamespace(adapters={channel: adapter} if adapter is not None else {}),
+        settings=SimpleNamespace(security=SimpleNamespace(notify=notify)),
+    )
+
+
+async def _marker_exists() -> bool:
+    return await db.fetchone(
+        "SELECT 1 FROM kv WHERE key=?", (RESTART_MARKER_KEY,)
+    ) is not None
+
+
+async def _add_conversation(channel: str, subject: str, minutes_ago: int) -> None:
+    stamp = (datetime.now(timezone.utc) - timedelta(minutes=minutes_ago)).isoformat()
+    await db.execute(
+        "INSERT INTO conversations(id, channel, subject, created_at, updated_at) "
+        "VALUES(?,?,?,?,?)",
+        (f"conv-{subject}-{channel}", channel, subject, stamp, stamp),
+    )
+
+
 @pytest.fixture
 async def notice_db(tmp_path):
     db.set_db_path(tmp_path / "restart.db")
@@ -67,6 +99,41 @@ async def test_a_cold_start_says_nothing(notice_db) -> None:
 
 
 @pytest.mark.asyncio
+async def test_the_configured_notify_target_wins_over_the_recent_chat(notice_db) -> None:
+    """A shell restart goes to the operator's own address, not the newest row.
+
+    security.notify names the operator; a recent conversation on some other
+    subject must not outrank it.
+    """
+    adapter = _Adapter()
+    await _add_conversation("telegram", "-5110336023", minutes_ago=1)
+
+    text = await announce_restart_if_pending(
+        _app_with_notify(adapter, notify_target="525083981")
+    )
+
+    assert text == RESTART_ANNOUNCEMENT
+    assert adapter.sent == [("525083981", RESTART_ANNOUNCEMENT)]
+
+
+@pytest.mark.asyncio
+async def test_a_task_scoped_subject_is_never_used_as_a_chat(notice_db) -> None:
+    """Task deliveries store subject="task:<id>", which is not an address.
+
+    Handing it to the adapter earns "chat not found" while the real chat sits
+    one row below.
+    """
+    adapter = _Adapter()
+    await _add_conversation("telegram", "task:task_4d23c7ddfa0a41a7a673dff34e4a07c7", minutes_ago=1)
+    await _add_conversation("telegram", "525083981", minutes_ago=600)
+
+    text = await announce_restart_if_pending(_app(adapter))
+
+    assert text == RESTART_ANNOUNCEMENT
+    assert adapter.sent == [("525083981", RESTART_ANNOUNCEMENT)]
+
+
+@pytest.mark.asyncio
 async def test_a_stale_marker_is_dropped_instead_of_announced(notice_db) -> None:
     """A marker from a crashed boot must not announce hours later."""
     adapter = _Adapter()
@@ -84,11 +151,20 @@ async def test_a_stale_marker_is_dropped_instead_of_announced(notice_db) -> None
 
 
 @pytest.mark.asyncio
-async def test_a_missing_adapter_does_not_leave_the_marker_behind(notice_db) -> None:
+async def test_a_missing_adapter_leaves_the_marker_for_the_process_that_hosts_it(
+    notice_db,
+) -> None:
+    """The marker is the only record of what to say to whom.
+
+    This test used to demand the opposite — that a boot without the adapter delete
+    the marker — which is exactly what silenced every WhatsApp restart notice: the
+    agent hosts no whatsapp_web adapter, spent the claim, and the serve loop that
+    could have sent it found nothing left. The TTL, not the deletion, is what
+    stops a stale notice from firing on a later boot (see the stale test above).
+    """
     await mark_restart_pending("telegram", "525083981", units=["leo-agent"])
     assert await announce_restart_if_pending(_app(None)) is None
-    row = await db.fetchone("SELECT value FROM kv WHERE key=?", (RESTART_MARKER_KEY,))
-    assert row is None
+    assert await _marker_exists(), "an expired-but-unread marker is dropped, not deleted here"
 
 
 @pytest.mark.asyncio
@@ -220,3 +296,153 @@ async def test_the_age_is_measured_before_the_stamp_is_overwritten(notice_db) ->
 
     assert text == RESTART_ANNOUNCEMENT, "a 5-minute-old previous boot is a restart"
     assert adapter.sent == [("525083981", RESTART_ANNOUNCEMENT)]
+
+
+class _FlakyAdapter(_Adapter):
+    """Registers before its transport can carry a message, like the bridge."""
+
+    def __init__(self, failures: int = 1) -> None:
+        super().__init__()
+        self.failures = failures
+        self.attempts = 0
+
+    async def send(self, target: str, text: str, **kwargs: Any) -> dict[str, Any]:
+        self.attempts += 1
+        if self.attempts <= self.failures:
+            raise RuntimeError("The WhatsApp bridge rejected the request.")
+        return await super().send(target, text, **kwargs)
+
+
+@pytest.mark.asyncio
+async def test_a_transport_that_is_not_ready_yet_is_retried(notice_db) -> None:
+    """The live bug: the adapter existed, the bridge behind it had not connected.
+
+    The notice was dropped on the first rejection, so the chat that asked for the
+    restart heard nothing even though the restart had worked.
+    """
+    adapter = _FlakyAdapter(failures=1)
+    await db.execute(
+        "INSERT INTO conversations(id, channel, subject, created_at, updated_at) "
+        "VALUES(?,?,?,?,?)",
+        ("conv_t5", "telegram", "525083981",
+         datetime.now(timezone.utc).isoformat(), datetime.now(timezone.utc).isoformat()),
+    )
+
+    text = await announce_restart_if_pending(
+        _app(adapter), previous_boot_age=300.0, poll_seconds=0.01
+    )
+
+    assert text == RESTART_ANNOUNCEMENT
+    assert adapter.attempts == 2
+    assert adapter.sent == [("525083981", RESTART_ANNOUNCEMENT)]
+
+
+@pytest.mark.asyncio
+async def test_a_transport_that_never_accepts_gives_up_without_raising(notice_db) -> None:
+    adapter = _FlakyAdapter(failures=99)
+    await db.execute(
+        "INSERT INTO conversations(id, channel, subject, created_at, updated_at) "
+        "VALUES(?,?,?,?,?)",
+        ("conv_t6", "telegram", "525083981",
+         datetime.now(timezone.utc).isoformat(), datetime.now(timezone.utc).isoformat()),
+    )
+
+    assert await announce_restart_if_pending(
+        _app(adapter), previous_boot_age=300.0, poll_seconds=0.01
+    ) is None
+    assert adapter.attempts == 3, "bounded: a boot must not retry forever"
+    assert adapter.sent == []
+
+
+@pytest.mark.asyncio
+async def test_a_boot_without_the_channel_leaves_the_marker_for_its_sibling(notice_db) -> None:
+    """The live bug: the agent hosts no WhatsApp adapter and spent the claim.
+
+    The marker was deleted before the adapter check, so the boot that could not
+    deliver also destroyed the only record of what to say, and the serve loop
+    that does host whatsapp_web had nothing left to send.
+    """
+    adapter = _Adapter()  # telegram only: this process cannot reach WhatsApp
+    await mark_restart_pending("whatsapp_web", "923066163246", units=["leo-agent.service"])
+
+    text = await announce_restart_if_pending(_app(adapter, channel="telegram"))
+
+    assert text is None
+    assert adapter.sent == []
+    assert await _marker_exists(), "the claim must survive a boot that cannot deliver"
+
+
+@pytest.mark.asyncio
+async def test_the_sibling_that_hosts_the_channel_delivers_it(notice_db) -> None:
+    """The serve loop shares the database and does host the adapter."""
+    await mark_restart_pending("whatsapp_web", "923066163246", units=["leo-agent.service"])
+    adapter = _Adapter()
+
+    text = await announce_restart_if_pending(
+        _app(adapter, channel="whatsapp_web"),
+        ignore_boot_age=True,
+        only_marker_channel="whatsapp_web",
+    )
+
+    assert text == RESTART_ANNOUNCEMENT
+    assert adapter.sent == [("923066163246", RESTART_ANNOUNCEMENT)]
+    assert not await _marker_exists(), "a delivered notice spends the claim"
+
+
+@pytest.mark.asyncio
+async def test_one_marker_is_announced_once_across_two_processes(notice_db) -> None:
+    """Both processes run this at boot; the operator must not get two notices."""
+    await mark_restart_pending("whatsapp_web", "923066163246", units=["leo-agent.service"])
+    app = _app(_Adapter(), channel="whatsapp_web")
+
+    first = await announce_restart_if_pending(
+        app, ignore_boot_age=True, only_marker_channel="whatsapp_web"
+    )
+    second = await announce_restart_if_pending(
+        app, ignore_boot_age=True, only_marker_channel="whatsapp_web"
+    )
+
+    assert first == RESTART_ANNOUNCEMENT
+    assert second is None
+    assert app.gateway.adapters["whatsapp_web"].sent == [
+        ("923066163246", RESTART_ANNOUNCEMENT)
+    ]
+
+
+@pytest.mark.asyncio
+async def test_the_sibling_ignores_a_marker_for_another_channel(notice_db) -> None:
+    """A Telegram restart is not the serve loop's to answer."""
+    await mark_restart_pending("telegram", "525083981", units=["leo-agent.service"])
+
+    assert await announce_restart_if_pending(
+        _app(_Adapter(), channel="whatsapp_web"),
+        ignore_boot_age=True,
+        only_marker_channel="whatsapp_web",
+    ) is None
+    assert await _marker_exists(), "another process's marker must not be spent"
+
+
+@pytest.mark.asyncio
+async def test_a_failed_send_hands_the_claim_back(notice_db) -> None:
+    """If nothing can deliver, a later boot should still try.
+
+    The marker's own TTL stops that from announcing a restart long after the fact.
+    """
+    await mark_restart_pending("whatsapp_web", "923066163246", units=["leo-agent.service"])
+    broken = _FlakyAdapter(failures=99)
+
+    assert await announce_restart_if_pending(
+        _app(broken, channel="whatsapp_web"),
+        ignore_boot_age=True, only_marker_channel="whatsapp_web", poll_seconds=0.01,
+    ) is None
+    assert await _marker_exists(), "an undelivered claim is restored, not lost"
+
+    working = _Adapter()
+    text = await announce_restart_if_pending(
+        _app(working, channel="whatsapp_web"),
+        ignore_boot_age=True, only_marker_channel="whatsapp_web",
+    )
+    assert text == RESTART_ANNOUNCEMENT
+    assert working.sent == [("923066163246", RESTART_ANNOUNCEMENT)]
+
+

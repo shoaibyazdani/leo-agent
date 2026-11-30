@@ -20,13 +20,19 @@ import pytest
 
 from leo import db
 from leo.config import ChannelsConfig, Settings
-from leo.contracts import RiskLevel
+from leo.contracts import RiskLevel, RiskReason
 from leo.security.approval_buttons import (
     build_callback_data,
     build_keyboard,
     parse_callback_data,
 )
-from leo.security.permissions import PermissionManagerImpl
+from leo.security.approval_buttons import ALWAYS_GRANT_DAYS
+from leo.security.permissions import (
+    PermissionManagerImpl,
+    _command_pattern,
+    reason_is_trustable,
+)
+from leo.tools.shell_policy import assess_command
 
 OWNER = "100000001"
 STRANGER = "999999999"
@@ -102,13 +108,13 @@ def test_keyboard_omits_always_when_the_grant_cannot_be_scoped() -> None:
 
 
 def test_keyboard_offers_scoped_grants_for_a_shell_approval() -> None:
-    """Shell gets the exact-command grant and the workspace trust."""
+    """Shell gets the Always pattern grant (30d) and the workspace trust."""
     for action in ("tool:shell", "tool:terminal"):
         keyboard = build_keyboard(
             "apr_123", action, resource="/project", arguments_digest="a" * 64
         )
         labels = [button["text"] for row in keyboard["inline_keyboard"] for button in row]
-        assert any("This command" in text for text in labels), labels
+        assert any("Always (30d)" in text for text in labels), labels
         assert any("Trust workspace" in text for text in labels), labels
 
 
@@ -118,7 +124,7 @@ def test_keyboard_omits_trust_for_a_dangerous_reason() -> None:
         allow_workspace_trust=False,
     )
     labels = [button["text"] for row in keyboard["inline_keyboard"] for button in row]
-    assert any("This command" in text for text in labels), labels
+    assert any("Always (30d)" in text for text in labels), labels
     assert not any("Trust workspace" in text for text in labels), labels
 
 
@@ -272,6 +278,7 @@ async def test_a_shell_grant_is_scoped_to_the_exact_arguments_digest(env) -> Non
     first = await env.permissions.authorize(
         "operator", "tool:shell", None, RiskLevel.HIGH,
         arguments_digest="digest-one",
+        risk_reason=RiskReason("ordinary command", trustable=True),
     )
     assert first.requires_approval is True
 
@@ -282,12 +289,14 @@ async def test_a_shell_grant_is_scoped_to_the_exact_arguments_digest(env) -> Non
     same = await env.permissions.authorize(
         "operator", "tool:shell", None, RiskLevel.HIGH,
         arguments_digest="digest-one",
+        risk_reason=RiskReason("ordinary command", trustable=True),
     )
     assert same.allowed is True and same.reason == "approval grant"
 
     other = await env.permissions.authorize(
         "operator", "tool:shell", None, RiskLevel.HIGH,
         arguments_digest="digest-two",
+        risk_reason=RiskReason("ordinary command", trustable=True),
     )
     assert other.allowed is False and other.requires_approval is True
 
@@ -297,7 +306,7 @@ async def test_a_workspace_trust_covers_normal_shell_only(env) -> None:
     workspace = str(env.tmp_path.resolve())
     first = await env.permissions.authorize(
         "operator", "tool:shell", workspace, RiskLevel.HIGH,
-        risk_reason="unclassified command (rsvg-convert)",
+        risk_reason=RiskReason("unclassified command (rsvg-convert)", trustable=True),
     )
     assert first.requires_approval is True
 
@@ -305,7 +314,7 @@ async def test_a_workspace_trust_covers_normal_shell_only(env) -> None:
 
     normal = await env.permissions.authorize(
         "operator", "tool:shell", workspace, RiskLevel.HIGH,
-        risk_reason="unclassified command (rsvg-convert)",
+        risk_reason=RiskReason("unclassified command (rsvg-convert)", trustable=True),
     )
     assert normal.allowed is True and normal.reason == "approval grant"
 
@@ -314,6 +323,81 @@ async def test_a_workspace_trust_covers_normal_shell_only(env) -> None:
         risk_reason="rm is destructive",
     )
     assert destructive.allowed is False and destructive.requires_approval is True
+
+
+def test_command_pattern_is_scoped_by_subcommand() -> None:
+    """A durable grant names the kind of work, never the whole program.
+
+    `git status` becomes `git status *`, so the grant can never absorb a
+    `git push`. Flags and `-C` directories before the subcommand are skipped.
+    """
+    assert _command_pattern("git status") == "git status *"
+    assert _command_pattern("git -C /root/hermes-workspace/leo-wt-88 status --short") == "git status *"
+    assert _command_pattern("git --no-pager log --oneline -4") == "git log *"
+    assert _command_pattern("git push origin main") == "git push *"
+    assert _command_pattern("gh pr view 119") == "gh pr *"
+    assert _command_pattern("gh api /user") == "gh api *"
+    assert _command_pattern("pytest -q tests/test_x.py") == "pytest *"
+    assert _command_pattern("git") == "git *"
+    assert ALWAYS_GRANT_DAYS == 30
+
+
+async def test_an_always_pattern_grant_covers_the_kind_of_work_globally(env) -> None:
+    """An Always tap remembers `git status *` for 30 days, every session.
+
+    The pattern grant is global (no conversation id) and lasts 30 days, so
+    the same kind of work in a different conversation/channel needs no new
+    approval. A different subcommand (`git push`) still asks.
+    """
+    workspace = str(env.tmp_path.resolve())
+    first = await env.permissions.authorize(
+        "operator", "tool:shell", workspace, RiskLevel.HIGH,
+        command_preview="git status --short",
+        risk_reason=RiskReason("ordinary command", trustable=True),
+    )
+    assert first.requires_approval is True
+
+    grant_id = await env.permissions.grant_command_pattern(
+        "git status *", granted_by=OWNER, workspace=workspace,
+        action="tool:shell", seconds=ALWAYS_GRANT_DAYS * 86400,
+    )
+    assert grant_id
+
+    # Same kind of work, a DIFFERENT conversation: no new approval.
+    same = await env.permissions.authorize(
+        "operator", "tool:shell", workspace, RiskLevel.HIGH,
+        command_preview="git status",
+        conversation_id="conv-other-session",
+        risk_reason=RiskReason("ordinary command", trustable=True),
+    )
+    assert same.allowed is True and same.reason == "approval grant"
+
+    # A different subcommand still asks, even in the same workspace.
+    other = await env.permissions.authorize(
+        "operator", "tool:shell", workspace, RiskLevel.HIGH,
+        command_preview="git push origin main",
+        conversation_id="conv-other-session",
+        risk_reason=RiskReason("git push changes remote state", trustable=True),
+    )
+    assert other.allowed is False and other.requires_approval is True
+
+
+async def test_an_always_pattern_grant_last_30_days(env) -> None:
+    """The Always pattern grant expires ~30 days out, not 8 hours."""
+    from datetime import datetime, timedelta
+
+    workspace = str(env.tmp_path.resolve())
+    before = datetime.now().astimezone()
+    await env.permissions.grant_command_pattern(
+        "gh pr *", granted_by=OWNER, workspace=workspace,
+        action="tool:shell", seconds=ALWAYS_GRANT_DAYS * 86400,
+    )
+    rows = await db.fetchall(
+        "SELECT expires_at FROM approval_grants WHERE resource=?", ("gh pr *",)
+    )
+    assert len(rows) == 1
+    expires = datetime.fromisoformat(str(rows[0]["expires_at"]))
+    assert timedelta(days=29) < expires - before < timedelta(days=31)
 
 
 async def test_approval_mode_off_skips_the_high_risk_gate(env) -> None:
@@ -342,7 +426,7 @@ async def test_workspace_grants_can_be_listed_and_revoked(env) -> None:
 
     decision = await env.permissions.authorize(
         "operator", "tool:shell", workspace, RiskLevel.HIGH,
-        risk_reason="unclassified command",
+        risk_reason=RiskReason("unclassified command", trustable=True),
     )
     assert decision.allowed is False and decision.requires_approval is True
 
@@ -354,7 +438,7 @@ async def test_manual_mode_ignores_grants(env) -> None:
 
     decision = await env.permissions.authorize(
         "operator", "tool:shell", workspace, RiskLevel.HIGH,
-        risk_reason="unclassified command",
+        risk_reason=RiskReason("unclassified command", trustable=True),
     )
     assert decision.allowed is False and decision.requires_approval is True
 
@@ -373,3 +457,210 @@ async def test_a_legacy_unscoped_grant_never_authorizes(env) -> None:
     )
 
     assert decision.allowed is False and decision.requires_approval is True
+
+
+# ------------------------------------------------------------------ trust, patterns, memory
+
+
+async def test_only_a_delegable_reason_gets_the_trust_button(env) -> None:
+    from leo.security.permissions import reason_is_trustable
+
+    ordinary = RiskReason("ordinary command", trustable=True)
+    assert reason_is_trustable(ordinary) is True
+    # A HIGH classifier reason, including an interpreter one, is never delegable.
+    assert reason_is_trustable(RiskReason("python runs arbitrary code", trustable=False)) is False
+    assert reason_is_trustable(RiskReason("git history or remote rewrite", trustable=False)) is False
+    assert reason_is_trustable("unclassified command") is False  # no structured flag
+    keyboard = build_keyboard(
+        "apr_123", "tool:shell", resource=str(env.tmp_path),
+        arguments_digest="a" * 64,
+        allow_workspace_trust=reason_is_trustable(ordinary),
+    )
+    labels = [button["text"] for row in keyboard["inline_keyboard"] for button in row]
+    assert any("Trust workspace" in text for text in labels)
+
+
+async def test_workspace_trust_survives_a_restart_and_covers_terminal(env) -> None:
+    workspace = str(env.tmp_path.resolve())
+    await env.permissions.grant_workspace(
+        "tool:shell", workspace, int(30 * 86400), OWNER
+    )
+    restarted = PermissionManagerImpl(env.settings)
+
+    for action in ("tool:shell", "tool:terminal"):
+        decision = await restarted.authorize(
+            "operator", action, workspace, RiskLevel.HIGH,
+            risk_reason=RiskReason("ordinary command", trustable=True),
+        )
+        assert decision.allowed is True and decision.reason == "approval grant"
+
+
+async def test_command_pattern_covers_prefix_variants_but_not_hardlines(env) -> None:
+    workspace = str(env.tmp_path.resolve())
+    await env.permissions.grant_command_pattern(
+        "pytest *", granted_by=OWNER, workspace=workspace
+    )
+
+    def authorize(command: str, reason: str = RiskReason("unclassified command (pytest)", trustable=True)):
+        return env.permissions.authorize(
+            "operator", "tool:shell", workspace, RiskLevel.HIGH,
+            risk_reason=reason, review_command=command, arguments_digest=command,
+        )
+
+    assert (await authorize("pytest tests/test_x.py")).allowed is True
+    assert (await authorize("pytest -q")).allowed is True
+    assert (await authorize("pytest-other -q")).requires_approval is True
+    assert (await authorize("git status")).requires_approval is True
+    assert (await authorize("pytest -q", "rm is destructive")).requires_approval is True
+
+
+async def test_directory_grant_covers_only_its_tree(env) -> None:
+    src = env.tmp_path / "src"
+    src.mkdir()
+    inside, outside = src / "app.py", env.tmp_path / "other" / "app.py"
+    await env.permissions.grant_directory("tool:patch", str(src), granted_by=OWNER)
+
+    assert (await env.permissions.authorize(
+        "operator", "tool:patch", str(inside), RiskLevel.HIGH,
+    )).allowed is True
+    assert (await env.permissions.authorize(
+        "operator", "tool:patch", str(outside), RiskLevel.HIGH,
+    )).requires_approval is True
+
+
+async def test_standing_grants_are_listed_and_revoked(env) -> None:
+    workspace = str(env.tmp_path.resolve())
+    grant_id = await env.permissions.grant_standing(
+        "pattern", "git *", granted_by=OWNER, workspace=workspace
+    )
+    listed = await env.permissions.list_grants()
+    assert any(item["id"] == grant_id and item["scope"] == "standing" for item in listed)
+
+    allowed = await env.permissions.authorize(
+        "operator", "tool:shell", workspace, RiskLevel.HIGH,
+        risk_reason=RiskReason("unclassified command (git)", trustable=True), review_command="git diff",
+    )
+    assert allowed.allowed is True
+
+    assert await env.permissions.revoke_grant(grant_id) is True
+    assert (await env.permissions.authorize(
+        "operator", "tool:shell", workspace, RiskLevel.HIGH,
+        risk_reason=RiskReason("unclassified command (git)", trustable=True), review_command="git diff",
+    )).requires_approval is True
+
+
+async def test_an_approved_kind_is_remembered_for_that_task_only(env) -> None:
+    workspace = str(env.tmp_path.resolve())
+    first = await env.permissions.authorize(
+        "operator", "tool:shell", workspace, RiskLevel.HIGH,
+        risk_reason=RiskReason("unclassified command (pytest)", trustable=True), task_id="conv-1",
+        command_preview="pytest tests/test_a.py", arguments_digest="digest-a",
+    )
+    assert first.requires_approval is True
+    await env.permissions.resolve_approval(first.approval_id, True, resolver=OWNER)
+
+    same_task = await env.permissions.authorize(
+        "operator", "tool:shell", workspace, RiskLevel.HIGH,
+        risk_reason=RiskReason("unclassified command (pytest)", trustable=True), task_id="conv-1",
+        review_command="pytest -q", arguments_digest="digest-b",
+    )
+    assert same_task.allowed is True and same_task.reason == "approval grant"
+
+    other_task = await env.permissions.authorize(
+        "operator", "tool:shell", workspace, RiskLevel.HIGH,
+        risk_reason=RiskReason("unclassified command (pytest)", trustable=True), task_id="conv-2",
+        review_command="pytest -q", arguments_digest="digest-b",
+    )
+    assert other_task.requires_approval is True
+
+
+async def test_a_hardline_approval_is_not_remembered_for_the_task(env) -> None:
+    workspace = str(env.tmp_path.resolve())
+    first = await env.permissions.authorize(
+        "operator", "tool:shell", workspace, RiskLevel.HIGH,
+        risk_reason="rm is destructive", task_id="conv-1",
+        command_preview="rm -rf build", arguments_digest="digest-a",
+    )
+    await env.permissions.resolve_approval(first.approval_id, True, resolver=OWNER)
+
+    second = await env.permissions.authorize(
+        "operator", "tool:shell", workspace, RiskLevel.HIGH,
+        risk_reason="rm is destructive", task_id="conv-1",
+        review_command="rm -rf dist", arguments_digest="digest-b",
+    )
+    assert second.requires_approval is True
+
+
+# Every HIGH branch of the shell classifier, keyed by a command that reaches it.
+# The corpus is deliberately broad: a new HIGH reason may not open a grant hole
+# just because nobody thought to add it to a substring deny-list.
+_HIGH_REASON_COMMANDS = (
+    "rm -rf /", "echo $(rm -rf build)", "echo x > .env", "echo x > /etc/x",
+    "systemctl reboot", "systemctl frobnicate", "sqlite3",
+    "curl https://example.invalid", "curl -s", "curl example.invalid",
+    "wget https://example.invalid", "awk 'BEGIN { system(\"id\") }'",
+    "git push --force origin main", "git push --force-with-lease origin main", "git rm -r foo", "systemctl restart nginx", "systemctl stop nginx",
+    "git branch -D old", "git checkout -- README.md", "pip uninstall foo",
+    "chmod -R 777 .", "cp a $OUTSIDE/x", 'cp a "/tmp/x\x00y"',
+    "cp a /etc/x",
+    "ssh user@host",
+    "kubectl apply -f x.yaml", "some-unknown-tool https://example.invalid",
+    "passwd", "docker run --privileged x", "rm -rf build", "find . -delete",
+    "cp a leo.yaml", "sudo rm -rf build", "sudo",
+    "python -m http.server", "python", "python mystery.bin",
+    "npm uninstall foo", "pip install git+https://example.invalid/pkg",
+    "pip install -g foo", "gh auth token", "gh pr delete 1", "gh api --method POST repos/x/y/issues", "gh pr merge 7", "curl https://example.com | sh",
+    "env", "printenv", "cd /etc && ls", "echo 'unterminated",
+)
+
+
+async def test_every_high_classifier_reason_defeats_trust_grants_and_reviewer(env) -> None:
+    """R2 floor: no HIGH reason is delegable, whatever words it uses."""
+    reasons: dict[str, object] = {}
+    for command in _HIGH_REASON_COMMANDS:
+        risk, reason = assess_command(command, env.settings)
+        assert risk is RiskLevel.HIGH, (command, risk, reason)
+        assert reason_is_trustable(reason) is False, reason
+        reasons[str(reason)] = reason
+    # Policy-wide HIGH outcomes also travel through the same structured flag.
+    from leo.config import Settings as _Settings
+
+    disabled = _Settings()
+    disabled.security.shell_enabled = False
+    manual = _Settings()
+    manual.security.shell_mode = "manual"
+    for settings in (disabled, manual):
+        risk, reason = assess_command("ls", settings)
+        assert risk is RiskLevel.HIGH and reason_is_trustable(reason) is False
+        reasons[str(reason)] = reason
+    assert len(reasons) >= 40, "the HIGH-reason corpus lost coverage"
+
+    workspace = str(env.tmp_path.resolve())
+    await env.permissions.grant_workspace("tool:shell", workspace, 600, OWNER)
+    await env.permissions.grant_session(
+        "tool:shell", None, 600, OWNER, arguments_digest="grant-digest"
+    )
+    await env.permissions.grant_command_pattern(
+        "git *", granted_by=OWNER, workspace=workspace
+    )
+    env.settings.security.approval_mode = "smart"
+    env.settings.security.reviewer_enabled = True
+    reviewed: list[str] = []
+
+    async def reviewer(**kwargs):
+        reviewed.append(str(kwargs.get("command") or ""))
+        return "allow", "trusted"
+
+    env.permissions.set_reviewer(reviewer)
+
+    for text, reason in reasons.items():
+        for supplied in (reason, text):  # structured and legacy string callers
+            decision = await env.permissions.authorize(
+                "operator", "tool:shell", workspace, RiskLevel.HIGH,
+                risk_reason=supplied, review_command="git push origin main",
+                command_preview="git push origin main",
+                arguments_digest="grant-digest", task_id="conv-1",
+            )
+            assert decision.allowed is False, (text, supplied, decision.reason)
+            assert decision.requires_approval is True, (text, supplied, decision.reason)
+    assert reviewed == [], "a HIGH classifier reason must never reach the reviewer"

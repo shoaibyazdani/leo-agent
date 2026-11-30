@@ -62,6 +62,21 @@ class JsonFormatter(logging.Formatter):
         # else, which is indistinguishable from every other channel failure.
         "channel",
         "error",
+        # Poll-vote decrypt diagnostics: the JID forms and candidate lists
+        # the bridge tried, so a failed vote leaves usable evidence (#110).
+        "poll_id",
+        "vote_key",
+        "creation_key",
+        "voter_jid",
+        "creator_jid",
+        "me_id",
+        "socket_user_id",
+        "own_lid",
+        "creator_forms",
+        "voter_forms",
+        "secret_present",
+        "enc_payload_len",
+        "enc_iv_len",
     )
 
     def __init__(self, patterns: Iterable[str] = (), *args: Any, **kwargs: Any) -> None:

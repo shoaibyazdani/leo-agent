@@ -1468,10 +1468,15 @@ class SkillRegistry:
         if current == "archived" and state != "active":
             raise ValueError("an archived skill must be restored to active first")
         await self.record_created(name, record.created_by)
-        now = utcnow()
+        # A state transition is not skill activity. Bumping updated_at here made
+        # a freshly flagged "stale" skill look zero days old to the next curator
+        # pass, which then reactivated it; each flag/reactivate cycle reset the
+        # clock again, so such a skill could never reach the archive threshold.
+        # Age comes from viewed/used/patched time, falling back to the creation
+        # time, so the state column changes and the age clock does not.
         await db.execute(
-            "UPDATE skill_usage SET state=?, updated_at=? WHERE skill_name=?",
-            (state, now, name),
+            "UPDATE skill_usage SET state=? WHERE skill_name=?",
+            (state, name),
         )
         if state == "archived":
             # Archived skills are not selectable and not executable, but their
@@ -1481,7 +1486,8 @@ class SkillRegistry:
             record.status, record.enabled = "registered", True
         await self._write_row(record)
         row = self._usage.setdefault(name, self._usage_default(name, record.created_by))
-        row["state"], row["updated_at"] = state, now
+        # Only the state changes here; updated_at stays on last real activity.
+        row["state"] = state
         await self._history(name, record.version, f"state.{state}", {"state": state})
         await self._emit(f"skill.{state}", name=name, version=record.version)
         return self._with_handler_flag(record)
