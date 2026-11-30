@@ -563,15 +563,43 @@ async function handlePollVote(raw) {
   const voterJid = baileys.getKeyAuthor(raw.key, meId);
   const creatorJid = baileys.getKeyAuthor(creationKey, meId);
   if (!voterJid || !creatorJid) return dropPollVote('no_author');
+  // A vote is encrypted with the creator's and voter's JIDs as the phone
+  // knows them, and WhatsApp's LID migration means those can be the
+  // phone-number JID or the LID (remoteJidAlt/participantAlt), with or
+  // without the sender's device suffix. A single guess fails whenever the
+  // phone used the other form — that is what dropped the first live vote
+  // after #115 even though the secret itself was right. Try the plausible
+  // forms and use the one that decrypts; each attempt is one AES-GCM op.
+  const creatorForms = [...new Set([
+    creatorJid,
+    meId,
+    socket?.user?.id || '',
+    creationKey?.participant || '',
+    creationKey?.remoteJid || '',
+  ].filter(Boolean))];
+  const voterForms = [...new Set([
+    voterJid,
+    raw?.key?.remoteJid || '',
+    raw?.key?.participant || '',
+    raw?.key?.remoteJidAlt || '',
+    raw?.key?.participantAlt || '',
+  ].filter(Boolean))];
   let decrypted;
-  try {
-    decrypted = baileys.decryptPollVote(
-      { encPayload: vote.encPayload, encIv: vote.encIv },
-      { pollCreatorJid: creatorJid, pollMsgId: pollId, pollEncKey: secret, voterJid },
-    );
-  } catch {
-    return dropPollVote('decrypt_failed');
+  let matched = false;
+  for (const creator of creatorForms) {
+    for (const voter of voterForms) {
+      try {
+        decrypted = baileys.decryptPollVote(
+          { encPayload: vote.encPayload, encIv: vote.encIv },
+          { pollCreatorJid: creator, pollMsgId: pollId, pollEncKey: secret, voterJid: voter },
+        );
+        matched = true;
+        break;
+      } catch { /* try the next JID form */ }
+    }
+    if (matched) break;
   }
+  if (!matched) return dropPollVote('decrypt_failed');
   const selected = decrypted?.selectedOptions;
   if (!Array.isArray(selected) || !selected.length) return dropPollVote('no_selection');
   // A decrypted poll vote carries SHA-256 hashes of the option names, not the
