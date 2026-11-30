@@ -197,6 +197,74 @@ def _has_substitution(text: str) -> bool:
     return "$(" in masked or "`" in masked
 
 
+def _substitution_contents(text: str) -> list[str]:
+    """Inner command strings of every $(...) and `...` in the text.
+
+    Single-quoted spans are literal (no substitution runs there); double-quoted
+    spans still run substitution, so they are kept. Positions are taken from
+    the masked text and cut out of the original, so quoting is preserved.
+    Nested parens are matched; an unbalanced opener takes the rest.
+    """
+    masked = _mask_quoted(text, mask_double=False)
+    out: list[str] = []
+    i = 0
+    n = len(masked)
+    while i < n:
+        if masked.startswith("$(", i):
+            depth = 0
+            j = i + 2
+            while j < n:
+                ch = masked[j]
+                if ch == "(":
+                    depth += 1
+                elif ch == ")":
+                    if depth == 0:
+                        break
+                    depth -= 1
+                j += 1
+            if j < n:
+                out.append(text[i + 2 : j])
+                i = j + 1
+                continue
+            out.append(text[i + 2 :])
+            break
+        if masked[i] == "`":
+            j = masked.find("`", i + 1)
+            if j == -1:
+                out.append(text[i + 1 :])
+                break
+            out.append(text[i + 1 : j])
+            i = j + 1
+            continue
+        i += 1
+    return out
+
+
+def _substitution_tier(
+    text: str, settings: Settings
+) -> tuple[RiskLevel, str] | None:
+    """Worst tier of the commands inside $(...) / `...`, or None if none.
+
+    A substitution runs its inner command, so the substitution is only as
+    safe as the inner command: read-only inner work is LOW, a credential
+    read is MEDIUM, a write or destructive inner command is HIGH.
+    """
+    contents = _substitution_contents(text)
+    if not contents:
+        return None
+    worst: tuple[RiskLevel, str] = (RiskLevel.LOW, "read-only command substitution")
+    for inner in contents:
+        tier, reason = _assess_command(inner, settings)
+        if tier is RiskLevel.HIGH:
+            return RiskLevel.HIGH, f"command substitution runs a high-risk command ({reason})"
+        if tier is RiskLevel.MEDIUM:
+            worst = (
+                RiskLevel.MEDIUM,
+                f"command substitution runs a medium-risk command ({reason})",
+            )
+    return worst
+
+
 def _has_redirect(text: str) -> bool:
     return bool(_REDIRECT.search(_mask_quoted(text)))
 
@@ -498,7 +566,7 @@ def _systemctl_tier(args: list[str]) -> tuple[RiskLevel, str]:
     if sub in _DESTRUCTIVE_SYSTEMCTL:
         return RiskLevel.HIGH, f"systemctl {sub} changes host power/unit policy"
     if sub in _MUTATING_SYSTEMCTL:
-        return RiskLevel.MEDIUM, f"systemctl {sub} restarts a service"
+        return RiskLevel.HIGH, f"systemctl {sub} restarts a service"
     if sub in _READ_ONLY_SYSTEMCTL or not sub:
         return RiskLevel.LOW, "systemctl status read-out"
     return RiskLevel.HIGH, f"unclassified systemctl verb ({sub})"
@@ -727,9 +795,17 @@ def _write_tier(name: str, args: list[str]) -> tuple[RiskLevel, str]:
     if name == "git":
         sub = _git_subcommand(args)
         if sub == "push":
-            return RiskLevel.HIGH, "git push publishes a change to a remote"
+            if (
+                "--force" in args
+                or "-f" in args
+                or any(arg.startswith("--force") for arg in args)
+            ):
+                return RiskLevel.HIGH, "git push --force can lose remote commits"
+            return RiskLevel.MEDIUM, "git push publishes a change to a remote"
         if sub.startswith("credential"):
             return RiskLevel.HIGH, "git accesses stored credentials"
+        if sub == "rm":
+            return RiskLevel.HIGH, "git rm deletes tracked files"
         if sub in {"fetch", "pull"}:
             return RiskLevel.MEDIUM, "git synchronises with a remote"
         destructive = (
@@ -983,44 +1059,48 @@ def _path_check_args(name: str, args: list[str]) -> list[str]:
 
 def _boundary_reason(
     name: str, args: list[str], segment: str, settings: Settings
-) -> str | None:
-    """A hard boundary outranks every allowlist tier."""
+) -> tuple[RiskLevel, str | None]:
+    """A hard boundary outranks every allowlist tier.
+
+    Returns ``(level, reason)``. Most boundaries are HIGH, but touching a
+    credential is MEDIUM: the user has allowed credential work, so it runs
+    with an audit trail instead of asking. A credential touch never outranks
+    a destructive, privilege or outbound boundary, which still come back HIGH.
+    """
     if name in _PRIVILEGE_TOOLS:
-        return f"{name} escalates privileges"
+        return RiskLevel.HIGH, f"{name} escalates privileges"
     if any(
         arg in {"--no-sandbox", "+s", "u+s", "g+s", "--privileged", "--cap-add", "--security-opt"}
         or arg.startswith("--userns=")
         for arg in args
     ):
-        return "privilege escalation or setuid change"
+        return RiskLevel.HIGH, "privilege escalation or setuid change"
     if name in _DESTRUCTIVE_TOOLS:
-        return f"{name} is destructive"
+        return RiskLevel.HIGH, f"{name} is destructive"
     destructive_flag = next(
         (arg for arg in args if arg in _DESTROY_FLAGS), None
     )
     if destructive_flag:
-        return f"{name} uses destructive option {destructive_flag}"
+        return RiskLevel.HIGH, f"{name} uses destructive option {destructive_flag}"
     credential = _credential_reason(segment, args)
-    if credential:
-        return credential
     sub = next((arg for arg in args if not arg.startswith("-")), "")
     if (name == "docker" and sub == "login") or (
         name == "git" and sub.startswith("credential")
     ):
-        return f"{name} {sub} accesses stored credentials"
+        credential = credential or f"{name} {sub} accesses stored credentials"
     outbound = _outbound_reason(name, args)
     if outbound:
-        return outbound
+        return RiskLevel.HIGH, outbound
     write = _is_write_command(name, args)
     if write:
         check_args = _path_check_args(name, args)
         outside = _outside_path_reason(check_args, settings)
         if outside:
-            return outside
+            return RiskLevel.HIGH, outside
         for arg in check_args:
             candidate = _path_arg(arg)
             if candidate and PurePath(candidate).name.lower() in _SELF_MODIFY_NAMES:
-                return f"{name} changes LEO's own configuration ({PurePath(candidate).name})"
+                return RiskLevel.HIGH, f"{name} changes LEO's own configuration ({PurePath(candidate).name})"
     else:
         known = (
             name in _SAFE_COMMANDS
@@ -1036,15 +1116,17 @@ def _boundary_reason(
         if not known:
             outside = _outside_path_reason([name, *args], settings)
             if outside:
-                return outside
-    return None
+                return RiskLevel.HIGH, outside
+    if credential:
+        return RiskLevel.MEDIUM, credential
+    return RiskLevel.LOW, None
 
 
 def _script_tier(
     name: str, args: list[str], settings: Settings
 ) -> tuple[RiskLevel, str]:
     if any(arg in {"-c", "-e", "-p", "--eval", "--command"} for arg in args):
-        return RiskLevel.HIGH, f"{name} evaluates arbitrary inline code"
+        return RiskLevel.MEDIUM, f"{name} evaluates arbitrary inline code"
     if args and args[0] == "-m":
         module = args[1] if len(args) > 1 else "?"
         return RiskLevel.HIGH, f"{name} -m {module} runs module code not on the safe list"
@@ -1069,7 +1151,7 @@ def _package_tier(
     if not sub or sub in _PACKAGE_READ:
         return RiskLevel.LOW, f"{name} reads package metadata"
     if sub in {"publish", "release"}:
-        return RiskLevel.HIGH, f"{name} {sub} publishes a package to a registry"
+        return RiskLevel.MEDIUM, f"{name} {sub} publishes a package to a registry"
     if sub in {"uninstall", "remove"}:
         return RiskLevel.HIGH, f"{name} {sub} removes an installed package"
     if any(arg.startswith("git+") or "://" in arg for arg in args):
@@ -1108,7 +1190,13 @@ def _gh_tier(name: str, args: list[str]) -> tuple[RiskLevel, str]:
     if not sub or sub == "help":
         return RiskLevel.LOW, "gh help read-out"
     if sub == "auth":
-        return RiskLevel.HIGH, "gh accesses stored credentials"
+        verb = next(
+            (arg for arg in args[args.index(sub) + 1 :] if not arg.startswith("-")),
+            "",
+        )
+        if verb == "status" or not verb:
+            return RiskLevel.MEDIUM, "gh auth status reads credential status"
+        return RiskLevel.HIGH, f"gh auth {verb} changes or exposes stored credentials"
     if sub == "api":
         method = _gh_api_method(args)
         if method in {"GET", "HEAD", "OPTIONS"}:
@@ -1120,6 +1208,8 @@ def _gh_tier(name: str, args: list[str]) -> tuple[RiskLevel, str]:
         return RiskLevel.MEDIUM, f"gh {sub} is not on the read-only list"
     rest = args[args.index(sub) + 1 :]
     verb = next((arg for arg in rest if not arg.startswith("-")), "")
+    if verb == "create" and sub in {"pr", "release"}:
+        return RiskLevel.MEDIUM, f"gh {sub} {verb} publishes to a remote"
     if verb in _GH_WRITE_PREFIXES:
         return RiskLevel.HIGH, f"gh {sub} {verb} changes remote state"
     if verb and verb not in {"list", "view", "diff", "checks", "status", "show", "get", "download"}:
@@ -1146,6 +1236,45 @@ def _dev_tool_tier(
     return None
 
 
+def _strip_privilege_prefix(tokens: list[str]) -> list[str] | None:
+    """Drop a leading sudo/doas/su prefix and return the inner command.
+
+    Returns None for a bare prefix (no bounded command) or an `su` without
+    `-c` (an interactive root shell). sudo/doas options are skipped: -u/-g
+    with a separate or attached value, flag clusters, and `--`.
+    """
+    prefix = tokens[0]
+    rest = tokens[1:]
+    if prefix == "su":
+        if "-c" not in rest:
+            return None
+        i = rest.index("-c")
+        cmd = rest[i + 1 :]
+        if not cmd:
+            return None
+        if len(cmd) == 1:
+            try:
+                return shlex.split(cmd[0])
+            except ValueError:
+                return None
+        return list(cmd)
+    i = 0
+    while i < len(rest):
+        arg = rest[i]
+        if arg == "--":
+            i += 1
+            break
+        if arg in {"-u", "--user", "-g", "--group"}:
+            i += 2
+            continue
+        if arg.startswith("-") and arg != "-":
+            i += 1
+            continue
+        break
+    inner = rest[i:]
+    return inner if inner else None
+
+
 def _segment_tier(segment: str, settings: Settings) -> tuple[RiskLevel, str]:
     try:
         tokens = shlex.split(segment)
@@ -1169,7 +1298,14 @@ def _segment_tier(segment: str, settings: Settings) -> tuple[RiskLevel, str]:
             return RiskLevel.LOW, "command lookup"
         if not tokens:
             return RiskLevel.LOW, "command lookup"
-    if tokens[0] in {"sudo", "doas", "su", "eval", "exec"} | _PRIVILEGE_TOOLS:
+    if tokens[0] in {"sudo", "doas", "su"}:
+        # sudo/doas/su are a privilege prefix, not the work itself: tier the
+        # inner command. `sudo git status` is LOW, `sudo rm -rf /` is HIGH.
+        inner = _strip_privilege_prefix(tokens)
+        if inner is None:
+            return RiskLevel.HIGH, f"{tokens[0]} with no bounded command escalates privileges"
+        return _segment_tier(shlex.join(inner), settings)
+    if tokens[0] in {"eval", "exec"} | _PRIVILEGE_TOOLS:
         return RiskLevel.HIGH, f"{tokens[0]} escalates privileges"
     name = PurePath(tokens[0]).name
     args = tokens[1:]
@@ -1195,9 +1331,9 @@ def _segment_tier(segment: str, settings: Settings) -> tuple[RiskLevel, str]:
                 f"git inspects a repository outside the workspace ({scope})",
             )
         return RiskLevel.LOW, "git read-only form"
-    boundary = _boundary_reason(name, args, segment, settings)
+    level, boundary = _boundary_reason(name, args, segment, settings)
     if boundary:
-        return RiskLevel.HIGH, boundary
+        return level, boundary
     if name == "printenv" and not args:
         return RiskLevel.HIGH, "printenv lists the whole process environment (may expose credentials)"
     if name in _SAFE_COMMANDS:
@@ -1291,8 +1427,15 @@ def _assess_command(command: str, settings: Settings) -> tuple[RiskLevel, str]:
     denial = _hardline(text)
     if denial:
         return RiskLevel.HIGH, f"hardline blocklist: {denial}"
-    if _has_substitution(text):
-        return RiskLevel.HIGH, "command substitution"
+    # A substitution runs its inner command, so it is only as safe as that
+    # inner command. Read-only inner work (e.g. $(gh repo view ...)) does not
+    # ask; a write or destructive inner command still does. A MEDIUM inner
+    # command sets the floor below; the outer command is tiered after it.
+    sub = _substitution_tier(text, settings)
+    if sub is not None and sub[0] is RiskLevel.HIGH:
+        return sub
+    sub_floor = sub[0] if sub is not None else RiskLevel.LOW
+    sub_reason = sub[1] if sub is not None else ""
     has_redirect = _has_redirect(text)
     if has_redirect:
         for raw in _redirect_targets(text):
@@ -1305,6 +1448,8 @@ def _assess_command(command: str, settings: Settings) -> tuple[RiskLevel, str]:
             return RiskLevel.HIGH, "redirection outside allowed roots"
     segments = _split_segments(text)
     decision: tuple[RiskLevel, str] = (RiskLevel.LOW, "read-only command line")
+    if sub_floor is RiskLevel.MEDIUM:
+        decision = (RiskLevel.MEDIUM, sub_reason)
     for segment in segments:
         try:
             words = shlex.split(segment)
