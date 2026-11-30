@@ -527,7 +527,14 @@ class BaseHTTPProvider:
         self._reasoning_disable_rejected: bool = False
         self._token: str | None = None
         self._owns_client = client is None
-        self._client = client or httpx.AsyncClient(timeout=self.timeout)
+        # Never trust environment proxies: a proxied shell (IPv6 entries in
+        # NO_PROXY, a corporate HTTP_PROXY) makes httpx raise while parsing
+        # the proxy table, before any request is sent. Every other LEO client
+        # already passes trust_env=False; the model provider is the one place
+        # that did not, so its tests failed on any proxied machine.
+        self._client = client or httpx.AsyncClient(
+            timeout=self.timeout, trust_env=False
+        )
         if not config.base_url:
             raise ModelError(f"provider {self.name!r} has no configured base_url")
         self._url = config.base_url.rstrip("/") + self.path

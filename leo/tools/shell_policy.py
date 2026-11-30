@@ -6,21 +6,24 @@ enforced. LEO previously exposed only a shell-free allowlisted terminal. This
 module adds the policy layer for the new ``shell`` tool.
 
 The smart classifier here is rule-based rather than an auxiliary-LLM
-assessor. It is deliberately conservative: read-only and test/lint commands run,
-mutating or unknown commands go through the normal approval gate, and the
-hardline floor always denies. It is not a sandbox; shell commands run with the
-LEO process's privileges, exactly as a local terminal does.
+assessor. Read-only commands and bounded everyday dev tools run; a reversible
+write or a command LEO does not recognise inside the workspace is MEDIUM (run
+and audited rather than prompting); destructive, credential, privilege,
+outbound and self-modifying commands stay HIGH. The hardline floor always
+denies. It is not a sandbox: shell commands run with the LEO process's
+privileges, exactly as a local terminal does.
 """
 
 from __future__ import annotations
 
 import fnmatch
+import os
 import re
 import shlex
 from pathlib import Path, PurePath
 
 from ..config import Settings
-from ..contracts import RiskLevel
+from ..contracts import RiskLevel, RiskReason
 
 SHELL_TOOL = "shell"
 
@@ -55,7 +58,7 @@ _HARDLINE: tuple[tuple[re.Pattern[str], str], ...] = (
 _SAFE_COMMANDS = frozenset(
     {
         "basename", "cat", "cd", "cut", "date", "df", "diff", "dirname", "du",
-        "echo", "false", "file", "head", "ls", "mypy", "pytest", "pwd",
+        "echo", "false", "file", "head", "ls", "mypy", "pwd",
         "readlink", "realpath", "sort", "stat", "tail", "test", "tr", "tree",
         "true", "uniq", "wc", "which", "whoami",
     }
@@ -81,6 +84,18 @@ _GIT_BRANCH_MUTATING = frozenset(
 _GIT_UNSAFE_OPTIONS = frozenset(
     {"--config", "--config-env", "--exec-path", "--git-dir", "--work-tree", "--namespace", "--super-prefix"}
 )
+# Global git options that consume the *next* argument. They must be skipped as a
+# pair, otherwise `git -C /repo push` looks like the subcommand "/repo".
+_GIT_VALUE_OPTIONS = frozenset({"-C", "-c", *_GIT_UNSAFE_OPTIONS})
+# `-C <dir>` only changes which repository is inspected; it is honoured for the
+# read-only subcommands. `-c` injects config and the rest relocate git itself,
+# so those stay unsafe.
+_GIT_SCOPE_OPTIONS = frozenset({"-C"})
+# Only these consume a value without the value itself being a risk. `-c` and
+# every repository-relocating option are excluded on purpose: skipping them as a
+# harmless pair is what let `git -C /repo -c core.fsmonitor=<cmd> status` reach a
+# read-only verdict after the up-front check only looked at `args[0]`.
+_GIT_SAFE_SKIP_OPTIONS = frozenset({"-C"})
 
 _SAFE_PY_MODULES = frozenset({"pytest", "unittest", "mypy", "ruff", "compileall"})
 _SAFE_NPM_SCRIPTS = frozenset({"test", "lint", "typecheck", "type-check"})
@@ -253,6 +268,24 @@ def preflight(tool_name: str, arguments: dict[str, object], settings: Settings) 
     for pattern in shell.deny_commands:
         if fnmatch.fnmatch(command.strip(), pattern):
             return f"command denied by security.deny_commands: {pattern}"
+    # Restarting any leo-* service from inside a chat turn kills the turn
+    # before its answer can be sent, so the operator gets silence. The
+    # WhatsApp listener is bound to leo-agent (BindsTo), so restarting
+    # leo-agent restarts WhatsApp too — blocking only leo-whatsapp left the
+    # loop open. And the serve marker is only set on the whatsapp serve
+    # process, so whatsapp_web turns were never guarded at all. This applies
+    # to every shell turn, on every channel: use /restart (which delays the
+    # restart until after the reply) or a real shell.
+    for segment in _split_segments(command):
+        if (
+            re.search(r"\b(?:systemctl|service)\b", segment)
+            and re.search(r"\b(?:restart|stop|try-restart|reload-or-restart|kill)\b", segment)
+            and re.search(r"\bleo-[a-z0-9-]+(?:\.service)?\b", segment)
+        ):
+            return (
+                "refusing to restart a leo service from inside a chat turn; "
+                "use /restart or restart it from a real shell"
+            )
     return None
 
 
@@ -367,13 +400,24 @@ def _git_safe(args: list[str]) -> bool:
         return False
     if args[0] in {"--version", "version", "help"}:
         return True
-    if args[0].startswith("-"):
-        head = args[0].split("=", 1)[0]
-        if head in _GIT_UNSAFE_OPTIONS or head.startswith(("-c", "-C")):
-            return False
+    if _git_unsafe_option(args) is not None:
+        return False
     index = 0
-    while index < len(args) and args[index].startswith("-"):
-        index += 1
+    while index < len(args):
+        arg = args[index]
+        if not arg.startswith("-"):
+            break
+        parsed = _git_global_option(arg)
+        if parsed is None:
+            index += 1
+            continue
+        option, attached = parsed
+        if option not in _GIT_SAFE_SKIP_OPTIONS:
+            # `-c` and the repository-relocating options consume a value, but
+            # the value is itself the danger (config injection, a foreign
+            # git dir). Never skip them as a harmless pair.
+            return False
+        index += 1 if attached else 2  # `-C/repo` vs the pair `-C /repo`
     if index >= len(args):
         return False
     sub = args[index]
@@ -469,6 +513,17 @@ def _sqlite_tier(args: list[str]) -> tuple[RiskLevel, str]:
 
 
 def _http_tier(name: str, args: list[str]) -> tuple[RiskLevel, str]:
+    hosts = _url_hosts(" ".join(args))
+    if hosts:
+        return RiskLevel.HIGH, f"{name} sends a request to an external host ({hosts[0]})"
+    remote_targets = [
+        arg for arg in args
+        if not arg.startswith("-") and "." in arg and "/" not in arg
+    ]
+    if not any(arg for arg in args if not arg.startswith("-")):
+        return RiskLevel.HIGH, f"{name} has no explicit local target"
+    if remote_targets and not _host_is_local(remote_targets[0]):
+        return RiskLevel.HIGH, f"{name} sends a request to an external host ({remote_targets[0]})"
     if any(arg == flag or arg.startswith(flag + "=") for arg in args for flag in _HTTP_WRITE_FLAGS):
         return RiskLevel.MEDIUM, f"{name} downloads or posts"
     return RiskLevel.LOW, f"{name} fetch"
@@ -494,33 +549,546 @@ _TIER_HANDLERS = {
 
 
 _INTERPRETERS = frozenset({"python", "python3", "node", "perl", "ruby", "bash", "sh", "zsh", "php"})
+_SHELL_SCRIPTS = (".sh", ".bash", ".zsh", ".ps1", ".bat", ".cmd")
+
+# Ordinary development tools. A recognised tool gets a bounded rule (LOW for
+# inspection, MEDIUM for a reversible local write) instead of the old blanket
+# HIGH; anything that crosses a hard boundary below is still escalated first.
+_DEV_TEST_TOOLS = frozenset(
+    {"pytest", "py.test", "tox", "jest", "vitest", "mocha", "flake8", "pylint"}
+)
+_PACKAGE_MANAGERS = frozenset(
+    {"pip", "pip3", "uv", "poetry", "pdm", "npm", "yarn", "pnpm", "bun", "npx"}
+)
+_PACKAGE_READ = frozenset(
+    {"list", "ls", "show", "freeze", "check", "why", "info", "version", "--version", "-V"}
+)
+_PACKAGE_WRITE = frozenset(
+    {"install", "add", "ci", "sync", "update", "upgrade", "venv", "init", "build", "run", "exec"}
+)
+_READ_ONLY_GH = frozenset(
+    {"status", "pr", "issue", "run", "repo", "workflow", "release", "gist", "label"}
+)
+_GH_WRITE_PREFIXES = frozenset({"create", "edit", "close", "reopen", "merge", "delete", "upload", "review"})
+
+# Hard boundaries for the shell. These are checked before any allowlist so a
+# familiar tool cannot smuggle a destructive, credential, outbound or
+# self-modifying action past the classifier.
+_PRIVILEGE_TOOLS = frozenset(
+    {"sudo", "doas", "su", "pkexec", "runuser", "sudoedit", "visudo", "setpriv", "passwd", "chsh"}
+)
+_DESTRUCTIVE_TOOLS = frozenset(_DESTRUCTIVE_COMMANDS) | {
+    "shred", "unlink", "chown", "flatpak", "snap",
+}
+_NETWORK_TOOLS = frozenset(
+    {"ssh", "scp", "sftp", "nc", "ncat", "netcat", "telnet", "ftp", "curl", "wget"}
+)
+_SECRET_FILE_NAMES = frozenset(
+    {
+        ".env", ".netrc", ".npmrc", ".pypirc", "id_rsa", "id_ed25519",
+        "id_ecdsa", "id_dsa", "credentials", "credentials.json", "secrets.json",
+        "private.key", "secret.key", "shadow", "authorized_keys",
+    }
+)
+_SELF_MODIFY_NAMES = frozenset(
+    {"leo.yaml", "config.yaml", "settings.json", "permissions.py", "sudoers", "hosts"}
+)
+_SENSITIVE_DIRS = frozenset(
+    {".ssh", ".aws", ".gnupg", ".kube", ".docker", ".config", ".claude"}
+)
+_SENSITIVE_SUFFIXES = (".pem", ".key", ".p12", ".pfx", ".keystore", ".jks", ".kdbx")
+_CREDENTIAL_FLAG = re.compile(
+    r"(?i)^--?(?:token|password|passwd|secret|auth|credential|api[-_]?key|access[-_]?key|private[-_]?key)(?:=|$)"
+)
+_SECRET_ENV_VAR = re.compile(
+    r"\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))"
+)
+_URL_HOST = re.compile(r"(?i)\b(?:https?|ftp)://([^/\s'\"<>;|&]+)")
+_LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "::1", "[::1]", "0.0.0.0"})
+_DESTROY_FLAGS = frozenset(
+    {
+        "--delete", "--destroy", "--purge", "--prune", "--force", "--hard",
+        "-delete", "-exec", "-execdir", "-ok", "--exec", "--passthru-exec",
+        "-rf", "-rF", "-fr", "-Rf",
+    }
+)
+_REMOTE_WRITE = {
+    "docker": frozenset({"push"}),
+    "kubectl": frozenset({"apply", "delete", "patch", "scale", "rollout", "create"}),
+    "terraform": frozenset({"apply", "destroy"}),
+    "aws": frozenset({"s3", "ec2", "lambda"}),
+}
+
+
+def _git_global_option(arg: str) -> tuple[str, bool] | None:
+    """Split a global git option token into ``(name, carries_own_value)``.
+
+    Only the exact ``-C``/``-c`` token consumes the next argument; those two
+    take a separated value. The attached spellings (``-C/tmp``, ``-C=/tmp``,
+    ``-ccore.fsmonitor=<cmd>``) are handled too, but defensively: git 2.43
+    rejects all of them with "unknown option" and exits 129 before touching a
+    repository, so classifying them as unsafe is over-cautious by design rather
+    than evidence of a live escape. Attached values are a real convention for
+    the long options (``--git-dir=/x``, ``--exec-path=/y``), which is why the
+    parser accepts them uniformly. Returns ``None`` for anything that is not a
+    known global option taking a value.
+    """
+    if not arg.startswith("-"):
+        return None
+    if arg in _GIT_VALUE_OPTIONS:
+        return arg, False
+    if "=" in arg:
+        option = arg.split("=", 1)[0]
+        if option in _GIT_VALUE_OPTIONS:
+            return option, True
+    for option in ("-C", "-c"):
+        if arg.startswith(option) and len(arg) > len(option):
+            return option, True
+    return None
+
+
+def _git_unsafe_option(args: list[str]) -> str | None:
+    """The first unsafe git global option before the subcommand, if any.
+
+    This has to scan every position, not just ``args[0]``: git accepts global
+    options in any order, so ``git -C /repo -c core.fsmonitor=<cmd> status`` and
+    ``git -C /repo --git-dir=/x status`` both inject configuration or relocate
+    the repository while the first token looks harmless. The value may also be
+    attached (``-ccore.fsmonitor=<cmd>``), which is caught by the shared parser.
+
+    The scan stops at the subcommand, so ``git grep -c pattern`` (where ``-c`` is
+    a subcommand flag, not config injection) is not caught by it.
+    """
+    index = 0
+    while index < len(args):
+        arg = args[index]
+        if not arg.startswith("-"):
+            return None
+        parsed = _git_global_option(arg)
+        if parsed is None:
+            index += 1
+            continue
+        option, attached = parsed
+        if option in _GIT_UNSAFE_OPTIONS or option == "-c":
+            return option
+        # `-C <dir>` and its attached forms are the only ones that may be
+        # stepped over.
+        index += 1 if attached else 2
+    return None
+
+
+def _git_subcommand(args: list[str]) -> str:
+    """The git subcommand, skipping global options *and* the values they take.
+
+    A naive "first argument that is not an option" scan reads ``-C /etc`` as the
+    subcommand of ``git -C /etc status``, which used to mislabel a read-only
+    status as a write and hide a real ``push`` behind a directory argument.
+    """
+    index = 0
+    while index < len(args):
+        arg = args[index]
+        if not arg.startswith("-"):
+            return arg
+        parsed = _git_global_option(arg)
+        if parsed is None:
+            index += 1
+            continue
+        option, attached = parsed
+        if option in _GIT_UNSAFE_OPTIONS or option == "-c":
+            # Reported by the caller as unsafe; never step over it here, or the
+            # real subcommand could be read off a command git will not run.
+            return ""
+        index += 1 if attached else 2
+    return ""
+
+
+def _git_scope_option(args: list[str]) -> str | None:
+    """The directory git was explicitly pointed at, if any (``-C <dir>``).
+
+    All three spellings count: ``-C <dir>``, ``-C=<dir>`` and ``-C<dir>``. The
+    attached form has no separator, so it must be split on the option itself and
+    not on ``=``; missing it let ``git -C/etc status`` read as an in-workspace
+    command.
+    """
+    for index, arg in enumerate(args):
+        if arg == "-C":
+            return args[index + 1] if index + 1 < len(args) else None
+        if arg.startswith("-C="):
+            return arg[len("-C=") :]
+        if arg.startswith("-C"):
+            return arg[len("-C") :]
+    return None
 
 
 def _write_tier(name: str, args: list[str]) -> tuple[RiskLevel, str]:
     if name in _INTERPRETERS:
         return RiskLevel.HIGH, f"{name} runs arbitrary code"
     if name == "git":
-        joined = " ".join(args)
+        sub = _git_subcommand(args)
+        if sub == "push":
+            return RiskLevel.HIGH, "git push publishes a change to a remote"
+        if sub.startswith("credential"):
+            return RiskLevel.HIGH, "git accesses stored credentials"
+        if sub in {"fetch", "pull"}:
+            return RiskLevel.MEDIUM, "git synchronises with a remote"
         destructive = (
             "--force" in args
             or "-f" in args
-            or args[:1] == ["clean"]
-            or ("reset" in args and "--hard" in args)
-            or ("push" in args and any(arg.startswith("--force") for arg in args))
+            or sub == "clean"
+            or (sub == "reset" and "--hard" in args)
+            or (sub == "checkout" and "--" in args)
+            or any(arg.startswith("--force") for arg in args)
         )
         if "branch" in args and any(arg in {"-d", "-D", "--delete"} for arg in args):
             return RiskLevel.HIGH, "git branch deletion can lose commits"
         if destructive:
             return RiskLevel.HIGH, "git history or remote rewrite"
         return RiskLevel.MEDIUM, "git write operation"
-    if name in {"pip", "pip3"} and args[:1] in (["uninstall"],):
+    if name in {"pip", "pip3", "uv", "poetry", "pdm"} and args[:1] in (["uninstall"], ["remove"]):
         return RiskLevel.HIGH, "removes an installed package"
-    if name == "chmod" and any(arg in {"-R", "--recursive"} for arg in args):
-        return RiskLevel.HIGH, "recursive permission change"
+    if name == "chmod" and any(
+        arg in {"-R", "--recursive", "+s", "u+s", "g+s", "4755", "2755"} for arg in args
+    ):
+        return RiskLevel.HIGH, "recursive permission or setuid change"
     return RiskLevel.MEDIUM, f"{name} writes"
 
 
-def _segment_tier(segment: str) -> tuple[RiskLevel, str]:
+def _allowed_roots(settings: Settings) -> list[Path]:
+    roots = [settings.root.resolve()]
+    try:
+        roots.extend(settings.resolve(p).resolve() for p in settings.security.allowed_roots)
+        roots.append(settings.resolve(settings.paths.workspaces).resolve())
+    except (OSError, RuntimeError, ValueError):
+        pass
+    roots.append(Path("/tmp").resolve())
+    return roots
+
+
+def _path_arg(arg: str) -> str | None:
+    """A path-valued argument, or None for flags and URLs."""
+    text = str(arg or "").strip()
+    if not text or text.startswith("-") or "://" in text:
+        return None
+    return text or None
+
+
+def _outside_path_reason(args: list[str], settings: Settings) -> str | None:
+    roots = _allowed_roots(settings)
+    for raw in args:
+        candidate = _path_arg(raw)
+        if candidate is None:
+            continue
+        if "$" in candidate or "`" in candidate:
+            return f"computed path outside a reviewable location ({candidate})"
+        path = Path(candidate).expanduser()
+        if not path.is_absolute():
+            if ".." not in PurePath(candidate).parts:
+                continue
+            path = settings.root / path
+        try:
+            resolved = path.resolve()
+        except (OSError, RuntimeError, ValueError):
+            return f"unresolvable path ({candidate})"
+        if resolved == Path("/dev/null") or any(
+            resolved == root or root in resolved.parents for root in roots
+        ):
+            continue
+        return f"path outside the workspace ({candidate})"
+    return None
+
+
+def _secret_env_reason(segment: str) -> str | None:
+    masked = _mask_quoted(segment, mask_double=False)
+    markers = frozenset(
+        {"TOKEN", "SECRET", "PASSWORD", "PASSWD", "KEY", "CREDENTIAL", "COOKIE", "AUTH"}
+    )
+    for match in _SECRET_ENV_VAR.finditer(masked):
+        name = (match.group(1) or match.group(2) or "").upper()
+        if markers.intersection(name.split("_")):
+            return f"reads a secret environment variable (${name})"
+    return None
+
+
+def _credential_reason(segment: str, args: list[str]) -> str | None:
+    secret = _secret_env_reason(segment)
+    if secret:
+        return secret
+    for arg in args:
+        if _CREDENTIAL_FLAG.match(arg):
+            return f"passes a credential ({arg.split('=', 1)[0]})"
+        candidate = _path_arg(arg)
+        if candidate is None:
+            continue
+        parts = PurePath(candidate).parts
+        sensitive_dir = next(
+            (part for part in parts if part.lower() in _SENSITIVE_DIRS), None
+        )
+        if sensitive_dir:
+            return f"touches a credential directory ({sensitive_dir})"
+        name = PurePath(candidate).name.lower()
+        if name in _SECRET_FILE_NAMES or name.startswith(".env.") or name.endswith(
+            _SENSITIVE_SUFFIXES
+        ):
+            return f"touches a credential file ({name})"
+    return None
+
+
+def _host_is_local(host: str) -> bool:
+    text = host.strip().lower()
+    if text.startswith("["):
+        text = text[1:].split("]", 1)[0]
+    else:
+        text = text.split(":", 1)[0]
+    return text in _LOCAL_HOSTS or text.startswith("127.")
+
+
+def _url_hosts(segment: str) -> list[str]:
+    return [host for host in _URL_HOST.findall(segment) if not _host_is_local(host)]
+
+
+def _outbound_reason(name: str, args: list[str]) -> str | None:
+    if name in {"ssh", "scp", "sftp", "nc", "ncat", "netcat", "telnet", "ftp"}:
+        return f"{name} opens an outbound connection"
+    verbs = _REMOTE_WRITE.get(name)
+    if verbs:
+        sub = next((arg for arg in args if not arg.startswith("-")), "")
+        if sub in verbs:
+            return f"{name} {sub} changes remote state"
+    known = name in _SAFE_COMMANDS or name in _SAFE_REINTERPRETED or name in _TIER_HANDLERS
+    hosts = _url_hosts(" ".join(args))
+    if hosts and not known:
+        return f"sends data to an external host ({hosts[0]})"
+    return None
+
+
+def _is_write_command(name: str, args: list[str]) -> bool:
+    if name in _MUTATING_COMMANDS:
+        return True
+    if name in _PACKAGE_MANAGERS:
+        return True
+    if name in {"tee", "awk", "gawk", "sqlite3", "systemctl", "service"}:
+        return True
+    if name == "sed":
+        # sed only writes with -i/--in-place. Without it the command only
+        # prints, so the boundary must not run the outside-path check over
+        # the script: a /pattern/ address range looks like an absolute path
+        # and was misread as one (apr_a57d6ed7). Mirrors _reinterpreted_safe.
+        return any(
+            arg in {"-i", "--in-place"} or arg.startswith("--in-place=")
+            for arg in args
+        )
+    return any(arg in {"-i", "--in-place", "-o", "--output", "-d", "--data"} for arg in args)
+
+
+def _path_check_args(name: str, args: list[str]) -> list[str]:
+    """Arguments the boundary path check should inspect.
+
+    A sed script or awk program is not a path: a `/pattern/` address looks
+    absolute and `$1` looks computed, so checking the program as a path
+    misfires (apr_63e53138, apr_c976bac1). The program is the first
+    non-option argument unless -e/-f supplies it; -f names a real script
+    file and stays checked. When in doubt an argument is kept, so a real
+    file operand is still confined.
+    """
+    if name not in {"sed", "awk", "gawk"}:
+        return list(args)
+    out: list[str] = []
+    i = 0
+    script_from_option = False
+    script_skipped = False
+    while i < len(args):
+        arg = args[i]
+        if arg == "--":
+            out.extend(args[i + 1:])
+            break
+        if arg.startswith("--"):
+            opt, _, val = arg.partition("=")
+            if opt == "--file":
+                if val:
+                    out.append(val)
+                elif i + 1 < len(args):
+                    out.append(args[i + 1])
+                    i += 1
+                script_from_option = True
+            elif opt == "--expression":
+                script_from_option = True
+                if not val:
+                    i += 1  # skip the script value in the next arg
+            # other long options (--field-separator, --assign, ...) carry
+            # values that are not paths
+            i += 1
+            continue
+        if arg.startswith("-") and arg != "-":
+            if arg in {"-e", "-f", "-F", "-v"}:
+                if arg == "-f" and i + 1 < len(args):
+                    out.append(args[i + 1])
+                if arg in {"-e", "-f"}:
+                    script_from_option = True
+                i += 2
+                continue
+            if len(arg) > 2 and arg[1] in {"e", "f"}:
+                # attached -eSCRIPT / -fFILE supplies the script
+                script_from_option = True
+                i += 1
+                continue
+            if name == "sed" and arg.endswith("e"):
+                # cluster ending in -e, e.g. -ne: next arg is the script
+                script_from_option = True
+                i += 2
+                continue
+            i += 1
+            continue
+        if not script_from_option and not script_skipped:
+            script_skipped = True
+            i += 1
+            continue
+        out.append(arg)
+        i += 1
+    return out
+
+
+def _boundary_reason(
+    name: str, args: list[str], segment: str, settings: Settings
+) -> str | None:
+    """A hard boundary outranks every allowlist tier."""
+    if name in _PRIVILEGE_TOOLS:
+        return f"{name} escalates privileges"
+    if any(
+        arg in {"--no-sandbox", "+s", "u+s", "g+s", "--privileged", "--cap-add", "--security-opt"}
+        or arg.startswith("--userns=")
+        for arg in args
+    ):
+        return "privilege escalation or setuid change"
+    if name in _DESTRUCTIVE_TOOLS:
+        return f"{name} is destructive"
+    destructive_flag = next(
+        (arg for arg in args if arg in _DESTROY_FLAGS), None
+    )
+    if destructive_flag:
+        return f"{name} uses destructive option {destructive_flag}"
+    credential = _credential_reason(segment, args)
+    if credential:
+        return credential
+    sub = next((arg for arg in args if not arg.startswith("-")), "")
+    if (name == "docker" and sub == "login") or (
+        name == "git" and sub.startswith("credential")
+    ):
+        return f"{name} {sub} accesses stored credentials"
+    outbound = _outbound_reason(name, args)
+    if outbound:
+        return outbound
+    write = _is_write_command(name, args)
+    if write:
+        check_args = _path_check_args(name, args)
+        outside = _outside_path_reason(check_args, settings)
+        if outside:
+            return outside
+        for arg in check_args:
+            candidate = _path_arg(arg)
+            if candidate and PurePath(candidate).name.lower() in _SELF_MODIFY_NAMES:
+                return f"{name} changes LEO's own configuration ({PurePath(candidate).name})"
+    else:
+        known = (
+            name in _SAFE_COMMANDS
+            or name in _SAFE_REINTERPRETED
+            or name in _TIER_HANDLERS
+            or name in _MUTATING_COMMANDS
+            or name in _READ_ONLY_COMMANDS
+            or name in _DEV_TEST_TOOLS
+            or name in _PACKAGE_MANAGERS
+            or name in _NETWORK_TOOLS
+            or name == "gh"
+        )
+        if not known:
+            outside = _outside_path_reason([name, *args], settings)
+            if outside:
+                return outside
+    return None
+
+
+def _script_tier(
+    name: str, args: list[str], settings: Settings
+) -> tuple[RiskLevel, str]:
+    if any(arg in {"-c", "-e", "-p", "--eval", "--command"} for arg in args):
+        return RiskLevel.HIGH, f"{name} evaluates arbitrary inline code"
+    if args and args[0] == "-m":
+        module = args[1] if len(args) > 1 else "?"
+        return RiskLevel.HIGH, f"{name} -m {module} runs module code not on the safe list"
+    script = next((arg for arg in args if not arg.startswith("-")), None)
+    if script is None:
+        return RiskLevel.HIGH, f"{name} runs an interpreter with no script"
+    if script.endswith(_SHELL_SCRIPTS) or Path(script).suffix in {".py", ".js", ".mjs", ".cjs", ".ts", ".rb", ".pl", ".php"}:
+        outside = _outside_path_reason([script], settings)
+        if outside:
+            return RiskLevel.HIGH, outside
+        return RiskLevel.MEDIUM, f"{name} runs workspace script {PurePath(script).name}"
+    return RiskLevel.HIGH, f"{name} runs an opaque target ({script})"
+
+
+def _package_tier(
+    name: str, args: list[str], settings: Settings
+) -> tuple[RiskLevel, str]:
+    subs = [arg for arg in args if not arg.startswith("-")]
+    if name == "uv" and subs and subs[0] == "pip":
+        subs = subs[1:]
+    sub = subs[0] if subs else ""
+    if not sub or sub in _PACKAGE_READ:
+        return RiskLevel.LOW, f"{name} reads package metadata"
+    if sub in {"publish", "release"}:
+        return RiskLevel.HIGH, f"{name} {sub} publishes a package to a registry"
+    if sub in {"uninstall", "remove"}:
+        return RiskLevel.HIGH, f"{name} {sub} removes an installed package"
+    if any(arg.startswith("git+") or "://" in arg for arg in args):
+        return RiskLevel.HIGH, f"{name} installs from a remote source"
+    if any(arg in {"-g", "--global", "--user"} for arg in args):
+        return RiskLevel.HIGH, f"{name} {sub} writes outside the workspace"
+    outside = _outside_path_reason(args, settings)
+    if outside:
+        return RiskLevel.HIGH, outside
+    if sub in _PACKAGE_WRITE:
+        return RiskLevel.MEDIUM, f"{name} {sub} changes the workspace environment"
+    return RiskLevel.MEDIUM, f"{name} {sub} is not on the read-only list"
+
+
+def _gh_tier(name: str, args: list[str]) -> tuple[RiskLevel, str]:
+    sub = next((arg for arg in args if not arg.startswith("-")), "")
+    if not sub or sub == "help":
+        return RiskLevel.LOW, "gh help read-out"
+    if sub == "auth":
+        return RiskLevel.HIGH, "gh accesses stored credentials"
+    if sub == "api":
+        return RiskLevel.HIGH, "gh api sends an arbitrary GitHub request"
+    if sub not in _READ_ONLY_GH:
+        return RiskLevel.MEDIUM, f"gh {sub} is not on the read-only list"
+    rest = args[args.index(sub) + 1 :]
+    verb = next((arg for arg in rest if not arg.startswith("-")), "")
+    if verb in _GH_WRITE_PREFIXES:
+        return RiskLevel.HIGH, f"gh {sub} {verb} changes remote state"
+    if verb and verb not in {"list", "view", "diff", "checks", "status", "show", "get", "download"}:
+        return RiskLevel.MEDIUM, f"gh {sub} {verb} is not on the read-only list"
+    return RiskLevel.LOW, f"gh {sub} reads remote state"
+
+
+def _dev_tool_tier(
+    name: str, args: list[str], settings: Settings
+) -> tuple[RiskLevel, str] | None:
+    if name in _DEV_TEST_TOOLS:
+        # LOW so tests run without a prompt, but never described as read-only:
+        # the suite writes caches, artifacts and temp databases.
+        return RiskLevel.LOW, f"{name} runs the test/verification suite, which writes build artifacts"
+    if name in _PACKAGE_MANAGERS:
+        return _package_tier(name, args, settings)
+    if name == "gh":
+        return _gh_tier(name, args)
+    if name in {"make", "cmake", "ninja", "gradle", "mvn", "dotnet", "swift", "deno", "go", "cargo"}:
+        target = next((arg for arg in args if not arg.startswith("-")), "")
+        if target in _SAFE_MAKE_TARGETS or target in _SAFE_CARGO or not target:
+            return RiskLevel.LOW, f"{name} runs a verification target"
+        return RiskLevel.MEDIUM, f"{name} runs project target {target}"
+    return None
+
+
+def _segment_tier(segment: str, settings: Settings) -> tuple[RiskLevel, str]:
     try:
         tokens = shlex.split(segment)
     except ValueError:
@@ -536,19 +1104,55 @@ def _segment_tier(segment: str) -> tuple[RiskLevel, str]:
         while tokens and (_ENV_ASSIGN.match(tokens[0]) or tokens[0] == "-i"):
             tokens.pop(0)
         if not tokens:
-            return RiskLevel.LOW, "environment read-out"
+            return RiskLevel.HIGH, "env lists the whole process environment (may expose credentials)"
     if tokens[0] in {"command", "builtin"}:
         tokens.pop(0)
         if tokens and tokens[0] in {"-v", "-V"}:
             return RiskLevel.LOW, "command lookup"
         if not tokens:
             return RiskLevel.LOW, "command lookup"
-    if tokens[0] in {"sudo", "doas", "su", "eval", "exec"}:
+    if tokens[0] in {"sudo", "doas", "su", "eval", "exec"} | _PRIVILEGE_TOOLS:
         return RiskLevel.HIGH, f"{tokens[0]} escalates privileges"
     name = PurePath(tokens[0]).name
     args = tokens[1:]
+    # An unsafe git global option outranks the read-only verdict: `-c` injects
+    # config (e.g. core.fsmonitor, which `git status` executes) and the
+    # --git-dir/--work-tree family relocates the repository, so neither the
+    # verb nor the scope check can make the command safe.
+    if name == "git":
+        unsafe = _git_unsafe_option(args)
+        if unsafe is not None:
+            return (
+                RiskLevel.HIGH,
+                f"git global option {unsafe} injects configuration or relocates the repository",
+            )
+    # A read-only git form stays low even when it names another repository with
+    # `-C`, but only once that directory is inside a trusted root: a repository
+    # outside the workspace is not something a silent run should inspect.
+    if name == "git" and _reinterpreted_safe(name, args):
+        scope = _git_scope_option(args)
+        if scope is not None and _outside_path_reason([scope], settings) is not None:
+            return (
+                RiskLevel.MEDIUM,
+                f"git inspects a repository outside the workspace ({scope})",
+            )
+        return RiskLevel.LOW, "git read-only form"
+    boundary = _boundary_reason(name, args, segment, settings)
+    if boundary:
+        return RiskLevel.HIGH, boundary
+    if name == "printenv" and not args:
+        return RiskLevel.HIGH, "printenv lists the whole process environment (may expose credentials)"
     if name in _SAFE_COMMANDS:
         return RiskLevel.LOW, f"{name} is read-only"
+    if name in {"python", "python3", "node", "bash", "sh", "zsh", "perl", "ruby", "php"}:
+        if _reinterpreted_safe(name, args):
+            return RiskLevel.LOW, f"{name} read-only form"
+        return _script_tier(name, args, settings)
+    dev_tier = _dev_tool_tier(name, args, settings)
+    if dev_tier is not None and not (
+        name in _SAFE_REINTERPRETED and _reinterpreted_safe(name, args)
+    ):
+        return dev_tier
     if name in _SAFE_REINTERPRETED:
         if _reinterpreted_safe(name, args):
             return RiskLevel.LOW, f"{name} read-only form"
@@ -560,9 +1164,12 @@ def _segment_tier(segment: str) -> tuple[RiskLevel, str]:
         return _write_tier(name, args)
     if name in _READ_ONLY_COMMANDS:
         return RiskLevel.LOW, f"{name} is read-only"
-    if name in _DESTRUCTIVE_COMMANDS:
+    if name in _DESTRUCTIVE_TOOLS:
         return RiskLevel.HIGH, f"{name} is destructive"
-    return RiskLevel.HIGH, f"unclassified command ({name})"
+    # An unrecognised executable inside the workspace is reviewable, not
+    # automatically a human approval: it runs with the shell tool's cwd and the
+    # boundary checks above found no destructive/credential/outbound path.
+    return RiskLevel.MEDIUM, f"unrecognised command ({name}) in the workspace; audit it"
 
 
 def _redirect_is_bounded(text: str, settings: Settings) -> bool:
@@ -599,8 +1206,19 @@ def _redirect_is_bounded(text: str, settings: Settings) -> bool:
     return True
 
 
-def assess_command(command: str, settings: Settings) -> tuple[RiskLevel, str]:
-    """Return ``(risk, reason)`` for one shell command line."""
+def assess_command(command: str, settings: Settings) -> tuple[RiskLevel, RiskReason]:
+    """Return ``(risk, reason)`` for one shell command line.
+
+    Every HIGH outcome is tagged ``trustable=False`` here, at the classifier
+    boundary. New HIGH reasons cannot silently become grantable or reviewable by
+    changing their wording.
+    """
+    risk, reason = _assess_command(command, settings)
+    return risk, RiskReason(reason, trustable=risk is not RiskLevel.HIGH)
+
+
+def _assess_command(command: str, settings: Settings) -> tuple[RiskLevel, str]:
+    """Classify one shell command line before the trust flag is attached."""
     shell = settings.security
     if not shell.shell_enabled:
         return RiskLevel.HIGH, "shell disabled by security.shell_enabled"
@@ -617,16 +1235,54 @@ def assess_command(command: str, settings: Settings) -> tuple[RiskLevel, str]:
     if _has_substitution(text):
         return RiskLevel.HIGH, "command substitution"
     has_redirect = _has_redirect(text)
-    if has_redirect and not _redirect_is_bounded(text, settings):
-        return RiskLevel.HIGH, "redirection outside allowed roots"
+    if has_redirect:
+        for raw in _redirect_targets(text):
+            name = PurePath(raw.strip("'\"")).name.lower()
+            if name in _SELF_MODIFY_NAMES or name in _SECRET_FILE_NAMES or name.endswith(
+                _SENSITIVE_SUFFIXES
+            ):
+                return RiskLevel.HIGH, f"redirection writes a protected file ({name})"
+        if not _redirect_is_bounded(text, settings):
+            return RiskLevel.HIGH, "redirection outside allowed roots"
     segments = _split_segments(text)
     decision: tuple[RiskLevel, str] = (RiskLevel.LOW, "read-only command line")
     for segment in segments:
-        tier, reason = _segment_tier(segment)
+        try:
+            words = shlex.split(segment)
+        except ValueError:
+            words = []
+        if words and PurePath(words[0]).name == "cd" and len(words) > 1:
+            outside = _outside_path_reason(words[1:2], settings)
+            if outside:
+                return RiskLevel.HIGH, outside
+        tier, reason = _segment_tier(segment, settings)
         if tier is RiskLevel.HIGH:
             return RiskLevel.HIGH, reason
         if tier is RiskLevel.MEDIUM:
             decision = (RiskLevel.MEDIUM, reason)
+        elif decision[1] == "read-only command line":
+            decision = (RiskLevel.LOW, reason)
     if has_redirect and decision[0] is RiskLevel.LOW:
         decision = (RiskLevel.MEDIUM, "bounded redirection")
     return decision
+
+
+def card_reason(command: str, settings: Settings | None = None) -> str:
+    """Explain a stored command on an approval card without altering policy.
+
+    Older approval rows carry only the generic "high-risk action" reason. The
+    literal command shown on the card is enough to name a specific risk using
+    the same classifier, so the operator can see what they are authorising.
+
+    ``settings`` is the live configuration the call was actually gated with.
+    Defaulting to ``Settings()`` here would explain the command under default
+    policy and could print a reason the gate never used.
+    """
+    text = str(command or "").strip()
+    if not text:
+        return "no command text was stored for this approval"
+    try:
+        live = settings if settings is not None else Settings.load()
+        return assess_command(text, live)[1]
+    except Exception:  # noqa: BLE001 - card copy must never break presentation
+        return "the command was classified high risk by the shell policy"

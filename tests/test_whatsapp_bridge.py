@@ -723,12 +723,41 @@ async def test_status_and_events_never_forward_secrets(h):
 
     events = h.manager.events
     assert events and events[0]["event"] == "qr"
-    assert set(events[0]) <= {"event", "phase", "state", "error", "code", "sequence", "rotation", "has_signer"}
+    assert set(events[0]) <= {"event", "phase", "state", "error", "code", "reason", "sequence", "rotation", "has_signer"}
     assert LEAK_TOKEN not in repr(events)
     assert token not in repr(events)
     assert h.auth not in repr(events)
     assert _data_uri() not in repr(events)
     assert LEAK_TOKEN not in " ".join(h.manager.diagnostics())
+
+
+async def test_dropped_poll_vote_is_logged_with_its_cause(h, caplog):
+    """A poll vote the bridge cannot use must leave a log line (#110).
+
+    The tap reached WhatsApp and the vote was discarded inside a
+    ``catch(() => {})``, so from the outside the poll looked broken with no
+    evidence anywhere. Every drop now names its reason, and the reason
+    reaches the journal rather than dying in an in-memory deque.
+    """
+    await _started(h)
+    with caplog.at_level("INFO", logger="leo.integrations.whatsapp_bridge"):
+        h.processes[0].stdout.push(json.dumps({
+            "ts": 1, "event": "poll_vote_dropped", "reason": "unknown_option", "sequence": 9,
+        }))
+        await asyncio.sleep(0.05)
+
+    events = h.manager.events
+    assert events and events[-1]["event"] == "poll_vote_dropped"
+    assert events[-1]["reason"] == "unknown_option"
+    logged = " ".join(
+        f"{record.getMessage()} {getattr(record, 'event', '')} {getattr(record, 'error', '')}"
+        for record in caplog.records
+    )
+    assert "whatsapp bridge event" in logged
+    # The reason has to survive into the log line itself; the JsonFormatter
+    # only renders its allowlisted extra keys, so `reason` rides in `error`.
+    assert "unknown_option" in logged
+    assert "poll_vote_dropped" in logged
 
 
 async def test_long_child_lines_are_redacted_before_truncation(h):
@@ -1222,6 +1251,19 @@ const baileysStub = {
     sockets.push(sock);
     return sock;
   },
+  // Test doubles for the poll-vote path: the real decryptPollVote is Baileys
+  // crypto; the harness only proves the bridge calls it with the right
+  // context and forwards the decrypted selection.
+  decryptCalls: [],
+  getKeyAuthor: (key, meId) => (key?.fromMe ? meId : key?.participant || key?.remoteJid) || '',
+  decryptPollVote: ({ encPayload, encIv }, { pollCreatorJid, pollMsgId, pollEncKey, voterJid }) => {
+    baileysStub.decryptCalls.push({ pollCreatorJid, pollMsgId, pollEncKey, voterJid, encPayload, encIv });
+    if (!pollCreatorJid || !pollMsgId || !pollEncKey || !voterJid) throw new Error('missing decrypt context');
+    // Real Baileys returns SHA-256 hashes of the option names, because
+    // PollVoteMessage.selectedOptions is a repeated `bytes` field. Returning
+    // the plain name here is what hid the bug in #110.
+    return { selectedOptions: [crypto.createHash('sha256').update('Approve', 'utf8').digest()] };
+  },
 };
 """
 
@@ -1701,3 +1743,346 @@ def test_package_and_bridge_contract():
     if node:
         check = subprocess.run([node, "--check", str(BRIDGE_DIR / "bridge.js")], capture_output=True, timeout=30)
         assert check.returncode == 0, check.stderr.decode("utf-8", "replace")
+
+
+# --- Read receipts: an accepted message must be acknowledged once ------------
+
+_BRIDGE_HARNESS_RECEIPT_EPILOGUE = r"""
+const reads = [];
+socket = {
+  ev: makeEv(), end() {}, user: {},
+  readMessages: async (keys) => { reads.push(keys); },
+};
+state.phase = 'connected';
+state.linked = true;
+const inbound = (id, text) => ({
+  type: 'notify',
+  messages: [{
+    key: { id, remoteJid: '15551234567@s.whatsapp.net', fromMe: false },
+    message: { conversation: text },
+    messageTimestamp: 1700000000,
+  }],
+});
+handleMessagesUpsert(inbound('MSG1', 'hello'));
+await new Promise((resolve) => setTimeout(resolve, 20));
+if (reads.length !== 1) throw new Error('expected one read receipt, got ' + reads.length);
+if (reads[0].length !== 1) throw new Error('receipt batch must hold exactly one key');
+const receipt = reads[0][0];
+if (receipt.id !== 'MSG1') throw new Error('receipt carried the wrong message id');
+if (receipt.remoteJid !== '15551234567@s.whatsapp.net') throw new Error('receipt carried the wrong chat');
+if (receipt.fromMe !== false) throw new Error('receipt must be for an inbound message');
+
+// Not connected: never claim a read we cannot send.
+state.phase = 'idle';
+handleMessagesUpsert(inbound('MSG2', 'while offline'));
+await new Promise((resolve) => setTimeout(resolve, 20));
+if (reads.length !== 1) throw new Error('a receipt was sent while not connected');
+
+// A failing receipt must never break ingestion.
+state.phase = 'connected';
+socket = {
+  ev: makeEv(), end() {}, user: {},
+  readMessages: async () => { throw new Error('receipt failed'); },
+};
+handleMessagesUpsert(inbound('MSG3', 'third'));
+await new Promise((resolve) => setTimeout(resolve, 20));
+process.stdout.write('READ_RECEIPTS_OK\n');
+"""
+
+
+def test_inbound_messages_are_marked_read(tmp_path: Path):
+    """A delivered message must be acknowledged so the sender's ticks turn blue.
+
+    Baileys' automatic receipts stay off (markOnlineOnConnect: false makes every
+    inbound receipt type 'inactive'), so the bridge sends readMessages() itself.
+    """
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node is not installed")
+    session_dir = tmp_path / "alice"
+    session_dir.mkdir(parents=True, exist_ok=True)
+    (session_dir / "owner.json").write_text(json.dumps({"owner_id": "alice"}), encoding="utf-8")
+
+    source = (BRIDGE_DIR / "bridge.js").read_text(encoding="utf-8")
+    if source.startswith("#!"):
+        source = source.split("\n", 1)[1]
+    source = re.sub(r"^import .*;\s*$", "", source, flags=re.MULTILINE)
+    source = source.replace("await import('@whiskeysockets/baileys')", "baileysStub")
+    assert "await import(" not in source
+    harness = tmp_path / "bridge_receipt_harness.mjs"
+    harness.write_text(
+        _BRIDGE_HARNESS_PRELUDE + source + _BRIDGE_HARNESS_RECEIPT_EPILOGUE,
+        encoding="utf-8",
+    )
+
+    env = {
+        "PATH": os.environ.get("PATH", ""),
+        "LEO_WHATSAPP_BRIDGE_TOKEN": "a" * 40,
+        "LEO_WHATSAPP_ACTOR": "alice",
+        "LEO_WHATSAPP_SESSION_ROOT": str(tmp_path),
+        "LEO_WHATSAPP_SESSION_DIR": str(session_dir),
+        "LEO_WHATSAPP_BRIDGE_FD": "3",
+        "LEO_WHATSAPP_BRIDGE_PORT": "12345",
+    }
+    result = subprocess.run(
+        [node, str(harness)], cwd=str(tmp_path), env=env,
+        capture_output=True, text=True, timeout=30,
+    )
+    assert result.returncode == 0, result.stderr + result.stdout
+    assert "READ_RECEIPTS_OK" in result.stdout, result.stdout + result.stderr
+
+
+# --- Poll votes are decrypted in the bridge -----------------------------------
+
+_BRIDGE_HARNESS_POLL_VOTE_EPILOGUE = r"""
+// Baileys 7.0.0-rc13 never emits poll votes as messages.update — the branch
+// that decrypts them is commented out — so the bridge decrypts the
+// pollUpdateMessage itself. A vote on an approval poll must reach the queue
+// as a poll_vote, and a vote on any other poll must be ignored.
+const secret = new Uint8Array(32).fill(7);
+socket = {
+  ev: makeEv(), end() {}, user: { id: '971505828347:12@s.whatsapp.net' },
+  sendMessage: async (to, _content) => ({
+    key: { id: 'POLL1', remoteJid: to, fromMe: true },
+    messageContextInfo: { messageSecret: secret },
+  }),
+};
+state.phase = 'connected';
+state.linked = true;
+// Send the approval poll through the real route so sentPolls holds the
+// secret that decrypts its votes.
+const pollRes = { status(c) { this.code = c; return this; }, json(p) { this.payload = p; return this; } };
+await routes.get('POST /send-poll')(
+  { body: { to: '923066163246@s.whatsapp.net', question: 'Run a shell command?', options: ['Approve', 'Deny'] } },
+  pollRes, (err) => { throw err; },
+);
+if (!pollRes.payload || pollRes.payload.id !== 'POLL1') throw new Error('poll was not sent, got ' + JSON.stringify(pollRes.payload));
+// A vote on the approval poll: decrypt and forward as poll_vote.
+const vote = {
+  type: 'notify',
+  messages: [{
+    key: { id: 'VOTE1', remoteJid: '923066163246@s.whatsapp.net', fromMe: false },
+    message: {
+      pollUpdateMessage: {
+        pollCreationMessageKey: { id: 'POLL1', remoteJid: '923066163246@s.whatsapp.net', fromMe: true },
+        vote: { encPayload: new Uint8Array([1, 2, 3]), encIv: new Uint8Array([4, 5, 6]) },
+      },
+    },
+    messageTimestamp: 1700000000,
+  }],
+};
+handleMessagesUpsert(vote);
+await new Promise((resolve) => setTimeout(resolve, 50));
+const votes = messageQueue.filter((m) => m.type === 'poll_vote');
+if (votes.length !== 1) throw new Error('expected one poll_vote, got ' + votes.length);
+const forwarded = votes[0];
+if (forwarded.poll_id !== 'POLL1') throw new Error('poll_vote carried the wrong poll id');
+if (forwarded.option !== 'Approve') throw new Error('poll_vote carried the wrong option');
+if (forwarded.sender !== '923066163246@s.whatsapp.net') throw new Error('poll_vote carried the wrong sender');
+if (forwarded.chat !== '923066163246@s.whatsapp.net') throw new Error('poll_vote carried the wrong chat');
+if (baileysStub.decryptCalls.length !== 1) throw new Error('expected one decrypt call, got ' + baileysStub.decryptCalls.length);
+const call = baileysStub.decryptCalls[0];
+if (call.pollMsgId !== 'POLL1') throw new Error('decrypt called with the wrong poll id');
+if (call.pollCreatorJid !== '971505828347@s.whatsapp.net') throw new Error('decrypt called with the wrong creator, got ' + call.pollCreatorJid);
+if (call.voterJid !== '923066163246@s.whatsapp.net') throw new Error('decrypt called with the wrong voter');
+if (call.pollEncKey !== secret) throw new Error('decrypt called without the poll secret');
+// A vote on a poll this device never sent: ignored, never decrypted.
+const stranger = {
+  type: 'notify',
+  messages: [{
+    key: { id: 'VOTE2', remoteJid: '923066163246@s.whatsapp.net', fromMe: false },
+    message: {
+      pollUpdateMessage: {
+        pollCreationMessageKey: { id: 'POLL9', remoteJid: '923066163246@s.whatsapp.net', fromMe: true },
+        vote: { encPayload: new Uint8Array([9]), encIv: new Uint8Array([9]) },
+      },
+    },
+    messageTimestamp: 1700000001,
+  }],
+};
+// Capture the bridge's NDJSON events so a drop can be asserted. Bridge lines
+// are JSON objects with an `event` field; every other write passes through.
+const emitted = [];
+const realStdoutWrite = process.stdout.write.bind(process.stdout);
+process.stdout.write = (chunk, ...rest) => {
+  let parsed = null;
+  try { parsed = JSON.parse(String(chunk)); } catch { parsed = null; }
+  if (parsed && typeof parsed === 'object' && typeof parsed.event === 'string') {
+    emitted.push(parsed);
+    return true;
+  }
+  return realStdoutWrite(chunk, ...rest);
+};
+
+handleMessagesUpsert(stranger);
+await new Promise((resolve) => setTimeout(resolve, 50));
+if (messageQueue.filter((m) => m.type === 'poll_vote').length !== 1) throw new Error('a vote on an unknown poll was forwarded');
+if (baileysStub.decryptCalls.length !== 1) throw new Error('a vote on an unknown poll was decrypted');
+// A dropped vote must name its cause, never vanish: the whole reason #110
+// could not be diagnosed was a catch that swallowed the failure.
+const drops = emitted.filter((e) => e.event === 'poll_vote_dropped');
+if (drops.length !== 1) throw new Error('expected one poll_vote_dropped, got ' + drops.length);
+if (drops[0].reason !== 'unknown_poll') throw new Error('poll_vote_dropped named the wrong cause: ' + drops[0].reason);
+process.stdout.write('POLL_VOTE_OK\\n');
+"""
+
+
+def test_poll_vote_is_decrypted_and_forwarded(tmp_path: Path):
+    """A vote on an approval poll must reach the queue as a poll_vote.
+
+    Baileys never emits poll votes as messages.update in 7.0.0-rc13 (the
+    decrypt branch is commented out), so the bridge decrypts the
+    pollUpdateMessage itself with the secret captured at send time. This is
+    the live failure from 30 Nov 2026: the poll went out, the user tapped
+    Approve, and nothing came back.
+    """
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node is not installed")
+    session_dir = tmp_path / "alice"
+    session_dir.mkdir(parents=True, exist_ok=True)
+    (session_dir / "owner.json").write_text(json.dumps({"owner_id": "alice"}), encoding="utf-8")
+
+    source = (BRIDGE_DIR / "bridge.js").read_text(encoding="utf-8")
+    if source.startswith("#!"):
+        source = source.split("\n", 1)[1]
+    source = re.sub(r"^import .*;\s*$", "", source, flags=re.MULTILINE)
+    # Both forms must be stubbed: the vote path resolves the module through
+    # the cached baileysModule() helper, whose import is not awaited inline,
+    # so rewriting only "await import(" would leave a real package import.
+    source = source.replace("import('@whiskeysockets/baileys')", "Promise.resolve(baileysStub)")
+    assert "import('@whiskeysockets/baileys')" not in source
+    harness = tmp_path / "bridge_poll_vote_harness.mjs"
+    harness.write_text(
+        _BRIDGE_HARNESS_PRELUDE + source + _BRIDGE_HARNESS_POLL_VOTE_EPILOGUE,
+        encoding="utf-8",
+    )
+
+    env = {
+        "PATH": os.environ.get("PATH", ""),
+        "LEO_WHATSAPP_BRIDGE_TOKEN": "a" * 40,
+        "LEO_WHATSAPP_ACTOR": "alice",
+        "LEO_WHATSAPP_SESSION_ROOT": str(tmp_path),
+        "LEO_WHATSAPP_SESSION_DIR": str(session_dir),
+        "LEO_WHATSAPP_BRIDGE_FD": "3",
+        "LEO_WHATSAPP_BRIDGE_PORT": "12345",
+    }
+    result = subprocess.run(
+        [node, str(harness)], cwd=str(tmp_path), env=env,
+        capture_output=True, text=True, timeout=30,
+    )
+    assert result.returncode == 0, result.stderr + result.stdout
+    assert "POLL_VOTE_OK" in result.stdout, result.stdout + result.stderr
+
+
+# --- Inbound media keeps its real MIME type --------------------------------
+
+_BRIDGE_HARNESS_MEDIA_EPILOGUE = r"""
+try {
+const mediaBytes = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46]);
+baileysStub.downloadMediaMessage = async () => mediaBytes;
+
+// 1. The descriptor must keep the provider's MIME type, not flatten it to a
+// generic binary type. A photo arrives as 'image/jpeg; codecs=...' and the
+// '/' plus the parameters are what the old sanitizer destroyed.
+const descriptor = extractMediaDescriptor({
+  imageMessage: { mimetype: 'image/jpeg; codecs=h264', fileLength: 8, mediaKey: 'k' },
+});
+if (!descriptor) throw new Error('image descriptor was not recognised');
+if (descriptor.mime !== 'image/jpeg') {
+  throw new Error('descriptor mime was mangled: ' + descriptor.mime);
+}
+
+// 2. A hostile mimetype must fail closed to the generic type, never reach a
+// header value with a CRLF or an injected parameter.
+const hostile = extractMediaDescriptor({
+  imageMessage: { mimetype: 'image/jpeg\r\nX-Evil: 1', fileLength: 8 },
+});
+if (hostile.mime !== 'application/octet-stream') {
+  throw new Error('mime header injection was not stripped: ' + JSON.stringify(hostile.mime));
+}
+
+// 3. The /media response must report the same real type.
+mediaStore.set('m1', {
+  id: 'MID1',
+  key: { id: 'MID1', remoteJid: '15551234567@s.whatsapp.net' },
+  message: { imageMessage: { mimetype: 'image/jpeg', mediaKey: 'k' } },
+  mime: 'image/jpeg',
+  createdAt: Date.now(),
+});
+socket = { ev: makeEv(), end() {}, user: {}, updateMediaMessage: async (msg) => msg };
+const res = {
+  headers: {},
+  setHeader(name, value) { this.headers[String(name).toLowerCase()] = value; },
+  status(code) { this.code = code; return this; },
+  json(payload) { this.payload = payload; return this; },
+  send(body) { this.body = body; },
+};
+let nextErr = null;
+await routes.get('POST /media')(
+  { body: { media_id: 'm1', message_id: 'MID1' } },
+  res,
+  (err) => { nextErr = err; },
+);
+if (nextErr) throw nextErr;
+if (res.code !== undefined) throw new Error('media fetch failed: ' + JSON.stringify(res.payload));
+if (res.headers['x-media-type'] !== 'image/jpeg') {
+  throw new Error('response mime was mangled: ' + res.headers['x-media-type']);
+}
+if (!res.body || res.body.length !== mediaBytes.length) {
+  throw new Error('media bytes were not returned');
+}
+process.stdout.write('MEDIA_MIME_OK\n');
+} catch (err) {
+  process.stdout.write('HARNESS_FAIL ' + (err && err.message) + '\n');
+  process.exit(1);
+}
+"""
+
+
+def test_inbound_media_keeps_its_real_mime_type(tmp_path: Path):
+    """A photo must reach Python typed as image/jpeg.
+
+    The bridge used to sanitize the provider's mimetype with the generic
+    error-code cleaner, which rejects the '/' every MIME type contains. Every
+    inbound photo therefore arrived as application/octet-stream and the
+    attachment store rejected it, so the operator got AttachmentError instead
+    of the picture.
+    """
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node is not installed")
+    session_dir = tmp_path / "alice"
+    session_dir.mkdir(parents=True, exist_ok=True)
+    (session_dir / "owner.json").write_text(json.dumps({"owner_id": "alice"}), encoding="utf-8")
+
+    source = (BRIDGE_DIR / "bridge.js").read_text(encoding="utf-8")
+    if source.startswith("#!"):
+        source = source.split("\n", 1)[1]
+    source = re.sub(r"^import .*;\s*$", "", source, flags=re.MULTILINE)
+    # Both forms must be stubbed: downloadMedia resolves the module through the
+    # cached baileysModule() helper, whose import is not awaited inline, so
+    # rewriting only "await import(" would leave a real package import here.
+    source = source.replace("import('@whiskeysockets/baileys')", "Promise.resolve(baileysStub)")
+    assert "import('@whiskeysockets/baileys')" not in source
+    harness = tmp_path / "bridge_media_harness.mjs"
+    harness.write_text(
+        _BRIDGE_HARNESS_PRELUDE + source + _BRIDGE_HARNESS_MEDIA_EPILOGUE,
+        encoding="utf-8",
+    )
+
+    env = {
+        "PATH": os.environ.get("PATH", ""),
+        "LEO_WHATSAPP_BRIDGE_TOKEN": "a" * 40,
+        "LEO_WHATSAPP_ACTOR": "alice",
+        "LEO_WHATSAPP_SESSION_ROOT": str(tmp_path),
+        "LEO_WHATSAPP_SESSION_DIR": str(session_dir),
+        "LEO_WHATSAPP_BRIDGE_FD": "3",
+        "LEO_WHATSAPP_BRIDGE_PORT": "12345",
+    }
+    result = subprocess.run(
+        [node, str(harness)], cwd=str(tmp_path), env=env,
+        capture_output=True, text=True, timeout=30,
+    )
+    assert result.returncode == 0, result.stderr + result.stdout
+    assert "MEDIA_MIME_OK" in result.stdout, result.stdout + result.stderr

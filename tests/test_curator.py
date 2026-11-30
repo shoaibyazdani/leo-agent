@@ -88,6 +88,26 @@ async def test_idle_skill_goes_stale_then_archived(env):
     assert all(entry["name"] != "stale-skill" for entry in env.skills.index_entries())
 
 
+async def test_a_flagged_skill_stays_stale_across_a_curator_pass(env):
+    """A state-only transition must not reset the idle clock (S6).
+
+    Flagging a skill stale used to stamp updated_at, so the next pass saw a
+    0-day-old skill, reactivated it, and the flag/reactivate cycle repeated
+    forever: the archive threshold was unreachable.
+    """
+    await _authored(env, "ping-pong-skill")
+    await _backdate(env, "ping-pong-skill", 15)
+    assert (await env.curator.scan())["staled"] == 1
+
+    idle_since = (await env.skills.usage("ping-pong-skill"))["updated_at"]
+    counts = await env.curator.scan()
+    # Still inside the stale window and not reactivated by the flag itself.
+    assert counts["reactivated"] == 0
+    assert counts["staled"] == 0
+    assert (await env.skills.usage("ping-pong-skill"))["state"] == "stale"
+    assert (await env.skills.usage("ping-pong-skill"))["updated_at"] == idle_since
+
+
 async def test_recent_activity_keeps_a_skill_active(env):
     await _authored(env, "fresh-skill")
     await _backdate(env, "fresh-skill", 2)

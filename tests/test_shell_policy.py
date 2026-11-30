@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import shutil
+import subprocess
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -12,7 +15,7 @@ from leo.contracts import RiskLevel, ToolCall
 from leo.events import EventBus
 from leo.security.permissions import ApprovalRequired, PermissionManagerImpl
 from leo.tools import ToolExecutorImpl, ToolRegistry, register_builtins
-from leo.tools.shell_policy import preflight, risk
+from leo.tools.shell_policy import assess_command, preflight, risk
 
 
 def _settings(mode: str = "smart", *, enabled: bool = True, deny: list[str] | None = None) -> Settings:
@@ -76,22 +79,51 @@ def test_smart_risk_classification() -> None:
         "sqlite3 db 'SELECT count(*) FROM kv'", "ps aux", "ss -lntp",
         "curl -s https://127.0.0.1:8765/health", "find leo -name '*.py'",
         "sed -n '1,20p' leo/core/app.py", "rg -n selfheal leo",
+        # a /pattern/ address range is a script, not an absolute path:
+        # it used to classify HIGH as "path outside the workspace"
+        "sed -n '/TODO/p' leo/core/app.py",
+        "sed -n '/<<<<<<</,/>>>>>>>/p' scripts/check-secrets.py | cut -c1-90",
         "cd /tmp && pytest -q",
+        # ordinary dev tools with bounded read-only forms
+        "gh pr list", "gh issue view 12", "uv pip list", "pip list",
+        "go test ./...", "cargo check", "make test",
     ):
         assert risk("shell", {"command": command}, settings) is RiskLevel.LOW, command
     for command in (
         # bounded, audited writes: they run, and the audit row says why
         "touch marker", "mkdir -p build", "git add .", "git commit -m 'x'",
         "systemctl restart leo-brain", "sqlite3 db 'DELETE FROM kv'",
-        "cp a b", "curl -o out.html https://x", "echo x > file",
+        "cp a b", "echo x > file",
+        # project scripts and dependency writes run under a bounded MEDIUM rule
+        "python scripts/check.py", "node scripts/build.js",
+        "bash scripts/deploy.sh", "uv run pytest",
+        "pip install -r requirements.txt", "npm run build",
+        "custom-dev-tool --check",
+        # awk/sed programs are evaluated, not path-checked: a /pattern/
+        # address or $1 field used to read as an outside/computed path
+        "awk '/tests\\/test_harden_config.py/,/},/' scripts/check-secrets.py",
+        "awk -F: '$1>1455 && $1<1500' scripts/check-secrets.py",
+        "sed -i '/foo/d' file.txt",
     ):
         assert risk("shell", {"command": command}, settings) is RiskLevel.MEDIUM, command
     for command in (
         # destructive, arbitrary-code or unreversible: still ask
         "rm -rf build", "python -c 'print(1)'", "node -e '1'",
         "git reset --hard", "git clean -fd", "git push --force origin main",
-        "git branch -D old", "unknown-binary --x", "echo x > /etc/leo-probe",
+        "git branch -D old", "echo x > /etc/leo-probe",
         "pytest; rm -rf build", "chmod -R 777 .",
+        # hard boundaries outrank any allowlist
+        "git push origin main", "gh auth status", "gh pr merge 7", "gh api /user",
+        "npm publish", "pip uninstall foo", "git credential fill",
+        "docker login --password-stdin", "ssh deploy@example.invalid",
+        "curl -d x https://example.invalid", "cat ~/.ssh/id_rsa",
+        "echo $API_KEY", "find . -delete", "xargs rm -rf build",
+        "chmod u+s script.sh", "mytool --force", "env",
+        "cd /etc && custom-dev-tool",
+        # but a real file operand outside the workspace still asks,
+        # even when the program itself looks like a path
+        "awk 'program' /etc/passwd", "awk -f /etc/passwd",
+        "sed -i 's/a/b/' /etc/hosts",
     ):
         assert risk("shell", {"command": command}, settings) is RiskLevel.HIGH, command
 
@@ -207,3 +239,239 @@ async def test_shell_approval_is_consumed_once(shell_env) -> None:
     replay = await env.executor.execute(call, approval_id=approval_id)
     assert not replay.success
     assert counter.read_text() == "x\n"
+
+
+def test_unknown_workspace_commands_are_reviewable_not_blanket_high() -> None:
+    settings = _settings()
+    tier, reason = assess_command("unknown-binary --x", settings)
+    assert tier is RiskLevel.MEDIUM
+    assert "unknown-binary" in reason
+
+    # A boundary the classifier can actually show still wins over "unknown".
+    for command in (
+        "unknown-binary --force",
+        "unknown-binary /etc/leo-secret",
+        "unknown-binary ../outside/tool",
+        "unknown-binary https://example.invalid/upload",
+        "unknown-binary --token abcd",
+        "unknown-binary $(id)",
+    ):
+        tier, reason = assess_command(command, settings)
+        assert tier is RiskLevel.HIGH, command
+        assert reason != "unclassified command (unknown-binary)", command
+
+
+def test_dev_tool_tiers_name_the_specific_rule() -> None:
+    settings = _settings()
+    expected = {
+        "pytest -q": (RiskLevel.LOW, "test"),
+        "python -m pytest -q": (RiskLevel.LOW, "read-only"),
+        "python scripts/check.py": (RiskLevel.MEDIUM, "workspace script"),
+        "node scripts/build.js": (RiskLevel.MEDIUM, "workspace script"),
+        "uv pip install -r requirements.txt": (RiskLevel.MEDIUM, "environment"),
+        "gh pr list": (RiskLevel.LOW, "reads remote state"),
+        "gh pr merge 7": (RiskLevel.HIGH, "remote state"),
+        "git add .": (RiskLevel.MEDIUM, "git write"),
+        "git push origin main": (RiskLevel.HIGH, "remote"),
+        "curl -s https://127.0.0.1:8765/health": (RiskLevel.LOW, "fetch"),
+        "curl -d x=https://example.invalid": (RiskLevel.HIGH, "external host"),
+        "cat ~/.ssh/id_rsa": (RiskLevel.HIGH, "credential"),
+        "sudo pytest -q": (RiskLevel.HIGH, "escalates privileges"),
+        "docker run --privileged img": (RiskLevel.HIGH, "privilege escalation"),
+        "echo secret > /etc/leo-secret": (RiskLevel.HIGH, "outside allowed roots"),
+        "echo x > leo.yaml": (RiskLevel.HIGH, "protected file"),
+        "echo x > .env": (RiskLevel.HIGH, "protected file"),
+    }
+    for command, (tier, fragment) in expected.items():
+        actual, reason = assess_command(command, settings)
+        assert actual is tier, (command, reason)
+        assert fragment in reason.lower(), (command, reason)
+
+
+async def test_read_only_and_ordinary_dev_commands_do_not_ask(shell_env) -> None:
+    env = shell_env
+    (env.tmp_path / "note.txt").write_text("hello", encoding="utf-8")
+    for command in (
+        "ls -la",
+        "git status",
+        "cat note.txt",
+        "grep -n hello note.txt",
+        "python -m pytest --collect-only",
+    ):
+        result = await env.executor.execute(ToolCall(
+            name="shell", arguments={"command": command, "cwd": str(env.tmp_path)},
+            actor="tester",
+        ))
+        assert result.decision != "needs_approval", command
+        assert result.risk is not RiskLevel.HIGH, command
+    row = await db.fetchone("SELECT COUNT(*) AS n FROM approvals")
+    assert row is None or row["n"] == 0
+
+
+def test_test_runner_is_low_but_never_called_read_only() -> None:
+    """``pytest`` runs code and writes artifacts; the card must not claim otherwise."""
+    settings = _settings()
+    for command in ("pytest -q", "pytest", "pytest tests/ -x"):
+        tier, reason = assess_command(command, settings)
+        assert tier is RiskLevel.LOW, (command, reason)
+        assert "read-only" not in reason.lower(), (command, reason)
+        assert "artifact" in reason.lower(), (command, reason)
+
+
+def test_git_dash_C_names_the_subcommand_not_the_directory() -> None:
+    """`git -C <dir> status` is a read of <dir>, not a git write."""
+    settings = _settings()
+    inside = str(settings.root)
+    tier, reason = assess_command(f"git -C {inside} status", settings)
+    assert tier is RiskLevel.LOW, reason
+    assert "read-only" in reason.lower(), reason
+
+    tier, reason = assess_command("git -C . status", settings)
+    assert tier is RiskLevel.LOW, reason
+
+    # A repository outside the workspace is not silently inspected.
+    tier, reason = assess_command("git -C /etc status", settings)
+    assert tier is RiskLevel.MEDIUM, reason
+    assert "outside the workspace" in reason.lower(), reason
+
+
+def test_git_dash_C_does_not_hide_a_real_write() -> None:
+    """The directory value must never be mistaken for the subcommand."""
+    settings = _settings()
+    tier, reason = assess_command("git -C /etc push origin main", settings)
+    assert tier is RiskLevel.HIGH, reason
+    assert "push" in reason.lower(), reason
+
+    tier, reason = assess_command("git -C . add .", settings)
+    assert tier is RiskLevel.MEDIUM, reason
+    assert "write" in reason.lower(), reason
+
+    tier, reason = assess_command("git -C /etc reset --hard", settings)
+    assert tier is RiskLevel.HIGH, reason
+
+
+def test_git_unsafe_global_option_after_benign_prefix_is_high() -> None:
+    """A poisoned global option must not be stepped over as a harmless pair.
+
+    `git status` executes core.fsmonitor, so `-c core.fsmonitor=<cmd>` is
+    arbitrary code execution. It used to be skipped as "the option and its
+    value" once any benign leading option (such as `-C <dir>`) was present,
+    leaving the whole command classified LOW behind the read-only git path.
+    """
+    settings = _settings()
+    poisoned = [
+        "git -C . -c core.fsmonitor=touch x status",
+        "git --config=core.fsmonitor=touch x status",
+        "git -c core.fsmonitor=touch x status",
+        "git -C . --git-dir=/tmp/evil status",
+        "git --git-dir=/tmp/evil status",
+        "git -C . --work-tree=/tmp/evil status",
+        "git -C . --exec-path=/tmp/evil status",
+        "git --config-env=core.fsmonitor=EVIL status",
+        "git -C . --namespace=evil status",
+        "git -C . --super-prefix=evil status",
+    ]
+    for command in poisoned:
+        tier, reason = assess_command(command, settings)
+        assert tier is RiskLevel.HIGH, (command, tier, reason)
+        assert "global option" in reason.lower(), (command, reason)
+
+    # The same options must be rejected even when the verb is a real write.
+    for command in (
+        "git -C . -c core.fsmonitor=touch x push origin main",
+        "git -C . --git-dir=/tmp/evil reset --hard",
+    ):
+        tier, reason = assess_command(command, settings)
+        assert tier is RiskLevel.HIGH, (command, tier, reason)
+
+
+def test_git_dash_c_alone_is_still_the_only_skipped_pair() -> None:
+    """Harden the fix without over-blocking legitimate git usage."""
+    settings = _settings()
+    # A bare -C <dir> stay LOW (inside the workspace) and is still read-only.
+    tier, reason = assess_command("git -C . status", settings)
+    assert tier is RiskLevel.LOW, reason
+
+    # Subcommand flags that merely look like -c must not be caught: after the
+    # subcommand, `-c` is `git grep`'s count flag, not config injection.
+    tier, reason = assess_command("git grep -c pattern", settings)
+    assert tier is RiskLevel.LOW, reason
+    assert "global option" not in reason.lower(), reason
+
+
+def test_git_attached_scope_value_still_checks_the_workspace() -> None:
+    """`git -C/etc status` must read like `git -C /etc status`, not like `-C .`.
+
+    Only the spaced and the `=` forms were split, so the attached form parsed as
+    an unknown flag and the command kept the in-workspace read-only verdict.
+    The verdict is over-cautious rather than load-bearing — see
+    ``test_git_rejects_attached_short_option_values`` — but an unrecognised
+    spelling of a repository-relocating option must never read as harmless.
+    """
+    settings = _settings()
+    for command in ("git -C/etc status", "git -C=/etc status"):
+        tier, reason = assess_command(command, settings)
+        assert tier is RiskLevel.MEDIUM, (command, tier, reason)
+        assert "outside the workspace" in reason.lower(), (command, reason)
+
+    # In-workspace spellings stay LOW.
+    for command in ("git -C . status", "git -C. status", f"git -C{settings.root} status"):
+        tier, reason = assess_command(command, settings)
+        assert tier is RiskLevel.LOW, (command, tier, reason)
+
+    # A write is still a write however the directory is spelled.
+    tier, reason = assess_command("git -C/etc push origin main", settings)
+    assert tier is RiskLevel.HIGH, reason
+    tier, reason = assess_command("git -C/etc reset --hard", settings)
+    assert tier is RiskLevel.HIGH, reason
+
+
+def test_git_attached_config_value_is_high() -> None:
+    """`git -ccore.fsmonitor=<cmd>` is the attached form of config injection.
+
+    It parses as an unknown global flag, so the command kept a non-read-only but
+    non-HIGH tier. Real git rejects the token instead of executing it, so this
+    is the conservative direction on a config-injecting spelling; the reason it
+    must stay HIGH is that a parser gap here would be a live hole the moment git
+    started accepting the form.
+    """
+    settings = _settings()
+    for command in (
+        "git -ccore.fsmonitor=touch x status",
+        "git -C/tmp -c core.fsmonitor=touch x status",
+        "git -ccore.fsmonitor=touch x push origin main",
+    ):
+        tier, reason = assess_command(command, settings)
+        assert tier is RiskLevel.HIGH, (command, tier, reason)
+        assert "global option" in reason.lower(), (command, reason)
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="git not installed")
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ("-C/etc", "status"),
+        ("-C=/etc", "status"),
+        ("-C.", "status"),
+        ("-ccore.fsmonitor=true", "status"),
+    ],
+)
+def test_git_rejects_attached_short_option_values(argv: tuple[str, ...]) -> None:
+    """The attached short-option spellings are refused by git, not honoured.
+
+    This is the test that keeps the classifier honest about *why* the attached
+    forms are unsafe: `-C`/`-c` take a separated value, so git exits non-zero
+    with "unknown option" before reading a repository or a config value. The
+    MEDIUM/HIGH verdicts on those tokens are therefore over-cautious, and the
+    suite must not be read as evidence that an attached value was ever executed.
+    """
+    result = subprocess.run(
+        ["git", *argv],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        cwd=Path(__file__).resolve().parent,
+    )
+
+    assert result.returncode != 0, (argv, result.stdout, result.stderr)
+    assert "unknown option" in result.stderr.lower(), (argv, result.stderr)

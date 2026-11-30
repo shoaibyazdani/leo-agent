@@ -160,6 +160,33 @@ async def test_drain_requires_handler_and_retries_turn_failures():
     assert (await gateway.outbox_stats())["processed"] == 1
 
 
+async def test_dead_lettered_row_is_not_claimed_again():
+    """A row that hit the attempt cap must stay dead.
+
+    ``failed`` is also the dead-letter status, so the claim query has to respect
+    the cap. Without that, every drain re-claimed the row and re-ran a turn that
+    could never deliver, which is what turned one stuck message into thousands
+    of failed attempts.
+    """
+    gateway = make_gateway()
+    await gateway.receive(msg(message_id="m-dead", text="doomed"))
+
+    async def handler(payload: dict) -> dict:
+        raise RuntimeError("always fails")
+
+    gateway.set_reply_handler(handler)
+    await gateway.drain_outbox(max_attempts=2)
+    await gateway.drain_outbox(max_attempts=2)
+    row = (await gateway.pending_outbox())[0]
+    assert row["attempts"] == 2, row
+
+    # Further drains must not touch it at all.
+    for _ in range(3):
+        summary = await gateway.drain_outbox(max_attempts=2)
+        assert summary["claimed"] == 0
+    assert (await gateway.pending_outbox())[0]["attempts"] == 2
+
+
 # ------------------------------------------- 2. atomic admission / idempotency / pinning
 
 

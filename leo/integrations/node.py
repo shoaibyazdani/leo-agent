@@ -125,7 +125,7 @@ class NodeClient:
             raise ValueError("remote node requires an endpoint")
         _check_endpoint(config.endpoint)
         self.config = config
-        self._client = client or httpx.AsyncClient(timeout=10.0)
+        self._client = client or httpx.AsyncClient(timeout=10.0, trust_env=False)
         self.observed_capabilities: dict[str, str] = {}
         self.protocol_version: str | None = None
         self._negotiated = False

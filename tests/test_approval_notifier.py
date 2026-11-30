@@ -543,3 +543,406 @@ async def test_review_notices_are_off_without_operator_config() -> None:
     await bus.emit("review.completed", review_id="rev_3", status="completed",
                    mode="review", staged=[{"proposal_id": "sprop_x", "skill": "x"}])
     assert adapter.sent == []
+
+
+# ---------------------------------------------------------------------------
+# origin routing: the card is asked where the work started
+#
+# A command approval used to go to the configured operator channel whatever
+# chat the work started in, so a WhatsApp turn or a group turn always bounced
+# the operator to their main DM. Now the card goes to the turn's origin chat
+# when that chat can carry a decision; an origin that cannot gets a short
+# text notice there and the card still goes to the operator channel. Schedule
+# cards keep the operator path: the schedule flow already shows that card in
+# the originating chat.
+
+
+class OriginGateway:
+    """A gateway with a telegram adapter and a WhatsApp adapter."""
+
+    def __init__(self, adapters: dict[str, KeyboardAdapter], events: EventBus | None = None) -> None:
+        self._adapters = adapters
+        self.events = events
+
+    def _adapter(self, channel: str):
+        return self._adapters[channel]
+
+
+def _origin_event(approval_id: str, origin_channel: str | None, origin_target: str | None) -> dict:
+    payload: dict[str, object] = {
+        "approval_id": approval_id,
+        "actor": "chat:telegram",
+        "action": "tool:shell",
+        "resource": "/root/workspace",
+        "risk": "high",
+        "command": "ls /tmp",
+    }
+    if origin_channel is not None:
+        payload["origin_channel"] = origin_channel
+    if origin_target is not None:
+        payload["origin_target"] = origin_target
+    return payload
+
+
+class PollAdapter(KeyboardAdapter):
+    """A WhatsApp adapter that can send a poll as the approval card."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.polls: list[tuple[str, str, list[str]]] = []
+
+    async def send_poll(self, target: str, question: str, options: list[str]) -> dict:
+        self.polls.append((target, question, list(options)))
+        return {"message_id": "poll_3EB0test"}
+
+
+@pytest.mark.asyncio
+async def test_whatsapp_origin_gets_a_tappable_poll_after_the_notice(monkeypatch) -> None:
+    """WhatsApp has no buttons, but a poll is tappable on a personal account:
+    after the plain-text approval, the origin chat gets an Approve/Deny poll,
+    and the poll message id is recorded in the approval's metadata so the
+    serve loop can map a vote back to the approval it decides."""
+    import json
+
+    from leo import db
+
+    monkeypatch.setenv("LEO_DB_PATH", str(db.get_db_path()))
+    bus = EventBus(persist=False)
+    telegram = KeyboardAdapter()
+    whatsapp = PollAdapter()
+    gateway = OriginGateway({"telegram": telegram, "whatsapp_web": whatsapp}, bus)
+    notifier = ApprovalNotifier(gateway, _settings(), events=bus)
+    assert notifier.start() is True
+
+    await _pending_approval("apr_poll", action="tool:shell")
+    await bus.emit("approval.requested", **_origin_event(
+        "apr_poll", "whatsapp_web", "923066163246@s.whatsapp.net"))
+
+    assert len(whatsapp.sent) == 1, "the plain-text approval still goes first"
+    assert len(whatsapp.polls) == 1, "then the tappable poll"
+    target, question, options = whatsapp.polls[0]
+    assert target == "923066163246@s.whatsapp.net"
+    assert question == "Run a shell command?", question
+    assert "tool:shell" not in question, "the poll names the action, not the tool id"
+    assert options == ["Approve", "Deny"]
+    row = await db.fetchone("SELECT metadata FROM approvals WHERE id=?", ("apr_poll",))
+    metadata = json.loads(row[0] or "{}")
+    assert metadata.get("poll_message_id") == "poll_3EB0test"
+
+
+def test_poll_question_names_the_action_in_plain_words() -> None:
+    """The poll question carries the friendly action name, never the tool id.
+
+    The live failure (30 Nov 2026): the poll asked \"Approve: tool:shell?\",
+    which names nothing. A shell approval names the action and its risk; a
+    file approval names the file.
+    """
+    from leo.security.notifier import _poll_question
+
+    assert _poll_question({
+        "action": "tool:shell", "risk_reason": "python runs arbitrary code",
+    }) == "Run a shell command — python runs arbitrary code?"
+    assert _poll_question({
+        "action": "tool:write_file",
+        "resource": "/root/hermes-workspace/leo-agent-import/leo/security/notifier.py",
+    }) == "Change a file leo/security/notifier.py?"
+    assert _poll_question({"action": "tool:shell"}) == "Run a shell command?"
+    assert _poll_question({}) == "Do something?"
+
+
+@pytest.mark.asyncio
+async def test_command_approval_goes_to_origin_chat_when_answerable(monkeypatch) -> None:
+    """A group turn is asked in the group, not bounced to the operator DM."""
+    from leo import db
+
+    monkeypatch.setenv("LEO_DB_PATH", str(db.get_db_path()))
+    bus = EventBus(persist=False)
+    telegram = KeyboardAdapter()
+    whatsapp = KeyboardAdapter()
+    gateway = OriginGateway({"telegram": telegram, "whatsapp_web": whatsapp}, bus)
+    notifier = ApprovalNotifier(gateway, _settings(), events=bus)
+    assert notifier.start() is True
+
+    await _pending_approval("apr_origin", action="tool:shell")
+    await bus.emit("approval.requested", **_origin_event("apr_origin", "telegram", "-100123456"))
+
+    assert len(telegram.sent) == 1
+    assert telegram.sent[0][0] == "-100123456"
+    assert "apr_origin" in telegram.sent[0][1]
+    assert telegram.markups[0] is not None, "the origin chat gets the decision buttons"
+    assert whatsapp.sent == []
+    assert notifier.stats()["sent"] == 1
+
+
+def test_friendly_what_says_what_leo_wants_to_do():
+    """The friendly approval sentence is plain English: the action as a
+    phrase, a file tool naming the file, a shell command carrying the risk
+    reason. The raw command is never shown."""
+    from leo.security.notifier import _friendly_what
+
+    assert _friendly_what({
+        "action": "tool:shell", "risk_reason": "git history or remote rewrite",
+    }) == "LEO wants to run a shell command — git history or remote rewrite."
+    assert _friendly_what({
+        "action": "tool:shell",
+    }) == "LEO wants to run a shell command."
+    assert _friendly_what({
+        "action": "tool:patch",
+        "resource": "/root/hermes-workspace/leo-agent-import/leo/security/notifier.py",
+    }) == "LEO wants to change a file leo/security/notifier.py."
+    assert _friendly_what({
+        "action": "tool:memory_forget",
+        "risk_reason": "deletes a stored memory row; there is no undelete",
+    }) == "LEO wants to delete a stored memory — deletes a stored memory row; there is no undelete."
+
+
+@pytest.mark.asyncio
+async def test_command_approval_falls_back_to_operator_for_whatsapp_origin(monkeypatch) -> None:
+    """WhatsApp cannot carry a card: the operator DM gets it, and WhatsApp gets
+    the full approval as plain text with APPROVE/DENY reply steps — not a
+    pointer to Telegram. The reply is the decision; there is no keyboard."""
+    from leo import db
+
+    monkeypatch.setenv("LEO_DB_PATH", str(db.get_db_path()))
+    bus = EventBus(persist=False)
+    telegram = KeyboardAdapter()
+    whatsapp = KeyboardAdapter()
+    gateway = OriginGateway({"telegram": telegram, "whatsapp_web": whatsapp}, bus)
+    notifier = ApprovalNotifier(gateway, _settings(), events=bus)
+    assert notifier.start() is True
+
+    await _pending_approval("apr_wa", action="tool:shell")
+    await bus.emit("approval.requested", **_origin_event(
+        "apr_wa", "whatsapp_web", "923066163246@s.whatsapp.net"))
+
+    assert len(telegram.sent) == 1
+    assert telegram.sent[0][0] == "525083981"
+    assert telegram.markups[0] is not None
+    assert len(whatsapp.sent) == 1
+    assert whatsapp.sent[0][0] == "923066163246@s.whatsapp.net"
+    assert "apr_wa" in whatsapp.sent[0][1]
+    assert "APPROVE apr_wa" in whatsapp.sent[0][1]
+    assert "DENY apr_wa" in whatsapp.sent[0][1]
+    assert "can't show the buttons here" not in whatsapp.sent[0][1]
+    assert whatsapp.markups[0] is None, "the plain-text approval has no keyboard"
+
+
+@pytest.mark.asyncio
+async def test_command_approval_without_origin_uses_operator(monkeypatch) -> None:
+    """No origin in the payload is the old behaviour: operator channel only."""
+    from leo import db
+
+    monkeypatch.setenv("LEO_DB_PATH", str(db.get_db_path()))
+    bus = EventBus(persist=False)
+    telegram = KeyboardAdapter()
+    whatsapp = KeyboardAdapter()
+    gateway = OriginGateway({"telegram": telegram, "whatsapp_web": whatsapp}, bus)
+    notifier = ApprovalNotifier(gateway, _settings(), events=bus)
+    assert notifier.start() is True
+
+    await _pending_approval("apr_no_origin", action="tool:shell")
+    await bus.emit("approval.requested", **_origin_event("apr_no_origin", None, None))
+
+    assert len(telegram.sent) == 1
+    assert telegram.sent[0][0] == "525083981"
+    assert whatsapp.sent == []
+
+
+@pytest.mark.asyncio
+async def test_origin_without_target_falls_back_silently(monkeypatch) -> None:
+    """An origin channel with no target cannot be addressed: no notice, no card there."""
+    from leo import db
+
+    monkeypatch.setenv("LEO_DB_PATH", str(db.get_db_path()))
+    bus = EventBus(persist=False)
+    telegram = KeyboardAdapter()
+    whatsapp = KeyboardAdapter()
+    gateway = OriginGateway({"telegram": telegram, "whatsapp_web": whatsapp}, bus)
+    notifier = ApprovalNotifier(gateway, _settings(), events=bus)
+    assert notifier.start() is True
+
+    await _pending_approval("apr_no_target", action="tool:shell")
+    await bus.emit("approval.requested", **_origin_event("apr_no_target", "whatsapp_web", None))
+
+    assert len(telegram.sent) == 1
+    assert telegram.sent[0][0] == "525083981"
+    assert whatsapp.sent == []
+
+
+@pytest.mark.asyncio
+async def test_schedule_approval_stays_on_operator_channel(monkeypatch) -> None:
+    """Schedule cards keep the operator path even with a telegram origin."""
+    from leo import db
+
+    monkeypatch.setenv("LEO_DB_PATH", str(db.get_db_path()))
+    bus = EventBus(persist=False)
+    telegram = KeyboardAdapter()
+    whatsapp = KeyboardAdapter()
+    gateway = OriginGateway({"telegram": telegram, "whatsapp_web": whatsapp}, bus)
+    notifier = ApprovalNotifier(gateway, _settings(), events=bus)
+    assert notifier.start() is True
+
+    _permissions, card = await _schedule_card()
+    payload = card.event_payload()
+    payload["origin_channel"] = "telegram"
+    payload["origin_target"] = "-100123456"
+    await bus.emit("approval.requested", **payload)
+
+    assert len(telegram.sent) == 1
+    assert telegram.sent[0][0] == "525083981"
+    assert whatsapp.sent == []
+
+
+@pytest.mark.asyncio
+async def test_authorize_emits_origin_from_turn_context(monkeypatch) -> None:
+    """The event carries the origin so the notifier can route it."""
+    from leo import db
+    from leo.contracts import TurnContext, set_turn_context, reset_turn_context
+    from leo.security.permissions import PermissionManagerImpl
+
+    monkeypatch.setenv("LEO_DB_PATH", str(db.get_db_path()))
+    bus = EventBus(persist=False)
+    seen: list[dict] = []
+
+    async def _capture(event) -> None:
+        seen.append(event.payload if isinstance(event.payload, dict) else {})
+
+    bus.subscribe("approval.requested", _capture)
+    permissions = PermissionManagerImpl(_settings(), events=bus)
+    turn = TurnContext(
+        channel="telegram", target="-100123456",
+        conversation_id="conv-group", surface="chat",
+    )
+    token = set_turn_context(turn)
+    try:
+        decision = await permissions.authorize(
+            "chat:telegram", "tool:shell", None, RiskLevel.HIGH,
+            command_preview="ls /tmp", risk_reason="unclassified command (ls)",
+        )
+    finally:
+        reset_turn_context(token)
+
+    assert decision.requires_approval is True
+    assert len(seen) == 1
+    assert seen[0]["origin_channel"] == "telegram"
+    assert seen[0]["origin_target"] == "-100123456"
+    assert seen[0]["origin_conversation_id"] == "conv-group"
+
+
+@pytest.mark.asyncio
+async def test_whatsapp_origin_gets_the_full_plaintext_approval() -> None:
+    """A WhatsApp origin cannot render a button card, so it gets the approval
+    itself as plain text with APPROVE/DENY reply steps — not a pointer to
+    Telegram. The card still goes to the operator channel as well.
+    """
+    bus = EventBus(persist=False)
+    telegram = FakeAdapter()
+    whatsapp = FakeAdapter()
+    whatsapp.channel = "whatsapp_web"
+
+    class GatewayWithWhatsApp(FakeGateway):
+        def __init__(self) -> None:
+            super().__init__(telegram, bus)
+            self._adapters["whatsapp_web"] = whatsapp
+
+    notifier = ApprovalNotifier(GatewayWithWhatsApp(), _settings(), events=bus)
+    assert notifier.start() is True
+
+    await _pending_approval("apr_wa", action="tool:shell")
+    await bus.emit(
+        "approval.requested", approval_id="apr_wa", action="tool:shell",
+        resource="/root", risk="high", command="rm -rf /tmp/x",
+        origin_channel="whatsapp_web", origin_target="259721185489091@lid",
+        origin_conversation_id="wa-web:259721185489091",
+    )
+
+    assert len(telegram.sent) == 1
+    assert len(whatsapp.sent) == 1
+    wa_target, wa_text = whatsapp.sent[0]
+    assert wa_target == "259721185489091@lid"
+    assert "apr_wa" in wa_text
+    assert "APPROVE apr_wa" in wa_text
+    assert "DENY apr_wa" in wa_text
+    # Friendly, not a log line: plain English, no raw command, no action code.
+    assert "LEO wants to run a shell command" in wa_text
+    assert "rm -rf /tmp/x" not in wa_text
+    assert "tool:shell" not in wa_text
+    assert "Risk: high" in wa_text
+    assert "Tap Approve or Deny in the poll below" in wa_text
+    assert "Answer it on telegram" not in wa_text
+@pytest.mark.asyncio
+async def test_expiry_is_announced_with_the_command_that_waited(monkeypatch) -> None:
+    from leo import db
+
+    monkeypatch.setenv("LEO_DB_PATH", str(db.get_db_path()))
+    bus = EventBus(persist=False)
+    adapter = FakeAdapter()
+    notifier = ApprovalNotifier(FakeGateway(adapter, bus), _settings(), events=bus)
+    assert notifier.start() is True
+
+    await bus.emit(
+        "approval.expired", approval_id="apr_expired", action="tool:shell",
+        command="pytest tests/test_x.py", risk_reason="python runs arbitrary code",
+        risk_trustable=False, reason="approval expired: the action was not run",
+    )
+
+    assert len(adapter.sent) == 1
+    text = adapter.sent[0][1]
+    assert "expired" in text.lower()
+    assert "pytest tests/test_x.py" in text
+    assert "not run" in text
+
+
+@pytest.mark.asyncio
+async def test_ordinary_shell_approval_offers_workspace_trust(monkeypatch) -> None:
+    from leo import db
+
+    monkeypatch.setenv("LEO_DB_PATH", str(db.get_db_path()))
+    bus = EventBus(persist=False)
+    adapter = KeyboardAdapter()
+    notifier = ApprovalNotifier(FakeGateway(adapter, bus), _settings(), events=bus)
+    assert notifier.start() is True
+    await _pending_approval("apr_python", action="tool:shell")
+
+    await bus.emit(
+        "approval.requested", approval_id="apr_python", action="tool:shell",
+        resource="/root/workspace", risk="high",
+        risk_reason="ordinary command", risk_trustable=True, arguments_digest="a" * 64,
+        command="rsvg-convert in.png out.png",
+    )
+
+    labels = [
+        button["text"] for row in (adapter.markups[0] or {}).get("inline_keyboard", [])
+        for button in row
+    ]
+    assert any("Trust workspace" in text for text in labels)
+    assert any("This command" in text for text in labels)
+
+
+@pytest.mark.asyncio
+async def test_hardline_shell_approval_offers_no_grant_buttons(monkeypatch) -> None:
+    """The exact-command grant can never cover a HIGH classifier reason."""
+    from leo import db
+
+    monkeypatch.setenv("LEO_DB_PATH", str(db.get_db_path()))
+    bus = EventBus(persist=False)
+    adapter = KeyboardAdapter()
+    notifier = ApprovalNotifier(FakeGateway(adapter, bus), _settings(), events=bus)
+    assert notifier.start() is True
+    await _pending_approval("apr_hardline", action="tool:shell")
+
+    await bus.emit(
+        "approval.requested", approval_id="apr_hardline", action="tool:shell",
+        resource="/root/workspace", risk="high",
+        risk_reason="git push publishes a change to a remote",
+        risk_trustable=False, arguments_digest="a" * 64,
+        command="git push origin main",
+    )
+
+    labels = [
+        button["text"] for row in (adapter.markups[0] or {}).get("inline_keyboard", [])
+        for button in row
+    ]
+    assert not any("This command" in text for text in labels)
+    assert not any("Trust workspace" in text for text in labels)
+    assert any("Approve" in text for text in labels)

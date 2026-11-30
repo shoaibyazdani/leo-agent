@@ -53,6 +53,13 @@ const MAX_MESSAGE_TEXT_CHARS = 2_000;
 const MAX_QUEUED_MESSAGES = 200;
 const MAX_MESSAGE_BATCH = 10;
 const MAX_MESSAGE_DEDUPE = 500;
+// Inbound media. A message carries only a descriptor; bytes are fetched once
+// through /media so the message queue stays small. Bounded in size, count and
+// lifetime so a media-heavy chat cannot grow the bridge without limit.
+const MAX_MEDIA_BYTES = 8 * 1024 * 1024;
+const MAX_MEDIA_ITEMS = 32;
+const MAX_MEDIA_TTL_MS = 10 * 60_000;
+const MEDIA_KINDS = new Set(['image', 'video', 'audio', 'document']);
 // WhatsApp JIDs are opaque provider ids: an account/device/group identifier
 // followed by "@domain". Accept any non-whitespace, non-control string; the
 // old strict alphabet rejected legitimate modern ids (e.g. LID/device forms).
@@ -145,9 +152,29 @@ const messageQueue = [];
 const messageWaiters = new Set();
 const messageIdOrder = [];
 const messageIds = new Set();
+// Polls this device sent (approval cards), keyed by poll message id. Only
+// votes for a poll in this map are forwarded as poll_vote events, so a poll
+// the operator sent themself is never mistaken for an approval decision.
+// Each entry also keeps the poll's messageSecret: Baileys never emits poll
+// votes as messages.update (its handler is commented out), so the bridge
+// decrypts the vote itself, and the secret is the key that makes that
+// possible. The secret never leaves this process.
+const sentPolls = new Map();
+const MAX_SENT_POLLS = 50;
+// Bounded media descriptors awaiting a /media fetch, keyed by an opaque id.
+// The raw Baileys message is held in memory only, never logged or queued.
+const mediaStore = new Map();
+let mediaSequence = 0;
 let messageSequence = 0;
 let tokenBytes = Buffer.from(token, 'utf8');
 let socket = null;
+// Imported once and reused: downloadMediaMessage lives here, and a dynamic
+// import per photo would re-resolve the whole package on every media message.
+let baileysPromise = null;
+const baileysModule = () => {
+  if (!baileysPromise) baileysPromise = import('@whiskeysockets/baileys');
+  return baileysPromise;
+};
 let attempt = 0;
 let qrTimer = null;
 let qrWatchdog = null;
@@ -178,6 +205,16 @@ let qrRenderChain = Promise.resolve();
 function safeCode(raw, fallback = 'unspecified_error') {
   if (typeof raw !== 'string' || !/^[a-z0-9_]{1,40}$/.test(raw)) return fallback;
   return raw;
+}
+
+// A MIME type is not a code: it always contains a '/', which safeCode rejects.
+// Sanitizing one with safeCode flattened every photo to application/octet-stream,
+// and the attachment store on the Python side refuses that type - so each
+// inbound image failed as AttachmentError. Validate a real MIME shape instead.
+const MIME_PATTERN = /^[a-z0-9][a-z0-9.+-]{0,63}\/[a-z0-9][a-z0-9.+-]{0,63}$/;
+function safeMime(raw, fallback = 'application/octet-stream') {
+  const value = typeof raw === 'string' ? raw.split(';')[0].trim().toLowerCase() : '';
+  return MIME_PATTERN.test(value) ? value : fallback;
 }
 
 function emit(event, fields = {}) {
@@ -267,6 +304,85 @@ function extractMessageText(message) {
   return typeof text === 'string' ? text.slice(0, MAX_MESSAGE_TEXT_CHARS) : '';
 }
 
+// A media message carries no text of its own, so it used to be dropped as
+// 'no_text' and the operator saw a silently dead bot. Describe it instead: the
+// kind and size are enough to fetch the bytes through /media later, and the
+// caption (already folded into extractMessageText) remains the message text.
+function extractMediaDescriptor(message) {
+  const content = unwrapMessage(message);
+  if (!content || typeof content !== 'object') return null;
+  const candidates = [
+    ['image', content.imageMessage],
+    ['video', content.videoMessage],
+    ['audio', content.audioMessage],
+    ['document', content.documentMessage],
+  ];
+  for (const [kind, node] of candidates) {
+    if (!node || typeof node !== 'object') continue;
+    const mime = typeof node.mimetype === 'string' ? node.mimetype : '';
+    const fileLength = Number(node.fileLength);
+    return {
+      kind,
+      mime: safeMime(mime, 'application/octet-stream'),
+      // fileLength is advisory only; the downloader enforces its own cap.
+      size: Number.isFinite(fileLength) && fileLength > 0
+        ? Math.min(Math.floor(fileLength), MAX_MEDIA_BYTES) : 0,
+      name: typeof node.fileName === 'string' && node.fileName.trim()
+        ? safeCode(node.fileName.trim().slice(0, 128), 'file') : '',
+      voice: kind === 'audio' && node.ptt === true,
+    };
+  }
+  return null;
+}
+
+function pruneMedia() {
+  const now = Date.now();
+  for (const [id, item] of mediaStore) {
+    if (now - item.createdAt > MAX_MEDIA_TTL_MS) mediaStore.delete(id);
+  }
+  while (mediaStore.size > MAX_MEDIA_ITEMS) {
+    const oldest = mediaStore.keys().next().value;
+    if (oldest === undefined) break;
+    mediaStore.delete(oldest);
+  }
+}
+
+// Download the media a descriptor names. Bounded by MAX_MEDIA_BYTES both on the
+// declared length and on the actual bytes, and re-downloaded from the socket on
+// every request rather than trusted from the caller.
+async function downloadMedia(mediaKey, messageId) {
+  const item = mediaStore.get(mediaKey);
+  if (!item || item.id !== messageId) throw new Error('media_unknown');
+  if (Date.now() - item.createdAt > MAX_MEDIA_TTL_MS) {
+    mediaStore.delete(mediaKey);
+    throw new Error('media_expired');
+  }
+  // The bytes come from WhatsApp's CDN with the media key already in the
+  // message: no round trip to the phone. `updateMediaMessage` is NOT a
+  // downloader - it asks the sender to re-upload, which is why using it here
+  // returned a message object instead of bytes and every fetch came back empty.
+  // It is passed as `reuploadRequest` instead, so Baileys only asks for a fresh
+  // copy when the CDN URL has actually expired (404), then downloads again.
+  if (!socket) throw new Error('media_unavailable');
+  const baileys = await baileysModule();
+  const raw = await withTimeout(
+    baileys.downloadMediaMessage(
+      { key: item.key, message: item.message },
+      'buffer',
+      {},
+      {
+        logger: { info() {}, debug() {}, warn() {}, error() {} },
+        reuploadRequest: (message) => socket.updateMediaMessage(message),
+      },
+    ),
+    45_000,
+  );
+  const buffer = Buffer.isBuffer(raw) ? raw : Buffer.from(raw ?? []);
+  if (!buffer.length) throw new Error('media_empty');
+  if (buffer.length > MAX_MEDIA_BYTES) throw new Error('media_too_large');
+  return { buffer, mime: item.mime };
+}
+
 function drainMessages(after, limit) {
   const pending = [];
   for (const message of messageQueue) {
@@ -301,6 +417,22 @@ function pushMessage(message) {
   resolveMessageWaiters();
 }
 
+// WhatsApp turns the sender's ticks blue only once this device sends a read
+// receipt. Baileys' automatic receipts stay off (markOnlineOnConnect is false,
+// which forces every inbound receipt to type 'inactive'), so each accepted
+// message is acknowledged explicitly here. readMessages() already downgrades to
+// 'read-self' when the account hides read receipts. Cosmetic: never fatal.
+async function markRead(key) {
+  const sock = socket;
+  if (!sock || typeof sock.readMessages !== 'function') return;
+  if (state.phase !== 'connected' || !state.linked) return;
+  try {
+    await withTimeout(sock.readMessages([key]), 5_000);
+  } catch {
+    // A failed receipt must never disturb message delivery.
+  }
+}
+
 function handleMessagesUpsert(payload) {
   if (!payload || !Array.isArray(payload.messages)) return;
   // 'notify' is a live message; 'append' is history/offline. Both are safe to
@@ -330,10 +462,24 @@ function handleMessagesUpsert(payload) {
       const sender = isJid(key.participant) ? key.participant : chat;
       if (raw?.messageStubType !== undefined && raw?.messageStubType !== null) { stats.stub += 1; continue; }
       if (raw?.message?.protocolMessage) { stats.protocol += 1; continue; }
+      // A vote on a poll this device sent is a decision, not a chat message:
+      // Baileys never surfaces it as messages.update, so decrypt and forward
+      // it here. Async and fire-and-forget — a bad vote must not hold up the
+      // message loop.
+      if (raw?.message?.pollUpdateMessage) {
+        void handlePollVote(raw).catch((err) => {
+          // A thrown handler used to vanish; name it instead.
+          emit('poll_vote_dropped', { reason: 'handler_error' });
+          void err;
+        });
+        stats.poll_vote = (stats.poll_vote || 0) + 1;
+        continue;
+      }
       const id = typeof key.id === 'string' && key.id.length <= 128 ? key.id : '';
       if (!id) { stats.bad_id += 1; continue; }
       const text = extractMessageText(raw.message);
-      if (!text.trim()) { stats.no_text += 1; continue; }
+      const media = extractMediaDescriptor(raw.message);
+      if (!text.trim() && !media) { stats.no_text += 1; continue; }
       const seconds = Number(raw.messageTimestamp);
       const timestamp = Number.isFinite(seconds) && seconds >= 0 && seconds <= MAX_JSON_NUMBER
         ? Math.floor(seconds) : Math.floor(Date.now() / 1000);
@@ -343,6 +489,21 @@ function handleMessagesUpsert(payload) {
       const chatAlt = isJid(key.remoteJidAlt) ? key.remoteJidAlt : '';
       const senderAlt = isJid(key.participantAlt) ? key.participantAlt
         : (isJid(key.senderPn) ? key.senderPn : '');
+      // Register the descriptor before publishing the message so the caller can
+      // never see a media reference it cannot fetch.
+      let mediaId = '';
+      if (media) {
+        mediaSequence += 1;
+        mediaId = `m${mediaSequence}`;
+        mediaStore.set(mediaId, {
+          id,
+          key,
+          message: raw.message,
+          mime: media.mime,
+          createdAt: Date.now(),
+        });
+        pruneMedia();
+      }
       pushMessage({
         id,
         chat,
@@ -350,16 +511,178 @@ function handleMessagesUpsert(payload) {
         chat_alt: chatAlt,
         sender_alt: senderAlt,
         text,
+        ...(media ? { media: { id: mediaId, ...media } } : {}),
         timestamp,
         is_group: chat.endsWith('@g.us'),
       });
       stats.accepted += 1;
+      // Fire-and-forget: a receipt must not delay handing the message on.
+      void markRead({
+        remoteJid: chat,
+        id,
+        fromMe: false,
+        ...(isJid(key.participant) ? { participant: key.participant } : {}),
+      });
     } catch {
       // One malformed message must never break the socket or the stream.
       stats.error += 1;
     }
   }
   emit('upsert_summary', { kind: safeCode(kind, 'unknown'), ...stats });
+}
+
+// A vote on a poll this device sent, arriving as a pollUpdateMessage in
+// messages.upsert. Baileys 7.0.0-rc13 never emits poll votes as
+// messages.update — the branch that decrypts them and emits the update is
+// commented out in its process-message (\"TODO: make standalone, remove
+// getMessage reference\"), so handleMessagesUpdate below can never fire.
+// The bridge decrypts the vote itself, using the messageSecret captured
+// when the poll was sent: that secret is the pollEncKey, and without it a
+// vote is unreadable. Only polls in sentPolls are forwarded, and only the
+// latest selection per voter — changing a vote sends another update, which
+// supersedes the earlier one.
+async function handlePollVote(raw) {
+  const update = raw?.message?.pollUpdateMessage;
+  if (!update) return false;
+  const creationKey = update.pollCreationMessageKey;
+  const pollId = typeof creationKey?.id === 'string' && creationKey.id.length <= 128
+    ? creationKey.id : '';
+  // Every rejection below names its cause in a poll_vote_dropped event. A
+  // silent drop is what made #110 undiagnosable: the tap reached WhatsApp,
+  // the bridge threw the vote away, and no line said why.
+  if (!pollId) return dropPollVote('no_poll_id');
+  if (!sentPolls.has(pollId)) return dropPollVote('unknown_poll');
+  const secret = sentPolls.get(pollId)?.secret;
+  if (!secret) return dropPollVote('no_poll_secret');
+  const vote = update.vote;
+  if (!vote || !vote.encPayload || !vote.encIv) return dropPollVote('no_vote_payload');
+  const chat = isJid(raw?.key?.remoteJid) ? raw.key.remoteJid : '';
+  if (!chat) return dropPollVote('no_chat');
+  const baileys = await baileysModule();
+  const meId = normalizeOwnJid(socket?.user?.id);
+  const voterJid = baileys.getKeyAuthor(raw.key, meId);
+  const creatorJid = baileys.getKeyAuthor(creationKey, meId);
+  if (!voterJid || !creatorJid) return dropPollVote('no_author');
+  let decrypted;
+  try {
+    decrypted = baileys.decryptPollVote(
+      { encPayload: vote.encPayload, encIv: vote.encIv },
+      { pollCreatorJid: creatorJid, pollMsgId: pollId, pollEncKey: secret, voterJid },
+    );
+  } catch {
+    return dropPollVote('decrypt_failed');
+  }
+  const selected = decrypted?.selectedOptions;
+  if (!Array.isArray(selected) || !selected.length) return dropPollVote('no_selection');
+  // A decrypted poll vote carries SHA-256 hashes of the option names, not the
+  // names: proto PollVoteMessage.selectedOptions is `bytes`. Comparing the
+  // hash directly against "Approve" never matched, so every tap was thrown
+  // away as an unknown option even though the decrypt had succeeded.
+  const option = resolvePollOption(sentPolls.get(pollId), selected[0]);
+  if (!option) return dropPollVote('unknown_option');
+  // The vote message's own key id dedupes re-deliveries; a changed vote
+  // arrives as a new message, so it is never mistaken for a duplicate.
+  const voteId = typeof raw?.key?.id === 'string' && raw.key.id.length <= 128
+    ? raw.key.id : '';
+  pushMessage({
+    id: voteId || `poll_vote:${pollId}:${voterJid}`,
+    type: 'poll_vote',
+    poll_id: pollId,
+    chat,
+    sender: voterJid,
+    option,
+    timestamp: Math.floor(Date.now() / 1000),
+    is_group: chat.endsWith('@g.us'),
+  });
+  return true;
+}
+
+// A vote we could not use is still evidence: name the cause so the operator
+// can tell "the tap never arrived" from "it arrived and failed". Never echo a
+// JID, poll id, secret or option text.
+function dropPollVote(reason) {
+  emit('poll_vote_dropped', { reason: safeCode(reason, 'unspecified_error') });
+  return false;
+}
+
+// The decrypted vote lists SHA-256 hashes of the option names, so map a hash
+// back to the option the poll was sent with. A plain option name is accepted
+// too: older Baileys builds returned the name itself, and a group poll can
+// echo it back.
+function resolvePollOption(entry, raw) {
+  const names = Array.isArray(entry?.options) ? entry.options : [];
+  let value = '';
+  if (typeof raw === 'string') value = raw;
+  else if (raw && typeof raw === 'object' && ArrayBuffer.isView(raw)) {
+    value = Buffer.from(raw.buffer, raw.byteOffset, raw.byteLength).toString('hex');
+  }
+  if (!value) return '';
+  const direct = names.find((name) => name === value);
+  if (direct) return direct;
+  const wanted = value.toLowerCase();
+  return names.find(
+    (name) => crypto.createHash('sha256').update(name, 'utf8').digest('hex') === wanted,
+  ) || '';
+}
+
+// The socket's own user id carries a device suffix (\"971...:12@s.whatsapp.net\");
+// the poll-vote key derivation needs the bare account JID.
+function normalizeOwnJid(id) {
+  if (typeof id !== 'string' || !id.includes('@')) return '';
+  const at = id.lastIndexOf('@');
+  const user = id.slice(0, at).split(':')[0];
+  return user ? `${user}${id.slice(at)}` : '';
+}
+
+// Fallback for a future Baileys that re-enables poll votes as
+// messages.update. In 7.0.0-rc13 that branch is commented out, so votes
+// arrive only as pollUpdateMessage in messages.upsert and are handled by
+// handlePollVote above. Kept so a library upgrade that restores the update
+// path still forwards votes instead of dropping them.
+function handleMessagesUpdate(updates) {
+  if (!Array.isArray(updates)) return;
+  for (const item of updates) {
+    try {
+      const key = item?.key;
+      const pollId = typeof key?.id === 'string' && key.id.length <= 128 ? key.id : '';
+      if (!pollId || !sentPolls.has(pollId)) continue;
+      const pollUpdates = item?.update?.pollUpdates;
+      if (!Array.isArray(pollUpdates)) continue;
+      const chat = isJid(key.remoteJid) ? key.remoteJid : '';
+      if (!chat) continue;
+      for (const pollUpdate of pollUpdates) {
+        const voteKey = pollUpdate?.pollUpdateMessageKey;
+        const voter = isJid(voteKey?.participant) ? voteKey.participant
+          : (isJid(voteKey?.remoteJid) ? voteKey.remoteJid : '');
+        if (!voter) continue;
+        const selected = pollUpdate?.vote?.selectedOptions;
+        if (!Array.isArray(selected) || !selected.length) {
+          dropPollVote('no_selection');
+          continue;
+        }
+        // Same as handlePollVote: the selection is a hash of the option name.
+        const option = resolvePollOption(sentPolls.get(pollId), selected[0]);
+        if (!option) {
+          dropPollVote('unknown_option');
+          continue;
+        }
+        const seconds = Number(pollUpdate?.senderTimestampMs);
+        const timestamp = Number.isFinite(seconds) && seconds >= 0
+          ? Math.floor(seconds / 1000) : Math.floor(Date.now() / 1000);
+        pushMessage({
+          type: 'poll_vote',
+          poll_id: pollId,
+          chat,
+          sender: voter,
+          option,
+          timestamp,
+          is_group: chat.endsWith('@g.us'),
+        });
+      }
+    } catch {
+      // One malformed update must never break the socket or the stream.
+    }
+  }
 }
 
 function clearMessageQueue() {
@@ -705,6 +1028,13 @@ async function openSocket(reconnect = false) {
         emit('message_handler_failed', {});
       }
     });
+    sock.ev.on('messages.update', (updates) => {
+      try {
+        handleMessagesUpdate(updates);
+      } catch {
+        emit('message_handler_failed', {});
+      }
+    });
     setPhase('waiting_for_qr');
     armQrWatchdog(thisAttempt);
   } catch (err) {
@@ -887,6 +1217,30 @@ app.post('/messages', jsonBody, (req, res) => {
   waiter.timer.unref?.();
 });
 
+app.post('/media', jsonBody, async (req, res, next) => {
+  try {
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const mediaId = body.media_id;
+    const messageId = body.message_id;
+    if (typeof mediaId !== 'string' || !/^m[0-9]{1,9}$/.test(mediaId) ||
+        typeof messageId !== 'string' || !messageId || messageId.length > 128) {
+      res.status(400).json({ error: 'invalid_request' });
+      return;
+    }
+    const { buffer, mime } = await downloadMedia(mediaId, messageId);
+    res.setHeader('Content-Type', 'application/octet-stream');
+    res.setHeader('X-Media-Type', safeMime(mime, 'application/octet-stream'));
+    res.setHeader('Content-Length', String(buffer.length));
+    res.send(buffer);
+  } catch (error) {
+    // Generic codes only: never echo a caller value or a raw provider error.
+    const code = safeCode(error?.message, 'media_failed');
+    const status = code === 'media_too_large' ? 413
+      : code === 'media_unknown' || code === 'media_expired' ? 404 : 409;
+    res.status(status).json({ error: code });
+  }
+});
+
 app.post('/send', jsonBody, async (req, res, next) => {
   try {
     const body = req.body && typeof req.body === 'object' ? req.body : {};
@@ -908,6 +1262,62 @@ app.post('/send', jsonBody, async (req, res, next) => {
       id: typeof messageId === 'string' ? messageId.slice(0, 128) : null,
       to,
     });
+  } catch (err) {
+    // The generic error handler returns a code only; never echo text or JIDs.
+    next(err);
+  }
+});
+
+// A poll is the tappable approval card on a personal account: no business
+// account, no interactive buttons — the operator taps an option instead of
+// typing APPROVE <id>. One selectable option, so a vote is a decision.
+const MAX_POLL_QUESTION_CHARS = 255;
+const MAX_POLL_OPTIONS = 12;
+const MAX_POLL_OPTION_CHARS = 100;
+
+app.post('/send-poll', jsonBody, async (req, res, next) => {
+  try {
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const to = body.to;
+    const question = body.question;
+    const options = body.options;
+    if (!isJid(to) || typeof question !== 'string' || !question.trim() ||
+        question.length > MAX_POLL_QUESTION_CHARS ||
+        !Array.isArray(options) || options.length < 2 || options.length > MAX_POLL_OPTIONS ||
+        options.some((o) => typeof o !== 'string' || !o.trim() || o.length > MAX_POLL_OPTION_CHARS)) {
+      res.status(400).json({ error: 'invalid_request' });
+      return;
+    }
+    if (state.phase !== 'connected' || !state.linked || !socket) {
+      res.status(409).json({ error: 'not_connected' });
+      return;
+    }
+    const sent = await withTimeout(
+      socket.sendMessage(to, {
+        poll: {
+          name: question,
+          values: options,
+          selectableCount: 1,
+        },
+      }), 15_000,
+    );
+    const messageId = sent?.key?.id;
+    const id = typeof messageId === 'string' ? messageId.slice(0, 128) : null;
+    if (id) {
+      // The poll's messageSecret is the key that decrypts votes: Baileys
+      // never emits poll votes as messages.update, so the bridge decrypts
+      // the pollUpdateMessage itself, and without the secret a vote is
+      // unreadable. Kept in memory only, alongside the poll entry.
+      const secret = sent?.messageContextInfo?.messageSecret;
+      sentPolls.set(id, {
+        question, options, createdAt: Date.now(),
+        ...(secret ? { secret } : {}),
+      });
+      while (sentPolls.size > MAX_SENT_POLLS) {
+        sentPolls.delete(sentPolls.keys().next().value);
+      }
+    }
+    res.json({ ok: true, id, to });
   } catch (err) {
     // The generic error handler returns a code only; never echo text or JIDs.
     next(err);

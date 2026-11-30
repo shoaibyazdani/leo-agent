@@ -37,6 +37,7 @@ from ..logging import get_logger
 _LOG = get_logger("integrations.progress")
 
 DEFAULT_INTERVAL_SECONDS = 4.0
+DEFAULT_HEARTBEAT_INTERVAL_SECONDS = 30.0
 DEFAULT_IDLE_SECONDS = 20.0
 DEFAULT_MAX_STEPS = 3
 DEFAULT_MIN_STEPS = 6
@@ -155,6 +156,25 @@ def _command_summary(value: Any) -> str:
 
 _COALESCED_TOOLS = frozenset({"shell", "terminal", "read_file", "search_files", "list_files"})
 
+# Plain-English readings of a tool call, for WhatsApp's story line when the
+# model has not narrated yet. No tool names, no file paths — the story, not
+# the log. A shell detail that names the work (tests, a diff) picks the
+# sentence; anything else gets the tool's plain phrase.
+_PLAIN_STEP_PHRASES = {
+    "shell": "Running a command…",
+    "terminal": "Running a command…",
+    "read_file": "Reading a file…",
+    "search_files": "Searching the code…",
+    "list_files": "Looking through the files…",
+    "write_file": "Updating a file…",
+    "patch": "Updating a file…",
+    "file_move": "Moving a file…",
+    "file_copy": "Copying a file…",
+    "browser_navigate": "Checking a page…",
+    "memory_search": "Searching memory…",
+    "message": "Sending a message…",
+}
+
 
 def _row_label(row: str) -> str:
     """The tool label of a rendered row (`✓ `shell` `x`` -> `shell`), or ''."""
@@ -172,6 +192,13 @@ class ProgressReporter:
         self.enabled = bool(getattr(cfg, "enabled", False))
         self.interval = float(
             getattr(cfg, "min_interval_seconds", DEFAULT_INTERVAL_SECONDS) or DEFAULT_INTERVAL_SECONDS
+        )
+        # A channel that cannot edit a message in place (WhatsApp) gets a
+        # heartbeat instead of a stream: a short status every so often, so the
+        # operator sees work happening without a message per interval.
+        self.heartbeat_interval = float(
+            getattr(cfg, "heartbeat_interval_seconds", DEFAULT_HEARTBEAT_INTERVAL_SECONDS)
+            or DEFAULT_HEARTBEAT_INTERVAL_SECONDS
         )
         self.max_steps = int(getattr(cfg, "max_steps", DEFAULT_MAX_STEPS) or DEFAULT_MAX_STEPS)
         self.idle_seconds = float(
@@ -196,6 +223,7 @@ class ProgressReporter:
         self._last_text = ""
         self._active = False
         self._flushing = False
+        self._can_edit = True
         self._verdict = "done"
         self._ticker: asyncio.Task[Any] | None = None
         self.sent = 0
@@ -221,6 +249,12 @@ class ProgressReporter:
             return False
         if not hasattr(adapter, "send"):
             return False
+        # A channel that cannot edit a message in place (WhatsApp) cannot
+        # stream: every intermediate flush would open a fresh message, one per
+        # interval, instead of the one edited message this reporter promises.
+        # Remember it here; _flush sends a short heartbeat on a long interval
+        # on such a channel, and the full summary when the turn ends.
+        self._can_edit = callable(getattr(adapter, "edit_message_text", None))
         self._channel, self._target = str(channel), str(target)
         self._budget = int(budget or 0)
         self._iteration = 0
@@ -431,13 +465,70 @@ class ProgressReporter:
         if self._flushing:
             return
         now = time.monotonic()
-        if not force and now - self._last_flush < self.interval:
+        if not self._can_edit and self._active:
+            # No edit support on this channel: a fresh message per flush would
+            # flood the chat. Mid-turn, only a short heartbeat on a long
+            # interval; the turn's end (end() clears _active) always flushes.
+            if now - self._last_flush < self.heartbeat_interval:
+                return
+        elif not force and now - self._last_flush < self.interval:
             return
         self._flushing = True
         try:
             await self._flush_once(force=force)
         finally:
             self._flushing = False
+
+    def _heartbeat_text(self) -> str:
+        """One short line for a channel that cannot edit: elapsed time and the
+        latest step, so the operator sees work happening without a log."""
+        steps = self._coalesced()
+        head = self._status_line(steps)
+        latest = steps[-1] if steps else ""
+        if latest and latest not in head:
+            return f"{head}\n{latest}"
+        return head
+
+    def _plain_step(self) -> str:
+        """A plain-English reading of the latest step, for the story line when
+        the model has not narrated yet. A shell detail that names the work
+        (tests, a diff) picks the sentence; anything else gets the tool's
+        plain phrase."""
+        steps = self._coalesced()
+        if not steps:
+            return ""
+        row = steps[-1]
+        label = _row_label(row)
+        detail = re.sub(r"^.\s+`[a-z_]+`\s*(?:×\d+\s*·\s*)?", "", row)
+        detail = detail.strip("`").lower()
+        if label in {"shell", "terminal"}:
+            if "pytest" in detail or "test" in detail:
+                return "Running the tests…"
+            if "git diff" in detail:
+                return "Checking what changed…"
+            if detail.startswith("git"):
+                return "Checking the code…"
+        return _PLAIN_STEP_PHRASES.get(label, "")
+
+    def _story_text(self) -> str:
+        """One friendly line for WhatsApp: the model's own story sentence, or a
+        plain-English reading of the latest step when it has not narrated yet.
+        No tool names, no file paths, no step counts — the story, not the log."""
+        if self._narration:
+            line = self._narration
+        else:
+            line = self._plain_step()
+        if not line:
+            line = "Working on it…"
+        if self._active:
+            return line if line.endswith("…") else f"{line}…"
+        failed = str(getattr(self, "_verdict", "done")) not in {"done", ""}
+        line = line.rstrip("…").strip()
+        if re.match(r"(?i)^(done|finished|stopped|failed)\b", line):
+            return line
+        if failed:
+            return f"Stopped — {line}"
+        return f"Done — {line}"
 
     async def _flush_once(self, *, force: bool) -> None:
         now = time.monotonic()
@@ -447,7 +538,13 @@ class ProgressReporter:
         if not self._message_id and not self._worth_opening():
             return
         self._last_flush = now
-        text = self.render()
+        # WhatsApp cannot edit, so its message is the story — the model's own
+        # sentence, or a plain-English reading of the latest step — not the
+        # log. Telegram keeps the full render and edits it in place.
+        if not self._can_edit:
+            text = self._story_text()
+        else:
+            text = self.render()
         if text == self._last_text and self._message_id:
             # Nothing new to say, and the message already shows this text.
             # Re-editing identical text is what Telegram answers with
@@ -456,7 +553,9 @@ class ProgressReporter:
             return
         try:
             adapter = self.gateway._adapter(self._channel)  # noqa: SLF001 - same package
-            if not self._message_id:
+            if not self._message_id or not self._can_edit:
+                # No message yet, or this channel cannot edit one in place:
+                # a fresh message is the only way to show the new state.
                 result = await adapter.send(self._target, text, silent=True)
                 if isinstance(result, dict):
                     self._message_id = str(result.get("message_id") or "")
@@ -503,7 +602,13 @@ class ProgressReporter:
                 if self._iteration and idle >= self.idle_seconds:
                     await self.end("done")
                     return
-                self._last_flush = 0.0  # the heartbeat is always worth a flush
+                if self._can_edit:
+                    # The heartbeat is always worth a flush on a channel that
+                    # edits in place: the elapsed time moves every tick. On a
+                    # channel that cannot edit, resetting here would defeat
+                    # the heartbeat interval and send a fresh message per
+                    # tick instead of one per interval.
+                    self._last_flush = 0.0
                 await self._flush(force=True)
         except asyncio.CancelledError:  # normal shutdown of the ticker
             raise
