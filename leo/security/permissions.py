@@ -125,8 +125,22 @@ def _normalise_pattern(pattern: Any) -> str:
     return text
 
 
+# Tools whose first word alone is too broad for a durable grant: `git *`
+# would also match `git push`, and `gh *` would match `gh pr create`. For
+# these the pattern names the subcommand as well, so a grant for one kind of
+# work can never absorb a different, riskier one.
+_SUBCOMMAND_TOOLS = frozenset({"git", "gh"})
+# Flags that take a value before the subcommand (e.g. `git -C <dir> status`).
+_VALUE_FLAGS = frozenset({"-C", "-c", "--git-dir", "--work-tree", "--namespace"})
+
+
 def _command_pattern(command: Any) -> str | None:
-    """Derive the 'kind of work' grant from one approved command."""
+    """Derive the 'kind of work' grant from one approved command.
+
+    The pattern names the program and, for `git`/`gh`, its subcommand:
+    `git status` becomes `git status *`, never `git *`. A grant for a
+    read-only kind of work can therefore never absorb a push or a create.
+    """
     try:
         tokens = shlex.split(str(command or ""))
     except ValueError:
@@ -138,6 +152,23 @@ def _command_pattern(command: Any) -> str | None:
     name = tokens[0]
     if not re.fullmatch(r"[A-Za-z0-9_./-]{1,80}", name):
         return None
+    base = Path(name).name
+    if base in _SUBCOMMAND_TOOLS:
+        rest = tokens[1:]
+        sub = ""
+        i = 0
+        while i < len(rest):
+            arg = rest[i]
+            if arg in _VALUE_FLAGS:
+                i += 2
+                continue
+            if arg.startswith("-"):
+                i += 1
+                continue
+            sub = arg
+            break
+        if sub and re.fullmatch(r"[A-Za-z0-9_.-]{1,40}", sub):
+            return f"{name} {sub} *"
     return f"{name} *"
 
 

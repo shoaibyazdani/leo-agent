@@ -26,7 +26,12 @@ from leo.security.approval_buttons import (
     build_keyboard,
     parse_callback_data,
 )
-from leo.security.permissions import PermissionManagerImpl, reason_is_trustable
+from leo.security.approval_buttons import ALWAYS_GRANT_DAYS
+from leo.security.permissions import (
+    PermissionManagerImpl,
+    _command_pattern,
+    reason_is_trustable,
+)
 from leo.tools.shell_policy import assess_command
 
 OWNER = "100000001"
@@ -103,13 +108,13 @@ def test_keyboard_omits_always_when_the_grant_cannot_be_scoped() -> None:
 
 
 def test_keyboard_offers_scoped_grants_for_a_shell_approval() -> None:
-    """Shell gets the exact-command grant and the workspace trust."""
+    """Shell gets the Always pattern grant (30d) and the workspace trust."""
     for action in ("tool:shell", "tool:terminal"):
         keyboard = build_keyboard(
             "apr_123", action, resource="/project", arguments_digest="a" * 64
         )
         labels = [button["text"] for row in keyboard["inline_keyboard"] for button in row]
-        assert any("This command" in text for text in labels), labels
+        assert any("Always (30d)" in text for text in labels), labels
         assert any("Trust workspace" in text for text in labels), labels
 
 
@@ -119,7 +124,7 @@ def test_keyboard_omits_trust_for_a_dangerous_reason() -> None:
         allow_workspace_trust=False,
     )
     labels = [button["text"] for row in keyboard["inline_keyboard"] for button in row]
-    assert any("This command" in text for text in labels), labels
+    assert any("Always (30d)" in text for text in labels), labels
     assert not any("Trust workspace" in text for text in labels), labels
 
 
@@ -318,6 +323,81 @@ async def test_a_workspace_trust_covers_normal_shell_only(env) -> None:
         risk_reason="rm is destructive",
     )
     assert destructive.allowed is False and destructive.requires_approval is True
+
+
+def test_command_pattern_is_scoped_by_subcommand() -> None:
+    """A durable grant names the kind of work, never the whole program.
+
+    `git status` becomes `git status *`, so the grant can never absorb a
+    `git push`. Flags and `-C` directories before the subcommand are skipped.
+    """
+    assert _command_pattern("git status") == "git status *"
+    assert _command_pattern("git -C /root/hermes-workspace/leo-wt-88 status --short") == "git status *"
+    assert _command_pattern("git --no-pager log --oneline -4") == "git log *"
+    assert _command_pattern("git push origin main") == "git push *"
+    assert _command_pattern("gh pr view 119") == "gh pr *"
+    assert _command_pattern("gh api /user") == "gh api *"
+    assert _command_pattern("pytest -q tests/test_x.py") == "pytest *"
+    assert _command_pattern("git") == "git *"
+    assert ALWAYS_GRANT_DAYS == 30
+
+
+async def test_an_always_pattern_grant_covers_the_kind_of_work_globally(env) -> None:
+    """An Always tap remembers `git status *` for 30 days, every session.
+
+    The pattern grant is global (no conversation id) and lasts 30 days, so
+    the same kind of work in a different conversation/channel needs no new
+    approval. A different subcommand (`git push`) still asks.
+    """
+    workspace = str(env.tmp_path.resolve())
+    first = await env.permissions.authorize(
+        "operator", "tool:shell", workspace, RiskLevel.HIGH,
+        command_preview="git status --short",
+        risk_reason=RiskReason("ordinary command", trustable=True),
+    )
+    assert first.requires_approval is True
+
+    grant_id = await env.permissions.grant_command_pattern(
+        "git status *", granted_by=OWNER, workspace=workspace,
+        action="tool:shell", seconds=ALWAYS_GRANT_DAYS * 86400,
+    )
+    assert grant_id
+
+    # Same kind of work, a DIFFERENT conversation: no new approval.
+    same = await env.permissions.authorize(
+        "operator", "tool:shell", workspace, RiskLevel.HIGH,
+        command_preview="git status",
+        conversation_id="conv-other-session",
+        risk_reason=RiskReason("ordinary command", trustable=True),
+    )
+    assert same.allowed is True and same.reason == "approval grant"
+
+    # A different subcommand still asks, even in the same workspace.
+    other = await env.permissions.authorize(
+        "operator", "tool:shell", workspace, RiskLevel.HIGH,
+        command_preview="git push origin main",
+        conversation_id="conv-other-session",
+        risk_reason=RiskReason("git push changes remote state", trustable=True),
+    )
+    assert other.allowed is False and other.requires_approval is True
+
+
+async def test_an_always_pattern_grant_last_30_days(env) -> None:
+    """The Always pattern grant expires ~30 days out, not 8 hours."""
+    from datetime import datetime, timedelta
+
+    workspace = str(env.tmp_path.resolve())
+    before = datetime.now().astimezone()
+    await env.permissions.grant_command_pattern(
+        "gh pr *", granted_by=OWNER, workspace=workspace,
+        action="tool:shell", seconds=ALWAYS_GRANT_DAYS * 86400,
+    )
+    rows = await db.fetchall(
+        "SELECT expires_at FROM approval_grants WHERE resource=?", ("gh pr *",)
+    )
+    assert len(rows) == 1
+    expires = datetime.fromisoformat(str(rows[0]["expires_at"]))
+    assert timedelta(days=29) < expires - before < timedelta(days=31)
 
 
 async def test_approval_mode_off_skips_the_high_risk_gate(env) -> None:
@@ -529,7 +609,7 @@ _HIGH_REASON_COMMANDS = (
     "docker login", "cp a leo.yaml", "python -c 'print(1)'",
     "python -m http.server", "python", "python mystery.bin", "npm publish",
     "npm uninstall foo", "pip install git+https://example.invalid/pkg",
-    "pip install -g foo", "gh auth status", "gh api /user", "gh pr merge 7",
+    "pip install -g foo", "gh auth status", "gh api --method POST repos/x/y/issues", "gh pr merge 7",
     "env", "printenv", "cd /etc && ls", "echo 'unterminated",
 )
 
