@@ -413,6 +413,22 @@ def test_system_prompt_points_to_task_store_not_binary_database() -> None:
     assert "SQLite" in prompt and "do not grep" in prompt.lower()
 
 
+def test_chat_scope_prompt_does_not_advertise_withheld_tools() -> None:
+    """S5: the chat prompt says no tools were selected, so it must not then
+    describe how to call preview_local_file or http_json."""
+    prompt = LeoApp.__new__(LeoApp)._conversation_system_prompt(tool_scope="chat")
+    assert "No tools were selected for this turn" in prompt
+    assert "PREVIEWS:" not in prompt
+    assert "preview_local_file" not in prompt
+    assert "file:// or hand-written 127.0.0.1" not in prompt
+    assert "WEB JSON:" not in prompt
+    assert "http_json" not in prompt
+    # The scopes that do advertise those tools keep their instructions.
+    other = LeoApp.__new__(LeoApp)._conversation_system_prompt(tool_scope="read")
+    assert "PREVIEWS:" in other
+    assert "WEB JSON:" in other
+
+
 def test_system_prompt_requires_real_issue_numbers_and_parked_tasks() -> None:
     prompt = LeoApp.__new__(LeoApp)._conversation_system_prompt()
     assert "`number` field" in prompt
@@ -1613,6 +1629,7 @@ class _SixteenTurnRepeatingRouter:
         )
 
 
+@pytest.mark.slow  # ~42s: sixteen turns through the same tool id
 async def test_sixteen_turns_same_tool_id_leave_no_unanswered_tool_use() -> None:
     settings = _settings()
     settings.models.providers["mock"].context_window = 1024

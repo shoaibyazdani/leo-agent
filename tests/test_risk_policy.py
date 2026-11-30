@@ -41,13 +41,13 @@ def _settings() -> Settings:
         # bounded writes: run, recorded
         ("shell", {"command": "mkdir -p build"}, RiskLevel.MEDIUM),
         ("shell", {"command": "git commit -m 'x'"}, RiskLevel.MEDIUM),
-        ("shell", {"command": "systemctl restart leo-brain"}, RiskLevel.MEDIUM),
+        ("shell", {"command": "systemctl restart leo-brain"}, RiskLevel.HIGH),
         ("shell", {"command": "sqlite3 leo.db 'DELETE FROM kv'"}, RiskLevel.MEDIUM),
         ("shell", {"command": "echo x > out.txt"}, RiskLevel.MEDIUM),
         # destructive, arbitrary-code, unreversible: still ask
         ("shell", {"command": "rm -rf build"}, RiskLevel.HIGH),
         ("shell", {"command": "git reset --hard origin/main"}, RiskLevel.HIGH),
-        ("shell", {"command": "python -c 'print(1)'"}, RiskLevel.HIGH),
+        ("shell", {"command": "python -c 'print(1)'"}, RiskLevel.MEDIUM),
         ("shell", {"command": "rm -rf /"}, RiskLevel.HIGH),
         ("shell", {"command": "echo x > /etc/leo-probe"}, RiskLevel.HIGH),
         # edits: the workspace is not a minefield, credentials are

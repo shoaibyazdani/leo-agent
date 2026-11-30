@@ -424,3 +424,91 @@ async def test_repeated_calls_collapse_into_one_row(env) -> None:
     assert "×3" in text, text
     assert "python -m leo serve" in text, "the newest call is the one shown"
     assert text.count("`shell`") == 1, "collapsed calls must be one row"
+
+
+class SendOnlyAdapter:
+    """Can send but cannot edit a message in place — the WhatsApp bridge."""
+
+    channel = "whatsapp_web"
+
+    def __init__(self) -> None:
+        self.sent: list[tuple[str, str]] = []
+
+    async def send(self, target: str, text: str, *, reply_markup=None, silent=False):
+        self.sent.append((str(target), text))
+        return {"message_id": str(len(self.sent))}
+
+
+async def test_a_channel_that_cannot_edit_gets_a_story_not_a_log(env) -> None:
+    """WhatsApp cannot edit in place, so a message per interval would flood
+    the chat. Mid-turn it gets a short story line on a long interval, and the
+    turn's end sends the story's close — a few small steps, like Claude, not
+    a log and not silence. No tool names, no file paths, no step counts."""
+    adapter = SendOnlyAdapter()
+    gateway = FakeGateway({"whatsapp_web": adapter})
+    reporter = ProgressReporter(gateway, env.settings)
+
+    assert await reporter.begin("whatsapp_web", "259721185489091@lid") is True
+    reporter.narrate("Looking into why your WhatsApp images never reached the vision model")
+    for index in range(5):
+        reporter.note("shell", {"command": f"step {index}"})
+        await reporter._flush()  # the ticker: at most one story line per interval
+    assert len(adapter.sent) == 1, "one short story line, not one message per interval"
+    story = adapter.sent[0][1]
+    assert "vision model" in story, "the story is the model's own sentence"
+    assert "shell" not in story and "step" not in story, "no tool names, no step counts"
+    assert "\n" not in story, "the story is one line"
+
+    await reporter.end("done")  # the final flush: the story's close
+    assert len(adapter.sent) == 2, "story line plus the final close"
+    assert adapter.sent[1][1].startswith("Done — "), adapter.sent[1][1]
+    assert "vision model" in adapter.sent[1][1]
+
+
+async def test_the_story_falls_back_to_plain_english_without_narration(env) -> None:
+    """When the model has not narrated yet, the story is a plain-English
+    reading of the latest step — still no tool names or file paths."""
+    adapter = SendOnlyAdapter()
+    gateway = FakeGateway({"whatsapp_web": adapter})
+    reporter = ProgressReporter(gateway, env.settings)
+
+    assert await reporter.begin("whatsapp_web", "259721185489091@lid") is True
+    reporter.note("shell", {"command": ".venv/bin/python -m pytest tests/test_foo.py"})
+    await reporter._flush(force=True)
+    assert len(adapter.sent) == 1, adapter.sent
+    story = adapter.sent[0][1]
+    assert story == "Running the tests…", story
+    assert "shell" not in story and "pytest" not in story and "test_foo" not in story
+
+    await reporter.end("done")
+    assert adapter.sent[1][1].startswith("Done — Running the tests"), adapter.sent[1][1]
+
+
+async def test_the_ticker_does_not_defeat_the_heartbeat_interval(env) -> None:
+    """The ticker resets _last_flush before every forced flush so the elapsed
+    time updates on Telegram. On a channel that cannot edit, that reset
+    defeated the heartbeat interval and sent a fresh message per tick — the
+    every-4-seconds flood the screenshot showed. The ticker must not reset
+    where it cannot edit."""
+    adapter = SendOnlyAdapter()
+    gateway = FakeGateway({"whatsapp_web": adapter})
+    settings = SimpleNamespace(progress=SimpleNamespace(
+        enabled=True, min_interval_seconds=0.01, heartbeat_interval_seconds=1.0,
+        max_steps=4, idle_seconds=30.0,
+    ))
+    reporter = ProgressReporter(gateway, settings)
+
+    assert await reporter.begin("whatsapp_web", "259721185489091@lid") is True
+    reporter.note("shell", {"command": "step 0"})
+    await asyncio.sleep(0.05)  # a few ticker ticks: one heartbeat goes out
+    assert len(adapter.sent) == 1, adapter.sent
+    # New work changes the heartbeat text, so the dedup cannot hide a flood:
+    # the next tick must still be throttled by the heartbeat interval.
+    reporter.note("shell", {"command": "step 1"})
+    await asyncio.sleep(0.05)  # more ticks, still inside the interval
+    await reporter.end("done")
+
+    # One story line while the turn ran, plus the final close — not one
+    # message per tick.
+    assert len(adapter.sent) == 2, adapter.sent
+    assert adapter.sent[1][1].startswith("Done — "), adapter.sent[1][1]

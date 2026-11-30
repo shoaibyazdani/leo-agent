@@ -391,3 +391,81 @@ async def test_audio_format_mapping():
     assert _audio_format("", "clip.mp3") == "mp3"
     assert _audio_format("audio/x-m4a", "a.m4a") == "mp4"
     assert _audio_format("", "weird.bin") == "ogg"
+
+
+def _media_update(field: str, payload: dict) -> dict:
+    return {
+        "update_id": 5,
+        "message": {
+            "message_id": 91,
+            "date": 1763700000,
+            "from": {"id": 100000001, "username": "operator"},
+            "chat": {"id": 100000001, "type": "private"},
+            field: payload,
+        },
+    }
+
+
+async def test_sticker_becomes_a_named_turn_not_an_empty_one(monkeypatch):
+    """A sticker has no text and no descriptor: it must not arrive as ""."""
+    monkeypatch.setenv("TELEGRAM_WEBHOOK_SECRET", "secret")
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "token")
+    adapter = TelegramAdapter()
+
+    messages = adapter._messages_from_updates(
+        [_media_update("sticker", {"file_id": "stk", "emoji": "👍"})]
+    )
+
+    assert len(messages) == 1
+    assert messages[0].text == "[sent a sticker]"
+    assert messages[0].attachments == []
+
+
+async def test_animation_video_and_location_are_named(monkeypatch):
+    monkeypatch.setenv("TELEGRAM_WEBHOOK_SECRET", "secret")
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "token")
+    adapter = TelegramAdapter()
+
+    cases = {
+        "animation": ("[sent a GIF]", {"file_id": "gif"}),
+        "video": ("[sent a video]", {"file_id": "vid"}),
+        "video_note": ("[sent a round video message]", {"file_id": "round"}),
+        "location": ("[shared a location]", {"latitude": 24.8, "longitude": 67.0}),
+    }
+    for field, (expected, payload) in cases.items():
+        messages = adapter._messages_from_updates([_media_update(field, payload)])
+        assert [m.text for m in messages] == [expected], field
+
+
+async def test_sticker_caption_is_kept_over_the_label(monkeypatch):
+    """A real caption is the user's words and must win over the media label."""
+    monkeypatch.setenv("TELEGRAM_WEBHOOK_SECRET", "secret")
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "token")
+    adapter = TelegramAdapter()
+
+    update = _media_update("animation", {"file_id": "gif"})
+    update["message"]["caption"] = "look at this"
+
+    messages = adapter._messages_from_updates([update])
+
+    assert messages[0].text == "look at this"
+
+
+async def test_empty_text_message_stays_empty(monkeypatch):
+    """No media and no text is not a sticker: do not invent a label."""
+    monkeypatch.setenv("TELEGRAM_WEBHOOK_SECRET", "secret")
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "token")
+    adapter = TelegramAdapter()
+
+    messages = adapter._messages_from_updates(
+        [{"update_id": 6, "message": {
+            "message_id": 92,
+            "date": 1763700000,
+            "from": {"id": 100000001, "username": "operator"},
+            "chat": {"id": 100000001, "type": "private"},
+            "text": "",
+        }}]
+    )
+
+    assert messages[0].text == ""
+    assert messages[0].attachments == []

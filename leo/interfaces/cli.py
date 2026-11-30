@@ -12,7 +12,7 @@ import typer
 from rich.console import Console
 from rich.table import Table
 
-from ..config import Settings
+from ..config import DEFAULT_TURN_CONCURRENCY, MAX_TURN_CONCURRENCY, Settings
 from ..contracts import MemoryCategory, MemoryKind, TaskStatus
 from ..core import LeoApp
 
@@ -340,9 +340,13 @@ def serve(
     ),
     gateway_url: str | None = typer.Option(None, "--gateway-url", help="Gateway base URL"),
     once: bool = typer.Option(False, "--once", help="Answer one turn and exit"),
-    concurrency: int = typer.Option(
-        1, "--concurrency", min=1, max=32,
-        help="Turns answered in parallel; 1 means a long turn blocks the queue",
+    concurrency: int | None = typer.Option(
+        None, "--concurrency", min=1, max=MAX_TURN_CONCURRENCY,
+        help=(
+            f"Worker turns answered in parallel; default from leo.yaml "
+            f"server.concurrency ({DEFAULT_TURN_CONCURRENCY}). "
+            "1 restores the serial drain. Single-process servers use leo.yaml."
+        ),
     ),
     turn_max_seconds: float = typer.Option(
         1800.0, "--turn-max-seconds",
@@ -353,8 +357,11 @@ def serve(
     import uvicorn
 
     if worker:
+        effective_concurrency = (
+            concurrency if concurrency is not None else _settings().server.concurrency
+        )
         _serve_worker(gateway_url or os.getenv("LEO_GATEWAY_URL"), once=once,
-                      concurrency=concurrency, turn_max_seconds=turn_max_seconds)
+                      concurrency=effective_concurrency, turn_max_seconds=turn_max_seconds)
         return
 
     settings = _settings()
@@ -379,7 +386,8 @@ def serve(
     )
 
 
-def _serve_worker(url: str | None, *, once: bool = False, concurrency: int = 1,
+def _serve_worker(url: str | None, *, once: bool = False,
+                  concurrency: int = DEFAULT_TURN_CONCURRENCY,
                   turn_max_seconds: float = 1800.0) -> None:
     """Run the brain against a gateway instead of owning the channels."""
     import asyncio
@@ -435,7 +443,8 @@ def gateway_attach(
             raise SystemExit(2)
         async with httpx.AsyncClient(base_url=url.rstrip("/"),
                                      headers={"Authorization": f"Bearer {bearer}"},
-                                     timeout=httpx.Timeout(20.0, connect=5.0)) as http:
+                                     timeout=httpx.Timeout(20.0, connect=5.0),
+                                     trust_env=False) as http:
             response = await http.post("/v1/attach", params={"ttl_seconds": ttl})
         if response.status_code != 200:
             raise RuntimeError(f"attach failed: HTTP {response.status_code}")
@@ -503,7 +512,8 @@ def gateway_list() -> None:
         except GatewayClientError:
             return None
         async with httpx.AsyncClient(base_url=url, headers={"Authorization": f"Bearer {bearer}"},
-                                     timeout=httpx.Timeout(10.0, connect=3.0)) as http:
+                                     timeout=httpx.Timeout(10.0, connect=3.0),
+                                     trust_env=False) as http:
             response = await http.get("/health")
         return response.json() if response.status_code == 200 else None
 

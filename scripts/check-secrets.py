@@ -173,16 +173,24 @@ REVIEWED_ALLOWLIST: dict[str, dict[str, str]] = {
         "1413": "only=openai key|assigned secret: synthetic fixture at its current line",
     },
     "leo/tools/shell_policy.py": {
-        "671": "only=assigned secret: local variable naming a classifier helper result",
+        "923": "only=assigned secret: variable naming a classifier helper result (a reason string, never a credential)",
     },
     "tests/test_tools_webhook.py": {"33": "test fixture"},
     "tests/channels/test_a2a.py": {"42": "test fixture"},
     "tests/channels/test_wechat_crypto.py": {"61": "only=long hex: synthetic hex fixture"},
     "tests/test_enrollment.py": {"35": "test fixture"},
-    "tests/test_agent_activity_dashboard.py": {"95": "test fixture", "151": "test fixture"},
+    "tests/test_agent_activity_dashboard.py": {
+        "95": "test fixture",
+        "103": "only=openai key: synthetic redaction fixture, never a credential",
+        "151": "test fixture",
+        "159": "only=openai key: assertion that the synthetic token was redacted",
+    },
     "tests/test_tools_run.py": {"156": "test fixture", "202": "test fixture"},
     "leo/integrations/whatsapp_bridge/manager.py": {
         "84": "only=long hex: SHA-256 integrity pin of the shipped bridge.js",
+    },
+    "leo/integrations/whatsapp_bridge/bridge.js": {
+        "1376": "only=assigned secret: randomBytes call minting the poll key at runtime, never a stored credential",
     },
     "scripts/leo_conversation_observer.py": {
         "1607": "synthetic leak-token fixture used to verify redaction on disk",
@@ -315,9 +323,11 @@ REVIEWED_ALLOWLIST: dict[str, dict[str, str]] = {
         "778": "only=bearer token: synthetic header fixture in an earlier revision",
     },
     "tests/test_whatsapp_bridge.py": {
-        "1419": "test fixture",
+        "1519": "test fixture: an intentionally wrong bearer header, never a real credential",
         "524": "only=bearer token: synthetic header fixture in an earlier revision",
         "1389": "only=bearer token: synthetic header fixture in an earlier revision",
+        "1911": "only=assigned secret: property access passing the minted poll key through, never a stored credential",
+        "2060": "only=assigned secret: property access passing the minted poll key through, never a stored credential",
     },
     # Historical research notes pin upstream commit SHAs; long-hex matches
     # there are integrity metadata, never provider credentials. A trailing

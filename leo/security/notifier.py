@@ -1,4 +1,12 @@
-"""Push HIGH-risk approval requests to the operator's own channel.
+"""Push HIGH-risk approval requests to the chat the work started in.
+
+The decision is asked where the human already is: the turn's origin chat
+carries the card when it can present one and wait for a decision. An origin
+that cannot (a send-only surface, a scheduled turn, no origin at all) falls
+back to the operator's own channel, configured once, and the originating chat
+gets a short plain-text notice so the human sees it there too. Schedule cards
+keep the operator path: the schedule flow already shows that card in the
+originating chat, and this message is its announcement.
 
 Why this exists: ``PermissionManagerImpl.authorize`` records a pending approval
 and emits ``approval.requested``, but nothing subscribed to that event. An
@@ -49,15 +57,19 @@ from .approval_cards import (
 )
 from .notices import (
     APPROVAL_PREFIX,
+    REVIEW_CAPPED_PREFIX,
     REVIEW_CREATED_PREFIX,
     REVIEW_FAILED_PREFIX,
     REVIEW_STAGED_PREFIX,
 )
-from .permissions import reason_is_trustable
+from .permissions import delegation_allowed
 
 _LOG = get_logger("security.notifier")
 
 REQUESTED_TOPIC = "approval.requested"
+# An approval nobody answered must end in an explicit operator-visible message,
+# not a card that quietly ages out while the turn stalls.
+EXPIRED_TOPIC = "approval.expired"
 # A shell/desktop banner is a notification, never a card presentation or proof
 # that the human can answer. The event carries bounded copy and no authority.
 SCHEDULE_NOTIFICATION_TOPIC = "schedule.notification"
@@ -75,6 +87,69 @@ REVIEW_TOPICS = (
 # ``/skills pending`` and a chat message must stay readable on a phone.
 MAX_NAMED_STAGED = 3
 MAX_NAMED_CREATED = 3
+
+
+# Plain-English readings of a tool action, for the friendly WhatsApp
+# approval message. The raw action (tool:shell) and the raw command mean
+# nothing to a reader; the sentence says what LEO wants to do.
+_FRIENDLY_ACTIONS = {
+    "tool:shell": "run a shell command",
+    "tool:terminal": "run a shell command",
+    "tool:read_file": "read a file",
+    "tool:write_file": "change a file",
+    "tool:patch": "change a file",
+    "tool:file_move": "move a file",
+    "tool:file_copy": "copy a file",
+    "tool:memory_forget": "delete a stored memory",
+    "tool:skill_manage": "change a skill",
+    "tool:channel_send": "send a message",
+    "tool:gateway.send": "send a message",
+    "tool:send_message": "send a message",
+}
+
+
+def _friendly_what(payload: dict[str, Any]) -> str:
+    """One plain-English sentence: what LEO wants to do.
+
+    The action becomes a plain phrase, a file tool names the file, and a
+    shell command carries the risk reason — the system's own plain-English
+    explanation of what is risky about it. The raw command is never shown:
+    a reader cannot judge a 300-character shell line, and the poll is the
+    decision now, not the text.
+    """
+    action = str(payload.get("action") or "").strip()
+    phrase = _FRIENDLY_ACTIONS.get(action) or (
+        f"use {action[5:]}" if action.startswith("tool:") else (action or "do something")
+    )
+    reason = str(payload.get("risk_reason") or "").strip()
+    resource = str(payload.get("resource") or "").strip()
+    if action in {"tool:write_file", "tool:patch", "tool:file_move", "tool:file_copy",
+                  "tool:read_file"} and resource:
+        short = resource
+        for marker in ("/leo-agent-import/", "/hermes-workspace/"):
+            if marker in short:
+                short = short.split(marker, 1)[1]
+                break
+        return f"LEO wants to {phrase} {short}."
+    if reason:
+        return f"LEO wants to {phrase} — {reason}."
+    return f"LEO wants to {phrase}."
+
+
+def _poll_question(payload: dict[str, Any]) -> str:
+    """The poll question, naming the action in plain words.
+
+    The raw payload action is a tool identifier (\"tool:shell\"), which says
+    nothing to a reader. The poll question reuses the friendly sentence and
+    turns it into a question, so the poll names what is being decided.
+    """
+    what = _friendly_what(payload)
+    if what.startswith("LEO wants to "):
+        what = what[len("LEO wants to "):]
+    what = what.rstrip(".").strip()
+    if not what:
+        return "Approve this action?"
+    return f"{what[0].upper()}{what[1:]}?"
 
 
 class ApprovalNotifier:
@@ -166,6 +241,7 @@ class ApprovalNotifier:
             return False
         if not self._subscribed:
             self.events.subscribe(REQUESTED_TOPIC, self._on_requested)
+            self.events.subscribe(EXPIRED_TOPIC, self._on_expired)
             for topic in REVIEW_TOPICS:
                 self.events.subscribe(topic, self._on_review)
             self._subscribed = True
@@ -179,6 +255,7 @@ class ApprovalNotifier:
     def stop(self) -> None:
         if self._subscribed and self.events is not None:
             self.events.unsubscribe(REQUESTED_TOPIC, self._on_requested)
+            self.events.unsubscribe(EXPIRED_TOPIC, self._on_expired)
             for topic in REVIEW_TOPICS:
                 self.events.unsubscribe(topic, self._on_review)
         self._subscribed = False
@@ -269,6 +346,48 @@ class ApprovalNotifier:
         ]
         return "\n".join(lines)
 
+    @staticmethod
+    def _expired_message(payload: dict[str, Any]) -> str:
+        """Say what was waiting, and that nothing was decided or executed."""
+        approval_id = str(payload.get("approval_id") or "?")
+        action = str(payload.get("action") or "?")
+        command = str(payload.get("command") or "").strip()
+        reason = str(payload.get("risk_reason") or "").strip()
+        lines = [
+            "⏰ Approval expired — no decision was made",
+            f"action: {action}",
+        ]
+        if command:
+            lines.append(f"command: `{command[:400]}`")
+        if reason:
+            lines.append(f"why: {reason[:200]}")
+        lines += [
+            f"id: {approval_id}",
+            "The action was not run. Ask for it again to get a fresh card.",
+        ]
+        return "\n".join(lines)
+
+    async def _on_expired(self, event: Event) -> None:
+        """Announce a timed-out card; this handler never resolves anything."""
+        resolved = self._resolved()
+        if resolved is None:
+            return
+        channel, target = resolved
+        payload = event.payload if isinstance(event.payload, dict) else {}
+        text = self._expired_message(payload)
+        try:
+            adapter = self.gateway._adapter(channel)  # noqa: SLF001 - same package
+            await self._send_notice(adapter, target, text, None, plain=False)
+        except Exception as exc:  # noqa: BLE001 - an announcement must never break a turn
+            self._failed += 1
+            _LOG.warning("approval expiry notice failed", extra={
+                "channel": channel,
+                "approval_id": payload.get("approval_id"),
+                "error": str(exc),
+            })
+            return
+        self._sent += 1
+
     # -- handler -----------------------------------------------------------
     async def _still_actionable(self, approval_id: str) -> bool:
         """True only while the approval is pending and inside its own timeout.
@@ -334,6 +453,42 @@ class ApprovalNotifier:
             return False
         return bool(chunks) and "".join(chunks) == text
 
+    async def _send_approval_poll(
+        self, adapter: Any, target: str, payload: dict[str, Any],
+    ) -> None:
+        """Send the tappable Approve/Deny poll after a WhatsApp origin notice.
+
+        Best-effort: the plain-text notice already reached the chat, so a
+        poll failure only loses the tap — the operator can still reply
+        APPROVE <id> / DENY <id> in text. The poll message id is recorded in
+        the approval's metadata so the serve loop maps a vote back to it."""
+        send_poll = getattr(adapter, "send_poll", None)
+        if not callable(send_poll):
+            return
+        approval_id = str(payload.get("approval_id") or "")
+        if not approval_id:
+            return
+        question = _poll_question(payload)
+        if len(question) > 255:
+            question = question[:254] + "?"
+        try:
+            result = await send_poll(target, question, ["Approve", "Deny"])
+            poll_id = str(result.get("message_id") or result.get("id") or "")
+            if not poll_id:
+                return
+            from .. import db  # local import: db is initialised after this module loads
+
+            await db.execute(
+                "UPDATE approvals SET metadata=json_set(COALESCE(metadata,'{}'),"
+                "'$.poll_message_id',?) WHERE id=?",
+                (poll_id, approval_id),
+            )
+        except Exception as exc:  # noqa: BLE001 - the text notice already landed
+            _LOG.warning(
+                "approval poll failed",
+                extra={"approval_id": approval_id, "error": str(exc)},
+            )
+
     async def _send_notice(
         self, adapter: Any, target: str, text: str,
         keyboard: dict[str, Any] | None, *, plain: bool,
@@ -355,20 +510,88 @@ class ApprovalNotifier:
                 extra={"target_kind": type(target).__name__},
             )
 
+    def _plaintext_approval_message(self, payload: dict[str, Any]) -> str:
+        """The approval as plain English, not a log line.
+
+        WhatsApp cannot render a button card, so the origin chat gets the
+        approval itself. The poll that follows is the decision, so this
+        message only needs to say what LEO wants to do and why it is risky —
+        the raw command and the long id move out of the way. The id stays as
+        one compact line at the end, so the text reply still works if the
+        poll ever fails to send.
+        """
+        approval_id = str(payload.get("approval_id") or "?")
+        risk = str(payload.get("risk") or "?")
+        timeout = int(getattr(self.settings.security, "approval_timeout_seconds", 900))
+        minutes = max(1, timeout // 60)
+        lines = [
+            APPROVAL_PREFIX,
+            "",
+            _friendly_what(payload),
+            "",
+            f"Risk: {risk}. Expires in {minutes} min.",
+            "",
+            "Tap Approve or Deny in the poll below.",
+            f"Or reply: APPROVE {approval_id} / DENY {approval_id}",
+        ]
+        return "\n".join(lines)
+
+    def _destination_for(
+        self, payload: dict[str, Any], operator_channel: str, operator_target: str,
+    ) -> tuple[str, str, tuple[str, str, str] | None]:
+        """Where a command approval is asked, and what the origin is told.
+
+        The card goes to the chat the work started in when that chat can carry
+        a decision (a button tap the resolver can answer). Otherwise it goes
+        to the configured operator channel. A WhatsApp origin cannot render a
+        card, but it can answer in plain text, so it gets the full approval
+        with APPROVE/DENY reply steps instead of a pointer to Telegram. Any
+        other unanswerable origin gets a short notice. A turn with no origin,
+        or an origin that names no target, is the old behaviour: operator
+        channel only.
+        """
+        origin_channel = str(payload.get("origin_channel") or "").strip()
+        origin_target = str(payload.get("origin_target") or "").strip()
+        if not origin_channel or not origin_target:
+            return operator_channel, operator_target, None
+        if self._answerable(origin_channel):
+            return origin_channel, origin_target, None
+        if origin_channel == operator_channel:
+            return operator_channel, origin_target, None
+        approval_id = str(payload.get("approval_id") or "?")
+        if origin_channel == "whatsapp_web":
+            notice = self._plaintext_approval_message(payload)
+        else:
+            notice = "\n".join([
+                "Approval needed — I can't show the buttons here.",
+                f"id: {approval_id}",
+                f"Answer it on {operator_channel}.",
+            ])
+        return operator_channel, operator_target, (origin_channel, origin_target, notice)
+
     async def _on_requested(self, event: Event) -> None:
         resolved = self._resolved()
         if resolved is None:
             self._skipped += 1
             return
-        channel, target = resolved
+        operator_channel, operator_target = resolved
         payload = event.payload if isinstance(event.payload, dict) else {}
         if not await self._still_actionable(str(payload.get("approval_id") or "")):
             self._skipped += 1
             _LOG.info("approval notification skipped: no longer actionable", extra={
-                "channel": channel, "approval_id": payload.get("approval_id")})
+                "channel": operator_channel, "approval_id": payload.get("approval_id")})
             return
-        text = self._message(payload, channel=channel)
         kind = str(payload.get("kind") or KIND_COMMAND)
+        # Schedule kinds keep the operator path: the schedule flow already
+        # shows that card in the originating chat, and this message is its
+        # announcement to the operator.
+        if is_schedule_kind(kind):
+            channel, target, origin_notice = operator_channel, operator_target, None
+        else:
+            channel, target, origin_notice = self._destination_for(
+                payload, operator_channel, operator_target
+            )
+        text = self._message(payload, channel=channel)
         answerable = self._answerable(channel)
         try:
             adapter = self.gateway._adapter(channel)  # noqa: SLF001 - same package
@@ -421,10 +644,14 @@ class ApprovalNotifier:
                     trust_days=float(
                         getattr(self.settings.security, "workspace_trust_days", 30) or 30
                     ),
-                    # A destructive/credential/arbitrary-code call is not covered
-                    # by a workspace trust, so do not offer a button that would lie.
-                    allow_workspace_trust=reason_is_trustable(
-                        payload.get("risk_reason")
+                    # A HIGH classifier reason cannot be covered by any grant,
+                    # including the exact-command one. Do not offer buttons that
+                    # would be refused on tap.
+                    allow_command_grant=delegation_allowed(
+                        action, payload.get("risk_trustable")
+                    ),
+                    allow_workspace_trust=delegation_allowed(
+                        action, payload.get("risk_trustable")
                     ),
                     # manual mode ignores grants, so offering trust buttons there
                     # would promise something the resolver will not honor.
@@ -448,6 +675,32 @@ class ApprovalNotifier:
                 },
             )
             return
+        if origin_notice is not None:
+            # The card is delivered; the origin notice is best-effort and must
+            # never turn a delivered card into a failed notification.
+            notice_channel, notice_target, notice_text = origin_notice
+            try:
+                notice_adapter = self.gateway._adapter(notice_channel)  # noqa: SLF001 - same package
+                await notice_adapter.send(notice_target, notice_text)
+            except Exception as exc:  # noqa: BLE001 - the card already reached the operator
+                _LOG.warning(
+                    "approval origin notice failed",
+                    extra={
+                        "channel": notice_channel,
+                        "approval_id": payload.get("approval_id"),
+                        "error": str(exc),
+                    },
+                )
+            else:
+                # WhatsApp has no buttons, but a poll is tappable on a
+                # personal account: the operator taps Approve or Deny
+                # instead of typing APPROVE <id>. The poll message id is
+                # recorded in the approval's metadata so the serve loop can
+                # map a vote back to the approval it decides.
+                if notice_channel == "whatsapp_web":
+                    await self._send_approval_poll(
+                        notice_adapter, notice_target, payload,
+                    )
         self._sent += 1
         if is_schedule_kind(kind) and self.events is not None:
             # Shell notification path: bounded copy, no buttons, no shown_at.
@@ -496,6 +749,16 @@ class ApprovalNotifier:
             if error:
                 lines.append(f"error: {error}")
             lines.append("nothing was written; the artifact names the cause")
+            return "\n".join(lines)
+        # A capped pass stops before its last step. Saying "completed" with
+        # nothing else would tell the operator the work is done, so the report
+        # of what was reached and what is unfinished is the message itself.
+        if bool(payload.get("budget_exhausted")):
+            report = str(payload.get("progress_report") or "").strip()
+            lines = [REVIEW_CAPPED_PREFIX, f"pass: {label}"]
+            if report:
+                lines.append(report)
+            lines.append("the artifact has the full action list")
             return "\n".join(lines)
         created = [
             item for item in (payload.get("created") or [])
@@ -589,6 +852,7 @@ class ApprovalNotifier:
 
 __all__ = [
     "ApprovalNotifier",
+    "EXPIRED_TOPIC",
     "REQUESTED_TOPIC",
     "SCHEDULE_NOTIFICATION_TOPIC",
     "REVIEW_TOPICS",
