@@ -81,6 +81,18 @@ def test_rate_limit_retries_five_times_with_the_documented_backoff() -> None:
     assert len(client.calls) == 6
 
 
+def test_probe_caps_rate_limit_backoff_so_the_wizard_does_not_stall() -> None:
+    client = FakeClient(*[FakeResponse(429, {})] * 2)
+    waits: list[float] = []
+    verdict = catalog_mod.probe_provider(
+        "https://example.invalid/v1", api_key="k",
+        client=client, sleep=waits.append,
+    )
+    assert not verdict.ok and "rate limited" in verdict.detail
+    assert waits == [2.0]  # one short pause, not (30, 60, 120, 240, 240)
+    assert len(client.calls) == 2
+
+
 def test_local_provider_needs_no_key_for_a_live_probe() -> None:
     client = FakeClient(FakeResponse(200, {"data": [{"id": "llama-local"}]}))
     verdict = catalog_mod.probe_provider(
@@ -140,6 +152,23 @@ def test_model_list_all_shows_live_catalog_not_only_configured_slots(
     assert payload["providers"]["or"]["source"] == "live"
     assert "configured-only" not in payload["models"]
     assert payload["providers"]["offline"]["source"] == "configured"
+
+
+def test_model_list_all_reports_refreshed_false_when_a_provider_fails(
+    tmp_path: Any, monkeypatch: Any
+) -> None:
+    config = _config(tmp_path)
+    monkeypatch.setenv("LEO_CONFIG", str(config))
+    cli_mod._state.clear()
+    monkeypatch.setattr(catalog_mod, "fetch_catalog", lambda *a, **k: catalog_mod.CatalogResult(
+        False, detail="provider rate limited after retries"
+    ))
+    result = CliRunner().invoke(cli_mod.cli, ["model", "list", "--all"])
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.stdout)
+    assert payload["refreshed"] is False
+    assert payload["providers"]["or"]["source"] == "unavailable"
+    assert payload["errors"]
 
 
 def test_model_list_without_all_still_lists_configured_slots(

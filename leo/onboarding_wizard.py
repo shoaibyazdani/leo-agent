@@ -186,12 +186,14 @@ def _config_data(path: Path) -> dict[str, Any]:
     return loaded if isinstance(loaded, dict) else {}
 
 
-def _write_config(path: Path, data: dict[str, Any]) -> Path:
+def _write_config(
+    path: Path, data: dict[str, Any], *, backup_suffix: str = ".bak-onboard"
+) -> Path:
     """Validate first, then replace the config atomically with a backup."""
     Settings.model_validate(data)
     path.parent.mkdir(parents=True, exist_ok=True)
     if path.is_file():
-        backup = path.with_name(f"{path.name}.bak-onboard")
+        backup = path.with_name(f"{path.name}{backup_suffix}")
         shutil.copy2(path, backup)
     rendered = yaml.safe_dump(data, sort_keys=False, allow_unicode=True)
     fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.")
@@ -277,11 +279,22 @@ def run_wizard(
         if not model:
             raise ValueError("model id must not be empty")
         result.models = models
-        result.steps.append(_step("model", f"default={model}; fallback(s)={len(answers.fallback_models)}"))
+
+        # Read the existing routing before mutating it: a re-run that names no
+        # fallback must keep the operator's working fallback, not wipe it.
+        config = Path(config_path).expanduser().resolve()
+        data = _config_data(config)
+        existing_models = data.get("models") if isinstance(data.get("models"), dict) else {}
+        existing_fallback = existing_models.get("fallback")
 
         fallbacks = [item.strip() for item in answers.fallback_models if str(item).strip()]
-        if mode == "quick" and not fallbacks and len(models) > 1:
+        if mode == "quick" and not fallbacks and not existing_fallback and len(models) > 1:
             fallbacks = [models[1]]
+        routed = fallbacks[0] if fallbacks else (existing_fallback or "none")
+        detail = f"default={model}; fallback={routed}"
+        if len(fallbacks) > 1:
+            detail += f"; {len(fallbacks) - 1} extra slot(s) configured but not routed"
+        result.steps.append(_step("model", detail))
         vision_model = (answers.vision_model or "").strip()
         if mode == "quick" and not vision_model and "vision" in template["capabilities"]:
             # QuickStart uses the selected model's declared vision capability;
@@ -313,8 +326,6 @@ def run_wizard(
             updates["WHATSAPP_CLOUD_TOKEN"] = answers.whatsapp_token
             updates["WHATSAPP_PHONE_NUMBER_ID"] = answers.whatsapp_phone_id
 
-        config = Path(config_path).expanduser().resolve()
-        data = _config_data(config)
         models_cfg = data.setdefault("models", {})
         if not isinstance(models_cfg, dict):
             raise ValueError("models config must be a mapping")
@@ -354,7 +365,13 @@ def run_wizard(
         models_cfg["default"] = name
         # The router exposes one fallback slot; additional fallbacks stay as
         # configured slots for later use rather than silently changing routing.
-        models_cfg["fallback"] = fallback_names[0] if fallback_names else None
+        # With no fallback named on this run, keep the existing routing (B3).
+        if fallback_names:
+            models_cfg["fallback"] = fallback_names[0]
+        elif existing_fallback:
+            models_cfg["fallback"] = existing_fallback
+        else:
+            models_cfg["fallback"] = None
 
         channels_cfg = data.setdefault("channels", {})
         if not isinstance(channels_cfg, dict):
@@ -396,6 +413,224 @@ def run_wizard(
             result.steps.append(_step("service", service.get("detail", "installed")))
         else:
             result.steps.append(_step("service", "skipped"))
+        result.ok = True
+        return result
+    except (ValueError, OSError, yaml.YAMLError) as exc:
+        result.error = str(exc)
+        return result
+
+
+@dataclass
+class ConfigureResult:
+    ok: bool
+    steps: list[dict[str, str]] = field(default_factory=list)
+    error: str | None = None
+    config_path: str = ""
+    env_file: str = ""
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "ok": self.ok,
+            "steps": self.steps,
+            "error": self.error,
+            "config_path": self.config_path,
+            "env_file": self.env_file,
+        }
+
+
+def _slot_copy(
+    base: dict[str, Any], model: str, *, capabilities: list[str] | None = None
+) -> dict[str, Any]:
+    entry = dict(base)
+    entry["model"] = model
+    if capabilities is not None:
+        entry["capabilities"] = list(capabilities)
+    return entry
+
+
+def configure(
+    *,
+    area: str,
+    config_path: str | Path,
+    env_file: str | Path | None = None,
+    model: str | None = None,
+    fallbacks: list[str] | tuple[str, ...] = (),
+    clear_fallback: bool = False,
+    vision_model: str | None = None,
+    provider: str | None = None,
+    key: str | None = None,
+    key_env: str | None = None,
+    add_channels: list[str] | tuple[str, ...] = (),
+    remove_channels: list[str] | tuple[str, ...] = (),
+    channel_owners: dict[str, list[str]] | None = None,
+) -> ConfigureResult:
+    """Change one area (models, key, channel) of an existing setup.
+
+    Unlike :func:`run_wizard` this never probes a provider and never re-asks
+    unrelated questions: it reads the current config, mutates one section,
+    validates the whole document and writes it back with a backup.
+    """
+    result = ConfigureResult(ok=False, config_path=str(config_path))
+    try:
+        if area not in ("models", "key", "channel"):
+            raise ValueError("area must be one of: models, key, channel")
+        config = Path(config_path).expanduser().resolve()
+        if not config.is_file():
+            raise ValueError(f"config file not found: {config}; run `leo onboard` first")
+        data = _config_data(config)
+        models_cfg = data.get("models") if isinstance(data.get("models"), dict) else None
+        env_target = Path(env_file) if env_file else default_env_file()
+        result.env_file = str(env_target)
+        updates: dict[str, str] = {}
+
+        def credential(name: str) -> str:
+            return (
+                os.getenv(name) or load_env_file(env_target).get(name) or ""
+            ).strip()
+
+        if area == "models":
+            if models_cfg is None:
+                raise ValueError("no models configured; run `leo onboard` first")
+            providers = models_cfg.get("providers")
+            if not isinstance(providers, dict) or not providers:
+                raise ValueError("no model providers configured; run `leo onboard` first")
+            default_slot = str(models_cfg.get("default") or "").strip()
+            base = providers.get(default_slot)
+            if not isinstance(base, dict):
+                raise ValueError(
+                    f"default provider slot {default_slot!r} is not configured"
+                )
+            changed = False
+            if model is not None:
+                value = str(model).strip()
+                if not value:
+                    raise ValueError("model id must not be empty")
+                base["model"] = value
+                changed = True
+                result.steps.append(_step("model", f"{default_slot}={value}"))
+            if clear_fallback:
+                models_cfg["fallback"] = None
+                changed = True
+                result.steps.append(_step("fallback", "cleared"))
+            values = [str(item).strip() for item in fallbacks if str(item).strip()]
+            if values:
+                for index, value in enumerate(values, start=1):
+                    providers[f"{default_slot}-fallback-{index}"] = _slot_copy(base, value)
+                models_cfg["fallback"] = f"{default_slot}-fallback-1"
+                changed = True
+                detail = f"{values[0]} via {default_slot}-fallback-1"
+                if len(values) > 1:
+                    detail += (
+                        f"; {len(values) - 1} extra slot(s) configured but not routed"
+                    )
+                result.steps.append(_step("fallback", detail))
+            if vision_model is not None:
+                value = str(vision_model).strip()
+                if not value:
+                    raise ValueError("vision model id must not be empty")
+                slot = f"{default_slot}-vision"
+                caps = list(base.get("capabilities") or [])
+                if "vision" not in caps:
+                    caps.append("vision")
+                providers[slot] = _slot_copy(base, value, capabilities=caps)
+                vision_cfg = models_cfg.setdefault("vision", {})
+                if not isinstance(vision_cfg, dict):
+                    raise ValueError("models.vision must be a mapping")
+                vision_cfg["enabled"] = True
+                vision_cfg["provider"] = slot
+                changed = True
+                result.steps.append(_step("vision", f"{value} via {slot}"))
+            if not changed:
+                raise ValueError("no model change requested")
+
+        elif area == "key":
+            if models_cfg is None:
+                raise ValueError("no models configured; run `leo onboard` first")
+            providers = models_cfg.get("providers")
+            if not isinstance(providers, dict):
+                raise ValueError("no model providers configured; run `leo onboard` first")
+            slot = str(provider or "").strip()
+            if not slot:
+                raise ValueError("--provider is required to change a key")
+            entry = providers.get(slot)
+            if not isinstance(entry, dict):
+                raise ValueError(
+                    f"unknown provider slot {slot!r}; choose one of: "
+                    f"{', '.join(sorted(providers))}"
+                )
+            env_name = str(key_env or entry.get("api_key_env") or "").strip()
+            if not env_name:
+                raise ValueError(f"{slot} has no api_key_env; pass --key-env NAME")
+            if not _ENV_NAME.match(env_name):
+                raise ValueError(
+                    "api_key_env must be an environment-variable NAME like "
+                    f"{re.sub(r'[^A-Z0-9]+', '_', slot.upper())}_API_KEY"
+                )
+            if key_env and key_env != entry.get("api_key_env"):
+                entry["api_key_env"] = env_name
+            value = str(key).strip() if key is not None else ""
+            if not value:
+                value = credential(env_name)
+            if not value:
+                raise ValueError(f"no key value: pass --key or export {env_name}")
+            updates[env_name] = value
+            result.steps.append(_step("key", f"{slot} uses {env_name}; value hidden"))
+
+        else:
+            add = _channel_list([str(item) for item in add_channels])
+            remove = [str(item).strip().lower() for item in remove_channels if str(item).strip()]
+            for name in remove:
+                if name not in _CHANNELS:
+                    raise ValueError(
+                        f"unknown channel {name!r}; choose from: {', '.join(_CHANNELS)}"
+                    )
+            if not add and not remove:
+                raise ValueError("no channel change requested")
+            channels_cfg = data.setdefault("channels", {})
+            if not isinstance(channels_cfg, dict):
+                raise ValueError("channels config must be a mapping")
+            policies = channels_cfg.setdefault("policies", {})
+            if not isinstance(policies, dict):
+                raise ValueError("channels.policies must be a mapping")
+            owners_cfg = channel_owners or {}
+            for name in add:
+                if name == "telegram" and not credential("TELEGRAM_BOT_TOKEN"):
+                    raise ValueError(
+                        "telegram needs TELEGRAM_BOT_TOKEN; run `leo onboard --channel telegram`"
+                    )
+                if name == "whatsapp" and (
+                    not credential("WHATSAPP_CLOUD_TOKEN")
+                    or not credential("WHATSAPP_PHONE_NUMBER_ID")
+                ):
+                    raise ValueError(
+                        "whatsapp needs WHATSAPP_CLOUD_TOKEN and "
+                        "WHATSAPP_PHONE_NUMBER_ID; run `leo onboard --channel whatsapp`"
+                    )
+                existing = policies.get(name)
+                existing = existing if isinstance(existing, dict) else {}
+                owners = _owners(owners_cfg.get(name) or []) or _owners(
+                    existing.get("allow") or []
+                )
+                if not owners:
+                    raise ValueError(f"{name} needs an allowlist; pass --{name}-owner")
+                policies[name] = {"mode": "allowlist", "allow": owners}
+                result.steps.append(
+                    _step("channel", f"{name} enabled (allowlist={len(owners)})")
+                )
+            for name in remove:
+                if policies.pop(name, None) is not None:
+                    result.steps.append(_step("channel", f"{name} disabled"))
+                else:
+                    result.steps.append(_step("channel", f"{name} was not configured"))
+
+        Settings.model_validate(data)
+        rendered = yaml.safe_dump(data, sort_keys=False, allow_unicode=True)
+        for secret in updates.values():
+            if secret and secret in rendered:
+                raise ValueError("refusing to write a credential value into the YAML config")
+        _write_config(config, data, backup_suffix=".bak-configure")
+        if updates:
+            write_env_file(env_target, updates)
         result.ok = True
         return result
     except (ValueError, OSError, yaml.YAMLError) as exc:
@@ -522,7 +757,10 @@ def service_status(
     if sys.platform.startswith("linux"):
         unit = Path.home() / ".config" / "systemd" / "user" / "leo.service"
         if not unit.is_file():
-            return {"ok": False, "active": False, "detail": "no service unit installed"}
+            return {
+                "ok": False, "active": False,
+                "detail": "no service unit installed; run `leo onboard` to install it",
+            }
         completed = runner(
             ["systemctl", "--user", "is-active", "leo.service"],
             capture_output=True, text=True, check=False,
@@ -532,7 +770,10 @@ def service_status(
     if sys.platform == "darwin":
         plist = Path.home() / "Library" / "LaunchAgents" / "com.leo.agent.plist"
         if not plist.is_file():
-            return {"ok": False, "active": False, "detail": "no LaunchAgent installed"}
+            return {
+                "ok": False, "active": False,
+                "detail": "no LaunchAgent installed; run `leo onboard` to install it",
+            }
         completed = runner(
             ["launchctl", "list", "com.leo.agent"],
             capture_output=True, text=True, check=False,

@@ -35,6 +35,13 @@ failure; `leo doctor --fix` applies safe repairs, and `leo doctor --json`
 prints the compact health snapshot. `leo model list --all` reads the live
 provider catalog.
 
+Change one thing later without re-running the wizard: `leo configure --model
+<id>`, `leo configure --fallback <id>`, `leo configure --vision-model <id>`,
+`leo configure --provider <slot> --key <value> [--key-env <NAME>]` (per-slot
+keys), or `leo configure --channel telegram --telegram-owner <id>` /
+`--remove-channel whatsapp`. Each edit validates the whole config, keeps a
+backup, and writes keys only to the private env file.
+
 ### Quick start (local-only)
 
 ```bash

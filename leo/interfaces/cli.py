@@ -123,15 +123,29 @@ def doctor(
     ),
     fix: bool = typer.Option(False, "--fix", help="apply safe repairs and recheck"),
     config: str | None = typer.Option(None, "--config", help="config file to diagnose"),
+    env_file: str | None = typer.Option(
+        None, "--env-file", help="private env file that holds the key names"
+    ),
 ) -> None:
     """Run pass/fail diagnostics; exits non-zero if any check fails."""
     if as_json:
+        # --json is the unchanged health snapshot, not the seven-row report; it
+        # reads neither --config nor --env-file, so reject the combination
+        # instead of silently ignoring it.
+        if config or env_file:
+            fail(
+                "doctor --json prints the health snapshot; it does not accept "
+                "--config or --env-file",
+                code=2,
+            )
         show(run(ready().health))
         return
     from ..doctor import run_diagnostics
 
     settings = Settings.load(config) if config else Settings.load()
-    results = run_diagnostics(settings, config_path=config, fix=fix)
+    results = run_diagnostics(
+        settings, config_path=config, env_file=env_file, fix=fix
+    )
     for item in results:
         status = "PASS" if item.ok else "FAIL"
         marker = " (fixed)" if item.fixed else ""
@@ -296,7 +310,84 @@ def onboard(
         return
     show(result.as_dict())
     if not skip_doctor:
-        doctor(config=config)
+        # Finish on the same config and env file the wizard just wrote, so a
+        # custom --env-file cannot end in a bogus keys FAIL row.
+        doctor(config=config, env_file=env_path)
+
+
+@cli.command("configure")
+def configure_cmd(
+    model: str | None = typer.Option(
+        None, "--model", help="set the default provider's model id"
+    ),
+    fallback: list[str] = typer.Option(
+        [], "--fallback", help="fallback model id (repeatable; the first is routed)"
+    ),
+    clear_fallback: bool = typer.Option(
+        False, "--clear-fallback", help="remove fallback routing"
+    ),
+    vision_model: str | None = typer.Option(
+        None, "--vision-model", help="set the vision slot's model id"
+    ),
+    provider: str | None = typer.Option(
+        None, "--provider", help="provider slot whose key changes"
+    ),
+    key: str | None = typer.Option(
+        None, "--key", help="new key value (hidden prompt is safer; stored only in the env file)"
+    ),
+    key_env: str | None = typer.Option(
+        None, "--key-env", help="env-var NAME for the key (per-slot keys)"
+    ),
+    channel: list[str] = typer.Option(
+        [], "--channel", help="enable telegram or whatsapp"
+    ),
+    remove_channel: list[str] = typer.Option(
+        [], "--remove-channel", help="disable telegram or whatsapp"
+    ),
+    telegram_owner: list[str] = typer.Option(
+        [], "--telegram-owner", help="allowed Telegram sender id (repeatable)"
+    ),
+    whatsapp_owner: list[str] = typer.Option(
+        [], "--whatsapp-owner", help="allowed WhatsApp sender (repeatable)"
+    ),
+    config: str = typer.Option("leo.yaml", "--config", help="config file to update"),
+    env_file: str | None = typer.Option(None, "--env-file", help="private env file for keys"),
+) -> None:
+    """Change one thing — models, a key, or a channel — without the full wizard."""
+    from ..onboarding_wizard import configure as configure_setup
+
+    model_change = bool(model or fallback or clear_fallback or vision_model)
+    key_change = bool(provider or key or key_env)
+    channel_change = bool(channel or remove_channel)
+    if sum((model_change, key_change, channel_change)) != 1:
+        fail(
+            "configure changes one area at a time: pass model/fallback/vision flags, "
+            "or --provider/--key/--key-env, or --channel/--remove-channel",
+            code=2,
+        )
+    area = "models" if model_change else ("key" if key_change else "channel")
+    result = configure_setup(
+        area=area,
+        config_path=config,
+        env_file=env_file,
+        model=model,
+        fallbacks=fallback,
+        clear_fallback=clear_fallback,
+        vision_model=vision_model,
+        provider=provider,
+        key=key,
+        key_env=key_env,
+        add_channels=channel,
+        remove_channels=remove_channel,
+        channel_owners={
+            "telegram": list(telegram_owner),
+            "whatsapp": list(whatsapp_owner),
+        },
+    )
+    if not result.ok:
+        fail(f"configure: {result.error}")
+        return
+    show(result.as_dict())
 
 
 @cli.command()
@@ -793,9 +884,12 @@ def model_list(
         for value in models:
             if value not in every_model:
                 every_model.append(value)
+    live = [name for name, item in details.items() if item["source"] == "live"]
     show({
         "all": True,
-        "refreshed": True,  # --all always fetches; --refresh is a compatibility alias
+        # True only when at least one live catalog was read and no provider
+        # failed; each provider's `source` stays the per-slot truth.
+        "refreshed": bool(live) and not errors,
         "providers": details,
         "models": every_model,
         "errors": errors,

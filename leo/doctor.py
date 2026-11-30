@@ -80,12 +80,18 @@ def _keys_check(settings: Settings, env_file: Path) -> _Check:
         })
         if not needed:
             return True, "no key-backed providers configured (names only)"
-        if not env_file.is_file():
-            return False, f"missing env file {env_file}; expected key names: {', '.join(needed)}"
+        # The process environment is authoritative: a shell export, a CI
+        # variable or a key the wizard just loaded all satisfy the check. Only
+        # when a name is genuinely absent do we report the env-file gap, so a
+        # missing default file cannot fail a healthy setup.
         missing = [name for name in needed if not (os.getenv(name) or "").strip()]
-        if missing:
-            return False, f"missing key env var(s): {', '.join(missing)}"
-        return True, f"key names set: {', '.join(needed)}"
+        if not missing:
+            return True, f"key names set: {', '.join(needed)}"
+        if not env_file.is_file():
+            return False, (
+                f"missing env file {env_file}; missing key names: {', '.join(missing)}"
+            )
+        return False, f"missing key env var(s): {', '.join(missing)}"
 
     return _Check("keys", run)
 

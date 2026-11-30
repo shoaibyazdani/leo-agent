@@ -181,3 +181,159 @@ def test_onboard_cli_rejects_bad_key_without_writing(tmp_path: Any, monkeypatch:
     assert "authentication rejected" in result.stdout
     assert "bad-unit-key" not in result.stdout
     assert not config.exists()
+
+
+def test_rerun_without_a_fallback_preserves_existing_routing(tmp_path: Any) -> None:
+    """B3: a re-run that names no fallback keeps the working fallback."""
+    config = tmp_path / "leo.yaml"
+    env_file = tmp_path / "env"
+    first = run_wizard(
+        _answers(mode="advanced", fallback_models=["model-b"]),
+        config_path=config, env_file=env_file,
+        probe=_ok_probe, service_installer=_installer,
+    )
+    assert first.ok, first.error
+    before = yaml.safe_load(config.read_text())
+    assert before["models"]["fallback"] == "openrouter-fallback-1"
+    assert before["models"]["providers"]["openrouter-fallback-1"]["model"] == "model-b"
+
+    second = run_wizard(
+        _answers(mode="advanced", model="model-a"),
+        config_path=config, env_file=env_file,
+        probe=_ok_probe, service_installer=_installer,
+    )
+    assert second.ok, second.error
+    after = yaml.safe_load(config.read_text())
+    assert after["models"]["fallback"] == "openrouter-fallback-1"
+    assert after["models"]["providers"]["openrouter-fallback-1"]["model"] == "model-b"
+
+
+def test_quick_rerun_keeps_the_existing_fallback(tmp_path: Any) -> None:
+    config = tmp_path / "leo.yaml"
+    env_file = tmp_path / "env"
+    first = run_wizard(
+        _answers(), config_path=config, env_file=env_file,
+        probe=_ok_probe, service_installer=_installer,
+    )
+    assert first.ok, first.error
+    assert yaml.safe_load(config.read_text())["models"]["fallback"] == "openrouter-fallback-1"
+
+    second = run_wizard(
+        _answers(), config_path=config, env_file=env_file,
+        probe=_ok_probe, service_installer=_installer,
+    )
+    assert second.ok, second.error
+    data = yaml.safe_load(config.read_text())
+    assert data["models"]["fallback"] == "openrouter-fallback-1"
+    assert data["models"]["providers"]["openrouter-fallback-1"]["model"] == "model-b"
+
+
+def test_wizard_reports_only_the_routed_fallback(tmp_path: Any) -> None:
+    """S1: extra fallback slots are configured but the output says so."""
+    result = run_wizard(
+        _answers(mode="advanced", fallback_models=["model-b", "model-a"]),
+        config_path=tmp_path / "leo.yaml", env_file=tmp_path / "env",
+        probe=_ok_probe, service_installer=_installer,
+    )
+    assert result.ok, result.error
+    detail = next(step["detail"] for step in result.steps if step["step"] == "model")
+    assert "fallback=model-b" in detail
+    assert "1 extra slot(s) configured but not routed" in detail
+    assert "fallback(s)=2" not in detail
+
+
+def _configured_setup(tmp_path: Any) -> tuple[Any, Any]:
+    config = tmp_path / "leo.yaml"
+    env_file = tmp_path / "env"
+    result = run_wizard(
+        _answers(), config_path=config, env_file=env_file,
+        probe=_ok_probe, service_installer=_installer,
+    )
+    assert result.ok, result.error
+    return config, env_file
+
+
+def test_configure_changes_one_model_without_the_wizard(tmp_path: Any) -> None:
+    config, env_file = _configured_setup(tmp_path)
+    cli_mod._state.clear()
+    result = CliRunner().invoke(cli_mod.cli, [
+        "configure", "--model", "model-z",
+        "--config", str(config), "--env-file", str(env_file),
+    ])
+    assert result.exit_code == 0, result.output
+    data = yaml.safe_load(config.read_text())
+    assert data["models"]["providers"]["openrouter"]["model"] == "model-z"
+    assert data["models"]["providers"]["openrouter-fallback-1"]["model"] == "model-b"
+    assert config.with_name("leo.yaml.bak-configure").is_file()
+
+
+def test_configure_key_can_use_a_per_slot_env(tmp_path: Any) -> None:
+    """S2: a fallback/vision slot can carry its own key env."""
+    config, env_file = _configured_setup(tmp_path)
+    cli_mod._state.clear()
+    result = CliRunner().invoke(cli_mod.cli, [
+        "configure", "--provider", "openrouter-fallback-1",
+        "--key", "tier-key-value", "--key-env", "OPENROUTER_FALLBACK_KEY",
+        "--config", str(config), "--env-file", str(env_file),
+    ])
+    assert result.exit_code == 0, result.output
+    data = yaml.safe_load(config.read_text())
+    slot = data["models"]["providers"]["openrouter-fallback-1"]
+    assert slot["api_key_env"] == "OPENROUTER_FALLBACK_KEY"
+    assert "tier-key-value" not in config.read_text()
+    env = load_env_file(env_file)
+    assert env["OPENROUTER_FALLBACK_KEY"] == "tier-key-value"
+    assert env["OPENROUTER_API_KEY"] == FAKE_KEY  # the primary slot keeps its key
+
+
+def test_configure_channel_adds_and_removes_one_channel(tmp_path: Any, monkeypatch: Any) -> None:
+    config, env_file = _configured_setup(tmp_path)
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "unit-telegram-token")
+    cli_mod._state.clear()
+    added = CliRunner().invoke(cli_mod.cli, [
+        "configure", "--channel", "telegram", "--telegram-owner", "12345",
+        "--config", str(config), "--env-file", str(env_file),
+    ])
+    assert added.exit_code == 0, added.output
+    data = yaml.safe_load(config.read_text())
+    assert data["channels"]["policies"]["telegram"]["allow"] == ["12345"]
+
+    removed = CliRunner().invoke(cli_mod.cli, [
+        "configure", "--remove-channel", "telegram",
+        "--config", str(config), "--env-file", str(env_file),
+    ])
+    assert removed.exit_code == 0, removed.output
+    data = yaml.safe_load(config.read_text())
+    assert "telegram" not in data["channels"]["policies"]
+    # Unrelated routing survived both edits.
+    assert data["models"]["providers"]["openrouter-fallback-1"]["model"] == "model-b"
+
+
+def test_configure_requires_exactly_one_area(tmp_path: Any) -> None:
+    config, _ = _configured_setup(tmp_path)
+    cli_mod._state.clear()
+    result = CliRunner().invoke(cli_mod.cli, [
+        "configure", "--model", "model-z", "--channel", "telegram", "--config", str(config),
+    ])
+    assert result.exit_code == 2, result.output
+    assert "one area at a time" in result.stdout
+
+
+def test_onboard_finishing_doctor_uses_the_same_env_file(
+    tmp_path: Any, monkeypatch: Any
+) -> None:
+    """B1(b): a custom --env-file is handed to the finishing doctor run."""
+    config = tmp_path / "leo.yaml"
+    env_file = tmp_path / "custom-env"
+    monkeypatch.setattr("leo.onboarding_wizard.probe_provider", _ok_probe)
+    calls: dict[str, Any] = {}
+    monkeypatch.setattr(cli_mod, "doctor", lambda **kwargs: calls.update(kwargs))
+    cli_mod._state.clear()
+    result = CliRunner().invoke(cli_mod.cli, [
+        "onboard", "--yes", "--provider", "openrouter", "--model", "model-a",
+        "--key", FAKE_KEY, "--config", str(config), "--env-file", str(env_file),
+        "--no-service",
+    ])
+    assert result.exit_code == 0, result.output
+    assert calls["config"] == str(config)
+    assert calls["env_file"] == str(env_file)

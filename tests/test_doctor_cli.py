@@ -179,3 +179,61 @@ def test_doctor_checks_never_report_key_values(tmp_path: Any, monkeypatch: Any) 
     rendered = json.dumps([item.as_dict() for item in results])
     assert "unit-doctor-key" not in rendered
     assert "unit-telegram-token" not in rendered
+
+
+def test_doctor_env_file_option_reads_that_file(tmp_path: Any, monkeypatch: Any) -> None:
+    """`--env-file` wins over the default path, so onboard can hand doctor
+    the exact file it just wrote."""
+    _clean_env(monkeypatch)
+    config = _config(tmp_path)
+    env_file = tmp_path / "custom-env"
+    env_file.write_text(
+        f"{KEY_NAME}=file-only-key\nTELEGRAM_BOT_TOKEN=unit-telegram-token\n",
+        encoding="utf-8",
+    )
+    monkeypatch.delenv(KEY_NAME, raising=False)
+    monkeypatch.setenv("LEO_ENV_FILE", str(tmp_path / "missing-default-env"))
+    monkeypatch.setattr("leo.doctor.service_status", lambda: {"ok": True, "detail": "unit service active"})
+    monkeypatch.setattr(
+        "leo.doctor.probe_provider",
+        lambda *a, **k: ProbeResult(True, "key accepted"),
+    )
+    asyncio.run(db.initialize(tmp_path / "data" / "leo.db"))
+    cli_mod._state.clear()
+    result = CliRunner().invoke(
+        cli_mod.cli, ["doctor", "--config", str(config), "--env-file", str(env_file)]
+    )
+    assert result.exit_code == 0, result.output
+    assert "PASS keys:" in result.output
+    assert "7/7 checks passed" in result.output
+
+
+def test_doctor_keys_pass_from_process_env_without_an_env_file(
+    tmp_path: Any, monkeypatch: Any
+) -> None:
+    """A shell/CI export is authoritative; a missing default file must not
+    turn a healthy setup into a keys FAIL."""
+    _clean_env(monkeypatch)
+    config = _config(tmp_path)
+    monkeypatch.setenv(KEY_NAME, "unit-doctor-key")
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "unit-telegram-token")
+    monkeypatch.setenv("LEO_ENV_FILE", str(tmp_path / "missing-default-env"))
+    monkeypatch.setattr("leo.doctor.service_status", lambda: {"ok": True, "detail": "unit service active"})
+    monkeypatch.setattr(
+        "leo.doctor.probe_provider",
+        lambda *a, **k: ProbeResult(True, "key accepted"),
+    )
+    asyncio.run(db.initialize(tmp_path / "data" / "leo.db"))
+    cli_mod._state.clear()
+    result = CliRunner().invoke(cli_mod.cli, ["doctor", "--config", str(config)])
+    assert result.exit_code == 0, result.output
+    assert "PASS keys:" in result.output
+    assert "7/7 checks passed" in result.output
+
+
+def test_doctor_json_rejects_report_only_options(tmp_path: Any) -> None:
+    cli_mod._state.clear()
+    for extra in (["--config", str(tmp_path / "leo.yaml")], ["--env-file", str(tmp_path / "env")]):
+        result = CliRunner().invoke(cli_mod.cli, ["doctor", "--json", *extra])
+        assert result.exit_code == 2, result.output
+        assert "does not accept" in result.stdout

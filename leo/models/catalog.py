@@ -3,21 +3,28 @@
 This module is deliberately the only place that sends a credential to an
 upstream endpoint for setup/diagnostics. Results carry status text and model
 IDs only: no request body, response body or key value is ever returned or
-printed. A rate-limited provider is retried with a fixed backoff instead of
+printed. A rate-limited catalog read is retried with a fixed backoff instead of
 turning a transient 429 into a setup failure.
+
+Interactive probes use a much smaller budget: an operator running ``leo
+onboard`` or ``leo doctor`` should get a fast "rate limited, retry shortly"
+verdict instead of waiting minutes inside a prompt.
 """
 
 from __future__ import annotations
 
 import time
 from dataclasses import dataclass
-from typing import Any, Callable, Iterable
+from typing import Any, Callable, Iterable, Sequence
 
 import httpx
 
 # Retry a 429 five times before giving up. The first four waits follow the
 # documented schedule; the fifth keeps the ceiling rather than growing forever.
 RATE_LIMIT_BACKOFF = (30.0, 60.0, 120.0, 240.0, 240.0)
+# Probe paths are interactive; one short pause is enough to ride out a blip
+# without stalling a wizard or a doctor run for minutes.
+PROBE_RATE_LIMIT_BACKOFF = (2.0,)
 MAX_MODELS = 1_000
 
 
@@ -102,18 +109,24 @@ def fetch_catalog(
     extra_headers: dict[str, str] | None = None,
     client: Any | None = None,
     sleep: Callable[[float], Any] | None = None,
+    backoff: Sequence[float] | None = None,
 ) -> CatalogResult:
-    """GET the provider's model list. ``client`` allows offline tests."""
+    """GET the provider's model list. ``client`` allows offline tests.
+
+    ``backoff`` overrides the retry schedule; interactive callers pass a short
+    one so a rate-limited provider cannot stall a prompt (see ``probe_provider``).
+    """
     url = base_url.strip()
     if not url.startswith(("http://", "https://")):
         return CatalogResult(False, detail="base_url must start with http:// or https://")
     endpoint = _catalog_url(url, kind)
     headers = _auth_headers(kind, api_key, extra_headers)
     pause = sleep or time.sleep
+    delays = tuple(RATE_LIMIT_BACKOFF if backoff is None else backoff)
     owns_client = client is None
     http = client or httpx.Client(timeout=timeout)
     try:
-        for attempt in range(len(RATE_LIMIT_BACKOFF) + 1):
+        for attempt in range(len(delays) + 1):
             try:
                 response = http.get(endpoint, headers=headers)
             except httpx.HTTPError as exc:
@@ -122,8 +135,8 @@ def fetch_catalog(
                 )
             status = int(getattr(response, "status_code", 0))
             if status == 429:
-                if attempt < len(RATE_LIMIT_BACKOFF):
-                    pause(RATE_LIMIT_BACKOFF[attempt])
+                if attempt < len(delays):
+                    pause(delays[attempt])
                     continue
                 return CatalogResult(False, detail="provider rate limited after retries")
             if status == 401 or status == 403:
@@ -159,8 +172,14 @@ def probe_provider(
     timeout: float = 8.0,
     client: Any | None = None,
     sleep: Callable[[float], Any] | None = None,
+    backoff: Sequence[float] | None = None,
 ) -> ProbeResult:
-    """Validate a key with one cheap catalog GET; never send a chat request."""
+    """Validate a key with one cheap catalog GET; never send a chat request.
+
+    The probe is interactive, so it uses ``PROBE_RATE_LIMIT_BACKOFF`` by
+    default: a 429 becomes a fast, clear failure the operator can retry rather
+    than an eleven-minute stall inside the wizard.
+    """
     if skip:
         return ProbeResult(True, "live probe skipped by operator")
     if not base_url.strip() or kind == "mock":
@@ -171,6 +190,7 @@ def probe_provider(
     result = fetch_catalog(
         base_url, api_key=api_key, kind=kind, timeout=timeout,
         client=client, sleep=sleep,
+        backoff=PROBE_RATE_LIMIT_BACKOFF if backoff is None else backoff,
     )
     if not result.ok:
         return ProbeResult(False, result.detail)
