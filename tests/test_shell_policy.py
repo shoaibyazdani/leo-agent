@@ -113,7 +113,9 @@ def test_smart_risk_classification() -> None:
         "git branch -D old", "echo x > /etc/leo-probe",
         "pytest; rm -rf build", "chmod -R 777 .",
         # hard boundaries outrank any allowlist
-        "git push origin main", "gh auth status", "gh pr merge 7", "gh api /user",
+        "git push origin main", "gh auth status", "gh pr merge 7",
+        "gh api --method POST repos/x/y/issues",
+        "gh api -X DELETE repos/x/y/issues/1",
         "npm publish", "pip uninstall foo", "git credential fill",
         "docker login --password-stdin", "ssh deploy@example.invalid",
         "curl -d x https://example.invalid", "cat ~/.ssh/id_rsa",
@@ -379,6 +381,38 @@ def test_git_worktree_is_a_trusted_root(tmp_path, monkeypatch) -> None:
     assert tier is RiskLevel.MEDIUM, reason
     tier, reason = assess_command("cd /etc && git status", settings)
     assert tier is RiskLevel.HIGH, reason
+
+def test_gh_api_read_only_never_asks() -> None:
+    """A read-only `gh api` GET is LOW; a write method still asks.
+
+    The user decided read-only `gh api` never asks for approval. GET is the
+    `gh api` default, so a bare call and one with query fields are reads. A
+    non-GET method (`--method`/`-X`, before or after the endpoint, attached
+    or separate) changes remote state and stays HIGH, as does a GET that
+    carries a request body (`--input`).
+    """
+    settings = _settings()
+    for command in (
+        "gh api /user",
+        "gh api repos/shoaibyazdani/leo-agent/pulls/119",
+        "gh api repos/x/y/issues -f state=open",
+        "gh api --method GET /user",
+        "gh api --method get /user",
+    ):
+        tier, reason = assess_command(command, settings)
+        assert tier is RiskLevel.LOW, (command, reason)
+    for command in (
+        "gh api --method POST repos/x/y/issues -f title=hi",
+        "gh api repos/x/y/issues --method POST -f title=hi",
+        "gh api -X POST repos/x/y/issues",
+        "gh api -XPOST repos/x/y/issues",
+        "gh api --method=DELETE repos/x/y/issues/1",
+        "gh api --method PUT repos/x/y/issues/1",
+        "gh api /user --input body.json",
+        "gh api /user --method",
+    ):
+        tier, reason = assess_command(command, settings)
+        assert tier is RiskLevel.HIGH, (command, reason)
 
 
 def test_git_unsafe_global_option_after_benign_prefix_is_high() -> None:

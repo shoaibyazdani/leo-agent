@@ -1084,6 +1084,25 @@ def _package_tier(
     return RiskLevel.MEDIUM, f"{name} {sub} is not on the read-only list"
 
 
+def _gh_api_method(args: list[str]) -> str:
+    """HTTP method for a `gh api` call; GET is the default.
+
+    `gh api` sends GET unless `--method`/`-X` says otherwise. The flag may
+    come before or after the endpoint, and may be attached (`-XPOST`,
+    `--method=POST`). A missing value after the flag is unknown, not GET.
+    """
+    for i, arg in enumerate(args):
+        if arg in {"-X", "--method"}:
+            if i + 1 < len(args):
+                return args[i + 1].upper()
+            return ""
+        if arg.startswith("--method="):
+            return arg[len("--method="):].upper()
+        if arg.startswith("-X") and len(arg) > 2:
+            return arg[2:].upper()
+    return "GET"
+
+
 def _gh_tier(name: str, args: list[str]) -> tuple[RiskLevel, str]:
     sub = next((arg for arg in args if not arg.startswith("-")), "")
     if not sub or sub == "help":
@@ -1091,7 +1110,12 @@ def _gh_tier(name: str, args: list[str]) -> tuple[RiskLevel, str]:
     if sub == "auth":
         return RiskLevel.HIGH, "gh accesses stored credentials"
     if sub == "api":
-        return RiskLevel.HIGH, "gh api sends an arbitrary GitHub request"
+        method = _gh_api_method(args)
+        if method in {"GET", "HEAD", "OPTIONS"}:
+            if any(a == "--input" or a.startswith("--input=") for a in args):
+                return RiskLevel.HIGH, "gh api sends a request body"
+            return RiskLevel.LOW, f"gh api {method} reads remote state"
+        return RiskLevel.HIGH, f"gh api {method or 'unknown method'} changes remote state"
     if sub not in _READ_ONLY_GH:
         return RiskLevel.MEDIUM, f"gh {sub} is not on the read-only list"
     rest = args[args.index(sub) + 1 :]
