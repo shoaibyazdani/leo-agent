@@ -8,9 +8,11 @@ from leo.config import Settings
 from leo.contracts import RiskLevel
 from leo.events import Event, EventBus
 from leo.security.notices import (
+    REVIEW_CAPPED_PREFIX,
     REVIEW_CREATED_PREFIX,
     REVIEW_FAILED_PREFIX,
     REVIEW_STAGED_PREFIX,
+    SELF_NOTICE_PREFIXES,
 )
 from leo.security.notifier import (
     MAX_NAMED_CREATED,
@@ -481,6 +483,64 @@ def test_many_applied_creations_are_summarized_not_dumped() -> None:
     assert text is not None
     assert text.count("skill-") == MAX_NAMED_CREATED
     assert "+4 more created" in text
+
+
+@pytest.mark.asyncio
+async def test_a_capped_review_reports_what_it_did_not_finish() -> None:
+    """S4: a capped pass is news, and the report is the whole message.
+
+    Without this the operator got either silence or "completed" for a pass that
+    stopped early, and never learned the work was unfinished.
+    """
+    bus = EventBus(persist=False)
+    adapter = FakeAdapter()
+    notifier = ApprovalNotifier(FakeGateway(adapter, bus), _settings(), events=bus)
+    notifier.start()
+    report = (
+        "Progress report:\nDone so far: skill_list\n"
+        "Not finished: nothing was authored\n"
+        "Next options: rerun with a larger round budget"
+    )
+
+    await bus.emit(
+        "review.completed", review_id="rev_cap", status="completed",
+        mode="review", actions=2, created=[], staged=[],
+        budget_exhausted=True, progress_report=report,
+    )
+
+    assert len(adapter.sent) == 1
+    text = adapter.sent[0][1]
+    assert text.startswith(REVIEW_CAPPED_PREFIX)
+    assert "Not finished" in text
+    assert "artifact" in text
+    # The capped notice is a self-notice: the channel must not ingest it back.
+    assert REVIEW_CAPPED_PREFIX in SELF_NOTICE_PREFIXES
+
+
+def test_a_capped_review_without_a_report_still_says_it_stopped() -> None:
+    text = ApprovalNotifier._review_message({
+        "status": "completed", "mode": "review", "created": [], "staged": [],
+        "budget_exhausted": True, "progress_report": "",
+    })
+    assert text is not None
+    assert text.startswith(REVIEW_CAPPED_PREFIX)
+
+
+@pytest.mark.asyncio
+async def test_the_review_event_carries_the_progress_report() -> None:
+    """The notifier can only show what the engine actually emitted."""
+    bus = EventBus(persist=False)
+    seen: list[dict] = []
+    bus.subscribe("review.completed", lambda payload: seen.append(payload))
+
+    await bus.emit(
+        "review.completed", review_id="rev_cap", status="completed",
+        mode="review", actions=0, created=[], staged=[],
+        budget_exhausted=True, progress_report="Progress report: done so far",
+    )
+
+    assert seen and seen[0].payload["budget_exhausted"] is True
+    assert seen[0].payload["progress_report"].startswith("Progress report")
 
 
 @pytest.mark.asyncio

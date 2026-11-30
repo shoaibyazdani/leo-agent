@@ -21,8 +21,10 @@ from leo.core import LeoApp
 from leo.models import ModelRouter
 from leo.task_scope import (
     CHAT,
+    EDIT,
     GENERAL,
     READ,
+    SCOPE_TOOLS,
     SHELL,
     cap_report,
     classify_tool_scope,
@@ -45,6 +47,54 @@ def test_classifier_gives_no_tools_to_plain_chat_and_scopes_work() -> None:
     assert classify_tool_scope("Read the file and tell me what it says") == READ
     assert classify_tool_scope("Run the shell command ls -la") == SHELL
     assert classify_tool_scope("Search the web for the current docs") != SHELL
+
+
+def test_the_most_common_task_verbs_do_not_come_back_with_no_tools() -> None:
+    """S1: the ordinary "do something" phrasings must reach a tool scope.
+
+    Before this, "run the tests" and "build the project" classified as CHAT
+    and the turn was answered with no tools at all.
+    """
+    for phrase in (
+        "run the tests",
+        "run tests for the gateway",
+        "deploy the app",
+        "restart the server",
+        "build the project",
+        "install the dependencies",
+        "delete the temp files",
+        "write a test for the parser",
+    ):
+        scope = classify_tool_scope(phrase)
+        assert scope != CHAT, phrase
+        assert SCOPE_TOOLS[scope], phrase
+
+
+def test_a_bare_write_verb_does_not_unlock_shell_or_write_tools() -> None:
+    """S2: "write" alone is prose, not a file edit."""
+    scope = classify_tool_scope("help me write a poem about my cat")
+    assert scope != EDIT
+    assert "write_file" not in SCOPE_TOOLS[scope]
+    assert "shell" not in SCOPE_TOOLS[scope]
+    # With a file object attached it is a real edit request again.
+    edit_scope = classify_tool_scope("write a file called notes.txt")
+    assert edit_scope == EDIT
+    assert "write_file" in SCOPE_TOOLS[edit_scope]
+
+
+def test_an_unrecognized_request_does_not_get_write_or_shell_tools() -> None:
+    """S3: the GENERAL fallback is for unclassified text, so it stays read-only."""
+    scope = classify_tool_scope(
+        "tell me about the weather in Lahore tomorrow and what I should wear"
+    )
+    assert scope == GENERAL
+    tools = SCOPE_TOOLS[scope]
+    assert "write_file" not in tools
+    assert "patch" not in tools
+    assert "shell" not in tools
+    assert "file_move" not in tools
+    # The read side is still there, so a general question can still look things up.
+    assert {"read_file", "http_get", "memory_search"} <= tools
 
 
 def _specs() -> list[Any]:

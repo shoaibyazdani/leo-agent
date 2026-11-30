@@ -75,7 +75,12 @@ _OPS_TOOLS = _UTILITY_TOOLS | frozenset({
 # Broad but still curated. Deliberately omits operator-only/state-changing
 # surfaces (agents, channel sends, model/attachment/webhook administration and
 # skill authoring) so an unclassified task never advertises the whole toolbox.
-_GENERAL_TOOLS = (_READ_TOOLS | _SHELL_TOOLS | _WEB_TOOLS | _OPS_TOOLS) - frozenset({
+#
+# GENERAL is the fallback for text the classifier did not recognize, so it must
+# not hand out write or shell access: an unrecognized request ("what should I
+# wear tomorrow") is not evidence that the operator wants a command run. Write
+# and shell tools stay behind the explicit SHELL/EDIT keywords below.
+_GENERAL_TOOLS = (_READ_TOOLS | _WEB_TOOLS | _OPS_TOOLS) - frozenset({
     "agent_delegate", "channel_send", "channel_react", "model_add",
     "skill_manage", "attachment_add", "attachment_remove",
 })
@@ -98,11 +103,30 @@ _SCOPE_KEYWORDS: tuple[tuple[str, tuple[str, ...]], ...] = (
     (SHELL, (
         "shell", "terminal", "bash", "zsh", "command line", "run command",
         "execute command", "pytest", "pip install", "grep", "chmod", "mkdir",
+        # Task verbs that mean "do it in this workspace". Without these the
+        # most ordinary request ("run the tests") fell through to chat and
+        # came back with zero tools.
+        "run the tests", "run tests", "run the test", "run the script",
+        "run the command", "run command", "run it", "run this", "deploy",
+        "restart the server", "restart server", "restart the service",
+        "restart the bot", "restart the app", "build the project",
+        "build the app", "build it", "install the dependencies",
+        "start the server", "start the service", "stop the server",
     )),
     (EDIT, (
-        "write", "edit", "patch", "create a file", "create file", "modify",
-        "overwrite", "refactor", "implement", "rename file", "delete file",
-        "remove file", "save the file", "fix the bug", "fix bug", "code change",
+        # File-oriented phrases only. A bare "write" unlocked shell and
+        # write_file for "help me write a poem", so the verb has to arrive
+        # with a file or code object attached.
+        "write a file", "write the file", "write to the file", "write a script",
+        "write the script", "write a test", "write tests", "write code",
+        "write the code", "edit the file", "edit a file", "edit this file",
+        "create a file", "create file", "create the file", "new file",
+        "patch the file", "apply the patch", "modify the file", "modify code",
+        "overwrite the file", "refactor", "implement", "rename file",
+        "rename the file", "delete file", "delete the file", "delete the temp",
+        "delete a file", "delete files", "remove file", "remove the file",
+        "move the file", "save the file", "fix the bug", "fix bug",
+        "code change", "change the code",
     )),
     (WEB, (
         "http", "https", "url", "website", "web page", "webpage", "browse",

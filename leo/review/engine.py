@@ -726,6 +726,11 @@ class ReviewEngine:
                 created=outcome.created[:10],
                 staged=outcome.staged[:10],
                 error=_safe_text(outcome.error, 200) if outcome.error else None,
+                # A capped pass is not a finished pass: its progress report is
+                # the only thing that tells the operator what was left undone,
+                # so it travels with the event the notifier reads.
+                budget_exhausted=outcome.budget_exhausted,
+                progress_report=_safe_text(outcome.progress_report, 1_200),
             )
         except Exception as exc:  # noqa: BLE001 - telemetry must not fail the run
             _LOG.warning("could not emit review event: %s", exc)

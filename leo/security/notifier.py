@@ -57,6 +57,7 @@ from .approval_cards import (
 )
 from .notices import (
     APPROVAL_PREFIX,
+    REVIEW_CAPPED_PREFIX,
     REVIEW_CREATED_PREFIX,
     REVIEW_FAILED_PREFIX,
     REVIEW_STAGED_PREFIX,
@@ -748,6 +749,16 @@ class ApprovalNotifier:
             if error:
                 lines.append(f"error: {error}")
             lines.append("nothing was written; the artifact names the cause")
+            return "\n".join(lines)
+        # A capped pass stops before its last step. Saying "completed" with
+        # nothing else would tell the operator the work is done, so the report
+        # of what was reached and what is unfinished is the message itself.
+        if bool(payload.get("budget_exhausted")):
+            report = str(payload.get("progress_report") or "").strip()
+            lines = [REVIEW_CAPPED_PREFIX, f"pass: {label}"]
+            if report:
+                lines.append(report)
+            lines.append("the artifact has the full action list")
             return "\n".join(lines)
         created = [
             item for item in (payload.get("created") or [])

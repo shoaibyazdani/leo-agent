@@ -3741,6 +3741,19 @@ class LeoApp:
             "file. Use task_list/task_status to inspect them. .leo/data/leo.db is a "
             "binary SQLite file: do not grep/strings it for task data.\n"
         )
+        # A tool-specific instruction is only true when that tool is actually
+        # advertised. Under the chat scope the block above says no tools were
+        # selected, so these lines would contradict it and invite calls to
+        # tools the model cannot see.
+        previews_line = (
+            "PREVIEWS: to show a local HTML/text/image file, call preview_local_file with a workspace path, then open the exact URL it returns with browser_navigate (token-bound loopback allowance only for that URL); never use file:// or hand-written 127.0.0.1 URLs; use preview_close or the TTL when done.\n"
+        )
+        web_json_line = (
+            "WEB JSON: to read a value from a web JSON API, call http_json with the URL and dotted path in ONE call and quote its returned value verbatim; never pass remembered JSON as data to json_query or invent a value after a tool failure.\n"
+        )
+        if tool_scope == "chat":
+            previews_line = ""
+            web_json_line = ""
         if tool_scope == "chat":
             tools_line = (
                 "TOOLS: No tools were selected for this turn. Answer directly from the "
@@ -3761,9 +3774,9 @@ class LeoApp:
             + tasks_line
             + "RESUME: Only when the operator explicitly says continue/keep going/go on (or clearly says yes to your offer) may you resume the newest objective in this conversation. An offer is not permission: a new message about something else is the whole turn — answer it and stop. Never run tools for a parked task inside an unrelated turn. If there is no accepted objective, say so plainly.\n"
             "IDENTIFIERS: Copy issue/PR numbers verbatim from the API response's `number` field (for example #76). A list position or array index is not an identifier; never report one as a number. If a tool did not give you a number, say you do not have it.\n"
-            "PREVIEWS: to show a local HTML/text/image file, call preview_local_file with a workspace path, then open the exact URL it returns with browser_navigate (token-bound loopback allowance only for that URL); never use file:// or hand-written 127.0.0.1 URLs; use preview_close or the TTL when done.\n"
-            "WEB JSON: to read a value from a web JSON API, call http_json with the URL and dotted path in ONE call and quote its returned value verbatim; never pass remembered JSON as data to json_query or invent a value after a tool failure.\n"
-            "LIVE MODEL: mock answers are simulated and blocked in live mode; if no live provider is routable, report the blocked reason instead of answering.\n"
+            + previews_line
+            + web_json_line
+            + "LIVE MODEL: mock answers are simulated and blocked in live mode; if no live provider is routable, report the blocked reason instead of answering.\n"
             "STYLE: Lead with the answer in the first line, in plain words, with no heading. Default to "
             "2-6 short lines and expand only when the user asks for detail. Use a code block only when the "
             "content IS code or a command the user must run — never for key/value status columns, tables or "
