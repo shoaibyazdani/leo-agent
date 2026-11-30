@@ -1840,12 +1840,19 @@ _BRIDGE_HARNESS_POLL_VOTE_EPILOGUE = r"""
 // pollUpdateMessage itself. A vote on an approval poll must reach the queue
 // as a poll_vote, and a vote on any other poll must be ignored.
 const secret = new Uint8Array(32).fill(7);
+const sentPollsSeen = [];
 socket = {
   ev: makeEv(), end() {}, user: { id: '971505828347:12@s.whatsapp.net' },
-  sendMessage: async (to, _content) => ({
-    key: { id: 'POLL1', remoteJid: to, fromMe: true },
-    messageContextInfo: { messageSecret: secret },
-  }),
+  sendMessage: async (to, content) => {
+    sentPollsSeen.push(content);
+    // Real shape: sendMessage resolves to a WebMessageInfo, so
+    // messageContextInfo sits under `message`. #110 read it one level up,
+    // got undefined, and every WhatsApp poll vote was undecryptable.
+    return {
+      key: { id: 'POLL1', remoteJid: to, fromMe: true },
+      message: { messageContextInfo: { messageSecret: content.poll.messageSecret } },
+    };
+  },
 };
 state.phase = 'connected';
 state.linked = true;
@@ -1885,7 +1892,9 @@ const call = baileysStub.decryptCalls[0];
 if (call.pollMsgId !== 'POLL1') throw new Error('decrypt called with the wrong poll id');
 if (call.pollCreatorJid !== '971505828347@s.whatsapp.net') throw new Error('decrypt called with the wrong creator, got ' + call.pollCreatorJid);
 if (call.voterJid !== '923066163246@s.whatsapp.net') throw new Error('decrypt called with the wrong voter');
-if (call.pollEncKey !== secret) throw new Error('decrypt called without the poll secret');
+const minted = sentPollsSeen[0] && sentPollsSeen[0].poll && sentPollsSeen[0].poll.messageSecret;
+if (!minted) throw new Error('bridge did not hand a messageSecret to Baileys');
+if (call.pollEncKey !== minted) throw new Error('decrypt used a key other than the one sent with the poll');
 // A vote on a poll this device never sent: ignored, never decrypted.
 const stranger = {
   type: 'notify',
