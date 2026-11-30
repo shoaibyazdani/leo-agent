@@ -81,7 +81,7 @@ PROTOCOL = "whatsapp-bridge/1"
 _APP_REPO_ROOT = Path(__file__).resolve().parents[3]
 _PACKAGE_DIR = Path(__file__).resolve().parent
 # SHA-256 of the shipped bridge.js. Recompute when bridge.js is changed.
-_BRIDGE_JS_SHA256 = "b4cb4c071ec14b9452c1560715a6f02fbac6ca3638e842d7bfed9299a7c48b30"
+_BRIDGE_JS_SHA256 = "1278412ef2754138038f2ea6e1c4d7eb54858d9ec430e353ece346f3fe9a98ad"
 _BRIDGE_SCRIPT_MAX_BYTES = 1_000_000
 _NODE_COMMAND_ALLOWLIST = frozenset({"node"})
 # Only the first bytes of `node --version` are read; a hostile binary cannot
@@ -742,12 +742,24 @@ class WhatsAppBridgeManager:
             return
         event = {
             key: _safe_code(payload.get(key), "") or None
-            for key in ("event", "phase", "state", "error", "code")
+            for key in ("event", "phase", "state", "error", "code", "reason")
         }
         event["sequence"] = _bounded_int(payload.get("sequence")) or None
         event["rotation"] = _bounded_int(payload.get("rotation")) or None
         event["has_signer"] = payload.get("has_signer") if isinstance(payload.get("has_signer"), bool) else None
         self._events.append(event)
+        # A bridge event that only lands in an in-memory deque is invisible from
+        # the outside: `leo whatsapp serve` without --debug never prints it, so a
+        # dropped poll vote left no trace anywhere. Every event is one journal
+        # line; the payload is already sanitized by the child and bounded here.
+        _LOG.info(
+            "whatsapp bridge event",
+            extra={
+                "event": event.get("event") or "unnamed",
+                "phase": event.get("phase") or "",
+                "error": event.get("error") or event.get("reason") or "",
+            },
+        )
 
     async def _limited_body(self, response: Any) -> bytes:
         """Read a response incrementally, aborting past MAX_RESPONSE_BYTES."""

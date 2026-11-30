@@ -723,12 +723,41 @@ async def test_status_and_events_never_forward_secrets(h):
 
     events = h.manager.events
     assert events and events[0]["event"] == "qr"
-    assert set(events[0]) <= {"event", "phase", "state", "error", "code", "sequence", "rotation", "has_signer"}
+    assert set(events[0]) <= {"event", "phase", "state", "error", "code", "reason", "sequence", "rotation", "has_signer"}
     assert LEAK_TOKEN not in repr(events)
     assert token not in repr(events)
     assert h.auth not in repr(events)
     assert _data_uri() not in repr(events)
     assert LEAK_TOKEN not in " ".join(h.manager.diagnostics())
+
+
+async def test_dropped_poll_vote_is_logged_with_its_cause(h, caplog):
+    """A poll vote the bridge cannot use must leave a log line (#110).
+
+    The tap reached WhatsApp and the vote was discarded inside a
+    ``catch(() => {})``, so from the outside the poll looked broken with no
+    evidence anywhere. Every drop now names its reason, and the reason
+    reaches the journal rather than dying in an in-memory deque.
+    """
+    await _started(h)
+    with caplog.at_level("INFO", logger="leo.integrations.whatsapp_bridge"):
+        h.processes[0].stdout.push(json.dumps({
+            "ts": 1, "event": "poll_vote_dropped", "reason": "unknown_option", "sequence": 9,
+        }))
+        await asyncio.sleep(0.05)
+
+    events = h.manager.events
+    assert events and events[-1]["event"] == "poll_vote_dropped"
+    assert events[-1]["reason"] == "unknown_option"
+    logged = " ".join(
+        f"{record.getMessage()} {getattr(record, 'event', '')} {getattr(record, 'error', '')}"
+        for record in caplog.records
+    )
+    assert "whatsapp bridge event" in logged
+    # The reason has to survive into the log line itself; the JsonFormatter
+    # only renders its allowlisted extra keys, so `reason` rides in `error`.
+    assert "unknown_option" in logged
+    assert "poll_vote_dropped" in logged
 
 
 async def test_long_child_lines_are_redacted_before_truncation(h):
@@ -1230,7 +1259,10 @@ const baileysStub = {
   decryptPollVote: ({ encPayload, encIv }, { pollCreatorJid, pollMsgId, pollEncKey, voterJid }) => {
     baileysStub.decryptCalls.push({ pollCreatorJid, pollMsgId, pollEncKey, voterJid, encPayload, encIv });
     if (!pollCreatorJid || !pollMsgId || !pollEncKey || !voterJid) throw new Error('missing decrypt context');
-    return { selectedOptions: ['Approve'] };
+    // Real Baileys returns SHA-256 hashes of the option names, because
+    // PollVoteMessage.selectedOptions is a repeated `bytes` field. Returning
+    // the plain name here is what hid the bug in #110.
+    return { selectedOptions: [crypto.createHash('sha256').update('Approve', 'utf8').digest()] };
   },
 };
 """
@@ -1868,10 +1900,29 @@ const stranger = {
     messageTimestamp: 1700000001,
   }],
 };
+// Capture the bridge's NDJSON events so a drop can be asserted. Bridge lines
+// are JSON objects with an `event` field; every other write passes through.
+const emitted = [];
+const realStdoutWrite = process.stdout.write.bind(process.stdout);
+process.stdout.write = (chunk, ...rest) => {
+  let parsed = null;
+  try { parsed = JSON.parse(String(chunk)); } catch { parsed = null; }
+  if (parsed && typeof parsed === 'object' && typeof parsed.event === 'string') {
+    emitted.push(parsed);
+    return true;
+  }
+  return realStdoutWrite(chunk, ...rest);
+};
+
 handleMessagesUpsert(stranger);
 await new Promise((resolve) => setTimeout(resolve, 50));
 if (messageQueue.filter((m) => m.type === 'poll_vote').length !== 1) throw new Error('a vote on an unknown poll was forwarded');
 if (baileysStub.decryptCalls.length !== 1) throw new Error('a vote on an unknown poll was decrypted');
+// A dropped vote must name its cause, never vanish: the whole reason #110
+// could not be diagnosed was a catch that swallowed the failure.
+const drops = emitted.filter((e) => e.event === 'poll_vote_dropped');
+if (drops.length !== 1) throw new Error('expected one poll_vote_dropped, got ' + drops.length);
+if (drops[0].reason !== 'unknown_poll') throw new Error('poll_vote_dropped named the wrong cause: ' + drops[0].reason);
 process.stdout.write('POLL_VOTE_OK\\n');
 """
 

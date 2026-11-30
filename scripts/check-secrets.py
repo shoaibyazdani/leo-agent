@@ -312,7 +312,7 @@ REVIEWED_ALLOWLIST: dict[str, dict[str, str]] = {
         "778": "only=bearer token: synthetic header fixture in an earlier revision",
     },
     "tests/test_whatsapp_bridge.py": {
-        "1419": "test fixture",
+        "1461": "test fixture: an intentionally wrong bearer header, never a real credential",
         "524": "only=bearer token: synthetic header fixture in an earlier revision",
         "1389": "only=bearer token: synthetic header fixture in an earlier revision",
     },

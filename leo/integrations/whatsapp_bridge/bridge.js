@@ -467,7 +467,11 @@ function handleMessagesUpsert(payload) {
       // it here. Async and fire-and-forget — a bad vote must not hold up the
       // message loop.
       if (raw?.message?.pollUpdateMessage) {
-        void handlePollVote(raw).catch(() => {});
+        void handlePollVote(raw).catch((err) => {
+          // A thrown handler used to vanish; name it instead.
+          emit('poll_vote_dropped', { reason: 'handler_error' });
+          void err;
+        });
         stats.poll_vote = (stats.poll_vote || 0) + 1;
         continue;
       }
@@ -543,18 +547,22 @@ async function handlePollVote(raw) {
   const creationKey = update.pollCreationMessageKey;
   const pollId = typeof creationKey?.id === 'string' && creationKey.id.length <= 128
     ? creationKey.id : '';
-  if (!pollId || !sentPolls.has(pollId)) return false;
+  // Every rejection below names its cause in a poll_vote_dropped event. A
+  // silent drop is what made #110 undiagnosable: the tap reached WhatsApp,
+  // the bridge threw the vote away, and no line said why.
+  if (!pollId) return dropPollVote('no_poll_id');
+  if (!sentPolls.has(pollId)) return dropPollVote('unknown_poll');
   const secret = sentPolls.get(pollId)?.secret;
-  if (!secret) return false;
+  if (!secret) return dropPollVote('no_poll_secret');
   const vote = update.vote;
-  if (!vote || !vote.encPayload || !vote.encIv) return false;
+  if (!vote || !vote.encPayload || !vote.encIv) return dropPollVote('no_vote_payload');
   const chat = isJid(raw?.key?.remoteJid) ? raw.key.remoteJid : '';
-  if (!chat) return false;
+  if (!chat) return dropPollVote('no_chat');
   const baileys = await baileysModule();
   const meId = normalizeOwnJid(socket?.user?.id);
   const voterJid = baileys.getKeyAuthor(raw.key, meId);
   const creatorJid = baileys.getKeyAuthor(creationKey, meId);
-  if (!voterJid || !creatorJid) return false;
+  if (!voterJid || !creatorJid) return dropPollVote('no_author');
   let decrypted;
   try {
     decrypted = baileys.decryptPollVote(
@@ -562,12 +570,16 @@ async function handlePollVote(raw) {
       { pollCreatorJid: creatorJid, pollMsgId: pollId, pollEncKey: secret, voterJid },
     );
   } catch {
-    return false;
+    return dropPollVote('decrypt_failed');
   }
   const selected = decrypted?.selectedOptions;
-  if (!Array.isArray(selected) || !selected.length) return false;
-  const option = typeof selected[0] === 'string' ? selected[0] : '';
-  if (!option) return false;
+  if (!Array.isArray(selected) || !selected.length) return dropPollVote('no_selection');
+  // A decrypted poll vote carries SHA-256 hashes of the option names, not the
+  // names: proto PollVoteMessage.selectedOptions is `bytes`. Comparing the
+  // hash directly against "Approve" never matched, so every tap was thrown
+  // away as an unknown option even though the decrypt had succeeded.
+  const option = resolvePollOption(sentPolls.get(pollId), selected[0]);
+  if (!option) return dropPollVote('unknown_option');
   // The vote message's own key id dedupes re-deliveries; a changed vote
   // arrives as a new message, so it is never mistaken for a duplicate.
   const voteId = typeof raw?.key?.id === 'string' && raw.key.id.length <= 128
@@ -583,6 +595,34 @@ async function handlePollVote(raw) {
     is_group: chat.endsWith('@g.us'),
   });
   return true;
+}
+
+// A vote we could not use is still evidence: name the cause so the operator
+// can tell "the tap never arrived" from "it arrived and failed". Never echo a
+// JID, poll id, secret or option text.
+function dropPollVote(reason) {
+  emit('poll_vote_dropped', { reason: safeCode(reason, 'unspecified_error') });
+  return false;
+}
+
+// The decrypted vote lists SHA-256 hashes of the option names, so map a hash
+// back to the option the poll was sent with. A plain option name is accepted
+// too: older Baileys builds returned the name itself, and a group poll can
+// echo it back.
+function resolvePollOption(entry, raw) {
+  const names = Array.isArray(entry?.options) ? entry.options : [];
+  let value = '';
+  if (typeof raw === 'string') value = raw;
+  else if (raw && typeof raw === 'object' && ArrayBuffer.isView(raw)) {
+    value = Buffer.from(raw.buffer, raw.byteOffset, raw.byteLength).toString('hex');
+  }
+  if (!value) return '';
+  const direct = names.find((name) => name === value);
+  if (direct) return direct;
+  const wanted = value.toLowerCase();
+  return names.find(
+    (name) => crypto.createHash('sha256').update(name, 'utf8').digest('hex') === wanted,
+  ) || '';
 }
 
 // The socket's own user id carries a device suffix (\"971...:12@s.whatsapp.net\");
@@ -616,9 +656,16 @@ function handleMessagesUpdate(updates) {
           : (isJid(voteKey?.remoteJid) ? voteKey.remoteJid : '');
         if (!voter) continue;
         const selected = pollUpdate?.vote?.selectedOptions;
-        if (!Array.isArray(selected) || !selected.length) continue;
-        const option = typeof selected[0] === 'string' ? selected[0] : '';
-        if (!option) continue;
+        if (!Array.isArray(selected) || !selected.length) {
+          dropPollVote('no_selection');
+          continue;
+        }
+        // Same as handlePollVote: the selection is a hash of the option name.
+        const option = resolvePollOption(sentPolls.get(pollId), selected[0]);
+        if (!option) {
+          dropPollVote('unknown_option');
+          continue;
+        }
         const seconds = Number(pollUpdate?.senderTimestampMs);
         const timestamp = Number.isFinite(seconds) && seconds >= 0
           ? Math.floor(seconds / 1000) : Math.floor(Date.now() / 1000);
