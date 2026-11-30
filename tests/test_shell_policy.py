@@ -486,6 +486,50 @@ def test_user_allowed_categories_never_ask() -> None:
         assert tier is RiskLevel.HIGH, (command, tier, reason)
 
 
+def test_copy_source_outside_and_timeout_wrapper(tmp_path, monkeypatch) -> None:
+    """A copy from outside the workspace into it never asks; `timeout` is a wrapper.
+
+    The user allowed outside-workspace reads. For cp/mv/install/ln only the
+    destination is confined: a copy whose source sits outside the workspace
+    but whose destination is inside it is a read from outside, not a write
+    outside (apr_bc8a915d, apr_e87eb627). A copy TO outside the workspace
+    still asks. `timeout` is a time-box wrapper like `sudo` is a privilege
+    prefix: the inner command is tiered, so `timeout 160 python -m pytest`
+    is LOW while `timeout 10 rm -rf /` stays HIGH.
+    """
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "review.md").write_text("review\n")
+    monkeypatch.chdir(ws)
+    settings = _settings()
+    allowed = (
+        (f"cp {outside}/review.md {ws}/review.md", RiskLevel.MEDIUM),
+        (f"mv {outside}/review.md {ws}/review.md", RiskLevel.MEDIUM),
+        (f"cp {outside}/review.md {ws}/sub/review.md", RiskLevel.MEDIUM),
+        ("timeout 160 python -m pytest tests/test_x.py -q", RiskLevel.LOW),
+        ("timeout -s KILL 30 python -m pytest tests/ -q", RiskLevel.LOW),
+        ("timeout --signal=TERM 5s git status", RiskLevel.LOW),
+    )
+    for command, expected in allowed:
+        tier, reason = assess_command(command, settings)
+        assert tier is expected, (command, tier, reason)
+    guards = (
+        f"cp {ws}/review.md /etc/hosts",
+        f"mv {ws}/review.md /etc/hosts",
+        f"cp -t /etc/hosts {ws}/review.md",
+        f"install -m 755 {ws}/review.md /etc/x",
+        "timeout 10 rm -rf /",
+        "timeout 10 rm -rf build",
+        "timeout",
+        "timeout 10",
+    )
+    for command in guards:
+        tier, reason = assess_command(command, settings)
+        assert tier is RiskLevel.HIGH, (command, tier, reason)
+
+
 def test_gh_api_read_only_never_asks() -> None:
     """A read-only `gh api` GET is LOW; a write method still asks.
 
