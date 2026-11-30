@@ -3,13 +3,13 @@
   "owner": "leo",
   "evidence_source": "leo_local_test_run",
   "upstream_test_evidence": false,
-  "generated_at": "2026-11-27T20:46:54.384712+00:00",
+  "generated_at": "2026-11-30T19:06:03.913350+00:00",
   "command": ".venv/bin/python -m pytest --junitxml=scripts/release/evidence/junit.xml",
   "junit_xml": "scripts/release/evidence/junit.xml",
-  "junit_sha256": "2fddd2e5ecf15cb47bed12749b0fed5962d1910cbde221e91d1b9f16588226b4",
+  "junit_sha256": "1341d9366475717f1267b0823c638088a02c0598696d10712394fbc3a453a063",
   "summary": {
-    "total": 3106,
-    "passed": 3081,
+    "total": 3308,
+    "passed": 3283,
     "failed": 0,
     "errors": 0,
     "skipped": 25
