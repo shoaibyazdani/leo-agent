@@ -181,6 +181,9 @@ def sign_resolution(secret: str, approval_id: str, decision: str) -> str:
 
 
 SESSION_GRANT_SECONDS = 8 * 60 * 60
+# An "Always" tap remembers a kind of work for 30 days, across every
+# session and channel. The user decided this on 30 Nov 2026.
+ALWAYS_GRANT_DAYS = 30
 
 # Actions whose authority lives in their arguments, not in a path resource.
 # "Always" for these is scoped to the exact call payload through the approval's
@@ -233,7 +236,7 @@ def build_keyboard(
     second: list[dict[str, str]] = []
     if include_session and allow_command_grant and scoped:
         label = (
-            f"🔁 This command ({SESSION_GRANT_SECONDS // 3600}h)"
+            f"🔁 Always ({ALWAYS_GRANT_DAYS}d)"
             if str(action or "") in ALWAYS_ARG_SCOPED_ACTIONS
             else f"🔁 Always ({SESSION_GRANT_SECONDS // 3600}h)"
         )

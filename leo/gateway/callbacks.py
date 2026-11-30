@@ -21,6 +21,7 @@ from .. import db
 from ..logging import get_logger
 from ..security.approval_buttons import (
     ALWAYS_ARG_SCOPED_ACTIONS,
+    ALWAYS_GRANT_DAYS,
     SESSION_GRANT_SECONDS,
     is_authorized,
     parse_callback_data,
@@ -34,7 +35,7 @@ from ..security.approval_cards import (
     normalize_choice,
     schedule_terminal_text,
 )
-from ..security.permissions import metadata_trustable
+from ..security.permissions import _command_pattern, metadata_trustable
 
 _LOG = get_logger("gateway.callbacks")
 
@@ -303,11 +304,13 @@ async def handle_tap(
             )
             grant_label = f"workspace for {int(days)}d"
         else:
-            # "This command" names the operation: a path for path tools, the
-            # canonical arguments digest for shell/terminal. Without that, the
-            # grant would cover every future call, not the command the operator
-            # is looking at. Refuse and leave the approval pending so
-            # Approve-once still works.
+            # "Always" names the kind of work, not the exact call: a
+            # `git status` approval becomes a `git status *` pattern grant
+            # for 30 days, global across sessions and channels. Without a
+            # derivable pattern the grant would cover every future call, so
+            # refuse and leave the approval pending so Approve-once still
+            # works. A hardline command is never covered. Non-shell tools
+            # keep the exact grant.
             if not session_grant_scopable(action_name, row["resource"], digest):
                 await reply("This command grant is not available — approve it once")
                 _LOG.info("unscoped always refused", extra={
@@ -319,11 +322,29 @@ async def handle_tap(
                     "This command grant does not cover a high-risk command — approve it once"
                 )
                 return {"ok": False, "reason": "hardline approval"}
-            granted = await permissions.grant_session(
-                action_name, row["resource"], SESSION_GRANT_SECONDS, actor,
-                arguments_digest=digest or None,
-            )
-            grant_label = f"this command for {SESSION_GRANT_SECONDS // 3600}h"
+            if action_name in ALWAYS_ARG_SCOPED_ACTIONS:
+                pattern = _command_pattern(
+                    str(metadata.get("command_preview") or "")
+                )
+                if pattern is None:
+                    await reply("This command grant is not available — approve it once")
+                    _LOG.info("unscoped always refused", extra={
+                        "channel": channel, "approval_id": approval_id,
+                        "action": action_name})
+                    return {"ok": False, "reason": "unscoped approval"}
+                granted = await permissions.grant_command_pattern(
+                    pattern, granted_by=actor,
+                    workspace=row["resource"] or str(settings.root),
+                    action=action_name,
+                    seconds=ALWAYS_GRANT_DAYS * 86400,
+                )
+                grant_label = f"Always: {pattern} for {ALWAYS_GRANT_DAYS}d"
+            else:
+                granted = await permissions.grant_session(
+                    action_name, row["resource"], SESSION_GRANT_SECONDS, actor,
+                    arguments_digest=digest or None,
+                )
+                grant_label = f"this command for {SESSION_GRANT_SECONDS // 3600}h"
         decision = "approve"
 
     approved = decision == "approve"
