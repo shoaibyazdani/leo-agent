@@ -450,6 +450,21 @@ def run_wizard(
             models_cfg["fallback"] = fallback_names[0]
         elif existing_fallback:
             models_cfg["fallback"] = existing_fallback
+            # N7: an install created before per-tier keys kept the primary
+            # env on the preserved slot. Give it the derived per-tier name
+            # (and seed the value) so it can be rotated on its own.
+            preserved = providers.get(existing_fallback)
+            if (
+                isinstance(preserved, dict)
+                and env_name and key
+                and preserved.get("api_key_env") in (None, "", env_name)
+            ):
+                match = re.search(r"-fallback-(\d+)$", str(existing_fallback))
+                tier = f"fallback_{match.group(1)}" if match else "fallback_1"
+                slot_env = _tier_env(env_name, tier)
+                if slot_env and _ENV_NAME.match(slot_env):
+                    preserved["api_key_env"] = slot_env
+                    updates[slot_env] = key
         else:
             models_cfg["fallback"] = None
 
@@ -596,6 +611,13 @@ def configure(
             base_env = str(base.get("api_key_env") or "") or None
             base_key = credential(base_env) if base_env else ""
             values = [str(item).strip() for item in fallbacks if str(item).strip()]
+            if base_env and not base_key and (values or vision_model is not None):
+                # A new tier would get a derived env name with no value, and
+                # doctor would flag the slot as broken. Refuse like the wizard.
+                raise ValueError(
+                    f"no key value for {base_env}: export it or run `leo onboard` "
+                    "before adding a fallback or vision slot"
+                )
             if values:
                 for index, value in enumerate(values, start=1):
                     slot = f"{default_slot}-fallback-{index}"

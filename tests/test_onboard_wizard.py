@@ -341,6 +341,75 @@ def _configured_setup(tmp_path: Any) -> tuple[Any, Any]:
     return config, env_file
 
 
+def test_configure_refuses_a_new_tier_when_the_primary_key_is_missing(
+    tmp_path: Any, monkeypatch: Any
+) -> None:
+    """S5: never write a slot whose key env has no value for doctor to flag."""
+    config = tmp_path / "leo.yaml"
+    config.write_text(yaml.safe_dump({
+        "models": {
+            "default": "or",
+            "providers": {
+                "or": {
+                    "kind": "openai-compatible",
+                    "base_url": "https://example.invalid/v1",
+                    "api_key_env": "ABSENT_KEY",
+                    "model": "model-a",
+                },
+            },
+        },
+    }))
+    env_file = tmp_path / "env"
+    monkeypatch.delenv("ABSENT_KEY", raising=False)
+    cli_mod._state.clear()
+    result = CliRunner().invoke(cli_mod.cli, [
+        "configure", "--fallback", "model-b",
+        "--config", str(config), "--env-file", str(env_file),
+    ])
+    assert result.exit_code == 1, result.output
+    assert "no key value" in result.stdout
+    data = yaml.safe_load(config.read_text())
+    assert "or-fallback-1" not in data["models"]["providers"]
+    assert not config.with_name("leo.yaml.bak-configure").exists()
+
+
+def test_rerun_migrates_a_preserved_fallback_to_a_per_tier_env(tmp_path: Any) -> None:
+    """N7: pre-fix installs get a rotatable fallback env on re-run."""
+    config = tmp_path / "leo.yaml"
+    shared = {
+        "kind": "openai-compatible",
+        "base_url": "https://example.invalid/v1",
+        "api_key_env": "OPENROUTER_API_KEY",
+    }
+    config.write_text(yaml.safe_dump({
+        "models": {
+            "default": "openrouter",
+            "fallback": "openrouter-fallback-1",
+            "providers": {
+                "openrouter": {**shared, "model": "model-a"},
+                "openrouter-fallback-1": {**shared, "model": "model-b"},
+            },
+        },
+    }))
+    env_file = tmp_path / "env"
+    env_file.write_text("OPENROUTER_API_KEY=old-value\n")
+    result = run_wizard(
+        _answers(api_key=None),
+        config_path=config, env_file=env_file,
+        probe=_ok_probe, service_installer=_installer,
+    )
+    assert result.ok, result.error
+    data = yaml.safe_load(config.read_text())
+    assert data["models"]["fallback"] == "openrouter-fallback-1"
+    assert (
+        data["models"]["providers"]["openrouter-fallback-1"]["api_key_env"]
+        == "OPENROUTER_FALLBACK_1_API_KEY"
+    )
+    assert data["models"]["providers"]["openrouter"]["api_key_env"] == "OPENROUTER_API_KEY"
+    env = load_env_file(env_file)
+    assert env["OPENROUTER_FALLBACK_1_API_KEY"] == "old-value"
+
+
 def test_configure_changes_one_model_without_the_wizard(tmp_path: Any) -> None:
     config, env_file = _configured_setup(tmp_path)
     cli_mod._state.clear()
