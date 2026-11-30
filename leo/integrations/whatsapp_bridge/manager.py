@@ -81,7 +81,7 @@ PROTOCOL = "whatsapp-bridge/1"
 _APP_REPO_ROOT = Path(__file__).resolve().parents[3]
 _PACKAGE_DIR = Path(__file__).resolve().parent
 # SHA-256 of the shipped bridge.js. Recompute when bridge.js is changed.
-_BRIDGE_JS_SHA256 = "9361f8f2d458c205f0beef64bbba5f628f7a3711bd8f5534c8dc32db96ee1f02"
+_BRIDGE_JS_SHA256 = "8fe29e6b97cac8ce8e0b7177df4cb11dc7dfe1e49cd6d254f8fb1f9ae35822f1"
 _BRIDGE_SCRIPT_MAX_BYTES = 1_000_000
 _NODE_COMMAND_ALLOWLIST = frozenset({"node"})
 # Only the first bytes of `node --version` are read; a hostile binary cannot
@@ -769,6 +769,7 @@ class WhatsAppBridgeManager:
                 "creator_jid",
                 "me_id",
                 "socket_user_id",
+                "own_lid",
                 "creator_forms",
                 "voter_forms",
                 "secret_present",

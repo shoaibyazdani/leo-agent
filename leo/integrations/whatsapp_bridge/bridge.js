@@ -570,10 +570,20 @@ async function handlePollVote(raw) {
   // phone used the other form — that is what dropped the first live vote
   // after #115 even though the secret itself was right. Try the plausible
   // forms and use the one that decrypts; each attempt is one AES-GCM op.
+  // The phone identifies the poll creator by the account's LID after the
+  // LID migration - a number unrelated to the phone number, which the bridge
+  // only learns from its own auth creds (socket.user.lid, from creds.me).
+  // The live vote of 30 Nov 13:56 failed every earlier form even though the
+  // secret was right; the own LID was the one form never tried. Try it bare
+  // and with the device suffix: the phone may use either.
+  const ownLid = socket?.user?.lid || '';
+  const ownLidBare = normalizeOwnJid(ownLid);
   const creatorForms = [...new Set([
     creatorJid,
     meId,
     socket?.user?.id || '',
+    ownLid,
+    ownLidBare,
     creationKey?.participant || '',
     creationKey?.remoteJid || '',
   ].filter(Boolean))];
@@ -626,6 +636,7 @@ async function handlePollVote(raw) {
       creator_jid: creatorJid,
       me_id: meId,
       socket_user_id: socket?.user?.id || '',
+      own_lid: ownLid,
       creator_forms: creatorForms,
       voter_forms: voterForms,
       secret_present: !!secret,
