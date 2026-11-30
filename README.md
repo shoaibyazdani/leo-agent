@@ -22,7 +22,11 @@ The installer detects the OS, creates a private virtualenv, installs LEO and
 runs `leo onboard`. The wizard walks through provider, key, models, channels
 and a boot service, then runs `leo doctor`. Non-secret settings go to
 `leo.yaml`; keys go only to `~/.config/leo/env` (mode `0600`) and are never
-printed. The installers do not download or execute third-party installers:
+printed. Each tier gets its own key env (`OPENROUTER_API_KEY`,
+`OPENROUTER_FALLBACK_1_API_KEY`, `OPENROUTER_VISION_API_KEY`) so a slot can be
+rotated alone; override the names or values with `--fallback-key-env`,
+`--fallback-key`, `--vision-key-env`, `--vision-key`. The installers do not
+download or execute third-party installers:
 they use `uv` if present, otherwise the system Python 3.11+.
 
 From an existing checkout use `sh install.sh` or

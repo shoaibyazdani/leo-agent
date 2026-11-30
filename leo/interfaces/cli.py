@@ -169,7 +169,21 @@ def onboard(
     base_url: str | None = typer.Option(None, "--base-url", help="override the preset endpoint"),
     model: str | None = typer.Option(None, "--model", help="exact default model id"),
     fallback: list[str] = typer.Option([], "--fallback", help="fallback model id (repeatable)"),
+    fallback_key_env: list[str] = typer.Option(
+        [], "--fallback-key-env",
+        help="env-var NAME for a fallback slot (aligned with --fallback)",
+    ),
+    fallback_key: list[str] = typer.Option(
+        [], "--fallback-key",
+        help="key value for the matching fallback (stored only in the env file)",
+    ),
     vision_model: str | None = typer.Option(None, "--vision-model", help="vision model id"),
+    vision_key_env: str | None = typer.Option(
+        None, "--vision-key-env", help="env-var NAME for the vision slot"
+    ),
+    vision_key: str | None = typer.Option(
+        None, "--vision-key", help="key value for the vision slot (stored only in the env file)"
+    ),
     channel: list[str] = typer.Option(
         [], "--channel", help="telegram or whatsapp (repeatable, or 'both')"
     ),
@@ -290,7 +304,11 @@ def onboard(
         base_url=base_url,
         model=chosen_model,
         fallback_models=chosen_fallbacks,
+        fallback_key_envs=list(fallback_key_env),
+        fallback_keys=list(fallback_key),
         vision_model=chosen_vision,
+        vision_key_env=vision_key_env,
+        vision_key=vision_key,
         channels=selected_channels,
         channel_owners=owners,
         telegram_token=telegram_token,

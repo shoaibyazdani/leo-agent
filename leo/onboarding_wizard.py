@@ -30,6 +30,21 @@ _CHANNELS = ("telegram", "whatsapp")
 _CHOICES = ("none", "telegram", "whatsapp", "both")
 
 
+def _tier_env(base: str | None, tier: str) -> str | None:
+    """Derive a per-tier env NAME from the provider's primary key name.
+
+    ``OPENROUTER_API_KEY`` + ``fallback_1`` becomes
+    ``OPENROUTER_FALLBACK_1_API_KEY`` so one tier can be rotated alone.
+    """
+    if not base:
+        return None
+    suffix = f"_{tier.upper()}"
+    for tail in ("_API_KEY", "_KEY"):
+        if base.endswith(tail):
+            return f"{base[:-len(tail)]}{suffix}{tail}"
+    return f"{base}{suffix}_KEY"
+
+
 def default_env_file() -> Path:
     """Private env file shared by the launcher, services and the wizard."""
     return Path(os.getenv("LEO_ENV_FILE", str(Path.home() / ".config" / "leo" / "env"))).expanduser()
@@ -119,7 +134,13 @@ class WizardAnswers:
     base_url: str | None = None
     model: str | None = None
     fallback_models: list[str] = field(default_factory=list)
+    # R6 per-tier credentials: each slot can have its own env NAME and value.
+    # Missing/blank entries fall back to the provider's primary key.
+    fallback_key_envs: list[str | None] = field(default_factory=list)
+    fallback_keys: list[str | None] = field(default_factory=list)
     vision_model: str | None = None
+    vision_key_env: str | None = None
+    vision_key: str | None = None
     channels: list[str] = field(default_factory=list)
     channel_owners: dict[str, list[str]] = field(default_factory=dict)
     telegram_token: str | None = None
@@ -312,6 +333,65 @@ def run_wizard(
         # the shell that happened to run the wizard.
         if env_name and key:
             updates[env_name] = key
+        # R6: every tier gets its own env NAME so one slot can be rotated
+        # without touching the others. An explicit name from the CLI wins;
+        # otherwise it is derived from the provider's primary name. The value
+        # falls back to the primary key, then to an export or the existing file.
+        fallback_envs: list[str | None] = []
+        for index in range(1, len(fallbacks) + 1):
+            explicit_env = (
+                answers.fallback_key_envs[index - 1]
+                if index - 1 < len(answers.fallback_key_envs) else None
+            )
+            slot_env = (
+                (str(explicit_env).strip() if explicit_env else None)
+                or _tier_env(env_name, f"fallback_{index}")
+            )
+            if slot_env and not _ENV_NAME.match(slot_env):
+                raise ValueError(f"invalid fallback api_key_env: {slot_env!r}")
+            fallback_envs.append(slot_env)
+            explicit_key = (
+                answers.fallback_keys[index - 1]
+                if index - 1 < len(answers.fallback_keys) else None
+            )
+            slot_key = str(explicit_key).strip() if explicit_key is not None else ""
+            if slot_env and not slot_key:
+                slot_key = (
+                    os.getenv(slot_env)
+                    or load_env_file(env_target).get(slot_env)
+                    or key or ""
+                )
+            if slot_env and slot_key:
+                updates[slot_env] = slot_key
+            elif slot_env:
+                raise ValueError(f"missing credential for {slot_env}: export it or pass a key")
+
+        vision_env: str | None = None
+        if vision_model:
+            explicit_env = answers.vision_key_env
+            vision_env = (
+                (str(explicit_env).strip() if explicit_env else None)
+                or _tier_env(env_name, "vision")
+            )
+            if vision_env and not _ENV_NAME.match(vision_env):
+                raise ValueError(f"invalid vision api_key_env: {vision_env!r}")
+            explicit_key = answers.vision_key
+            vision_value = str(explicit_key).strip() if explicit_key is not None else ""
+            if vision_env and not vision_value:
+                vision_value = (
+                    os.getenv(vision_env)
+                    or load_env_file(env_target).get(vision_env)
+                    or key or ""
+                )
+            if vision_env and vision_value:
+                updates[vision_env] = vision_value
+            elif vision_env:
+                raise ValueError(f"missing credential for {vision_env}: export it or pass a key")
+
+        tier_envs = [item for item in [*fallback_envs, vision_env] if item]
+        if tier_envs:
+            result.steps.append(_step("tier keys", ", ".join(tier_envs)))
+
         telegram_owners = _owners(answers.channel_owners.get("telegram") or [])
         whatsapp_owners = _owners(answers.channel_owners.get("whatsapp") or [])
         if "telegram" in channels:
@@ -343,7 +423,7 @@ def run_wizard(
         for index, fallback in enumerate(fallbacks, start=1):
             slot = f"{name}-fallback-{index}"
             providers[slot] = build_provider_entry(
-                name, fallback, api_key_env=env_name,
+                name, fallback, api_key_env=fallback_envs[index - 1],
                 base_url=answers.base_url, capabilities=capabilities,
             )
             fallback_names.append(slot)
@@ -353,7 +433,7 @@ def run_wizard(
             if "vision" not in vision_caps:
                 vision_caps.append("vision")
             providers[vision_slot] = build_provider_entry(
-                name, vision_model, api_key_env=env_name,
+                name, vision_model, api_key_env=vision_env,
                 base_url=answers.base_url, capabilities=vision_caps,
             )
             vision_cfg = models_cfg.setdefault("vision", {})
@@ -386,7 +466,8 @@ def run_wizard(
 
         secrets = [value for value in (
             answers.api_key, answers.telegram_token, answers.whatsapp_token,
-            answers.whatsapp_phone_id,
+            answers.whatsapp_phone_id, answers.vision_key,
+            *answers.fallback_keys,
         ) if value]
         Settings.model_validate(data)
 
@@ -512,10 +593,21 @@ def configure(
                 models_cfg["fallback"] = None
                 changed = True
                 result.steps.append(_step("fallback", "cleared"))
+            base_env = str(base.get("api_key_env") or "") or None
+            base_key = credential(base_env) if base_env else ""
             values = [str(item).strip() for item in fallbacks if str(item).strip()]
             if values:
                 for index, value in enumerate(values, start=1):
-                    providers[f"{default_slot}-fallback-{index}"] = _slot_copy(base, value)
+                    slot = f"{default_slot}-fallback-{index}"
+                    entry = _slot_copy(base, value)
+                    # R6: a new tier gets its own env name and the primary
+                    # value, so it can be rotated independently later.
+                    slot_env = _tier_env(base_env, f"fallback_{index}")
+                    if slot_env:
+                        entry["api_key_env"] = slot_env
+                        if base_key:
+                            updates[slot_env] = base_key
+                    providers[slot] = entry
                 models_cfg["fallback"] = f"{default_slot}-fallback-1"
                 changed = True
                 detail = f"{values[0]} via {default_slot}-fallback-1"
@@ -532,7 +624,13 @@ def configure(
                 caps = list(base.get("capabilities") or [])
                 if "vision" not in caps:
                     caps.append("vision")
-                providers[slot] = _slot_copy(base, value, capabilities=caps)
+                entry = _slot_copy(base, value, capabilities=caps)
+                vision_env = _tier_env(base_env, "vision")
+                if vision_env:
+                    entry["api_key_env"] = vision_env
+                    if base_key:
+                        updates[vision_env] = base_key
+                providers[slot] = entry
                 vision_cfg = models_cfg.setdefault("vision", {})
                 if not isinstance(vision_cfg, dict):
                     raise ValueError("models.vision must be a mapping")

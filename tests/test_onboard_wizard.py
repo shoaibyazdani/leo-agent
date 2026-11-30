@@ -68,6 +68,94 @@ def test_wizard_writes_config_env_and_channels_without_secrets_in_yaml(tmp_path:
     assert stat.S_IMODE(env_file.stat().st_mode) == 0o600
 
 
+def test_wizard_creates_a_distinct_key_env_per_tier(tmp_path: Any) -> None:
+    """R6: default, fallback and vision slots must not share one env name."""
+    config = tmp_path / "leo.yaml"
+    env_file = tmp_path / "env"
+    result = run_wizard(
+        _answers(), config_path=config, env_file=env_file,
+        probe=_ok_probe, service_installer=_installer,
+    )
+    assert result.ok, result.error
+    data = yaml.safe_load(config.read_text())
+    providers = data["models"]["providers"]
+    assert providers["openrouter"]["api_key_env"] == "OPENROUTER_API_KEY"
+    assert (
+        providers["openrouter-fallback-1"]["api_key_env"]
+        == "OPENROUTER_FALLBACK_1_API_KEY"
+    )
+    assert providers["openrouter-vision"]["api_key_env"] == "OPENROUTER_VISION_API_KEY"
+    env = load_env_file(env_file)
+    assert env["OPENROUTER_API_KEY"] == FAKE_KEY
+    assert env["OPENROUTER_FALLBACK_1_API_KEY"] == FAKE_KEY
+    assert env["OPENROUTER_VISION_API_KEY"] == FAKE_KEY
+    assert FAKE_KEY not in config.read_text()
+
+
+def test_explicit_per_tier_keys_are_written_separately(tmp_path: Any) -> None:
+    config = tmp_path / "leo.yaml"
+    env_file = tmp_path / "env"
+    result = run_wizard(
+        _answers(
+            mode="advanced", model="model-a",
+            fallback_models=["model-b"], vision_model="vision-1",
+            fallback_key_envs=["FALLBACK_ONLY_KEY"],
+            fallback_keys=["fallback-secret"],
+            vision_key_env="VISION_ONLY_KEY", vision_key="vision-secret",
+        ),
+        config_path=config, env_file=env_file,
+        probe=_ok_probe, service_installer=_installer,
+    )
+    assert result.ok, result.error
+    data = yaml.safe_load(config.read_text())
+    assert (
+        data["models"]["providers"]["openrouter-fallback-1"]["api_key_env"]
+        == "FALLBACK_ONLY_KEY"
+    )
+    assert (
+        data["models"]["providers"]["openrouter-vision"]["api_key_env"]
+        == "VISION_ONLY_KEY"
+    )
+    env = load_env_file(env_file)
+    assert env["FALLBACK_ONLY_KEY"] == "fallback-secret"
+    assert env["VISION_ONLY_KEY"] == "vision-secret"
+    assert env["OPENROUTER_API_KEY"] == FAKE_KEY
+    rendered = config.read_text()
+    assert "fallback-secret" not in rendered and "vision-secret" not in rendered
+
+
+def test_onboard_cli_accepts_per_tier_key_flags(tmp_path: Any, monkeypatch: Any) -> None:
+    config = tmp_path / "leo.yaml"
+    env_file = tmp_path / "env"
+    monkeypatch.setattr("leo.onboarding_wizard.probe_provider", _ok_probe)
+    cli_mod._state.clear()
+    result = CliRunner().invoke(cli_mod.cli, [
+        "onboard", "--yes", "--provider", "openrouter", "--model", "model-a",
+        "--key", FAKE_KEY,
+        "--fallback", "model-b", "--fallback-key-env", "CLI_FALLBACK_KEY",
+        "--fallback-key", "cli-fallback-value",
+        "--vision-model", "vision-1", "--vision-key-env", "CLI_VISION_KEY",
+        "--vision-key", "cli-vision-value",
+        "--config", str(config), "--env-file", str(env_file),
+        "--no-service", "--skip-doctor",
+    ])
+    assert result.exit_code == 0, result.output
+    data = yaml.safe_load(config.read_text())
+    assert (
+        data["models"]["providers"]["openrouter-fallback-1"]["api_key_env"]
+        == "CLI_FALLBACK_KEY"
+    )
+    assert (
+        data["models"]["providers"]["openrouter-vision"]["api_key_env"]
+        == "CLI_VISION_KEY"
+    )
+    env = load_env_file(env_file)
+    assert env["CLI_FALLBACK_KEY"] == "cli-fallback-value"
+    assert env["CLI_VISION_KEY"] == "cli-vision-value"
+    assert "cli-fallback-value" not in config.read_text()
+    assert "cli-vision-value" not in result.stdout
+
+
 def test_bad_key_is_rejected_before_any_write(tmp_path: Any) -> None:
     config = tmp_path / "leo.yaml"
     env_file = tmp_path / "env"
@@ -265,6 +353,32 @@ def test_configure_changes_one_model_without_the_wizard(tmp_path: Any) -> None:
     assert data["models"]["providers"]["openrouter"]["model"] == "model-z"
     assert data["models"]["providers"]["openrouter-fallback-1"]["model"] == "model-b"
     assert config.with_name("leo.yaml.bak-configure").is_file()
+
+
+def test_configure_fallback_creates_its_own_key_env(tmp_path: Any) -> None:
+    """A tier added later must not silently reuse the default's env name."""
+    config = tmp_path / "leo.yaml"
+    env_file = tmp_path / "env"
+    first = run_wizard(
+        _answers(mode="advanced", model="model-a"),
+        config_path=config, env_file=env_file,
+        probe=_ok_probe, service_installer=_installer,
+    )
+    assert first.ok, first.error
+    cli_mod._state.clear()
+    result = CliRunner().invoke(cli_mod.cli, [
+        "configure", "--fallback", "model-c",
+        "--config", str(config), "--env-file", str(env_file),
+    ])
+    assert result.exit_code == 0, result.output
+    data = yaml.safe_load(config.read_text())
+    assert (
+        data["models"]["providers"]["openrouter-fallback-1"]["api_key_env"]
+        == "OPENROUTER_FALLBACK_1_API_KEY"
+    )
+    env = load_env_file(env_file)
+    assert env["OPENROUTER_FALLBACK_1_API_KEY"] == FAKE_KEY
+    assert env["OPENROUTER_API_KEY"] == FAKE_KEY
 
 
 def test_configure_key_can_use_a_per_slot_env(tmp_path: Any) -> None:
