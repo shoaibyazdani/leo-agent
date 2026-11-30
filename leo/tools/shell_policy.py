@@ -112,6 +112,8 @@ _SAFE_REINTERPRETED = {
 _REDIRECT = re.compile(r"(?<![0-9])>{1,2}|<")
 _DEVNULL_REDIRECT = re.compile(r"\s*(?:[0-9]?>>?|<)\s*/dev/null")
 _ENV_ASSIGN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=.*$")
+# A `timeout` duration: a number with an optional s/m/h/d suffix, or "inf".
+_TIMEOUT_DURATION = re.compile(r"^\d+(\.\d+)?[smhd]?$")
 
 
 def _mask_quoted(text: str, *, mask_double: bool = True) -> str:
@@ -990,6 +992,61 @@ def _is_write_command(name: str, args: list[str]) -> bool:
     return any(arg in {"-i", "--in-place", "-o", "--output", "-d", "--data"} for arg in args)
 
 
+# Commands that copy/move a file: the last non-option argument is the
+# destination (the write target); every earlier non-option argument is a
+# source (a read). Only the destination is confined by the boundary.
+_COPY_COMMANDS = frozenset({"cp", "mv", "install", "ln"})
+
+
+def _copy_destination_args(name: str, args: list[str]) -> list[str]:
+    """Write targets of a copy/move command: the destination only.
+
+    A copy from outside the workspace into it reads from outside but writes
+    inside, so the source must not trip the outside-workspace boundary
+    (apr_bc8a915d, apr_e87eb627). The destination is the last non-option
+    argument; a -t/--target-directory value names the destination directory
+    and is confined too. `install -d` creates every named directory, so all
+    of them are write targets. When in doubt an argument is kept.
+    """
+    targets: list[str] = []
+    operands: list[str] = []
+    i = 0
+    install_dirs = False
+    while i < len(args):
+        arg = args[i]
+        if arg == "--":
+            operands.extend(args[i + 1:])
+            break
+        if arg.startswith("--"):
+            opt, _, val = arg.partition("=")
+            if opt == "--target-directory":
+                if val:
+                    targets.append(val)
+                elif i + 1 < len(args):
+                    targets.append(args[i + 1])
+                    i += 1
+            i += 1
+            continue
+        if arg.startswith("-") and arg != "-":
+            if name == "install" and "d" in arg[1:]:
+                install_dirs = True
+            if arg in {"-t"} or (len(arg) > 2 and arg[1] == "t"):
+                if len(arg) > 2:
+                    targets.append(arg[2:])
+                elif i + 1 < len(args):
+                    targets.append(args[i + 1])
+                    i += 1
+            i += 1
+            continue
+        operands.append(arg)
+        i += 1
+    if install_dirs:
+        return operands + targets
+    if operands:
+        targets.append(operands[-1])
+    return targets if targets else list(args)
+
+
 def _path_check_args(name: str, args: list[str]) -> list[str]:
     """Arguments the boundary path check should inspect.
 
@@ -997,9 +1054,12 @@ def _path_check_args(name: str, args: list[str]) -> list[str]:
     absolute and `$1` looks computed, so checking the program as a path
     misfires (apr_63e53138, apr_c976bac1). The program is the first
     non-option argument unless -e/-f supplies it; -f names a real script
-    file and stays checked. When in doubt an argument is kept, so a real
-    file operand is still confined.
+    file and stays checked. A copy source is not a write: for cp/mv/install/ln
+    only the destination is confined (see _copy_destination_args). When in
+    doubt an argument is kept, so a real file operand is still confined.
     """
+    if name in _COPY_COMMANDS:
+        return _copy_destination_args(name, args)
     if name not in {"sed", "awk", "gawk"}:
         return list(args)
     out: list[str] = []
@@ -1275,6 +1335,43 @@ def _strip_privilege_prefix(tokens: list[str]) -> list[str] | None:
     return inner if inner else None
 
 
+def _strip_timeout_prefix(tokens: list[str]) -> list[str] | None:
+    """Drop a leading `timeout` wrapper and return the inner command.
+
+    `timeout [OPTION] DURATION COMMAND [ARG]...`: options are skipped
+    (-s/--signal and -k/--kill-after take a value, attached or separate),
+    then the first non-option token is the duration and the rest is the
+    command. The duration must look like one (a number with an optional
+    s/m/h/d suffix, or "inf"); otherwise the wrapper is unrecognised and
+    None is returned. Returns None for a bare `timeout` with no bounded
+    command.
+    """
+    rest = tokens[1:]
+    i = 0
+    while i < len(rest):
+        arg = rest[i]
+        if arg == "--":
+            i += 1
+            break
+        if arg in {"-s", "--signal", "-k", "--kill-after"}:
+            i += 2
+            continue
+        if arg.startswith("--signal=") or arg.startswith("--kill-after="):
+            i += 1
+            continue
+        if arg.startswith("-") and arg != "-":
+            i += 1
+            continue
+        break
+    if i >= len(rest):
+        return None
+    duration = rest[i]
+    if duration != "inf" and not _TIMEOUT_DURATION.match(duration):
+        return None
+    inner = rest[i + 1:]
+    return inner if inner else None
+
+
 def _segment_tier(segment: str, settings: Settings) -> tuple[RiskLevel, str]:
     try:
         tokens = shlex.split(segment)
@@ -1304,6 +1401,14 @@ def _segment_tier(segment: str, settings: Settings) -> tuple[RiskLevel, str]:
         inner = _strip_privilege_prefix(tokens)
         if inner is None:
             return RiskLevel.HIGH, f"{tokens[0]} with no bounded command escalates privileges"
+        return _segment_tier(shlex.join(inner), settings)
+    if tokens[0] == "timeout":
+        # timeout is a time-box wrapper, not the work itself: tier the inner
+        # command. `timeout 160 python -m pytest` is LOW; `timeout 10 rm -rf /`
+        # is HIGH.
+        inner = _strip_timeout_prefix(tokens)
+        if inner is None:
+            return RiskLevel.HIGH, "timeout with no bounded command"
         return _segment_tier(shlex.join(inner), settings)
     if tokens[0] in {"eval", "exec"} | _PRIVILEGE_TOOLS:
         return RiskLevel.HIGH, f"{tokens[0]} escalates privileges"
