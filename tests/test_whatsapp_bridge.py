@@ -798,6 +798,7 @@ async def test_poll_vote_decrypt_debug_reaches_the_journal(h, caplog):
             "creator_jid": "971505828347@s.whatsapp.net",
             "me_id": "971505828347@s.whatsapp.net",
             "socket_user_id": "971505828347:12@s.whatsapp.net",
+            "own_lid": "19001640001565@lid",
             "creator_forms": ["971505828347@s.whatsapp.net"],
             "voter_forms": ["923066163246@lid", "923066163246@s.whatsapp.net"],
             "secret_present": True,
@@ -813,6 +814,7 @@ async def test_poll_vote_decrypt_debug_reaches_the_journal(h, caplog):
     assert "923066163246@s.whatsapp.net" in logged
     assert "971505828347@s.whatsapp.net" in logged
     assert "secret_present" in logged
+    assert "19001640001565@lid" in logged
     assert "enc_payload_len" in logged
 
 
@@ -2038,6 +2040,114 @@ def test_poll_vote_is_decrypted_and_forwarded(tmp_path: Path):
     )
     assert result.returncode == 0, result.stderr + result.stdout
     assert "POLL_VOTE_OK" in result.stdout, result.stdout + result.stderr
+
+
+# --- A vote encrypted with the creator's LID must decrypt ------------------
+
+_BRIDGE_HARNESS_POLL_VOTE_LID_EPILOGUE = r"""
+// The phone encrypts a vote with the poll creator's JID as it knows it, and
+// after the LID migration that is the creator's LID - a number unrelated to
+// the phone number, which the bridge only learns from its own auth creds
+// (socket.user.lid, from creds.me). The live vote of 30 Nov 13:56 failed
+// every earlier form; the bridge must try the own-LID forms too.
+const secret = new Uint8Array(32).fill(7);
+socket = {
+  ev: makeEv(), end() {},
+  user: { id: '971505828347:12@s.whatsapp.net', lid: '19001640001565:8@lid' },
+  sendMessage: async (to, content) => {
+    return {
+      key: { id: 'POLL1', remoteJid: to, fromMe: true },
+      message: { messageContextInfo: { messageSecret: content.poll.messageSecret } },
+    };
+  },
+};
+state.phase = 'connected';
+state.linked = true;
+// The stub decrypt only succeeds for a LID creator: every earlier form
+// must fail exactly like the live vote did, and an own-LID form must be
+// the one that decrypts.
+baileysStub.decryptPollVote = ({ encPayload, encIv }, { pollCreatorJid, pollMsgId, pollEncKey, voterJid }) => {
+  baileysStub.decryptCalls.push({ pollCreatorJid, pollMsgId, pollEncKey, voterJid, encPayload, encIv });
+  if (!pollCreatorJid || !pollMsgId || !pollEncKey || !voterJid) throw new Error('missing decrypt context');
+  if (!pollCreatorJid.endsWith('@lid')) throw new Error('not a LID creator');
+  return { selectedOptions: [crypto.createHash('sha256').update('Approve', 'utf8').digest()] };
+};
+const pollRes = { status(c) { this.code = c; return this; }, json(p) { this.payload = p; return this; } };
+await routes.get('POST /send-poll')(
+  { body: { to: '923066163246@s.whatsapp.net', question: 'Run a shell command?', options: ['Approve', 'Deny'] } },
+  pollRes, (err) => { throw err; },
+);
+if (!pollRes.payload || pollRes.payload.id !== 'POLL1') throw new Error('poll was not sent');
+const vote = {
+  type: 'notify',
+  messages: [{
+    key: { id: 'VOTE1', remoteJid: '259721185489091@lid', remoteJidAlt: '923066163246@s.whatsapp.net', fromMe: false },
+    message: {
+      pollUpdateMessage: {
+        pollCreationMessageKey: { id: 'POLL1', remoteJid: '259721185489091@lid', fromMe: true },
+        vote: { encPayload: new Uint8Array([1, 2, 3]), encIv: new Uint8Array([4, 5, 6]) },
+      },
+    },
+    messageTimestamp: 1700000000,
+  }],
+};
+handleMessagesUpsert(vote);
+await new Promise((resolve) => setTimeout(resolve, 50));
+const votes = messageQueue.filter((m) => m.type === 'poll_vote');
+if (votes.length !== 1) throw new Error('expected one poll_vote, got ' + votes.length);
+if (votes[0].option !== 'Approve') throw new Error('poll_vote carried the wrong option');
+const tried = baileysStub.decryptCalls.map((c) => c.pollCreatorJid);
+if (!tried.includes('19001640001565@lid') && !tried.includes('19001640001565:8@lid')) {
+  throw new Error('own-LID creator was never tried, tried: ' + tried.join(','));
+}
+if (baileysStub.decryptCalls.length < 2) throw new Error('expected several decrypt attempts, got ' + baileysStub.decryptCalls.length);
+process.stdout.write('POLL_VOTE_LID_OK\\n');
+"""
+
+
+def test_poll_vote_decrypt_tries_own_lid_creator(tmp_path: Path):
+    """A vote encrypted with the creator's LID must decrypt and forward.
+
+    The live vote of 30 Nov 13:56 failed every creator form the bridge tried
+    even though the secret was right: the phone identifies the poll creator
+    by the account's LID, a number unrelated to the phone number that the
+    bridge only learns from its own auth creds. The bridge must try the
+    own-LID forms (bare and with the device suffix) before giving up.
+    """
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node is not installed")
+    session_dir = tmp_path / "alice"
+    session_dir.mkdir(parents=True, exist_ok=True)
+    (session_dir / "owner.json").write_text(json.dumps({"owner_id": "alice"}), encoding="utf-8")
+
+    source = (BRIDGE_DIR / "bridge.js").read_text(encoding="utf-8")
+    if source.startswith("#!"):
+        source = source.split("\n", 1)[1]
+    source = re.sub(r"^import .*;\s*$", "", source, flags=re.MULTILINE)
+    source = source.replace("import('@whiskeysockets/baileys')", "Promise.resolve(baileysStub)")
+    assert "import('@whiskeysockets/baileys')" not in source
+    harness = tmp_path / "bridge_poll_vote_lid_harness.mjs"
+    harness.write_text(
+        _BRIDGE_HARNESS_PRELUDE + source + _BRIDGE_HARNESS_POLL_VOTE_LID_EPILOGUE,
+        encoding="utf-8",
+    )
+
+    env = {
+        "PATH": os.environ.get("PATH", ""),
+        "LEO_WHATSAPP_BRIDGE_TOKEN": "a" * 40,
+        "LEO_WHATSAPP_ACTOR": "alice",
+        "LEO_WHATSAPP_SESSION_ROOT": str(tmp_path),
+        "LEO_WHATSAPP_SESSION_DIR": str(session_dir),
+        "LEO_WHATSAPP_BRIDGE_FD": "3",
+        "LEO_WHATSAPP_BRIDGE_PORT": "12345",
+    }
+    result = subprocess.run(
+        [node, str(harness)], cwd=str(tmp_path), env=env,
+        capture_output=True, text=True, timeout=30,
+    )
+    assert result.returncode == 0, result.stderr + result.stdout
+    assert "POLL_VOTE_LID_OK" in result.stdout, result.stdout + result.stderr
 
 
 # --- Inbound media keeps its real MIME type --------------------------------

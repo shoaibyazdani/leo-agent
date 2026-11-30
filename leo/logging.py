@@ -71,6 +71,7 @@ class JsonFormatter(logging.Formatter):
         "creator_jid",
         "me_id",
         "socket_user_id",
+        "own_lid",
         "creator_forms",
         "voter_forms",
         "secret_present",

@@ -185,7 +185,7 @@ REVIEWED_ALLOWLIST: dict[str, dict[str, str]] = {
         "84": "only=long hex: SHA-256 integrity pin of the shipped bridge.js",
     },
     "leo/integrations/whatsapp_bridge/bridge.js": {
-        "1365": "only=assigned secret: randomBytes call minting the poll key at runtime, never a stored credential",
+        "1376": "only=assigned secret: randomBytes call minting the poll key at runtime, never a stored credential",
     },
     "scripts/leo_conversation_observer.py": {
         "1607": "synthetic leak-token fixture used to verify redaction on disk",
@@ -318,10 +318,11 @@ REVIEWED_ALLOWLIST: dict[str, dict[str, str]] = {
         "778": "only=bearer token: synthetic header fixture in an earlier revision",
     },
     "tests/test_whatsapp_bridge.py": {
-        "1517": "test fixture: an intentionally wrong bearer header, never a real credential",
+        "1519": "test fixture: an intentionally wrong bearer header, never a real credential",
         "524": "only=bearer token: synthetic header fixture in an earlier revision",
         "1389": "only=bearer token: synthetic header fixture in an earlier revision",
-        "1909": "only=assigned secret: property access passing the minted poll key through, never a stored credential",
+        "1911": "only=assigned secret: property access passing the minted poll key through, never a stored credential",
+        "2060": "only=assigned secret: property access passing the minted poll key through, never a stored credential",
     },
     # Historical research notes pin upstream commit SHAs; long-hex matches
     # there are integrity metadata, never provider credentials. A trailing
