@@ -57,6 +57,10 @@ def _healthy_environment(tmp_path: Any, monkeypatch: Any) -> tuple[Any, Any]:
         f"{KEY_NAME}=unit-doctor-key\nTELEGRAM_BOT_TOKEN=unit-telegram-token\n",
         encoding="utf-8",
     )
+    # `leo doctor` resolves the env file from LEO_ENV_FILE, falling back to
+    # ~/.config/leo/env. Without this the keys check reads the operator's real
+    # file on a dev box (passes) and a non-existent one on CI (fails).
+    monkeypatch.setenv("LEO_ENV_FILE", str(env_file))
     asyncio.run(db.initialize(tmp_path / "data" / "leo.db"))
     return path, env_file
 
@@ -83,6 +87,9 @@ def test_doctor_names_failures_and_exits_nonzero(tmp_path: Any, monkeypatch: Any
     env_file = tmp_path / "missing-env"
     monkeypatch.delenv(KEY_NAME, raising=False)
     monkeypatch.delenv("TELEGRAM_BOT_TOKEN", raising=False)
+    # Point at the (absent) file so the operator's real ~/.config/leo/env cannot
+    # supply the credentials this test asserts are missing.
+    monkeypatch.setenv("LEO_ENV_FILE", str(env_file))
     monkeypatch.setattr("leo.doctor.service_status", lambda: {"ok": False, "detail": "unit service stopped"})
     monkeypatch.setattr(
         "leo.doctor.probe_provider",
