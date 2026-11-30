@@ -132,6 +132,21 @@ async def test_direct_ask_still_stores_one_user_and_one_assistant() -> None:
 
 
 @pytest.mark.asyncio
+async def test_reply_without_an_ingress_row_id_still_writes_the_user_row() -> None:
+    """N1: no row id means there is nothing to reuse, so persist normally."""
+    app, _ = await _app_with_adapter()
+    try:
+        result = await app._gateway_reply({
+            "channel": "fake", "reply_target": "chat-1", "subject": "chat-1",
+            "text": "hello", "conversation_id": "conv-noid",
+        })
+        assert result["delivered"] is True
+        assert await _role_counts("conv-noid") == {"user": 1, "assistant": 1}
+    finally:
+        await app.shutdown()
+
+
+@pytest.mark.asyncio
 async def test_streaming_turn_reuses_the_ingress_row() -> None:
     app, _ = await _app_with_adapter()
     try:

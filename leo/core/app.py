@@ -1991,7 +1991,9 @@ class LeoApp:
             attachments=payload.get("attachments") or None,
             turn=turn,
             reply_to=payload.get("reply_ref"),
-            persist_user=False,
+            # Without a usable ingress row id there is nothing to reuse, so the
+            # turn must write its own user row rather than losing the message.
+            persist_user=ingress_row_id is None,
             persisted_user_row_id=ingress_row_id,
         )
         # The outbox id is the stable idempotency key: a retried drain can
