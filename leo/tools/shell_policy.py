@@ -866,8 +866,17 @@ def _is_write_command(name: str, args: list[str]) -> bool:
         return True
     if name in _PACKAGE_MANAGERS:
         return True
-    if name in {"tee", "sed", "awk", "gawk", "sqlite3", "systemctl", "service"}:
+    if name in {"tee", "awk", "gawk", "sqlite3", "systemctl", "service"}:
         return True
+    if name == "sed":
+        # sed only writes with -i/--in-place. Without it the command only
+        # prints, so the boundary must not run the outside-path check over
+        # the script: a /pattern/ address range looks like an absolute path
+        # and was misread as one (apr_a57d6ed7). Mirrors _reinterpreted_safe.
+        return any(
+            arg in {"-i", "--in-place"} or arg.startswith("--in-place=")
+            for arg in args
+        )
     return any(arg in {"-i", "--in-place", "-o", "--output", "-d", "--data"} for arg in args)
 
 

@@ -79,6 +79,10 @@ def test_smart_risk_classification() -> None:
         "sqlite3 db 'SELECT count(*) FROM kv'", "ps aux", "ss -lntp",
         "curl -s https://127.0.0.1:8765/health", "find leo -name '*.py'",
         "sed -n '1,20p' leo/core/app.py", "rg -n selfheal leo",
+        # a /pattern/ address range is a script, not an absolute path:
+        # it used to classify HIGH as "path outside the workspace"
+        "sed -n '/TODO/p' leo/core/app.py",
+        "sed -n '/<<<<<<</,/>>>>>>>/p' scripts/check-secrets.py | cut -c1-90",
         "cd /tmp && pytest -q",
         # ordinary dev tools with bounded read-only forms
         "gh pr list", "gh issue view 12", "uv pip list", "pip list",
