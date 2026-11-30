@@ -916,7 +916,9 @@ async def test_ordinary_shell_approval_offers_workspace_trust(monkeypatch) -> No
         for button in row
     ]
     assert any("Trust workspace" in text for text in labels)
-    assert any("This command" in text for text in labels)
+    # Phase 2 renamed the session grant to "Always (30d)": a pattern grant
+    # for the kind of work, lasting 30 days and global across sessions.
+    assert any("Always" in text for text in labels)
 
 
 @pytest.mark.asyncio
