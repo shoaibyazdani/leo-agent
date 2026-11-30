@@ -241,7 +241,12 @@ class SecurityConfig(BaseModel):
             r"-----END (?:RSA |EC |DSA |OPENSSH |PGP )?PRIVATE KEY-----",
         ]
     )
-    allowed_roots: list[Path] = Field(default_factory=list)
+    # OpenClaw-like default: the whole filesystem is inside the workspace,
+    # so a read or write outside the repo never asks by itself. Destructive,
+    # credential, outbound and restart work still asks via its own rules.
+    # An operator who wants a confined workspace sets allowed_roots
+    # explicitly in leo.yaml, which replaces this default.
+    allowed_roots: list[Path] = Field(default_factory=lambda: [Path("/")])
     # Operator opt-in for additional terminal executables (basenames). The
     # builtin allowlist stays in force; this only extends it.
     allowed_executables: list[str] = Field(default_factory=list)

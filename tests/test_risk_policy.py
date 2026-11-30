@@ -25,7 +25,10 @@ from leo.tools import edit_tools, memory_tools
 
 
 def _settings() -> Settings:
-    return Settings()
+    settings = Settings()
+    # Confined roots for the boundary tests; the production default is [/].
+    settings.security.allowed_roots = []
+    return settings
 
 
 @pytest.mark.parametrize(
