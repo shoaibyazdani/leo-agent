@@ -180,6 +180,104 @@ async def test_auto_compaction_failure_does_not_break_the_turn(app):
 
 
 @pytest.mark.asyncio
+async def test_auto_compaction_does_not_read_the_span_when_far_under_threshold(app, monkeypatch):
+    """The per-turn path must stay cheap on a normal conversation.
+
+    Deciding whether to compact used to require reading the whole span; doing
+    that every turn would put the full history on the hot path for every
+    message, so a short conversation must be answered by the aggregate alone.
+    """
+    conversation_id = "conv-app-cheap-gate"
+    await _conversation(app, conversation_id)
+    await _history(app, conversation_id, 6)
+    app.router = StubRouter()
+    app.compaction.config = compaction.CompactionConfig(keep_recent_tokens=50)
+
+    async def _boom(*args, **kwargs):
+        raise AssertionError("the span must not be read under the threshold")
+
+    monkeypatch.setattr(app, "_compaction_rows", _boom)
+    window = await app._conversation_history(conversation_id)
+
+    result = await app._maybe_auto_compact(conversation_id, window, budget=1_000_000)
+
+    assert result == window
+    assert await compaction.latest(conversation_id) is None
+
+
+@pytest.mark.asyncio
+async def test_auto_compaction_fires_when_only_stored_history_grows(app):
+    """The regression: a capped window must not hide an unbounded session.
+
+    Replay is trimmed to CONVERSATION_HISTORY_MAX_CHARS and
+    CONVERSATION_HISTORY_LIMIT, so measuring the window meant a long session
+    never compacted at all: its oldest turns were silently dropped by the trim
+    instead of being summarized, and the operator lost everything before the
+    window with no summary and no error.
+    """
+    conversation_id = "conv-app-stored-growth"
+    await _conversation(app, conversation_id)
+    # 400 short exchanges: the durable span is far past a small budget, while a
+    # tight character budget keeps the window itself tiny.
+    await _history(app, conversation_id, 400)
+    app.router = StubRouter()
+    app.compaction.config = compaction.CompactionConfig(
+        keep_recent_tokens=50, memory_flush=False, threshold=0.5
+    )
+    app.CONVERSATION_HISTORY_MAX_CHARS = 2_000
+
+    window = await app._conversation_history(conversation_id)
+    window_tokens = sum(
+        compaction.estimate_tokens(message.content) for message in window
+    )
+    assert window_tokens < 10_000 * 0.5, "the window alone must stay under threshold"
+
+    result = await app._maybe_auto_compact(conversation_id, window, budget=10_000)
+
+    assert result and result[0].name == compaction.SUMMARY_NAME, (
+        "stored history crossed the threshold, so the turn must compact"
+    )
+    boundary = await compaction.latest(conversation_id)
+    assert boundary is not None
+
+
+@pytest.mark.asyncio
+async def test_auto_compaction_summarizes_the_whole_span_not_the_window(app):
+    """A summary of the trimmed window would drop the middle of the session.
+
+    The summarizer must receive the durable span behind the boundary, so the
+    oldest turns it is asked to replace are actually in its input.
+    """
+    conversation_id = "conv-app-span"
+    await _conversation(app, conversation_id)
+    # The marker is the OLDEST row: it is the one a window-based summary drops.
+    await db.execute(
+        "INSERT INTO messages(conversation_id,role,content,metadata,created_at)"
+        " VALUES(?,?,?,?,?)",
+        (conversation_id, "user", "EARLIEST-MARKER remember this", "{}",
+         "2026-01-01T00:00:00+00:00"),
+    )
+    await _history(app, conversation_id, 120, filler="detail " * 40)
+    app.router = StubRouter()
+    app.compaction.config = compaction.CompactionConfig(
+        keep_recent_tokens=50, memory_flush=False, threshold=0.5
+    )
+    app.CONVERSATION_HISTORY_MAX_CHARS = 1_500
+
+    window = await app._conversation_history(conversation_id)
+    assert not any("EARLIEST-MARKER" in message.content for message in window)
+
+    result = await app._maybe_auto_compact(conversation_id, window, budget=10_000)
+
+    assert result and result[0].name == compaction.SUMMARY_NAME
+    summarizer_input = "\n".join(
+        str(message.content)
+        for message in app.router.requests[-1].messages
+    )
+    assert "EARLIEST-MARKER" in summarizer_input
+
+
+@pytest.mark.asyncio
 async def test_slash_compact_command_runs_and_audits(app):
     conversation_id = "conv-app-cmd"
     await _conversation(app, conversation_id)
