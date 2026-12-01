@@ -59,6 +59,11 @@ _CORRECTION = re.compile(
 # "remember when ..." is reminiscing, not a durable write.
 _NOT_A_MEMORY = re.compile(r"^(?:when|if|how)\b", re.IGNORECASE)
 _EMPTY_DEICTIC = frozenset({"this", "that", "it", "this.", "that.", "it."})
+# "never mind" and similar dismissals start with an imperative word but carry
+# no rule. They must stay ordinary conversation, not become standing orders.
+_NON_INSTRUCTION_RESTS = frozenset(
+    {"", "again", "the same", "like this", "mind", "mind.", "mind that", "mind it"}
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -118,7 +123,13 @@ def classify_memory_intent(text: str) -> MemoryIntent | None:
 
     match = _INSTRUCTION_IMPERATIVE.match(value)
     if match:
-        body = f"{match.group(1)} {match.group(2)}".strip()
+        verb = match.group(1).strip()
+        rest = " ".join(match.group(2).split())
+        rest_normalized = rest.lower().strip(" .!?")
+        # "never mind", "always the same" etc. are conversation, not rules.
+        if rest_normalized in _NON_INSTRUCTION_RESTS or rest_normalized.startswith("mind"):
+            return None
+        body = f"{verb} {rest}".strip()
         if body and body.lower() not in _EMPTY_DEICTIC:
             return MemoryIntent("instruction", body)
 

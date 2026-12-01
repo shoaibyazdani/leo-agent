@@ -258,6 +258,29 @@ async def test_correction_replaces_the_fact_instead_of_stacking(app: LeoApp):
     assert versions and versions[0]["reason"] == "user correction"
 
 
+async def test_correction_with_no_similar_memory_adds_instead_of_overwriting(app: LeoApp):
+    """B1: a correction must never rewrite an unrelated newest memory."""
+    unrelated = await app.memory.add(
+        _record(content="the office wifi network is called LeoNet")
+    )
+    reply = await app.ask("no, it's the printer lives upstairs now", conversation_id="chat-a")
+    assert "Saved that to memory" in reply["content"]
+
+    original = await app.memory.get(unrelated.id)
+    assert original is not None
+    assert original.content == "the office wifi network is called LeoNet"
+    contents = [r.content for r in await app.memory.list()]
+    assert "the office wifi network is called LeoNet" in contents
+    assert any("printer lives upstairs" in content for content in contents)
+    assert len(contents) == 2
+
+
+async def test_never_mind_does_not_become_a_standing_instruction(app: LeoApp):
+    await app.ask("never mind", conversation_id="chat-a")
+    await app.ask("Never mind, I found it", conversation_id="chat-a")
+    assert await app.instructions.list() == []
+
+
 async def test_recall_answer_has_no_secret_values(env):
     _, search, _ = env
     record = await MemoryStore().add(_record(content="the office wifi changed"))
@@ -338,6 +361,9 @@ def test_classifier_recognises_explicit_memory_intents(text: str, kind: str) -> 
         "do you remember the movie we watched?",
         "hello there",
         "remember this",
+        "never mind",
+        "Never mind, I found it",
+        "always the same",
     ],
 )
 def test_classifier_leaves_ordinary_conversation_alone(text: str) -> None:

@@ -5780,18 +5780,14 @@ class LeoApp:
         candidates = await self.search.search(
             content, limit=5, conversation_id=conversation_id
         )
+        # Correct only a record that actually matches the new claim. A
+        # correction with no similar prior fact is a new fact: guessing "the
+        # most recent memory" would silently overwrite an unrelated one.
         target = None
-        if replace:
-            target = candidates[0] if candidates else None
-            if target is None:
-                recent = await self.memory.list(limit=1)
-                if recent:
-                    target = recent[0]
-        else:
-            for candidate in candidates:
-                if content_similarity(content, candidate.content) >= 0.72:
-                    target = candidate
-                    break
+        for candidate in candidates:
+            if content_similarity(content, candidate.content) >= 0.72:
+                target = candidate
+                break
         if target is not None:
             updated = await self.memory.correct(target.id, content, actor="user")
             return updated, True
