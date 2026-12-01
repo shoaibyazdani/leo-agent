@@ -19,6 +19,19 @@ from .evaluation import (
     MemoryEvaluation,
     RetrievalMetrics,
 )
+from .instructions import (
+    INSTRUCTION_CHANGED,
+    InstructionStore,
+    StandingInstruction,
+)
+from .intent import MemoryIntent, classify_memory_intent
+from .recall import format_recall, provenance_line
+from .secrets import (
+    assert_memory_safe,
+    contains_secret,
+    find_secret,
+    redact_secrets,
+)
 from .search import (
     MemorySearch,
     cosine_similarity,
@@ -34,22 +47,33 @@ from .store import (
 )
 
 __all__ = [
+    "INSTRUCTION_CHANGED",
     "MEMORY_CHANGED",
     "NON_FACT_KINDS",
     "ConsolidationResult",
     "Consolidator",
     "EvaluationReport",
+    "InstructionStore",
     "LabelledQuery",
     "MemoryEvaluation",
+    "MemoryIntent",
     "MemorySearch",
     "MemoryStore",
     "RetrievalMetrics",
+    "StandingInstruction",
+    "assert_memory_safe",
+    "classify_memory_intent",
+    "contains_secret",
     "content_similarity",
     "cosine_similarity",
+    "find_secret",
+    "format_recall",
     "hash_embedding",
     "is_expired",
     "normalize_content",
     "parse_timestamp",
+    "provenance_line",
     "purge_expired",
+    "redact_secrets",
     "tokenize",
 ]

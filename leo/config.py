@@ -535,6 +535,15 @@ class SelfImprovementConfig(BaseModel):
     unused_after_days: int = Field(default=30, ge=1, le=3650)
 
 
+class MemoryConfig(BaseModel):
+    """Durable-memory upkeep (#81). Recall itself always runs; this only
+    controls the background dedupe/merge/expiry pass on LEO's scheduler."""
+
+    upkeep_enabled: bool = True
+    # Hourly by default. The pass is local and cheap; it never calls a model.
+    upkeep_cron: str = "17 * * * *"
+
+
 class LearningConfig(BaseModel):
     auto_notes: AutoNoteConfig = Field(default_factory=AutoNoteConfig)
     review: ReviewConfig = Field(default_factory=ReviewConfig)
@@ -721,6 +730,7 @@ class Settings(BaseModel):
     stall_guard: StallGuardConfig = Field(default_factory=StallGuardConfig)
     progress: ProgressConfig = Field(default_factory=ProgressConfig)
     learning: LearningConfig = Field(default_factory=LearningConfig)
+    memory: MemoryConfig = Field(default_factory=MemoryConfig)
     skills: SkillsConfig = Field(default_factory=SkillsConfig)
     automation: AutomationConfig = Field(default_factory=AutomationConfig)
     server: ServerConfig = Field(default_factory=ServerConfig)

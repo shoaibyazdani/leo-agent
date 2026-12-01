@@ -127,9 +127,17 @@ class Consolidator:
         live = [record for record in records if not is_expired(record)]
         if live:
             records = live
-        buckets: dict[tuple[str, str], list[MemoryRecord]] = {}
+        # Never merge across scope boundaries: a chat-specific fact must not be
+        # folded into a user fact (or into another chat's fact) by a dedupe pass.
+        buckets: dict[tuple[str, str, str, str, str], list[MemoryRecord]] = {}
         for record in records:
-            key = (enum_value(record.category), enum_value(record.kind))
+            key = (
+                enum_value(record.category),
+                enum_value(record.kind),
+                enum_value(record.scope),
+                str(record.conversation_id or ""),
+                str(record.person or ""),
+            )
             buckets.setdefault(key, []).append(record)
 
         clusters: list[list[MemoryRecord]] = []

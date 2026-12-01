@@ -127,10 +127,22 @@ CREATE TABLE IF NOT EXISTS memory_items (
   metadata TEXT NOT NULL DEFAULT '{}', source TEXT, confidence REAL NOT NULL DEFAULT 0.5,
   tags TEXT NOT NULL DEFAULT '[]', version INTEGER NOT NULL DEFAULT 1,
   embedding TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
-  expires_at TEXT, supersedes TEXT
+  expires_at TEXT, supersedes TEXT,
+  scope TEXT NOT NULL DEFAULT 'user', conversation_id TEXT, person TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_memory_category ON memory_items(category);
 CREATE INDEX IF NOT EXISTS idx_memory_kind ON memory_items(kind);
+
+-- Standing instructions ("always do X", "never do Y") apply in every chat
+-- without an approval card and take precedence over learned memories.
+CREATE TABLE IF NOT EXISTS standing_instructions (
+  id TEXT PRIMARY KEY, content TEXT NOT NULL, source TEXT,
+  conversation_id TEXT, metadata TEXT NOT NULL DEFAULT '{}',
+  active INTEGER NOT NULL DEFAULT 1,
+  created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_standing_instructions_active
+  ON standing_instructions(active, updated_at);
 
 CREATE TABLE IF NOT EXISTS memory_links (
   source TEXT NOT NULL, target TEXT NOT NULL, relation TEXT NOT NULL,
@@ -833,6 +845,19 @@ async def _migrate(conn: aiosqlite.Connection) -> None:
         await _add_column(conn, "approval_grants", column, declaration)
     for column, declaration in _GATEWAY_ADMISSION_COLUMNS:
         await _add_column(conn, "gateway_admissions", column, declaration)
+
+    # Memory scoping (#81). Existing rows default to ``user`` scope: most of
+    # what LEO stored is about the owner and his work, and nothing is deleted.
+    # A ``conversation`` row is only recalled in its own conversation; the
+    # upkeep pass re-scopes remaining rows over time.
+    await _add_column(conn, "memory_items", "scope", "TEXT NOT NULL DEFAULT 'user'")
+    await _add_column(conn, "memory_items", "conversation_id", "TEXT")
+    await _add_column(conn, "memory_items", "person", "TEXT")
+    await _create_index(
+        conn,
+        "CREATE INDEX IF NOT EXISTS idx_memory_scope "
+        "ON memory_items(scope, conversation_id)",
+    )
 
     version = await _schema_version(conn)
     if version < SCHEDULE_SCHEMA_VERSION:
