@@ -20,6 +20,7 @@ import hmac
 import json
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import contextmanager
+from pathlib import PurePath
 from typing import Iterator
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -766,6 +767,130 @@ def _load_json(value: Any) -> Any:
 
 _GENERIC_COMMAND_REASON = "high-risk action requires explicit approval"
 
+# Plain-English readings of a tool action, shared by the chat notification and
+# the in-app card. The raw action (tool:shell) and the raw command say nothing
+# to a reader; the sentence says what LEO wants to do.
+_FRIENDLY_ACTIONS = {
+    "tool:shell": "run a shell command",
+    "tool:terminal": "run a shell command",
+    "tool:read_file": "read a file",
+    "tool:write_file": "change a file",
+    "tool:patch": "change a file",
+    "tool:file_move": "move a file",
+    "tool:file_copy": "copy a file",
+    "tool:memory_forget": "delete a stored memory",
+    "tool:skill_manage": "change a skill",
+    "tool:channel_send": "send a message",
+    "tool:gateway.send": "send a message",
+    "tool:send_message": "send a message",
+    "gateway.send": "send a message",
+}
+
+# Tools whose resource is the thing they act on (a path) rather than the
+# workspace they run in.
+_FILE_TARGET_ACTIONS = frozenset({
+    "tool:write_file",
+    "tool:patch",
+    "tool:file_move",
+    "tool:file_copy",
+    "tool:read_file",
+})
+_SHELL_TARGET_ACTIONS = frozenset({"tool:shell", "tool:terminal"})
+# A message-send approval is about where the message goes; naming the channel
+# (never the numeric chat id) is the decision-relevant part.
+_SEND_ACTIONS = frozenset({
+    "tool:channel_send",
+    "tool:gateway.send",
+    "tool:send_message",
+    "gateway.send",
+})
+# Long checkout prefixes worth hiding from a phone-sized sentence; the last
+# path component still names which workspace the work touches.
+_PATH_PREFIXES = ("/leo-agent-import/", "/hermes-workspace/")
+
+
+def command_what(payload: Mapping[str, Any], *, include_reason: bool = True) -> str:
+    """One plain-English sentence: what LEO wants to do.
+
+    The action becomes a plain phrase; a file tool names the file, a shell
+    command names the workspace it runs in, and a send names the channel. The
+    raw command is never in this sentence. ``include_reason=False`` leaves the
+    risk explanation out so a caller can print it as its own "Why:" line.
+    """
+    action = str(payload.get("action") or "").strip()
+    phrase = _FRIENDLY_ACTIONS.get(action) or (
+        f"use {action[5:]}" if action.startswith("tool:") else (action or "do something")
+    )
+    reason = " ".join(str(payload.get("risk_reason") or "").split())
+    resource = str(payload.get("resource") or "").strip()
+    target = ""
+    if action in _FILE_TARGET_ACTIONS and resource:
+        short = resource
+        for marker in _PATH_PREFIXES:
+            if marker in short:
+                short = short.split(marker, 1)[1]
+                break
+        target = f" {short}"
+    elif action in _SHELL_TARGET_ACTIONS and resource:
+        name = PurePath(resource).name or resource
+        target = f" in {name}"
+    elif action in _SEND_ACTIONS and resource:
+        channel_name = resource.split(":", 1)[0].strip()
+        if channel_name:
+            target = f" to {channel_name}"
+    sentence = f"LEO wants to {phrase}{target}."
+    if include_reason and reason:
+        sentence = f"LEO wants to {phrase}{target} — {reason.rstrip('.')}."
+    return sentence
+
+
+def command_risk_line(risk: str) -> str:
+    """The risk line, saying why a memory/trust button may be missing.
+
+    A HIGH classifier reason can never be covered by a grant, so those cards
+    offer one-off decisions only. Saying so in words stops the operator
+    wondering where an Always/Trust choice went.
+    """
+    label = risk if risk in {"low", "medium", "high"} else "unknown"
+    if label == "high":
+        return "Risk: high — this one can only be approved once."
+    return f"Risk: {label}."
+
+
+def command_card_body(
+    *,
+    action: str,
+    resource: Any,
+    reason: str,
+    command: str,
+    risk: str,
+    preview_note: str = "",
+) -> str:
+    """Plain-English front for a command card, with the evidence kept below.
+
+    The app and TUI are where the exact command is reviewed, so it stays in
+    the body — but after the sentence that says what the decision is about.
+    A reader glances at the first lines; the literal text is still there for
+    audit, never trimmed.
+    """
+    lines = [
+        command_what(
+            {"action": action, "resource": resource, "risk_reason": reason},
+            include_reason=False,
+        )
+    ]
+    if reason:
+        lines.append(f"Why: {reason}")
+    lines.append(command_risk_line(risk))
+    if command:
+        lines += ["", f"Command:\n{command}"]
+        if preview_note:
+            lines.append(preview_note)
+    elif preview_note:
+        lines += ["", preview_note]
+    return "\n".join(lines)
+
+
 
 def _command_card(row: Mapping[str, Any]) -> ApprovalCard:
     """Command approvals projected into the same frozen shape.
@@ -779,19 +904,10 @@ def _command_card(row: Mapping[str, Any]) -> ApprovalCard:
     metadata = metadata if isinstance(metadata, dict) else {}
     action = str(row.get("action") or "?")
     resource = row.get("resource")
-    risk = str(row.get("risk") or "?")
-    lines = [f"action: {action}"]
+    risk = str(row.get("risk") or "?").strip().lower()
     command = str(
         metadata.get("command") or metadata.get("command_preview") or ""
     ).strip()
-    if command:
-        lines.append(f"command: {command}")
-        if len(command) >= 300:
-            lines.append("(stored command preview; full text was not kept)")
-    else:
-        lines.append("command: not stored on this approval")
-    if resource:
-        lines.append(f"resource: {resource}")
     reason = ""
     for candidate in (metadata.get("risk_reason"), row.get("reason")):
         text = str(candidate or "").strip()
@@ -807,15 +923,26 @@ def _command_card(row: Mapping[str, Any]) -> ApprovalCard:
             reason = card_reason(command)
         except Exception:  # noqa: BLE001 - card copy must not break presentation
             reason = f"command classified high risk: {command}"
-    lines.append(f"why: {reason}")
-    lines.append(f"risk: {risk}")
+    note = ""
+    if command and len(command) >= 300:
+        note = "(stored command preview; full text was not kept)"
+    elif not command:
+        note = "Command not stored on this approval."
+    body = command_card_body(
+        action=action,
+        resource=resource,
+        reason=reason,
+        command=command,
+        risk=risk,
+        preview_note=note,
+    )
     config = KIND_CONFIG[KIND_COMMAND]
     return ApprovalCard(
         approval_id=str(row.get("id") or ""),
         kind=KIND_COMMAND,
         status=str(row.get("status") or "pending"),
         title=config.header,
-        body="\n".join(lines),
+        body=body,
         choices=list(config.choices),
         choice_labels=list(config.labels),
         proposed_at=row.get("created_at"),
