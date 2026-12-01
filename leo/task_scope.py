@@ -182,10 +182,15 @@ def classify_tool_scope(text: str) -> str:
 
 
 def select_tool_specs(
-    specs: Iterable[Any], scope: str
+    specs: Iterable[Any], scope: str, *, extra: Iterable[str] = ()
 ) -> list[dict[str, Any]]:
-    """Dump only the specs allowlisted for ``scope``, in registry order."""
-    allowed = SCOPE_TOOLS.get(scope, frozenset())
+    """Dump only the specs allowlisted for ``scope``, in registry order.
+
+    ``extra`` names the tools an explicit action request needs (for example a
+    bare "send again" classified as chat still gets the message tool). It never
+    widens to the full catalogue.
+    """
+    allowed = set(SCOPE_TOOLS.get(scope, frozenset())) | set(extra)
     return [
         spec.model_dump(mode="json") for spec in specs
         if getattr(spec, "name", None) in allowed

@@ -57,6 +57,11 @@ from ..schedules.execution import (
 )
 from ..schedules.service import ScheduleService
 from ..schedules.store import ScheduleStore
+from ..task_discipline import (
+    assess_action_request,
+    assigned_task_block,
+    reports_action_state,
+)
 from ..task_scope import (
     cap_report,
     classify_tool_scope,
@@ -3805,6 +3810,35 @@ class LeoApp:
         except Exception:  # noqa: BLE001 - a prompt hint must never fail a turn
             return False
 
+    async def _enrich_action_request(self, request: Any) -> Any:
+        """Attach the referenced approval's command to a re-run request.
+
+        The command lives in the approval row, not the user message. Without it
+        the gate can only check that *some* shell call ran, which would accept a
+        cleanup command as the requested query.
+        """
+        if request is None or not getattr(request, "reference_id", ""):
+            return request
+        try:
+            row = await db.fetchone(
+                "SELECT metadata FROM approvals WHERE id=?",
+                (str(request.reference_id),),
+            )
+            if row is None:
+                return request
+            metadata = json.loads(row["metadata"] or "{}")
+            command = ""
+            if isinstance(metadata, Mapping):
+                # New rows store ``command_preview``; older rows used
+                # ``command``. Mirror the command card's dual-key lookup.
+                command = str(
+                    metadata.get("command") or metadata.get("command_preview") or ""
+                )
+            return request.with_reference(command) if command else request
+        except Exception as exc:  # noqa: BLE001 - enrichment must not fail a turn
+            _LOG.warning("action reference lookup failed", extra={"error": str(exc)})
+            return request
+
     async def _standing_instruction_block(self) -> str:
         """Load standing instructions for every turn; failure never breaks it."""
         store = getattr(self, "instructions", None)
@@ -3856,6 +3890,7 @@ class LeoApp:
     def _conversation_system_prompt(
         self, *, create_grant: bool = False, tool_scope: str | None = None,
         recommendation: str = "", instructions: str = "",
+        assigned_task: str = "", has_tools: bool | None = None,
     ) -> str:
         """Production system prompt for the conversation tool loop.
 
@@ -3888,7 +3923,7 @@ class LeoApp:
         if tool_scope == "chat":
             previews_line = ""
             web_json_line = ""
-        if tool_scope == "chat":
+        if tool_scope == "chat" and has_tools is not True:
             tools_line = (
                 "TOOLS: No tools were selected for this turn. Answer directly from the "
                 "conversation; if the request actually needs a tool, say what is missing "
@@ -3926,6 +3961,9 @@ class LeoApp:
         # data and state precedence explicitly.
         if instructions:
             parts.append(instructions)
+        # Pin this turn to the owner's request before any adjacent thread.
+        if assigned_task:
+            parts.append(assigned_task)
         # Progressive disclosure: the always-loaded block carries only the
         # name, a 60-character trigger and the category. The matched skill's
         # full procedure is loaded before work; others stay on demand via
@@ -4552,13 +4590,19 @@ class LeoApp:
         budget = self._context_budget()
         # Memories are injected exactly once by ContextOptimizer, which applies
         # relevance selection and a dedicated token budget.
+        action_request = await self._enrich_action_request(assess_action_request(text))
         tool_scope = classify_tool_scope(text)
-        tool_specs = select_tool_specs(self.registry.list_specs(), tool_scope)
+        tool_specs = select_tool_specs(
+            self.registry.list_specs(), tool_scope,
+            extra=action_request.tools if action_request else (),
+        )
         system = self._conversation_system_prompt(
             create_grant=await self._turn_has_create_grant(turn),
             tool_scope=tool_scope,
             recommendation=await self._recommended_skill_block(text),
             instructions=await self._standing_instruction_block(),
+            assigned_task=assigned_task_block(text, action_request),
+            has_tools=bool(tool_specs),
         )
         user_message = ChatMessage(role="user", content=turn_text, images=images)
         # One effective selection per turn: session override > global default >
@@ -4596,6 +4640,10 @@ class LeoApp:
         executed_results: dict[tuple[str, str], str] = {}
         force_final = False
         call_cap = ""
+        executed_tools: set[str] = set()
+        executed_calls: list[tuple[str, dict]] = []
+        discipline_nudges = 0
+        discipline_failure = ""
         reasoning_token = set_current_reasoning(selection)
         try:
             # MAX_CHAT_TOOL_ROUNDS executions + one reserved model call to
@@ -4669,6 +4717,31 @@ class LeoApp:
                         )
                         pending_calls = []
                         continue
+                    if (
+                        action_request is not None
+                        and not action_request.satisfied_by(executed_calls)
+                        and (reports_action_state(content) or not executed_tools)
+                    ):
+                        # The reply did not perform the action the owner asked
+                        # for. Give the model a working round to do it (or say
+                        # it is blocked); never accept the claim as an answer.
+                        if (
+                            discipline_nudges < 2
+                            and not final_call
+                            and model_calls < self.round_budget
+                        ):
+                            discipline_nudges += 1
+                            request.messages.append(
+                                ChatMessage(role="assistant", content=content)
+                            )
+                            request.messages.append(
+                                ChatMessage(role="user", content=action_request.nudge())
+                            )
+                            pending_calls = []
+                            continue
+                        discipline_failure = action_request.failure_note(
+                            claimed=reports_action_state(content)
+                        )
                     pending_calls = []
                     break
                 calls = list(response_calls)
@@ -4708,6 +4781,9 @@ class LeoApp:
                     key = self._tool_call_key(raw_call, arguments)
                     cached = executed_results.get(key)
                     duplicate = cached is not None
+                    # Any attempted call — including one that stops at an
+                    # approval card — is evidence the requested action ran.
+                    executed_tools.add(name)
                     if duplicate:
                         round_duplicates += 1
                         # Same operation, no second execution: reuse its exact
@@ -4715,6 +4791,7 @@ class LeoApp:
                         # announced tool_use and the transcript stays pairable.
                         result_content = cached
                     else:
+                        executed_calls.append((name, dict(arguments)))
                         call = ToolCall(
                             name=name,
                             arguments=arguments,
@@ -4785,6 +4862,12 @@ class LeoApp:
                 done_names=[str(item.get("name") or "") for item in tool_results],
                 call_cap=call_cap,
             )
+            if discipline_failure:
+                final_status = "incomplete"
+                final_content = (
+                    f"{discipline_failure}\n\n{final_content}"
+                    if final_content.strip() else discipline_failure
+                )
             final_content = await self._schedule_truthful_answer(final_content)
             final_content += self._reasoning_reply_footer(
                 selection,
@@ -5131,13 +5214,19 @@ class LeoApp:
                 await self.search.search(prompt, limit=5, conversation_id=conversation_id)
                 if self.search else []
             )
+            action_request = await self._enrich_action_request(assess_action_request(text))
             tool_scope = classify_tool_scope(text)
-            tool_specs = select_tool_specs(self.registry.list_specs(), tool_scope)
+            tool_specs = select_tool_specs(
+                self.registry.list_specs(), tool_scope,
+                extra=action_request.tools if action_request else (),
+            )
             system = self._conversation_system_prompt(
                 create_grant=await self._turn_has_create_grant(turn),
                 tool_scope=tool_scope,
                 recommendation=await self._recommended_skill_block(text),
                 instructions=await self._standing_instruction_block(),
+                assigned_task=assigned_task_block(text, action_request),
+                has_tools=bool(tool_specs),
             )
             user_message = ChatMessage(role="user", content=prompt, images=images)
             selection = await self.reasoning_selection(conversation_id)
@@ -5175,6 +5264,10 @@ class LeoApp:
             executed_results: dict[tuple[str, str], str] = {}
             force_final = False
             call_cap = ""
+            executed_tools: set[str] = set()
+            executed_calls: list[tuple[str, dict]] = []
+            discipline_nudges = 0
+            discipline_failure = ""
             model_name = ""
             usage: Any = None
             reasoning_seen = False
@@ -5411,6 +5504,28 @@ class LeoApp:
                         )
                         pending_calls = []
                         continue
+                    if (
+                        action_request is not None
+                        and not action_request.satisfied_by(executed_calls)
+                        and (reports_action_state(content) or not executed_tools)
+                    ):
+                        if (
+                            discipline_nudges < 2
+                            and not final_call
+                            and model_calls < self.round_budget
+                        ):
+                            discipline_nudges += 1
+                            request.messages.append(
+                                ChatMessage(role="assistant", content=content)
+                            )
+                            request.messages.append(
+                                ChatMessage(role="user", content=action_request.nudge())
+                            )
+                            pending_calls = []
+                            continue
+                        discipline_failure = action_request.failure_note(
+                            claimed=reports_action_state(content)
+                        )
                     pending_calls = []
                     break
                 if final_call:
@@ -5462,6 +5577,7 @@ class LeoApp:
                     key = self._tool_call_key(raw_call, arguments)
                     cached = executed_results.get(key)
                     duplicate = cached is not None
+                    executed_tools.add(name)
                     registration = self.registry.get(name)
                     risk = getattr(getattr(registration, "spec", None), "risk", None)
                     yield ev(
@@ -5476,6 +5592,7 @@ class LeoApp:
                         # result instead of running the operation again.
                         result_content = cached
                     else:
+                        executed_calls.append((name, dict(arguments)))
                         call = ToolCall(
                             name=name, arguments=arguments, actor=f"chat:{channel}",
                             correlation_id=conversation_id, task_id=conversation_id,
@@ -5560,6 +5677,12 @@ class LeoApp:
                 done_names=[str(item.get("name") or "") for item in tool_results],
                 call_cap=call_cap,
             )
+            if discipline_failure:
+                final_status = "incomplete"
+                content = (
+                    f"{discipline_failure}\n\n{content}"
+                    if content.strip() else discipline_failure
+                )
             content = await self._schedule_truthful_answer(content)
             # The streaming path renders summaries in its dedicated thinking
             # channel. Keeping them out of `content` preserves the existing
