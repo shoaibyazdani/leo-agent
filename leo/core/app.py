@@ -3829,7 +3829,11 @@ class LeoApp:
             metadata = json.loads(row["metadata"] or "{}")
             command = ""
             if isinstance(metadata, Mapping):
-                command = str(metadata.get("command_preview") or "")
+                # New rows store ``command_preview``; older rows used
+                # ``command``. Mirror the command card's dual-key lookup.
+                command = str(
+                    metadata.get("command") or metadata.get("command_preview") or ""
+                )
             return request.with_reference(command) if command else request
         except Exception as exc:  # noqa: BLE001 - enrichment must not fail a turn
             _LOG.warning("action reference lookup failed", extra={"error": str(exc)})

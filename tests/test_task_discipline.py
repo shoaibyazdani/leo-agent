@@ -8,8 +8,11 @@ from leo.config import ModelConfig, ModelProviderConfig, Settings
 from leo.contracts import ModelResponse, Usage
 from leo.core import LeoApp
 from leo.task_discipline import (
+    MEMORY_TOOLS,
     MESSAGE_TOOLS,
+    SCHEDULE_TOOLS,
     SHELL_TOOLS,
+    TASK_TOOLS,
     assess_action_request,
     assigned_task_block,
     claims_completed_action,
@@ -73,6 +76,13 @@ def _reply(content: str = "", *, tool_calls: list[dict] | None = None) -> ModelR
         ("run the tests", "shell", SHELL_TOOLS),
         ("send again", "message", MESSAGE_TOOLS),
         ("fix the bug in the parser", "file", None),
+        ("schedule a reminder for 9am", "schedule", SCHEDULE_TOOLS),
+        ("remind me at 9", "schedule", SCHEDULE_TOOLS),
+        ("add a task to review the PR", "task", TASK_TOOLS),
+        ("cancel the task", "task", TASK_TOOLS),
+        ("remember the wifi name", "memory", MEMORY_TOOLS),
+        ("remember that the invoice is 350k", "memory", MEMORY_TOOLS),
+        ("forget the memory about the old office", "memory", MEMORY_TOOLS),
     ],
 )
 def test_explicit_actions_are_classified(text: str, kind: str, tools) -> None:
@@ -89,7 +99,6 @@ def test_explicit_actions_are_classified(text: str, kind: str, tools) -> None:
         "what is the fix?",
         "why did the query fail?",
         "hello there",
-        "remember that the invoice is 350k",
         "",
     ],
 )
@@ -199,3 +208,11 @@ async def test_bare_send_request_advertises_the_message_tool(app: LeoApp):
     await app.ask("send again", channel="test")
     names = {spec["name"] for spec in router.requests[0].tools}
     assert "channel_send" in names
+
+
+async def test_schedule_request_advertises_the_schedule_tools(app: LeoApp):
+    router = _ScriptedRouter([_reply("Done.")])
+    app.router = router
+    await app.ask("schedule a reminder for 9am", channel="test")
+    names = {spec["name"] for spec in router.requests[0].tools}
+    assert "schedule_create" in names
