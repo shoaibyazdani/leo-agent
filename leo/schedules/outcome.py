@@ -132,6 +132,7 @@ _STATUS_COPY: dict[str, str] = {
 
 # A failed fire/cancel is not a creation failure. The operation names what
 # actually failed so a manual run rejection is never reported as "not created".
+# ``run`` is the legacy alias for ``run_now``; both reach this service.
 _FAILURE_COPY: dict[str, str] = {
     "run_now": "run failed — the live run could not be started",
     "run": "run failed — the live run could not be started",
@@ -331,9 +332,18 @@ def summary_line(outcome: ScheduleOutcome) -> str:
 def truthful_summary(outcomes: list[ScheduleOutcome]) -> str:
     lines = [summary_line(item) for item in outcomes]
     operations = {item.operation for item in outcomes}
-    if operations and operations <= {"run_now", "run", "cancel"}:
+    run_operations = operations & {"run_now", "run", "cancel"}
+    lifecycle_operations = operations - run_operations
+    if run_operations and not lifecycle_operations:
         trailer = (
             "No live run was started or cancelled unless the line above says so."
+        )
+    elif run_operations:
+        # Mixed batch: the lines stay operation-specific, so the trailer must
+        # not claim this was only a creation turn.
+        trailer = (
+            "No other schedule was created or changed, and no other live run "
+            "started or cancelled, unless a line above says so."
         )
     else:
         trailer = (

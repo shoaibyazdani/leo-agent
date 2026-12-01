@@ -712,10 +712,17 @@ async def test_unattended_turns_cannot_fire_or_kill_runs(env):
     assert await db.fetchall("SELECT id FROM tasks") == []
 
 
-async def test_live_owner_chat_fires_and_cancels_without_a_card(env):
-    """#137: the owner asking in his own live chat is the authorization."""
+@pytest.mark.parametrize("source", ["chat", "gateway"])
+async def test_live_owner_chat_fires_and_cancels_without_a_card(env, source):
+    """#137: the owner asking in his own live chat is the authorization.
+
+    Both the direct chat shape and the gateway shape that produced the 1 Dec
+    incident (Telegram arrives as ``source='gateway'``) are pinned here.
+    """
     await _create_operator(env, name="job", schedule="1h", prompt="run")
-    turn = _chat("telegram", principal="owner:telegram")
+    turn = _chat("telegram", principal="chat:telegram").model_copy(
+        update={"source": source}
+    )
     run = await env.service.run_now(
         name="job", actor="chat:telegram", turn=turn
     )

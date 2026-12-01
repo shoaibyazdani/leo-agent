@@ -261,6 +261,16 @@ def test_a_failed_fire_or_cancel_is_not_reported_as_a_creation_failure() -> None
     assert "not created" in summary_line(create)
 
 
+def test_mixed_run_and_lifecycle_outcomes_use_a_neutral_trailer() -> None:
+    outcomes = [
+        ScheduleOutcome(operation="run_now", status="failed", name="news"),
+        ScheduleOutcome(operation="create", status="failed", name="digest"),
+    ]
+    text = truthful_summary(outcomes)
+    assert "No other schedule was created or changed" in text
+    assert "no other live run started or cancelled" in text
+
+
 async def test_a_created_outcome_without_a_row_becomes_failed() -> None:
     import tempfile
     from pathlib import Path
