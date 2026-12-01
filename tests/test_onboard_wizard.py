@@ -1,0 +1,595 @@
+"""Onboarding wizard: validation order, re-runs and the no-keys-in-YAML rule."""
+
+from __future__ import annotations
+
+import json
+import stat
+from typing import Any
+
+import yaml
+from typer.testing import CliRunner
+
+from leo.interfaces import cli as cli_mod
+from leo.models.catalog import ProbeResult
+from leo.onboarding_wizard import WizardAnswers, load_env_file, run_wizard
+
+FAKE_KEY = "unit-key-123"
+
+
+def _ok_probe(*args: Any, **kwargs: Any) -> ProbeResult:
+    return ProbeResult(True, "key accepted", ("model-a", "model-b"))
+
+
+def _installer(**kwargs: Any) -> dict[str, Any]:
+    return {"ok": True, "detail": "unit service installed"}
+
+
+def _answers(**overrides: Any) -> WizardAnswers:
+    values: dict[str, Any] = {
+        "preset": "openrouter",
+        "api_key": FAKE_KEY,
+        "model": "model-a",
+        "install_service": True,
+    }
+    values.update(overrides)
+    return WizardAnswers(**values)
+
+
+def test_wizard_writes_config_env_and_channels_without_secrets_in_yaml(tmp_path: Any) -> None:
+    config = tmp_path / "leo.yaml"
+    env_file = tmp_path / "env"
+    result = run_wizard(
+        _answers(
+            channels=["both"],
+            channel_owners={"telegram": ["12345"], "whatsapp": ["+15551234567"]},
+            telegram_token="telegram-unit-token",
+            whatsapp_token="whatsapp-unit-token",
+            whatsapp_phone_id="phone-id-123",
+        ),
+        config_path=config,
+        env_file=env_file,
+        probe=_ok_probe,
+        service_installer=_installer,
+    )
+    assert result.ok, result.error
+    data = yaml.safe_load(config.read_text())
+    assert data["models"]["default"] == "openrouter"
+    assert data["models"]["fallback"] == "openrouter-fallback-1"
+    assert data["models"]["providers"]["openrouter"]["api_key_env"] == "OPENROUTER_API_KEY"
+    assert data["models"]["providers"]["openrouter-fallback-1"]["model"] == "model-b"
+    assert data["models"]["vision"]["provider"] == "openrouter-vision"
+    assert data["channels"]["policies"]["telegram"]["allow"] == ["12345"]
+    assert data["channels"]["policies"]["whatsapp"]["allow"] == ["+15551234567"]
+    for secret in (FAKE_KEY, "telegram-unit-token", "whatsapp-unit-token"):
+        assert secret not in config.read_text()
+    env = load_env_file(env_file)
+    assert env["OPENROUTER_API_KEY"] == FAKE_KEY
+    assert env["TELEGRAM_BOT_TOKEN"] == "telegram-unit-token"
+    assert stat.S_IMODE(env_file.stat().st_mode) == 0o600
+
+
+def test_wizard_creates_a_distinct_key_env_per_tier(tmp_path: Any) -> None:
+    """R6: default, fallback and vision slots must not share one env name."""
+    config = tmp_path / "leo.yaml"
+    env_file = tmp_path / "env"
+    result = run_wizard(
+        _answers(), config_path=config, env_file=env_file,
+        probe=_ok_probe, service_installer=_installer,
+    )
+    assert result.ok, result.error
+    data = yaml.safe_load(config.read_text())
+    providers = data["models"]["providers"]
+    assert providers["openrouter"]["api_key_env"] == "OPENROUTER_API_KEY"
+    assert (
+        providers["openrouter-fallback-1"]["api_key_env"]
+        == "OPENROUTER_FALLBACK_1_API_KEY"
+    )
+    assert providers["openrouter-vision"]["api_key_env"] == "OPENROUTER_VISION_API_KEY"
+    env = load_env_file(env_file)
+    assert env["OPENROUTER_API_KEY"] == FAKE_KEY
+    assert env["OPENROUTER_FALLBACK_1_API_KEY"] == FAKE_KEY
+    assert env["OPENROUTER_VISION_API_KEY"] == FAKE_KEY
+    assert FAKE_KEY not in config.read_text()
+
+
+def test_explicit_per_tier_keys_are_written_separately(tmp_path: Any) -> None:
+    config = tmp_path / "leo.yaml"
+    env_file = tmp_path / "env"
+    result = run_wizard(
+        _answers(
+            mode="advanced", model="model-a",
+            fallback_models=["model-b"], vision_model="vision-1",
+            fallback_key_envs=["FALLBACK_ONLY_KEY"],
+            fallback_keys=["fallback-secret"],
+            vision_key_env="VISION_ONLY_KEY", vision_key="vision-secret",
+        ),
+        config_path=config, env_file=env_file,
+        probe=_ok_probe, service_installer=_installer,
+    )
+    assert result.ok, result.error
+    data = yaml.safe_load(config.read_text())
+    assert (
+        data["models"]["providers"]["openrouter-fallback-1"]["api_key_env"]
+        == "FALLBACK_ONLY_KEY"
+    )
+    assert (
+        data["models"]["providers"]["openrouter-vision"]["api_key_env"]
+        == "VISION_ONLY_KEY"
+    )
+    env = load_env_file(env_file)
+    assert env["FALLBACK_ONLY_KEY"] == "fallback-secret"
+    assert env["VISION_ONLY_KEY"] == "vision-secret"
+    assert env["OPENROUTER_API_KEY"] == FAKE_KEY
+    rendered = config.read_text()
+    assert "fallback-secret" not in rendered and "vision-secret" not in rendered
+
+
+def test_onboard_cli_accepts_per_tier_key_flags(tmp_path: Any, monkeypatch: Any) -> None:
+    config = tmp_path / "leo.yaml"
+    env_file = tmp_path / "env"
+    monkeypatch.setattr("leo.onboarding_wizard.probe_provider", _ok_probe)
+    cli_mod._state.clear()
+    result = CliRunner().invoke(cli_mod.cli, [
+        "onboard", "--yes", "--provider", "openrouter", "--model", "model-a",
+        "--key", FAKE_KEY,
+        "--fallback", "model-b", "--fallback-key-env", "CLI_FALLBACK_KEY",
+        "--fallback-key", "cli-fallback-value",
+        "--vision-model", "vision-1", "--vision-key-env", "CLI_VISION_KEY",
+        "--vision-key", "cli-vision-value",
+        "--config", str(config), "--env-file", str(env_file),
+        "--no-service", "--skip-doctor",
+    ])
+    assert result.exit_code == 0, result.output
+    data = yaml.safe_load(config.read_text())
+    assert (
+        data["models"]["providers"]["openrouter-fallback-1"]["api_key_env"]
+        == "CLI_FALLBACK_KEY"
+    )
+    assert (
+        data["models"]["providers"]["openrouter-vision"]["api_key_env"]
+        == "CLI_VISION_KEY"
+    )
+    env = load_env_file(env_file)
+    assert env["CLI_FALLBACK_KEY"] == "cli-fallback-value"
+    assert env["CLI_VISION_KEY"] == "cli-vision-value"
+    assert "cli-fallback-value" not in config.read_text()
+    assert "cli-vision-value" not in result.stdout
+
+
+def test_bad_key_is_rejected_before_any_write(tmp_path: Any) -> None:
+    config = tmp_path / "leo.yaml"
+    env_file = tmp_path / "env"
+    result = run_wizard(
+        _answers(api_key="unit-bad-key"),
+        config_path=config,
+        env_file=env_file,
+        probe=lambda *a, **k: ProbeResult(False, "authentication rejected (HTTP 401)"),
+        service_installer=_installer,
+    )
+    assert not result.ok
+    assert "authentication rejected" in result.error
+    assert not config.exists() and not env_file.exists()
+
+
+def test_rerun_updates_existing_setup_and_preserves_unrelated_data(tmp_path: Any) -> None:
+    config = tmp_path / "leo.yaml"
+    config.write_text(yaml.safe_dump({
+        "app_name": "Custom LEO",
+        "models": {
+            "default": "mock",
+            "providers": {"mock": {"kind": "mock", "model": "mock-1"}},
+        },
+    }))
+    env_file = tmp_path / "env"
+    env_file.write_text("UNRELATED=keep-me\nOPENROUTER_API_KEY=old-value\n")
+    first = run_wizard(
+        _answers(), config_path=config, env_file=env_file,
+        probe=_ok_probe, service_installer=_installer,
+    )
+    assert first.ok, first.error
+    second = run_wizard(
+        _answers(model="model-b"),
+        config_path=config, env_file=env_file,
+        probe=_ok_probe, service_installer=_installer,
+    )
+    assert second.ok, second.error
+    data = yaml.safe_load(config.read_text())
+    assert data["app_name"] == "Custom LEO"
+    assert data["models"]["providers"]["mock"]["kind"] == "mock"
+    assert data["models"]["providers"]["openrouter"]["model"] == "model-b"
+    assert len(data["models"]["providers"]) == 4  # mock + primary + fallback + vision
+    env = load_env_file(env_file)
+    assert env["UNRELATED"] == "keep-me"
+    assert env["OPENROUTER_API_KEY"] == FAKE_KEY
+    assert config.with_name("leo.yaml.bak-onboard").is_file()
+
+
+def test_channel_without_token_is_rejected_before_writes(tmp_path: Any) -> None:
+    config = tmp_path / "leo.yaml"
+    result = run_wizard(
+        _answers(channels=["telegram"]),
+        config_path=config, env_file=tmp_path / "env",
+        probe=_ok_probe, service_installer=_installer,
+    )
+    assert not result.ok and "bot token" in result.error
+    assert not config.exists()
+
+
+def test_advanced_mode_honours_explicit_vision_and_fallback(tmp_path: Any) -> None:
+    config = tmp_path / "leo.yaml"
+    result = run_wizard(
+        _answers(
+            mode="advanced", model="model-a",
+            fallback_models=["model-b", "model-a"], vision_model="vision-1",
+        ),
+        config_path=config, env_file=tmp_path / "env",
+        probe=_ok_probe, service_installer=_installer,
+    )
+    assert result.ok, result.error
+    data = yaml.safe_load(config.read_text())
+    assert data["models"]["providers"]["openrouter-vision"]["model"] == "vision-1"
+    assert "vision" in data["models"]["providers"]["openrouter-vision"]["capabilities"]
+    assert data["models"]["fallback"] == "openrouter-fallback-1"
+
+
+def test_onboard_cli_noninteractive_flow(tmp_path: Any, monkeypatch: Any) -> None:
+    config = tmp_path / "leo.yaml"
+    env_file = tmp_path / "env"
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "cli-unit-token")
+    monkeypatch.setattr("leo.onboarding_wizard.probe_provider", _ok_probe)
+    cli_mod._state.clear()
+    result = CliRunner().invoke(cli_mod.cli, [
+        "onboard", "--yes", "--provider", "openrouter", "--model", "model-a",
+        "--key", FAKE_KEY, "--config", str(config), "--env-file", str(env_file),
+        "--channel", "telegram", "--telegram-owner", "12345",
+        "--no-service", "--skip-doctor",
+    ])
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.stdout)
+    assert payload["ok"] is True
+    assert yaml.safe_load(config.read_text())["channels"]["policies"]["telegram"]["allow"] == ["12345"]
+    assert FAKE_KEY not in config.read_text()
+    assert FAKE_KEY not in result.stdout
+    assert load_env_file(env_file)["OPENROUTER_API_KEY"] == FAKE_KEY
+
+
+def test_onboard_cli_rejects_bad_key_without_writing(tmp_path: Any, monkeypatch: Any) -> None:
+    config = tmp_path / "leo.yaml"
+    monkeypatch.setattr(
+        "leo.onboarding_wizard.probe_provider",
+        lambda *a, **k: ProbeResult(False, "authentication rejected (HTTP 401)"),
+    )
+    cli_mod._state.clear()
+    result = CliRunner().invoke(cli_mod.cli, [
+        "onboard", "--yes", "--provider", "openrouter", "--model", "model-a",
+        "--key", "bad-unit-key", "--config", str(config),
+        "--env-file", str(tmp_path / "env"), "--no-service", "--skip-doctor",
+    ])
+    assert result.exit_code == 1, result.output
+    assert "authentication rejected" in result.stdout
+    assert "bad-unit-key" not in result.stdout
+    assert not config.exists()
+
+
+def test_rerun_without_a_fallback_preserves_existing_routing(tmp_path: Any) -> None:
+    """B3: a re-run that names no fallback keeps the working fallback."""
+    config = tmp_path / "leo.yaml"
+    env_file = tmp_path / "env"
+    first = run_wizard(
+        _answers(mode="advanced", fallback_models=["model-b"]),
+        config_path=config, env_file=env_file,
+        probe=_ok_probe, service_installer=_installer,
+    )
+    assert first.ok, first.error
+    before = yaml.safe_load(config.read_text())
+    assert before["models"]["fallback"] == "openrouter-fallback-1"
+    assert before["models"]["providers"]["openrouter-fallback-1"]["model"] == "model-b"
+
+    second = run_wizard(
+        _answers(mode="advanced", model="model-a"),
+        config_path=config, env_file=env_file,
+        probe=_ok_probe, service_installer=_installer,
+    )
+    assert second.ok, second.error
+    after = yaml.safe_load(config.read_text())
+    assert after["models"]["fallback"] == "openrouter-fallback-1"
+    assert after["models"]["providers"]["openrouter-fallback-1"]["model"] == "model-b"
+
+
+def test_quick_rerun_keeps_the_existing_fallback(tmp_path: Any) -> None:
+    config = tmp_path / "leo.yaml"
+    env_file = tmp_path / "env"
+    first = run_wizard(
+        _answers(), config_path=config, env_file=env_file,
+        probe=_ok_probe, service_installer=_installer,
+    )
+    assert first.ok, first.error
+    assert yaml.safe_load(config.read_text())["models"]["fallback"] == "openrouter-fallback-1"
+
+    second = run_wizard(
+        _answers(), config_path=config, env_file=env_file,
+        probe=_ok_probe, service_installer=_installer,
+    )
+    assert second.ok, second.error
+    data = yaml.safe_load(config.read_text())
+    assert data["models"]["fallback"] == "openrouter-fallback-1"
+    assert data["models"]["providers"]["openrouter-fallback-1"]["model"] == "model-b"
+
+
+def test_wizard_reports_only_the_routed_fallback(tmp_path: Any) -> None:
+    """S1: extra fallback slots are configured but the output says so."""
+    result = run_wizard(
+        _answers(mode="advanced", fallback_models=["model-b", "model-a"]),
+        config_path=tmp_path / "leo.yaml", env_file=tmp_path / "env",
+        probe=_ok_probe, service_installer=_installer,
+    )
+    assert result.ok, result.error
+    detail = next(step["detail"] for step in result.steps if step["step"] == "model")
+    assert "fallback=model-b" in detail
+    assert "1 extra slot(s) configured but not routed" in detail
+    assert "fallback(s)=2" not in detail
+
+
+def _configured_setup(tmp_path: Any) -> tuple[Any, Any]:
+    config = tmp_path / "leo.yaml"
+    env_file = tmp_path / "env"
+    result = run_wizard(
+        _answers(), config_path=config, env_file=env_file,
+        probe=_ok_probe, service_installer=_installer,
+    )
+    assert result.ok, result.error
+    return config, env_file
+
+
+def test_configure_refuses_a_new_tier_when_the_primary_key_is_missing(
+    tmp_path: Any, monkeypatch: Any
+) -> None:
+    """S5: never write a slot whose key env has no value for doctor to flag."""
+    config = tmp_path / "leo.yaml"
+    config.write_text(yaml.safe_dump({
+        "models": {
+            "default": "or",
+            "providers": {
+                "or": {
+                    "kind": "openai-compatible",
+                    "base_url": "https://example.invalid/v1",
+                    "api_key_env": "ABSENT_KEY",
+                    "model": "model-a",
+                },
+            },
+        },
+    }))
+    env_file = tmp_path / "env"
+    monkeypatch.delenv("ABSENT_KEY", raising=False)
+    cli_mod._state.clear()
+    result = CliRunner().invoke(cli_mod.cli, [
+        "configure", "--fallback", "model-b",
+        "--config", str(config), "--env-file", str(env_file),
+    ])
+    assert result.exit_code == 1, result.output
+    assert "no key value" in result.stdout
+    data = yaml.safe_load(config.read_text())
+    assert "or-fallback-1" not in data["models"]["providers"]
+    assert not config.with_name("leo.yaml.bak-configure").exists()
+
+
+def test_rerun_migrates_a_preserved_fallback_to_a_per_tier_env(tmp_path: Any) -> None:
+    """N7: pre-fix installs get a rotatable fallback env on re-run."""
+    config = tmp_path / "leo.yaml"
+    shared = {
+        "kind": "openai-compatible",
+        "base_url": "https://example.invalid/v1",
+        "api_key_env": "OPENROUTER_API_KEY",
+    }
+    config.write_text(yaml.safe_dump({
+        "models": {
+            "default": "openrouter",
+            "fallback": "openrouter-fallback-1",
+            "providers": {
+                "openrouter": {**shared, "model": "model-a"},
+                "openrouter-fallback-1": {**shared, "model": "model-b"},
+            },
+        },
+    }))
+    env_file = tmp_path / "env"
+    env_file.write_text("OPENROUTER_API_KEY=old-value\n")
+    result = run_wizard(
+        _answers(api_key=None),
+        config_path=config, env_file=env_file,
+        probe=_ok_probe, service_installer=_installer,
+    )
+    assert result.ok, result.error
+    data = yaml.safe_load(config.read_text())
+    assert data["models"]["fallback"] == "openrouter-fallback-1"
+    assert (
+        data["models"]["providers"]["openrouter-fallback-1"]["api_key_env"]
+        == "OPENROUTER_FALLBACK_1_API_KEY"
+    )
+    assert data["models"]["providers"]["openrouter"]["api_key_env"] == "OPENROUTER_API_KEY"
+    env = load_env_file(env_file)
+    assert env["OPENROUTER_FALLBACK_1_API_KEY"] == "old-value"
+
+
+def test_advanced_rerun_migrates_a_preserved_vision_env(tmp_path: Any) -> None:
+    """N8: vision analog of N7 for an Advanced re-run with no vision model."""
+    config = tmp_path / "leo.yaml"
+    shared = {
+        "kind": "openai-compatible",
+        "base_url": "https://example.invalid/v1",
+        "api_key_env": "OPENROUTER_API_KEY",
+        "capabilities": ["text", "vision"],
+    }
+    config.write_text(yaml.safe_dump({
+        "models": {
+            "default": "openrouter",
+            "providers": {
+                "openrouter": {**shared, "model": "model-a"},
+                "openrouter-vision": {**shared, "model": "vision-1"},
+            },
+            "vision": {"enabled": True, "provider": "openrouter-vision"},
+        },
+    }))
+    env_file = tmp_path / "env"
+    env_file.write_text("OPENROUTER_API_KEY=old-value\n")
+    result = run_wizard(
+        _answers(mode="advanced", api_key=None, vision_model=None),
+        config_path=config, env_file=env_file,
+        probe=_ok_probe, service_installer=_installer,
+    )
+    assert result.ok, result.error
+    data = yaml.safe_load(config.read_text())
+    assert data["models"]["vision"]["provider"] == "openrouter-vision"
+    assert (
+        data["models"]["providers"]["openrouter-vision"]["api_key_env"]
+        == "OPENROUTER_VISION_API_KEY"
+    )
+    env = load_env_file(env_file)
+    assert env["OPENROUTER_VISION_API_KEY"] == "old-value"
+
+
+def test_rerun_does_not_rewrite_the_default_entry_as_a_tier(tmp_path: Any) -> None:
+    """N10: a preserved fallback/vision naming the default slot is not a tier."""
+    config = tmp_path / "leo.yaml"
+    config.write_text(yaml.safe_dump({
+        "models": {
+            "default": "openrouter",
+            "fallback": "openrouter",
+            "vision": {"enabled": True, "provider": "openrouter"},
+            "providers": {
+                "openrouter": {
+                    "kind": "openai-compatible",
+                    "base_url": "https://example.invalid/v1",
+                    "api_key_env": "OPENROUTER_API_KEY",
+                    "model": "model-a",
+                    "capabilities": ["text", "vision"],
+                },
+            },
+        },
+    }))
+    env_file = tmp_path / "env"
+    env_file.write_text("OPENROUTER_API_KEY=old-value\n")
+    result = run_wizard(
+        _answers(mode="advanced", api_key=None, vision_model=None),
+        config_path=config, env_file=env_file,
+        probe=_ok_probe, service_installer=_installer,
+    )
+    assert result.ok, result.error
+    data = yaml.safe_load(config.read_text())
+    assert data["models"]["default"] == "openrouter"
+    assert data["models"]["fallback"] == "openrouter"
+    assert data["models"]["providers"]["openrouter"]["api_key_env"] == "OPENROUTER_API_KEY"
+    env = load_env_file(env_file)
+    assert "OPENROUTER_VISION_API_KEY" not in env
+    assert "OPENROUTER_FALLBACK_1_API_KEY" not in env
+
+
+def test_configure_changes_one_model_without_the_wizard(tmp_path: Any) -> None:
+    config, env_file = _configured_setup(tmp_path)
+    cli_mod._state.clear()
+    result = CliRunner().invoke(cli_mod.cli, [
+        "configure", "--model", "model-z",
+        "--config", str(config), "--env-file", str(env_file),
+    ])
+    assert result.exit_code == 0, result.output
+    data = yaml.safe_load(config.read_text())
+    assert data["models"]["providers"]["openrouter"]["model"] == "model-z"
+    assert data["models"]["providers"]["openrouter-fallback-1"]["model"] == "model-b"
+    assert config.with_name("leo.yaml.bak-configure").is_file()
+
+
+def test_configure_fallback_creates_its_own_key_env(tmp_path: Any) -> None:
+    """A tier added later must not silently reuse the default's env name."""
+    config = tmp_path / "leo.yaml"
+    env_file = tmp_path / "env"
+    first = run_wizard(
+        _answers(mode="advanced", model="model-a"),
+        config_path=config, env_file=env_file,
+        probe=_ok_probe, service_installer=_installer,
+    )
+    assert first.ok, first.error
+    cli_mod._state.clear()
+    result = CliRunner().invoke(cli_mod.cli, [
+        "configure", "--fallback", "model-c",
+        "--config", str(config), "--env-file", str(env_file),
+    ])
+    assert result.exit_code == 0, result.output
+    data = yaml.safe_load(config.read_text())
+    assert (
+        data["models"]["providers"]["openrouter-fallback-1"]["api_key_env"]
+        == "OPENROUTER_FALLBACK_1_API_KEY"
+    )
+    env = load_env_file(env_file)
+    assert env["OPENROUTER_FALLBACK_1_API_KEY"] == FAKE_KEY
+    assert env["OPENROUTER_API_KEY"] == FAKE_KEY
+
+
+def test_configure_key_can_use_a_per_slot_env(tmp_path: Any) -> None:
+    """S2: a fallback/vision slot can carry its own key env."""
+    config, env_file = _configured_setup(tmp_path)
+    cli_mod._state.clear()
+    result = CliRunner().invoke(cli_mod.cli, [
+        "configure", "--provider", "openrouter-fallback-1",
+        "--key", "tier-key-value", "--key-env", "OPENROUTER_FALLBACK_KEY",
+        "--config", str(config), "--env-file", str(env_file),
+    ])
+    assert result.exit_code == 0, result.output
+    data = yaml.safe_load(config.read_text())
+    slot = data["models"]["providers"]["openrouter-fallback-1"]
+    assert slot["api_key_env"] == "OPENROUTER_FALLBACK_KEY"
+    assert "tier-key-value" not in config.read_text()
+    env = load_env_file(env_file)
+    assert env["OPENROUTER_FALLBACK_KEY"] == "tier-key-value"
+    assert env["OPENROUTER_API_KEY"] == FAKE_KEY  # the primary slot keeps its key
+
+
+def test_configure_channel_adds_and_removes_one_channel(tmp_path: Any, monkeypatch: Any) -> None:
+    config, env_file = _configured_setup(tmp_path)
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "unit-telegram-token")
+    cli_mod._state.clear()
+    added = CliRunner().invoke(cli_mod.cli, [
+        "configure", "--channel", "telegram", "--telegram-owner", "12345",
+        "--config", str(config), "--env-file", str(env_file),
+    ])
+    assert added.exit_code == 0, added.output
+    data = yaml.safe_load(config.read_text())
+    assert data["channels"]["policies"]["telegram"]["allow"] == ["12345"]
+
+    removed = CliRunner().invoke(cli_mod.cli, [
+        "configure", "--remove-channel", "telegram",
+        "--config", str(config), "--env-file", str(env_file),
+    ])
+    assert removed.exit_code == 0, removed.output
+    data = yaml.safe_load(config.read_text())
+    assert "telegram" not in data["channels"]["policies"]
+    # Unrelated routing survived both edits.
+    assert data["models"]["providers"]["openrouter-fallback-1"]["model"] == "model-b"
+
+
+def test_configure_requires_exactly_one_area(tmp_path: Any) -> None:
+    config, _ = _configured_setup(tmp_path)
+    cli_mod._state.clear()
+    result = CliRunner().invoke(cli_mod.cli, [
+        "configure", "--model", "model-z", "--channel", "telegram", "--config", str(config),
+    ])
+    assert result.exit_code == 2, result.output
+    assert "one area at a time" in result.stdout
+
+
+def test_onboard_finishing_doctor_uses_the_same_env_file(
+    tmp_path: Any, monkeypatch: Any
+) -> None:
+    """B1(b): a custom --env-file is handed to the finishing doctor run."""
+    config = tmp_path / "leo.yaml"
+    env_file = tmp_path / "custom-env"
+    monkeypatch.setattr("leo.onboarding_wizard.probe_provider", _ok_probe)
+    calls: dict[str, Any] = {}
+    monkeypatch.setattr(cli_mod, "doctor", lambda **kwargs: calls.update(kwargs))
+    cli_mod._state.clear()
+    result = CliRunner().invoke(cli_mod.cli, [
+        "onboard", "--yes", "--provider", "openrouter", "--model", "model-a",
+        "--key", FAKE_KEY, "--config", str(config), "--env-file", str(env_file),
+        "--no-service",
+    ])
+    assert result.exit_code == 0, result.output
+    assert calls["config"] == str(config)
+    assert calls["env_file"] == str(env_file)
