@@ -27,6 +27,11 @@ from ..events import Event, EventBus
 from ..integrations.attachments import AttachmentStore
 from ..logging import configure_logging, get_logger
 from ..models import compaction
+from ..models.dsml import (
+    contains_dsml,
+    dsml_index,
+    extract_dsml_tool_calls,
+)
 from ..models.provider import CHARS_PER_TOKEN, ModelEmptyOutputError, ModelError, estimate_tokens
 from ..models.router import FINAL_ANSWER_ONLY_INSTRUCTION
 from ..security import ApprovalRequired, PermissionManagerImpl
@@ -4491,7 +4496,14 @@ class LeoApp:
                 # Match ask_stream: model output is redacted before it reaches
                 # durable storage, the provider payload or the caller.
                 content = self._redact(response.content)
-                if not response.tool_calls:
+                # Some gateways return a tool call as DSML markup in the text
+                # instead of a native tool_use block. Recover those calls and
+                # strip the markup so it is executed, never shown as an answer.
+                content, dsml_calls = extract_dsml_tool_calls(content)
+                response_calls = list(response.tool_calls)
+                if dsml_calls and not response_calls:
+                    response_calls = dsml_calls
+                if not response_calls:
                     if (
                         stall_nudges < max_nudges
                         and model_calls < max_model_calls
@@ -4528,7 +4540,7 @@ class LeoApp:
                         continue
                     pending_calls = []
                     break
-                calls = list(response.tool_calls)
+                calls = list(response_calls)
                 if final_call:
                     # The model ended its final allowed turn still asking for
                     # tools. These calls were never executed: report them (F-25).
@@ -5103,6 +5115,8 @@ class LeoApp:
                     final_instruction_added = True
                 pieces: list[str] = []
                 tail = ""
+                held: list[str] = []
+                dsml_seen = False
                 reason_tail = ""
                 round_reasoning_seen = False
                 chunks = _guarded_chunks(
@@ -5131,6 +5145,26 @@ class LeoApp:
                             reason_tail = safe_thought
                         continue
                     safe = self._redact(tail + delta)
+                    if dsml_seen:
+                        # Already inside a DSML block: keep the raw text for
+                        # parsing at the end of the round, but never stream it.
+                        pieces.append(safe)
+                        held.append(safe)
+                        tail = ""
+                        continue
+                    if contains_dsml(safe):
+                        # Hold everything from the sentinel on. Text before it
+                        # is ordinary prose and may still be delivered now.
+                        marker = dsml_index(safe)
+                        lead = safe[:marker]
+                        if lead:
+                            yield ev(type="message.delta", delta=lead,
+                                     message_id=conversation_id)
+                        pieces.append(safe)
+                        held.append(safe[marker:])
+                        tail = ""
+                        dsml_seen = True
+                        continue
                     if len(safe) > 128:
                         chunk_text, tail = safe[:-128], safe[-128:]
                         pieces.append(chunk_text)
@@ -5160,9 +5194,20 @@ class LeoApp:
                     message_id=conversation_id,
                 )
                 content = "".join(pieces) or self._redact(self.router.last_stream_content)
+                # A DSML tool-call block is model plumbing, not an answer: keep
+                # the calls, drop the markup, and deliver any clean text after it
+                # that was held back while the block streamed.
+                content, dsml_calls = extract_dsml_tool_calls(content)
+                if dsml_seen and held:
+                    trailing, _ = extract_dsml_tool_calls("".join(held))
+                    if trailing:
+                        yield ev(type="message.delta", delta=trailing,
+                                 message_id=conversation_id)
                 provider_name = self.router.last_stream_provider or provider_name
                 usage = self.router.last_stream_usage
                 calls = list(self.router.last_stream_tool_calls or [])
+                if dsml_calls and not calls:
+                    calls = dsml_calls
                 # (b) after collecting tool calls, before the no-tool break:
                 # a cancellation inside the final stream must not be mistaken
                 # for a completed, tool-free answer.
