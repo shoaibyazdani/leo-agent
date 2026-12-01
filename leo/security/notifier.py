@@ -90,15 +90,31 @@ REVIEW_TOPICS = (
 MAX_NAMED_STAGED = 3
 MAX_NAMED_CREATED = 3
 
+# A classifier reason is one line in a chat bubble. The poll question must stay
+# short enough to read at a glance (and well under Telegram's cap), so the
+# reason is bounded here once instead of being truncated at each call site.
+MAX_REASON_CHARS = 200
+
+
+def _bounded_reason(payload: Mapping[str, Any], limit: int = MAX_REASON_CHARS) -> str:
+    """The classifier reason as one bounded line, with a visible ellipsis."""
+    reason = " ".join(str(payload.get("risk_reason") or "").split())
+    if limit > 0 and len(reason) > limit:
+        reason = reason[: limit - 1].rstrip() + "…"
+    return reason
+
 
 def _poll_question(payload: dict[str, Any]) -> str:
     """The poll question, naming the action in plain words.
 
-    The raw payload action is a tool identifier (\"tool:shell\"), which says
-    nothing to a reader. The poll question reuses the friendly sentence and
-    turns it into a question, so the poll names what is being decided.
+    The raw payload action is a tool identifier ("tool:shell"), which says
+    nothing to a reader. The poll reuses the friendly sentence and turns it
+    into a question, so it names what is being decided. The risk reason stays
+    in the message above: repeating it here made the question hundreds of
+    characters long, unreadable in the poll, and needlessly close to the
+    transport's own length cap.
     """
-    what = _friendly_what(payload)
+    what = _friendly_what(payload, include_reason=False)
     if what.startswith("LEO wants to "):
         what = what[len("LEO wants to "):]
     what = what.rstrip(".").strip()
@@ -279,9 +295,7 @@ class ApprovalNotifier:
         already carries the id in its callback data.
         """
         risk = str(payload.get("risk") or "").strip().lower()
-        reason = " ".join(str(payload.get("risk_reason") or "").split())
-        if len(reason) > 200:
-            reason = reason[:199].rstrip() + "…"
+        reason = _bounded_reason(payload)
         timeout = int(getattr(self.settings.security, "approval_timeout_seconds", 900))
         minutes = max(1, timeout // 60)
         lines = [APPROVAL_PREFIX, "", _friendly_what(payload, include_reason=False)]
@@ -321,9 +335,7 @@ class ApprovalNotifier:
     def _expired_message(payload: dict[str, Any]) -> str:
         """Say what was waiting, and that nothing was decided or executed."""
         risk = str(payload.get("risk") or "").strip().lower()
-        reason = " ".join(str(payload.get("risk_reason") or "").split())
-        if len(reason) > 200:
-            reason = reason[:199].rstrip() + "…"
+        reason = _bounded_reason(payload)
         lines = [
             "⏰ Approval expired — no decision was made",
             "",

@@ -730,20 +730,35 @@ def test_poll_question_names_the_action_in_plain_words() -> None:
     """The poll question carries the friendly action name, never the tool id.
 
     The live failure (30 Nov 2026): the poll asked \"Approve: tool:shell?\",
-    which names nothing. A shell approval names the action and its risk; a
-    file approval names the file.
+    which names nothing. A shell approval names the action and its workspace;
+    a file approval names the file. The risk reason stays in the message above
+    the poll: repeating it here made the question hundreds of characters long
+    (review S1 on PR #134).
     """
     from leo.security.notifier import _poll_question
 
     assert _poll_question({
         "action": "tool:shell", "risk_reason": "python runs arbitrary code",
-    }) == "Run a shell command — python runs arbitrary code?"
+    }) == "Run a shell command?"
     assert _poll_question({
         "action": "tool:write_file",
         "resource": "/root/hermes-workspace/leo-agent-import/leo/security/notifier.py",
     }) == "Change a file leo/security/notifier.py?"
     assert _poll_question({"action": "tool:shell"}) == "Run a shell command?"
     assert _poll_question({}) == "Do something?"
+
+
+def test_a_long_reason_cannot_flood_the_poll_question() -> None:
+    """A 300-character classifier reason must not reach the poll at all."""
+    from leo.security.notifier import _poll_question
+
+    reason = "command substitution runs a high-risk command (" + "x" * 300 + ")"
+    question = _poll_question({
+        "action": "tool:shell", "resource": "/root/workspace",
+        "risk_reason": reason,
+    })
+    assert "x" * 20 not in question
+    assert len(question) <= 255
 
 
 @pytest.mark.asyncio
