@@ -12,8 +12,16 @@ from datetime import datetime, timezone
 from typing import Any, Mapping, Sequence
 
 from .. import db
-from ..contracts import MemoryCategory, MemoryKind, MemoryRecord, new_id, utcnow
+from ..contracts import (
+    MemoryCategory,
+    MemoryKind,
+    MemoryRecord,
+    MemoryScope,
+    new_id,
+    utcnow,
+)
 from ..events import EventBus
+from .secrets import assert_memory_safe
 
 MEMORY_CHANGED = "memory.changed"
 
@@ -35,13 +43,26 @@ UPDATABLE_FIELDS = frozenset(
         "expires_at",
         "embedding",
         "supersedes",
+        "scope",
+        "conversation_id",
+        "person",
     }
 )
 
 
 def enum_value(value: Any) -> str:
     """Accept enum members or plain strings from callers."""
-    return value.value if isinstance(value, (MemoryCategory, MemoryKind)) else str(value)
+    return (
+        value.value
+        if isinstance(value, (MemoryCategory, MemoryKind, MemoryScope))
+        else str(value)
+    )
+
+
+def scope_value(value: Any) -> str:
+    """Normalize a scope enum/string; unknown values are rejected."""
+    raw = value.value if isinstance(value, MemoryScope) else str(value or MemoryScope.USER.value)
+    return MemoryScope(raw.strip().lower()).value
 
 
 def _clamp_confidence(value: Any) -> float:
@@ -62,6 +83,14 @@ def _clamp_confidence(value: Any) -> float:
 
 def _json_dump(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, default=str)
+
+
+def _clean_id(value: Any) -> str | None:
+    """Trim an optional identifier; blank means "not set" rather than ""."""
+    if value is None:
+        return None
+    text = str(value).strip()
+    return text or None
 
 
 def _json_load(value: Any, fallback: Any) -> Any:
@@ -91,6 +120,9 @@ def _record_from_row(row: Mapping[str, Any]) -> MemoryRecord:
     data = dict(row)
     data["metadata"] = _json_load(data.get("metadata"), {})
     data["tags"] = _json_load(data.get("tags"), [])
+    # A pre-#81 row (or a write that omitted the column) defaults to user scope.
+    if not data.get("scope"):
+        data["scope"] = MemoryScope.USER.value
     embedding = _json_load(data.get("embedding"), None)
     if embedding is not None:
         data["embedding"] = embedding
@@ -160,6 +192,11 @@ class MemoryStore:
             record = MemoryRecord.model_validate(record)
         record.category = MemoryCategory(enum_value(record.category))
         record.kind = MemoryKind(enum_value(record.kind))
+        record.scope = MemoryScope(scope_value(record.scope))
+        record.conversation_id = _clean_id(record.conversation_id)
+        record.person = _clean_id(record.person)
+        if record.scope is MemoryScope.CONVERSATION and not record.conversation_id:
+            raise ValueError("a conversation-scope memory requires conversation_id")
         if not record.id:
             record.id = new_id("mem")
         record.version = max(1, int(record.version))
@@ -167,6 +204,9 @@ class MemoryStore:
         # Cap stored content so one hostile write cannot become an unbounded
         # durable prompt block in unrelated future conversations.
         record.content = str(record.content)[:4000]
+        # Secrets are never durable memory: they would replay into every prompt
+        # that recalls this record. The error never repeats the value.
+        assert_memory_safe(record.content, record.tags, record.metadata)
         record.score = 0.0  # scores are assigned by retrieval, never persisted
         record.updated_at = record.updated_at or utcnow()
         record.created_at = record.created_at or record.updated_at
@@ -180,8 +220,9 @@ class MemoryStore:
             await conn.execute(
                 """INSERT INTO memory_items
                    (id, category, kind, content, metadata, source, confidence, tags,
-                    version, embedding, created_at, updated_at, expires_at, supersedes)
-                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    version, embedding, created_at, updated_at, expires_at, supersedes,
+                    scope, conversation_id, person)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (
                     record.id,
                     enum_value(record.category),
@@ -197,6 +238,9 @@ class MemoryStore:
                     record.updated_at,
                     record.expires_at,
                     supersedes_json,
+                    record.scope.value,
+                    record.conversation_id,
+                    record.person,
                 ),
             )
         for spec in _link_specs(record):
@@ -241,6 +285,21 @@ class MemoryStore:
 
         if "metadata" in fields and not isinstance(fields["metadata"], Mapping):
             raise ValueError("metadata must be a mapping")
+        if "scope" in fields:
+            fields["scope"] = MemoryScope(scope_value(fields["scope"]))
+        for name in ("conversation_id", "person"):
+            if name in fields:
+                fields[name] = _clean_id(fields[name])
+        next_scope = fields.get("scope", previous.scope)
+        next_conversation = fields.get("conversation_id", previous.conversation_id)
+        if next_scope is MemoryScope.CONVERSATION and not next_conversation:
+            raise ValueError("a conversation-scope memory requires conversation_id")
+        if any(name in fields for name in ("content", "tags", "metadata")):
+            assert_memory_safe(
+                fields.get("content", previous.content),
+                fields.get("tags", previous.tags),
+                fields.get("metadata", previous.metadata),
+            )
 
         if previous.kind in NON_FACT_KINDS:
             metadata_kind = str((fields.get("metadata") or {}).get("kind", "")).lower()
@@ -283,6 +342,9 @@ class MemoryStore:
             # discarded a plain id string (json.loads fails -> fallback None);
             # _json_dump() at write time handles serialization for us.
             "supersedes": fields.get("supersedes", getattr(previous, "supersedes", None)),
+            "scope": scope_value(fields.get("scope", previous.scope)),
+            "conversation_id": fields.get("conversation_id", previous.conversation_id),
+            "person": fields.get("person", previous.person),
         }
         now = utcnow()
 
@@ -290,7 +352,8 @@ class MemoryStore:
             await conn.execute(
                 """UPDATE memory_items SET category=?, kind=?, content=?, metadata=?,
                    source=?, confidence=?, tags=?, version=?, embedding=?, updated_at=?,
-                   expires_at=?, supersedes=? WHERE id=?""",
+                   expires_at=?, supersedes=?, scope=?, conversation_id=?, person=?
+                   WHERE id=?""",
                 (
                     values["category"],
                     values["kind"],
@@ -304,6 +367,9 @@ class MemoryStore:
                     now,
                     values["expires_at"],
                     _json_dump(values["supersedes"]) if values["supersedes"] is not None else None,
+                    values["scope"],
+                    values["conversation_id"],
+                    values["person"],
                     id,
                 ),
             )
@@ -371,6 +437,58 @@ class MemoryStore:
             await self.delete(memory_id)
         return len(expired)
 
+    async def correct(
+        self,
+        id: str,
+        content: str,
+        *,
+        source: str | None = None,
+        confidence: float | None = None,
+        metadata: Mapping[str, Any] | None = None,
+        reason: str = "user correction",
+        actor: str = "user",
+    ) -> MemoryRecord:
+        """Replace a claim in place, keeping the old text for audit.
+
+        The row keeps its id and scope, so a correction cannot resurface the old
+        fact through recall; the previous wording is copied to
+        ``metadata['corrected_from']`` and the version row records the change.
+        """
+        previous = await self.get(id)
+        if previous is None:
+            raise KeyError(f"memory not found: {id}")
+        merged = dict(previous.metadata)
+        if metadata:
+            merged.update(metadata)
+        merged["corrected_from"] = previous.content
+        merged["corrected_at"] = utcnow()
+        return await self.update(
+            id,
+            content=content,
+            metadata=merged,
+            source=source if source is not None else previous.source,
+            confidence=previous.confidence if confidence is None else confidence,
+            action="corrected",
+            reason=reason,
+            actor=actor,
+        )
+
+    async def re_scope(
+        self,
+        id: str,
+        scope: MemoryScope | str,
+        *,
+        conversation_id: str | None = None,
+        reason: str = "upkeep re-scope",
+    ) -> MemoryRecord:
+        """Move a memory between user and conversation scope (upkeep path)."""
+        fields: dict[str, Any] = {"scope": scope}
+        if conversation_id is not None:
+            fields["conversation_id"] = conversation_id
+        return await self.update(
+            id, action="rescoped", reason=reason, actor="memory-upkeep", **fields
+        )
+
     # ---------------------------------------------------------------- listing
     async def list(
         self,
@@ -382,6 +500,9 @@ class MemoryStore:
         include_expired: bool = False,
         metadata: Mapping[str, Any] | None = None,
         match_all_tags: bool = False,
+        scope: Any = None,
+        conversation_id: str | None = None,
+        person: str | None = None,
     ) -> list[MemoryRecord]:
         sql = "SELECT * FROM memory_items WHERE 1=1"
         params: list[Any] = []
@@ -391,6 +512,15 @@ class MemoryStore:
         if kind is not None:
             sql += " AND kind=?"
             params.append(enum_value(kind))
+        if scope is not None:
+            sql += " AND scope=?"
+            params.append(scope_value(scope))
+        if conversation_id is not None:
+            sql += " AND conversation_id=?"
+            params.append(str(conversation_id))
+        if person is not None:
+            sql += " AND person=?"
+            params.append(str(person))
         # NOTE: expiry is deliberately NOT pre-filtered in SQL. expires_at is a
         # free-form ISO string (Z suffix, non-UTC offsets, empty values, ...).
         # A lexicographic `expires_at > utcnow()` comparison silently drops live
@@ -562,4 +692,5 @@ __all__ = [
     "enum_value",
     "is_expired",
     "parse_timestamp",
+    "scope_value",
 ]
