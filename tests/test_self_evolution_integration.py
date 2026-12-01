@@ -175,7 +175,7 @@ async def test_run_failed_hook_translates_and_redacts_uncatalogued_failures(app:
 async def test_chat_completed_hook_writes_notes_without_an_approval(app: LeoApp) -> None:
     before = await app.memory.list(limit=100)
     result = await app.ask(
-        "Remember that the release checklist lives in docs/release.md", channel="chat"
+        "I prefer dark mode for the dashboard", channel="chat"
     )
     assert result["conversation_id"]
     assert app._evolution_hooks["chat_completed"] == 1
@@ -185,7 +185,7 @@ async def test_chat_completed_hook_writes_notes_without_an_approval(app: LeoApp)
 
     await app._scan_learning_batch()
     proposals = await app.learning.proposals()
-    matching = [p for p in proposals if "release checklist" in p["draft"]["content"]]
+    matching = [p for p in proposals if "dark mode" in p["draft"]["content"]]
     assert len(matching) == 1
     proposal = matching[0]
     # The shipped policy writes an eligible note directly: no approval row and
@@ -197,7 +197,7 @@ async def test_chat_completed_hook_writes_notes_without_an_approval(app: LeoApp)
 
     notes = await app.memory.list(limit=100)
     assert len(notes) == len(before) + 1
-    assert any("release checklist" in str(getattr(n, "content", "") or "") for n in notes)
+    assert any("dark mode" in str(getattr(n, "content", "") or "") for n in notes)
     assert await _learning_approval_count() == 0
 
     health = await app.health()
@@ -228,13 +228,13 @@ async def test_disabling_auto_notes_restores_the_approval_gate(app: LeoApp) -> N
     before = await app.memory.list(limit=100)
 
     await app.ask(
-        "Remember that the release checklist lives in docs/release.md", channel="chat"
+        "I prefer dark mode for the dashboard", channel="chat"
     )
     await app._scan_learning_batch()
 
     proposals = [
         p for p in await app.learning.proposals()
-        if "release checklist" in p["draft"]["content"]
+        if "dark mode" in p["draft"]["content"]
     ]
     assert len(proposals) == 1
     assert proposals[0]["status"] == "awaiting_approval"
