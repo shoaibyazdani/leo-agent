@@ -244,6 +244,33 @@ async def test_resolved_placeholder_deny_reason_reaches_the_model_normalized() -
         assert resolved.deny_reason == "no reason supplied"
 
 
+def test_a_failed_fire_or_cancel_is_not_reported_as_a_creation_failure() -> None:
+    """#137: a run failure must say the run failed, not "not created"."""
+    fire = ScheduleOutcome(operation="run_now", status="failed", name="news")
+    line = summary_line(fire)
+    assert "run failed" in line
+    assert "not created" not in line
+    assert "No live run was started or cancelled" in truthful_summary([fire])
+
+    cancel = ScheduleOutcome(operation="cancel", status="failed", name="news")
+    assert "cancel failed" in summary_line(cancel)
+    assert "not created" not in summary_line(cancel)
+
+    # A creation failure keeps the creation wording.
+    create = ScheduleOutcome(operation="create", status="failed", name="news")
+    assert "not created" in summary_line(create)
+
+
+def test_mixed_run_and_lifecycle_outcomes_use_a_neutral_trailer() -> None:
+    outcomes = [
+        ScheduleOutcome(operation="run_now", status="failed", name="news"),
+        ScheduleOutcome(operation="create", status="failed", name="digest"),
+    ]
+    text = truthful_summary(outcomes)
+    assert "No other schedule was created or changed" in text
+    assert "no other live run started or cancelled" in text
+
+
 async def test_a_created_outcome_without_a_row_becomes_failed() -> None:
     import tempfile
     from pathlib import Path

@@ -576,9 +576,10 @@ def _tool_defs() -> list[tuple[ToolSpec, Any]]:
                 description=(
                     "Run the named schedule once now as a normal background task "
                     "and return its handle. This does not consume a repeat count "
-                    "or change the saved cadence. A chat-initiated run requires "
-                    "an operator turn or a fresh approved card; the schedule "
-                    "service enforces this gate."
+                    "or change the saved cadence. A live owner chat turn may run "
+                    "it directly; unattended, scheduled and delegated turns "
+                    "still require an operator turn or a fresh approved card. "
+                    "The schedule service enforces this gate."
                 ),
                 category="automation",
                 risk=RiskLevel.LOW,
@@ -605,9 +606,10 @@ def _tool_defs() -> list[tuple[ToolSpec, Any]]:
                 description=(
                     "Cancel the named schedule's in-flight background task. The "
                     "schedule itself stays saved; returns a no-op when no task "
-                    "is running. A chat-initiated cancel requires an operator "
-                    "turn or a fresh approved card; the schedule service "
-                    "enforces this gate."
+                    "is running. A live owner chat turn may cancel directly; "
+                    "unattended, scheduled and delegated turns still require an "
+                    "operator turn or a fresh approved card. The schedule "
+                    "service enforces this gate."
                 ),
                 category="automation",
                 risk=RiskLevel.LOW,
