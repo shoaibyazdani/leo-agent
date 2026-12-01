@@ -1182,7 +1182,7 @@ class LeoApp:
             )
         except Exception as exc:
             await self._schedule_worker_failed(task, context, exc)
-            await engine.fail(getattr(task, "id"), f"{type(exc).__name__}: {exc}")
+            await engine.fail_if_active(getattr(task, "id"), f"{type(exc).__name__}: {exc}")
             raise
 
     async def _schedule_script_worker(
@@ -1232,7 +1232,7 @@ class LeoApp:
             )
         except Exception as exc:
             await self._schedule_worker_failed(task, context, exc)
-            await engine.fail(getattr(task, "id"), f"{type(exc).__name__}: {exc}")
+            await engine.fail_if_active(getattr(task, "id"), f"{type(exc).__name__}: {exc}")
             raise
 
     async def _schedule_monitor_worker(
@@ -1279,7 +1279,7 @@ class LeoApp:
             return result
         except Exception as exc:
             await self._schedule_worker_failed(task, context, exc)
-            await engine.fail(getattr(task, "id"), f"{type(exc).__name__}: {exc}")
+            await engine.fail_if_active(getattr(task, "id"), f"{type(exc).__name__}: {exc}")
             raise
 
     async def _run_schedule_agent(

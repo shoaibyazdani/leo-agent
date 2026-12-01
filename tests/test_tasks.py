@@ -1238,3 +1238,59 @@ async def test_terminal_and_cancelled_rows_absorb_all_writes(env):
     assert finished.errors == []
     assert finished.metadata == {}
     assert (await env.engine.get(cancelled.id)).status is TaskStatus.CANCELLED
+
+
+async def test_fail_if_active_leaves_a_settled_task_alone(env):
+    """A duplicate finalization must not turn a result into a blocker.
+
+    Regression: a replayed schedule occurrence completed the delegation root,
+    and the second pass then called ``fail`` on that terminal row. The
+    resulting ``ValueError: cannot fail terminal task: completed`` was recorded
+    as the task's blocker and was delivered to the operator instead of the real
+    outcome.
+    """
+    done = await env.engine.create("already finished")
+    await env.engine.complete(done.id, "real answer", [{"source": "test", "claim": "ok"}])
+
+    assert await env.engine.fail_if_active(done.id, "late duplicate failure") is None
+
+    finished = await env.engine.get(done.id)
+    assert finished.status is TaskStatus.COMPLETED
+    assert finished.result == "real answer"
+    assert finished.errors == []
+    # The strict method keeps raising: only teardown callers get the leniency.
+    with pytest.raises(ValueError):
+        await env.engine.fail(done.id, "late failure")
+
+
+async def test_fail_if_active_still_fails_an_open_task(env):
+    open_task = await env.engine.create("open work")
+
+    failed = await env.engine.fail_if_active(open_task.id, "the real reason")
+
+    assert failed is not None
+    assert failed.status is TaskStatus.FAILED
+    assert failed.errors == ["the real reason"]
+    assert await env.engine.fail_if_active("task_missing", "gone") is None
+
+
+async def test_worker_failure_payload_does_not_fail_an_already_completed_row(env):
+    """A worker that settles the row itself keeps its own outcome.
+
+    Regression for the 10am news job: the worker completed the task with
+    evidence and then returned a ``success: False`` payload, so the run loop
+    called ``fail`` on a COMPLETED row and the resulting
+    ``ValueError: cannot fail terminal task: completed`` was stored as the
+    blocker instead of the real result.
+    """
+    task = await env.engine.create("self-settled work")
+
+    async def worker(task_record, engine):
+        await engine.complete(task_record.id, "the answer", [{"kind": "check"}])
+        return {"success": False, "error": "late duplicate failure signal"}
+
+    result = await env.engine.run(task.id, worker)
+
+    assert result.status is TaskStatus.COMPLETED
+    assert "the answer" in str(result.result)
+    assert not any("cannot fail terminal task" in error for error in result.errors)
