@@ -2055,9 +2055,64 @@ async def memory_command(ctx: CommandContext) -> CommandResult:
         query = ctx.rest(1).strip()
         if not query:
             raise ValueError("usage: /memory search <query>")
-        results = await _require_service(ctx, "search").search(query, limit=_token_limit(ctx))
+        results = await _require_service(ctx, "search").search(
+            query, limit=_token_limit(ctx), conversation_id=ctx.conversation_id
+        )
         items = [_dump(record) for record in results]
         return _summary(ctx, "memory", f"{len(items)} memories match {query!r}", {"results": items})
+    if sub == "recall":
+        from ..memory.recall import format_recall
+
+        query = ctx.rest(1).strip()
+        if not query:
+            raise ValueError("usage: /memory recall <topic>")
+        results = await _require_service(ctx, "search").search(
+            query, limit=_token_limit(ctx), conversation_id=ctx.conversation_id
+        )
+        answer = format_recall(query, results)
+        return _summary(
+            ctx, "memory", answer,
+            {"query": query, "results": [_dump(record) for record in results],
+             "answer": answer},
+        )
+    if sub in ("instructions", "standing"):
+        store = getattr(ctx.app, "instructions", None)
+        if store is None:
+            raise ValueError("the instruction store is not attached")
+        action = ctx.argv[1].lower() if len(ctx.argv) > 1 else "list"
+        if action == "list":
+            items = [item.model_dump() for item in await store.list()]
+            return _summary(
+                ctx, "memory", f"{len(items)} standing instructions",
+                {"instructions": items},
+            )
+        if action in ("add", "set"):
+            content = ctx.rest(2).strip()
+            if not content:
+                raise ValueError("usage: /memory instructions add <text>")
+            item = await store.add(
+                content, conversation_id=ctx.conversation_id, source="operator"
+            )
+            return _summary(
+                ctx, "memory", f"Standing instruction {item.id} saved",
+                {"instruction": item.model_dump()},
+            )
+        if action in ("remove", "forget", "delete"):
+            target = ctx.rest(2).strip() or ctx.require(2, "instruction id or words")
+            if await store.remove(target):
+                return _summary(
+                    ctx, "memory", f"Removed standing instruction {target}",
+                    {"instruction_id": target, "removed": True},
+                )
+            removed = await store.remove_matching(target)
+            if not removed:
+                raise ValueError(f"no standing instruction matched {target!r}")
+            return _summary(
+                ctx, "memory",
+                f"Removed {len(removed)} standing instruction(s) matching {target!r}",
+                {"removed_ids": removed},
+            )
+        raise ValueError("usage: /memory instructions [list|add <text>|remove <id|words>]")
     if sub == "get":
         memory_id = ctx.require(1, "memory id")
         record = await memory.get(memory_id)
@@ -2087,7 +2142,11 @@ async def memory_command(ctx: CommandContext) -> CommandResult:
         kind = MemoryKind(ctx.option("--kind", default="fact") or "fact")
         tags_raw = ctx.option("--tags", "-t", default=options.get("tags", ""))
         tags = [tag.strip() for tag in str(tags_raw).split(",") if tag.strip()]
-        record = await ctx.app.remember(content, category=category, kind=kind, tags=tags)
+        scope = ctx.option("--scope", default="user") or "user"
+        record = await ctx.app.remember(
+            content, category=category, kind=kind, tags=tags,
+            scope=scope, conversation_id=ctx.conversation_id,
+        )
         await _audit(ctx, "slash.memory.add", record.id, "memory added via slash", metadata={"category": category.value})
         await _emit(ctx.app, "slash.memory.added", memory_id=record.id, actor=ctx.actor)
         return _summary(ctx, "memory", f"Stored memory {record.id}", {"memory": _dump(record)})
@@ -2114,7 +2173,11 @@ async def remember_command(ctx: CommandContext) -> CommandResult:
     content = ctx.rest().strip()
     if not content:
         raise ValueError("usage: /remember <text>")
-    record = await ctx.app.remember(content)
+    record = await ctx.app.remember(
+        content,
+        scope=ctx.option("--scope", default="user") or "user",
+        conversation_id=ctx.conversation_id,
+    )
     await _audit(ctx, "slash.memory.add", record.id, "memory added via /remember")
     result = _summary(ctx, "remember", f"Stored memory {record.id}", {"memory": _dump(record)})
     result.command = "remember"

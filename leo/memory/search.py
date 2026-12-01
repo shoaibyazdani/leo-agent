@@ -15,7 +15,8 @@ import time
 from collections import Counter
 from typing import TYPE_CHECKING, Any, Callable, Mapping, Sequence
 
-from ..contracts import MemoryRecord
+from ..contracts import MemoryRecord, MemoryScope
+from .secrets import contains_secret
 from .store import enum_value, is_expired
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
@@ -158,6 +159,8 @@ class MemorySearch:
         include_expired: bool = False,
         min_confidence: float | None = None,
         match_all_tags: bool = False,
+        conversation_id: str | None = None,
+        person: str | None = None,
     ) -> list[MemoryRecord]:
         started = time.perf_counter()
         metadata_filters: dict[str, Any] = {}
@@ -175,6 +178,20 @@ class MemorySearch:
             metadata=metadata_filters or None,
             match_all_tags=match_all_tags,
         )
+        # Scope is enforced before ranking: a fact learned in one chat must
+        # never leak into another. User-scope memories are visible everywhere;
+        # conversation-scope memories only in their own chat. With no chat
+        # context (CLI/admin callers) only user-scope memories are recalled.
+        def visible(record: MemoryRecord) -> bool:
+            if record.scope == MemoryScope.CONVERSATION:
+                return bool(conversation_id) and record.conversation_id == conversation_id
+            return True
+
+        candidates = [r for r in candidates if visible(r)]
+        if person is not None:
+            candidates = [r for r in candidates if r.person in (None, str(person))]
+        # A pre-blocklist memory could still carry a secret; never surface it.
+        candidates = [r for r in candidates if not contains_secret(r.content)]
         if min_confidence is not None:
             candidates = [r for r in candidates if r.confidence >= min_confidence]
         if not include_expired:
@@ -233,6 +250,9 @@ class MemorySearch:
                 "tags": list(tags) if tags else None,
                 "metadata": dict(metadata_filters),
                 "min_confidence": min_confidence,
+                "scope": "user+conversation" if conversation_id else "user",
+                "conversation_id": conversation_id,
+                "person": person,
             },
             "latency_ms": round((time.perf_counter() - started) * 1000, 3),
         }

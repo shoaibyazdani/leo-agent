@@ -90,6 +90,19 @@ class MemoryKind(str, Enum):
     UNVERIFIED = "unverified"
 
 
+class MemoryScope(str, Enum):
+    """Where a durable memory may be recalled.
+
+    ``user`` memories describe the owner or his standing preferences and are
+    visible in every chat; ``conversation`` memories are tied to one chat and
+    are only recalled there. LEO chats are all 1:1 with the owner, so there is
+    no group-audience scope.
+    """
+
+    USER = "user"
+    CONVERSATION = "conversation"
+
+
 class ModelCapability(str, Enum):
     TEXT = "text"
     STREAMING = "streaming"
@@ -428,6 +441,12 @@ class MemoryRecord(BaseRecord):
     updated_at: str = Field(default_factory=utcnow)
     expires_at: str | None = None
     score: float = 0.0
+    # Scoping: every chat-facing write records the conversation it came from.
+    # A ``conversation`` memory requires it; a ``user`` memory may be created
+    # from a chat (recorded) or by the operator directly (not tied to a chat).
+    scope: MemoryScope = MemoryScope.USER
+    conversation_id: str | None = None
+    person: str | None = None
 
 
 class TaskRecord(BaseRecord):

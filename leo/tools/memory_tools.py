@@ -26,12 +26,40 @@ from collections.abc import Mapping
 from enum import Enum
 from typing import Any
 
-from ..contracts import MemoryCategory, MemoryKind, MemoryRecord, RiskLevel, ToolSpec
+from ..contracts import (
+    MemoryCategory,
+    MemoryKind,
+    MemoryRecord,
+    MemoryScope,
+    RiskLevel,
+    ToolSpec,
+)
 from ..memory.search import MemorySearch
 from ..memory.store import MemoryStore, enum_value
 
 MEMORY_CATEGORIES: list[str] = [item.value for item in MemoryCategory]
 MEMORY_KINDS: list[str] = [item.value for item in MemoryKind]
+MEMORY_SCOPES: list[str] = [item.value for item in MemoryScope]
+
+
+def _conversation_id(ctx: Any) -> str | None:
+    """Resolve the trusted conversation for this call.
+
+    ``turn_context`` is the authority; ``origin_context`` is the legacy
+    compatibility snapshot. A tool argument is never used as the conversation
+    id, so a model cannot read or write another chat's memories by naming one.
+    """
+    if not isinstance(ctx, Mapping):
+        return None
+    turn = ctx.get("turn_context")
+    if isinstance(turn, Mapping) and turn.get("conversation_id"):
+        return str(turn["conversation_id"])
+    origin = ctx.get("origin_context")
+    if isinstance(origin, Mapping) and origin.get("conversation_id"):
+        return str(origin["conversation_id"])
+    if ctx.get("conversation_id"):
+        return str(ctx["conversation_id"])
+    return None
 
 
 def _schema(properties: dict[str, dict[str, Any]], required: list[str]) -> dict[str, Any]:
@@ -170,6 +198,13 @@ async def memory_add(args: dict[str, Any], ctx: dict[str, Any]) -> Any:
     confidence = args.get("confidence", 0.7)
     if isinstance(confidence, bool) or not isinstance(confidence, (int, float)):
         raise ValueError("confidence must be a number")
+    scope = _validate_enum(
+        args.get("scope", MemoryScope.USER.value), "scope", MEMORY_SCOPES
+    )
+    conversation_id = _conversation_id(ctx)
+    person = args.get("person")
+    if person is not None and not isinstance(person, str):
+        raise ValueError("person must be a string")
 
     record = MemoryRecord(
         content=content,
@@ -179,6 +214,9 @@ async def memory_add(args: dict[str, Any], ctx: dict[str, Any]) -> Any:
         metadata=dict(metadata),
         confidence=float(confidence),
         source=args.get("source") or "memory_add",
+        scope=MemoryScope(scope),
+        conversation_id=conversation_id,
+        person=person.strip() if person else None,
     )
     store, _ = _resolve(ctx)
     stored = await store.add(record)
@@ -199,6 +237,7 @@ async def memory_search(args: dict[str, Any], ctx: dict[str, Any]) -> Any:
         kind=kind,
         tags=tags or None,
         limit=limit,
+        conversation_id=_conversation_id(ctx),
     )
     dumped = [_dump(record) for record in results]
     return {"success": True, "query": query, "count": len(dumped), "results": dumped}
@@ -212,6 +251,14 @@ async def memory_list(args: dict[str, Any], ctx: dict[str, Any]) -> Any:
     limit = _limit(args.get("limit"), "limit", 50, 200)
     store, _ = _resolve(ctx)
     records = await store.list(category=category, kind=kind, tags=tags or None, limit=limit)
+    conversation_id = _conversation_id(ctx)
+    # Listing follows the same recall boundary as search: chat-scoped facts are
+    # only visible inside their own chat.
+    records = [
+        record for record in records
+        if enum_value(record.scope) != MemoryScope.CONVERSATION.value
+        or (conversation_id and record.conversation_id == conversation_id)
+    ]
     dumped = [_dump(record) for record in records]
     return {"success": True, "count": len(dumped), "records": dumped}
 
@@ -247,6 +294,8 @@ def register(registry: Any, services: Any = None) -> list[str]:
                         "metadata": {"type": "object"},
                         "confidence": {"type": "number", "minimum": 0, "maximum": 1},
                         "source": {"type": "string", "minLength": 1},
+                        "scope": {"type": "string", "enum": MEMORY_SCOPES},
+                        "person": {"type": "string", "minLength": 1},
                     },
                     ["content"],
                 ),
