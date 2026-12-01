@@ -51,6 +51,8 @@ from .approval_buttons import build_keyboard, build_schedule_keyboard
 from .approval_cards import (
     KIND_COMMAND,
     choices_for_kind,
+    command_risk_line,
+    command_what as _friendly_what,
     is_schedule_kind,
     kind_config,
     mark_card_deny_only,
@@ -88,62 +90,31 @@ REVIEW_TOPICS = (
 MAX_NAMED_STAGED = 3
 MAX_NAMED_CREATED = 3
 
-
-# Plain-English readings of a tool action, for the friendly WhatsApp
-# approval message. The raw action (tool:shell) and the raw command mean
-# nothing to a reader; the sentence says what LEO wants to do.
-_FRIENDLY_ACTIONS = {
-    "tool:shell": "run a shell command",
-    "tool:terminal": "run a shell command",
-    "tool:read_file": "read a file",
-    "tool:write_file": "change a file",
-    "tool:patch": "change a file",
-    "tool:file_move": "move a file",
-    "tool:file_copy": "copy a file",
-    "tool:memory_forget": "delete a stored memory",
-    "tool:skill_manage": "change a skill",
-    "tool:channel_send": "send a message",
-    "tool:gateway.send": "send a message",
-    "tool:send_message": "send a message",
-}
+# A classifier reason is one line in a chat bubble. The poll question must stay
+# short enough to read at a glance (and well under Telegram's cap), so the
+# reason is bounded here once instead of being truncated at each call site.
+MAX_REASON_CHARS = 200
 
 
-def _friendly_what(payload: dict[str, Any]) -> str:
-    """One plain-English sentence: what LEO wants to do.
-
-    The action becomes a plain phrase, a file tool names the file, and a
-    shell command carries the risk reason — the system's own plain-English
-    explanation of what is risky about it. The raw command is never shown:
-    a reader cannot judge a 300-character shell line, and the poll is the
-    decision now, not the text.
-    """
-    action = str(payload.get("action") or "").strip()
-    phrase = _FRIENDLY_ACTIONS.get(action) or (
-        f"use {action[5:]}" if action.startswith("tool:") else (action or "do something")
-    )
-    reason = str(payload.get("risk_reason") or "").strip()
-    resource = str(payload.get("resource") or "").strip()
-    if action in {"tool:write_file", "tool:patch", "tool:file_move", "tool:file_copy",
-                  "tool:read_file"} and resource:
-        short = resource
-        for marker in ("/leo-agent-import/", "/hermes-workspace/"):
-            if marker in short:
-                short = short.split(marker, 1)[1]
-                break
-        return f"LEO wants to {phrase} {short}."
-    if reason:
-        return f"LEO wants to {phrase} — {reason}."
-    return f"LEO wants to {phrase}."
+def _bounded_reason(payload: Mapping[str, Any], limit: int = MAX_REASON_CHARS) -> str:
+    """The classifier reason as one bounded line, with a visible ellipsis."""
+    reason = " ".join(str(payload.get("risk_reason") or "").split())
+    if limit > 0 and len(reason) > limit:
+        reason = reason[: limit - 1].rstrip() + "…"
+    return reason
 
 
 def _poll_question(payload: dict[str, Any]) -> str:
     """The poll question, naming the action in plain words.
 
-    The raw payload action is a tool identifier (\"tool:shell\"), which says
-    nothing to a reader. The poll question reuses the friendly sentence and
-    turns it into a question, so the poll names what is being decided.
+    The raw payload action is a tool identifier ("tool:shell"), which says
+    nothing to a reader. The poll reuses the friendly sentence and turns it
+    into a question, so it names what is being decided. The risk reason stays
+    in the message above: repeating it here made the question hundreds of
+    characters long, unreadable in the poll, and needlessly close to the
+    transport's own length cap.
     """
-    what = _friendly_what(payload)
+    what = _friendly_what(payload, include_reason=False)
     if what.startswith("LEO wants to "):
         what = what[len("LEO wants to "):]
     what = what.rstrip(".").strip()
@@ -289,7 +260,7 @@ class ApprovalNotifier:
         kind = str(payload.get("kind") or KIND_COMMAND)
         if is_schedule_kind(kind):
             return self._schedule_message(payload, answerable=self._answerable(channel))
-        return self._command_message(payload)
+        return self._command_message(payload, answerable=self._answerable(channel))
 
     def _schedule_message(self, payload: dict[str, Any], *, answerable: bool = True) -> str:
         """Full literal schedule copy. Never truncated, never re-interpreted."""
@@ -315,54 +286,66 @@ class ApprovalNotifier:
             ]
         return "\n".join(lines)
 
-    def _command_message(self, payload: dict[str, Any]) -> str:
-        approval_id = str(payload.get("approval_id") or "?")
-        action = str(payload.get("action") or "?")
-        resource = payload.get("resource")
-        risk = str(payload.get("risk") or "?")
-        command = str(payload.get("command") or "").strip()
-        reason = str(payload.get("risk_reason") or "").strip()
+    def _command_body(self, payload: dict[str, Any]) -> list[str]:
+        """The decision-relevant part of a command approval, in plain English.
+
+        What LEO wants to do, why it needs a human, and when the offer lapses.
+        The raw command, the absolute workspace path and the long id stay in
+        the LEO app, TUI and audit log; an answerable channel's keyboard
+        already carries the id in its callback data.
+        """
+        risk = str(payload.get("risk") or "").strip().lower()
+        reason = _bounded_reason(payload)
         timeout = int(getattr(self.settings.security, "approval_timeout_seconds", 900))
         minutes = max(1, timeout // 60)
-        lines = [
-            APPROVAL_PREFIX,
-            f"action: {action}",
-        ]
-        if command:
-            lines.append(f"command: `{command[:400]}`")
-        if resource:
-            label = "workspace" if action in {"tool:shell", "tool:terminal"} else "resource"
-            lines.append(f"{label}: {resource}")
+        lines = [APPROVAL_PREFIX, "", _friendly_what(payload, include_reason=False)]
         if reason:
-            lines.append(f"why: {reason[:200]}")
-        lines += [
-            f"risk: {risk}",
-            f"id: {approval_id}",
-            f"expires: {minutes} min after creation",
-            "",
-            "Tap a button below, or from a terminal:",
-            f"approve: leo approval approve {approval_id}",
-            f"deny:    leo approval deny {approval_id}",
-        ]
+            lines += ["", f"Why: {reason}"]
+        lines.append(command_risk_line(risk))
+        lines.append(f"Expires in {minutes} min.")
+        return lines
+
+    def _command_message(
+        self,
+        payload: dict[str, Any],
+        *,
+        answerable: bool = True,
+    ) -> str:
+        """Plain-English command approval, for every messaging channel.
+
+        A phone bubble is read at a glance, so it carries a sentence and a
+        deadline rather than a log dump. When the channel cannot answer, the
+        id stays: typing ``leo approval approve <id>`` is then the only way
+        to decide.
+        """
+        lines = self._command_body(payload)
+        if answerable:
+            lines += ["", "Tap a button below to decide."]
+        else:
+            approval_id = str(payload.get("approval_id") or "?")
+            lines += [
+                "",
+                "This channel cannot answer it. Decide in the LEO app, or run:",
+                f"leo approval approve {approval_id}",
+                f"leo approval deny {approval_id}",
+            ]
         return "\n".join(lines)
 
     @staticmethod
     def _expired_message(payload: dict[str, Any]) -> str:
         """Say what was waiting, and that nothing was decided or executed."""
-        approval_id = str(payload.get("approval_id") or "?")
-        action = str(payload.get("action") or "?")
-        command = str(payload.get("command") or "").strip()
-        reason = str(payload.get("risk_reason") or "").strip()
+        risk = str(payload.get("risk") or "").strip().lower()
+        reason = _bounded_reason(payload)
         lines = [
             "⏰ Approval expired — no decision was made",
-            f"action: {action}",
+            "",
+            _friendly_what(payload, include_reason=False),
         ]
-        if command:
-            lines.append(f"command: `{command[:400]}`")
         if reason:
-            lines.append(f"why: {reason[:200]}")
+            lines += ["", f"Why: {reason}"]
+        lines.append(command_risk_line(risk))
         lines += [
-            f"id: {approval_id}",
+            "",
             "The action was not run. Ask for it again to get a fresh card.",
         ]
         return "\n".join(lines)
@@ -521,15 +504,8 @@ class ApprovalNotifier:
         poll ever fails to send.
         """
         approval_id = str(payload.get("approval_id") or "?")
-        risk = str(payload.get("risk") or "?")
-        timeout = int(getattr(self.settings.security, "approval_timeout_seconds", 900))
-        minutes = max(1, timeout // 60)
-        lines = [
-            APPROVAL_PREFIX,
-            "",
-            _friendly_what(payload),
-            "",
-            f"Risk: {risk}. Expires in {minutes} min.",
+        lines = self._command_body(payload)
+        lines += [
             "",
             "Tap Approve or Deny in the poll below.",
             f"Or reply: APPROVE {approval_id} / DENY {approval_id}",
@@ -591,8 +567,8 @@ class ApprovalNotifier:
             channel, target, origin_notice = self._destination_for(
                 payload, operator_channel, operator_target
             )
-        text = self._message(payload, channel=channel)
         answerable = self._answerable(channel)
+        text = self._message(payload, channel=channel)
         try:
             adapter = self.gateway._adapter(channel)  # noqa: SLF001 - same package
             action = str(payload.get("action") or "")
@@ -662,7 +638,10 @@ class ApprovalNotifier:
                 )
             await self._send_notice(
                 adapter, target, text, keyboard,
-                plain=(channel == "telegram" and is_schedule_kind(kind)),
+                # The copy is deliberately literal English on Telegram: no
+                # Markdown interpretation of a classifier reason, and the
+                # lossless splitter for a long one.
+                plain=(channel == "telegram"),
             )
         except Exception as exc:  # noqa: BLE001 - never break the requesting call
             self._failed += 1
