@@ -604,7 +604,7 @@ def test_legacy_command_rows_project_into_the_same_frozen_shape() -> None:
     card = card_from_row(row)
     assert card.kind == "command"
     assert card.title == "Approval needed"
-    assert "command: ls -la" in card.body
+    assert "Command:\nls -la" in card.body
     assert card.choices == ["once", "deny"]
     assert card.choice_labels == ["Approve", "Deny"]
 
@@ -625,8 +625,12 @@ def test_command_card_shows_exact_command_and_specific_risk() -> None:
         "kind": "command",
     }
     card = card_from_row(row)
-    assert "command: rm -rf build/cache" in card.body
-    assert "why: rm is destructive" in card.body
+    # The plain-English sentence comes first; the exact command stays below it
+    # for review and audit, never trimmed.
+    assert card.body.startswith("LEO wants to run a shell command in workspace.")
+    assert "Command:\nrm -rf build/cache" in card.body
+    assert "Why: rm is destructive" in card.body
+    assert card.body.index("Why: rm is destructive") < card.body.index("Command:")
     assert "high-risk action requires explicit approval" not in card.body
     assert card.view().body == card.body
     assert card.event_payload()["body"] == card.body
@@ -644,11 +648,11 @@ def test_command_card_derives_a_specific_reason_for_legacy_rows() -> None:
         "kind": "command",
     }
     card = card_from_row(row)
-    assert "command: git push --force origin main" in card.body
-    assert "why: " in card.body
-    why = next(line for line in card.body.splitlines() if line.startswith("why: "))
+    assert "Command:\ngit push --force origin main" in card.body
+    assert "Why: " in card.body
+    why = next(line for line in card.body.splitlines() if line.startswith("Why: "))
     assert "high-risk action requires explicit approval" not in why
-    assert len(why) > len("why: ")
+    assert len(why) > len("Why: ")
 
 
 def test_card_reason_uses_the_live_settings_not_defaults(monkeypatch) -> None:

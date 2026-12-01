@@ -99,8 +99,10 @@ async def test_request_is_pushed_to_operator_channel() -> None:
     assert len(adapter.sent) == 1
     target, text = adapter.sent[0]
     assert target == "525083981"
-    assert "apr_1" in text
-    assert "gateway.send" in text
+    assert "LEO wants to send a message to telegram." in text
+    assert "Risk: high" in text
+    # The keyboard carries the id in its callback data; the bubble stays readable.
+    assert "apr_1" not in text
     assert notifier.stats()["sent"] == 1
 
 
@@ -242,10 +244,13 @@ def test_message_contains_no_secret_material() -> None:
          "resource": "telegram:525083981", "risk": "high"}
     )
     assert "token" not in text.lower()
-    assert "525083981" in text
+    # The destination channel is named; the numeric chat id is not a decision.
+    assert "to telegram" in text
+    assert "525083981" not in text
 
 
-def test_message_shows_the_command_and_reason() -> None:
+def test_message_says_what_leo_wants_in_plain_english() -> None:
+    """The bubble is a sentence, not a log dump: no raw command, path or id."""
     notifier = ApprovalNotifier(FakeGateway(), _settings())
     text = notifier._message({
         "approval_id": "apr_2", "action": "tool:shell",
@@ -253,9 +258,40 @@ def test_message_shows_the_command_and_reason() -> None:
         "command": "rsvg-convert -z 2 -o girl.png girl.svg",
         "risk_reason": "unclassified command (rsvg-convert)",
     })
-    assert "command:" in text and "rsvg-convert" in text
-    assert "why:" in text and "unclassified" in text
-    assert "workspace:" in text
+    assert text.startswith("🔐 Approval needed")
+    assert "LEO wants to run a shell command in workspace." in text
+    assert "Why: unclassified command (rsvg-convert)" in text
+    assert "Risk: high" in text
+    assert "Expires in 15 min." in text
+    # Evidence that a reader cannot judge on a phone stays in the app.
+    assert "command:" not in text
+    assert "/root/workspace" not in text
+    assert "apr_2" not in text
+
+
+def test_a_high_risk_message_says_why_no_grant_buttons_are_offered() -> None:
+    """A suppressed Always/Trust row is explained instead of silently missing."""
+    notifier = ApprovalNotifier(FakeGateway(), _settings())
+    payload = {
+        "approval_id": "apr_3", "action": "tool:shell",
+        "resource": "/root/workspace", "risk": "high",
+        "risk_reason": "command substitution runs a high-risk command",
+    }
+    assert "this one can only be approved once" in notifier._message(payload)
+    medium = notifier._message(payload | {"risk": "medium"})
+    assert "can only be approved once" not in medium
+    assert "Risk: medium." in medium
+
+
+def test_an_unanswerable_channel_keeps_the_id_and_the_cli_steps() -> None:
+    """No buttons means the id is the only way to decide; keep it spelled out."""
+    notifier = ApprovalNotifier(FakeGateway(), _settings(), notify_only=True)
+    text = notifier._message({"approval_id": "apr_4", "action": "tool:shell",
+                              "risk": "high"})
+    assert "apr_4" in text
+    assert "leo approval approve apr_4" in text
+    assert "leo approval deny apr_4" in text
+    assert "Tap a button" not in text
 
 
 def test_start_is_idempotent() -> None:
@@ -682,7 +718,7 @@ async def test_whatsapp_origin_gets_a_tappable_poll_after_the_notice(monkeypatch
     assert len(whatsapp.polls) == 1, "then the tappable poll"
     target, question, options = whatsapp.polls[0]
     assert target == "923066163246@s.whatsapp.net"
-    assert question == "Run a shell command?", question
+    assert question == "Run a shell command in workspace?", question
     assert "tool:shell" not in question, "the poll names the action, not the tool id"
     assert options == ["Approve", "Deny"]
     row = await db.fetchone("SELECT metadata FROM approvals WHERE id=?", ("apr_poll",))
@@ -728,7 +764,8 @@ async def test_command_approval_goes_to_origin_chat_when_answerable(monkeypatch)
 
     assert len(telegram.sent) == 1
     assert telegram.sent[0][0] == "-100123456"
-    assert "apr_origin" in telegram.sent[0][1]
+    # The origin chat can tap: the id lives in the keyboard, not the bubble.
+    assert "LEO wants to run a shell command" in telegram.sent[0][1]
     assert telegram.markups[0] is not None, "the origin chat gets the decision buttons"
     assert whatsapp.sent == []
     assert notifier.stats()["sent"] == 1
@@ -931,7 +968,7 @@ async def test_whatsapp_origin_gets_the_full_plaintext_approval() -> None:
     assert "Tap Approve or Deny in the poll below" in wa_text
     assert "Answer it on telegram" not in wa_text
 @pytest.mark.asyncio
-async def test_expiry_is_announced_with_the_command_that_waited(monkeypatch) -> None:
+async def test_expiry_says_what_waited_without_dumping_the_command(monkeypatch) -> None:
     from leo import db
 
     monkeypatch.setenv("LEO_DB_PATH", str(db.get_db_path()))
@@ -949,7 +986,10 @@ async def test_expiry_is_announced_with_the_command_that_waited(monkeypatch) -> 
     assert len(adapter.sent) == 1
     text = adapter.sent[0][1]
     assert "expired" in text.lower()
-    assert "pytest tests/test_x.py" in text
+    # Same privacy rule as the live card: plain English, no raw command dump.
+    assert "LEO wants to run a shell command" in text
+    assert "Why: python runs arbitrary code" in text
+    assert "pytest tests/test_x.py" not in text
     assert "not run" in text
 
 
