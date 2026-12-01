@@ -446,17 +446,20 @@ def run_wizard(
         # The router exposes one fallback slot; additional fallbacks stay as
         # configured slots for later use rather than silently changing routing.
         # With no fallback named on this run, keep the existing routing (B3).
+        previous_default = str(existing_models.get("default") or "")
         if fallback_names:
             models_cfg["fallback"] = fallback_names[0]
         elif existing_fallback:
             models_cfg["fallback"] = existing_fallback
             # N7: an install created before per-tier keys kept the primary
             # env on the preserved slot. Give it the derived per-tier name
-            # (and seed the value) so it can be rotated on its own.
+            # (and seed the value) so it can be rotated on its own. A preserved
+            # name that IS the default entry is not a tier (N10).
             preserved = providers.get(existing_fallback)
             if (
                 isinstance(preserved, dict)
                 and env_name and key
+                and existing_fallback not in (name, previous_default)
                 and preserved.get("api_key_env") in (None, "", env_name)
             ):
                 match = re.search(r"-fallback-(\d+)$", str(existing_fallback))
@@ -481,6 +484,7 @@ def run_wizard(
             if (
                 isinstance(preserved, dict)
                 and env_name and key
+                and preserved_name not in (name, previous_default)
                 and preserved.get("api_key_env") in (None, "", env_name)
             ):
                 slot_env = _tier_env(env_name, "vision")
