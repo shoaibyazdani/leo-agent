@@ -55,7 +55,7 @@ async def test_one_nudge_then_the_real_answer():
     router = _StallRouter()
     app.router = router
     try:
-        result = await app.ask("fix it", channel="test")
+        result = await app.ask("tell me about the tests", channel="test")
     finally:
         await app.shutdown()
 
@@ -76,7 +76,7 @@ async def test_disabled_stall_guard_takes_the_first_answer():
     router = _StallRouter()
     app.router = router
     try:
-        result = await app.ask("fix it", channel="test")
+        result = await app.ask("tell me about the tests", channel="test")
     finally:
         await app.shutdown()
 
@@ -137,7 +137,7 @@ async def test_streaming_turn_is_nudged_once():
     app.router = router
     try:
         events = [
-            event async for event in app.ask_stream("fix it", channel="test")
+            event async for event in app.ask_stream("tell me about the tests", channel="test")
         ]
     finally:
         await app.shutdown()
