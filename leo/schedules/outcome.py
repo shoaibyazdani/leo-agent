@@ -130,6 +130,17 @@ _STATUS_COPY: dict[str, str] = {
     "no_live_run": "no live run to cancel",
 }
 
+# A failed fire/cancel is not a creation failure. The operation names what
+# actually failed so a manual run rejection is never reported as "not created".
+_FAILURE_COPY: dict[str, str] = {
+    "run_now": "run failed — the live run could not be started",
+    "run": "run failed — the live run could not be started",
+    "cancel": "cancel failed — the live run could not be cancelled",
+    "update": "not updated — the schedule operation failed",
+    "remove": "not removed — the schedule operation failed",
+    "delete": "not removed — the schedule operation failed",
+}
+
 
 @dataclass
 class ScheduleOutcome:
@@ -301,7 +312,10 @@ async def resolve_outcomes(
 
 def summary_line(outcome: ScheduleOutcome) -> str:
     label = f'Schedule "{outcome.name}"' if outcome.name else "Schedule"
-    copy = _STATUS_COPY.get(outcome.status, outcome.status)
+    if outcome.status == "failed":
+        copy = _FAILURE_COPY.get(outcome.operation, _STATUS_COPY["failed"])
+    else:
+        copy = _STATUS_COPY.get(outcome.status, outcome.status)
     line = f"{label}: {copy}"
     if outcome.status == "approval_required" and outcome.approval_id:
         line += f" (approval {outcome.approval_id})"
@@ -316,7 +330,16 @@ def summary_line(outcome: ScheduleOutcome) -> str:
 
 def truthful_summary(outcomes: list[ScheduleOutcome]) -> str:
     lines = [summary_line(item) for item in outcomes]
-    text = "\n".join(lines) + "\n\nNo schedule was created or changed unless the line above says so."
+    operations = {item.operation for item in outcomes}
+    if operations and operations <= {"run_now", "run", "cancel"}:
+        trailer = (
+            "No live run was started or cancelled unless the line above says so."
+        )
+    else:
+        trailer = (
+            "No schedule was created or changed unless the line above says so."
+        )
+    text = "\n".join(lines) + "\n\n" + trailer
     # Teknium's decline/timeout copy (Hermes PR #158289): a decline is an
     # answer — the model says in one line what it wanted and never retries.
     if any(item.status == "denied" for item in outcomes):

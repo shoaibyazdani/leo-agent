@@ -1673,6 +1673,27 @@ class ScheduleService:
             return False
         return str(turn.source or "").strip().lower() in _UNATTENDED_TURN_SOURCES
 
+    @staticmethod
+    def _live_owner_turn(turn: TurnContext | None, actor: str) -> bool:
+        """A human is at the gate: a live chat/API turn, not automation.
+
+        Channel admission has already admitted this sender (LEO's chats are
+        1:1 with the owner), so the owner asking in his own chat is the
+        authorization for a manual run. Scheduled, unattended and delegated
+        agent turns keep the card requirement.
+        """
+        if turn is None or ScheduleService._unattended_turn(turn):
+            return False
+        source = str(turn.source or "").strip().lower()
+        if source not in {"chat", "gateway", "api", "cli", "web", "tui", "operator"}:
+            return False
+        internal = ("agent", "automation", "scheduler", "worker", "system")
+        principal = str(turn.principal or "").strip().lower()
+        actor_text = str(actor or "").strip().lower()
+        if principal.startswith(internal) or actor_text.startswith(internal):
+            return False
+        return True
+
     async def _claim_live_run_authorization(
         self,
         view: Any,
@@ -1687,10 +1708,14 @@ class ScheduleService:
             return None
         card_id = str(authorized_by or "").strip()
         if not card_id:
+            # A live owner chat turn is the authorization. Only turns with no
+            # human at the gate (scheduled/unattended/delegated) need a card.
+            if self._live_owner_turn(turn, actor):
+                return None
             raise _fail(
                 "operator_required",
-                f"A schedule {operation} requires an operator or an approved "
-                "schedule edit card.",
+                f"A schedule {operation} requires a live owner turn, an "
+                "operator, or an approved schedule edit card.",
                 field="authorization",
             )
         tool = "schedule_run_now" if operation == "fire" else "schedule_cancel"

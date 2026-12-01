@@ -697,17 +697,41 @@ async def test_edit_card_for_retired_row_declines_as_paused_or_disabled(env):
     assert stored["decline"] == DECLINE_MESSAGES["disabled_edit"]
 
 
-async def test_model_turns_cannot_fire_or_kill_runs(env):
+async def test_unattended_turns_cannot_fire_or_kill_runs(env):
+    """The card requirement stays where no human is at the gate."""
     await _create_operator(env, name="job", schedule="1h", prompt="run")
+    unattended = _chat("tui").model_copy(update={"source": "scheduled"})
     with pytest.raises(ScheduleServiceError) as caught:
         await env.service.run_now(
-            name="job", prompt="unasked", actor="chat:web", turn=_chat("tui")
+            name="job", prompt="unasked", actor="chat:web", turn=unattended
         )
     assert caught.value.code == "operator_required"
     with pytest.raises(ScheduleServiceError) as caught:
-        await env.service.cancel(name="job", actor="chat:web", turn=_chat("tui"))
+        await env.service.cancel(name="job", actor="chat:web", turn=unattended)
     assert caught.value.code == "operator_required"
     assert await db.fetchall("SELECT id FROM tasks") == []
+
+
+async def test_live_owner_chat_fires_and_cancels_without_a_card(env):
+    """#137: the owner asking in his own live chat is the authorization."""
+    await _create_operator(env, name="job", schedule="1h", prompt="run")
+    turn = _chat("telegram", principal="owner:telegram")
+    run = await env.service.run_now(
+        name="job", actor="chat:telegram", turn=turn
+    )
+    assert run["status"] == "running"
+    rows = await db.fetchall(
+        "SELECT id, metadata FROM tasks WHERE json_extract(metadata,'$.schedule')='job'"
+    )
+    assert len(rows) == 1
+    assert json.loads(rows[0]["metadata"])["manual_run"] is True
+    # A live fire never creates an approval card.
+    assert await db.fetchall("SELECT id FROM approvals") == []
+
+    cancelled = await env.service.cancel(
+        name="job", actor="chat:telegram", turn=turn
+    )
+    assert cancelled["status"] == "cancelled"
 
 
 async def _approved_edit_card(env, name: str = "job") -> dict:
