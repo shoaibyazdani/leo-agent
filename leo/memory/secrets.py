@@ -37,9 +37,11 @@ _PATTERNS: tuple[re.Pattern[str], ...] = (
         r"private[_\- ]?key|seed[_\- ]?phrase|mnemonic)\b"
         r"\s*(?:[:=]|is)\s*\S{4,}"
     ),
-    # CNIC / identity number, dashed (12345-1234567-1) or 13 bare digits.
+    # CNIC / identity number. Require the dashed shape or an explicit label:
+    # a bare 13-digit number is far more often an epoch-millisecond timestamp.
     re.compile(r"\b\d{5}-\d{7}-\d\b"),
-    re.compile(r"\b\d{13}\b"),
+    re.compile(r"(?i)\b(?:cnic|identity (?:card|number)|id card)\b"
+               r"[^\d\n]{0,16}\d{5}[- ]?\d{7}[- ]?\d\b"),
     # OTP only when it is labelled; a bare 4-8 digit number is too common.
     re.compile(r"(?i)\b(?:otp|one[\- ]?time (?:code|password)|verification code)\b"
                r"[^\d\n]{0,24}\d{4,8}\b"),

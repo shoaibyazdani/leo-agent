@@ -221,6 +221,9 @@ async def test_secret_is_refused_as_a_memory(app: LeoApp, env):
     )
     assert await search.search("token") == []
     assert contains_secret("otp code 482913")
+    assert contains_secret("cnic 35202-1234567-1")
+    # A bare 13-digit number is normally an epoch timestamp, not a CNIC.
+    assert not contains_secret("deployed at 1723456789012")
 
 
 # ------------------------------------------------------ R4 recall with proof
