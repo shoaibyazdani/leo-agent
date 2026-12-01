@@ -891,7 +891,6 @@ def command_card_body(
     return "\n".join(lines)
 
 
-
 def _command_card(row: Mapping[str, Any]) -> ApprovalCard:
     """Command approvals projected into the same frozen shape.
 
@@ -1192,6 +1191,9 @@ __all__ = [
     "card_fits_surface",
     "card_from_row",
     "card_pages",
+    "command_card_body",
+    "command_risk_line",
+    "command_what",
     "current_card_presenter",
     "paginate_text",
     "presenting_cards_via",
