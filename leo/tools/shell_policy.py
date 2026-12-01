@@ -997,6 +997,12 @@ def _is_write_command(name: str, args: list[str]) -> bool:
 # source (a read). Only the destination is confined by the boundary.
 _COPY_COMMANDS = frozenset({"cp", "mv", "install", "ln"})
 
+# sqlite3 options whose value is SQL, not a path (-init names a real file
+# and stays checked; the rest carry query text or formatting values).
+_SQLITE_SQL_OPTIONS = frozenset({"-cmd", "--cmd"})
+_SQLITE_VALUE_OPTIONS = frozenset({"-separator", "--separator", "-nullvalue", "--nullvalue"})
+_SQLITE_INIT_OPTIONS = frozenset({"-init", "--init"})
+
 
 def _copy_destination_args(name: str, args: list[str]) -> list[str]:
     """Write targets of a copy/move command: the destination only.
@@ -1054,12 +1060,44 @@ def _path_check_args(name: str, args: list[str]) -> list[str]:
     absolute and `$1` looks computed, so checking the program as a path
     misfires (apr_63e53138, apr_c976bac1). The program is the first
     non-option argument unless -e/-f supplies it; -f names a real script
-    file and stays checked. A copy source is not a write: for cp/mv/install/ln
+    file and stays checked. A sqlite3 statement is not a path either:
+    json_extract(value,'$.event') contains a `$` that reads as a computed
+    path (apr_500e330a); only the database file and an -init file stay
+    checked. A copy source is not a write: for cp/mv/install/ln
     only the destination is confined (see _copy_destination_args). When in
     doubt an argument is kept, so a real file operand is still confined.
     """
     if name in _COPY_COMMANDS:
         return _copy_destination_args(name, args)
+    if name == "sqlite3":
+        out: list[str] = []
+        i = 0
+        seen_db = False
+        while i < len(args):
+            arg = args[i]
+            if arg == "--":
+                # Everything after -- is positional: first is the db file.
+                rest = args[i + 1:]
+                if rest:
+                    out.append(rest[0])
+                break
+            if arg in _SQLITE_INIT_OPTIONS:
+                if i + 1 < len(args):
+                    out.append(args[i + 1])
+                i += 2
+                continue
+            if arg in _SQLITE_SQL_OPTIONS or arg in _SQLITE_VALUE_OPTIONS:
+                i += 2  # skip the SQL / formatting value
+                continue
+            if arg.startswith("-") and arg != "-":
+                i += 1
+                continue
+            if not seen_db:
+                out.append(arg)  # the database file
+                seen_db = True
+            # Second and later positional args are the SQL statement.
+            i += 1
+        return out
     if name not in {"sed", "awk", "gawk"}:
         return list(args)
     out: list[str] = []
