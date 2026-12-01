@@ -82,6 +82,10 @@ def test_smart_risk_classification() -> None:
         # read-only inspection that used to escalate on every occurrence
         "journalctl -u leo-brain --since 09:00", "systemctl status leo-brain",
         "sqlite3 db 'SELECT count(*) FROM kv'", "ps aux", "ss -lntp",
+        # a sqlite statement is a query, not a path: json_extract's $.event
+        # used to read as a computed path and ask (apr_500e330a)
+        "sqlite3 -json db \"select json_extract(value,'$.event') e, json_extract(value,'$.at') a from tasks\"",
+        "sqlite3 db \"select json_extract(value,'$.event') e from tasks\"",
         "curl -s https://127.0.0.1:8765/health", "find leo -name '*.py'",
         "sed -n '1,20p' leo/core/app.py", "rg -n selfheal leo",
         # a /pattern/ address range is a script, not an absolute path:
@@ -131,6 +135,11 @@ def test_smart_risk_classification() -> None:
         # even when the program itself looks like a path
         "awk 'program' /etc/passwd", "awk -f /etc/passwd",
         "sed -i 's/a/b/' /etc/hosts",
+        # the sqlite guards: the db file and an -init file stay checked,
+        # and a computed db path still asks — only the statement is skipped
+        "sqlite3 /etc/passwd \"SELECT 1\"",
+        "sqlite3 $DB \"SELECT 1\"",
+        "sqlite3 -init /etc/passwd db \"SELECT 1\"",
     ):
         assert risk("shell", {"command": command}, settings) is RiskLevel.HIGH, command
 
