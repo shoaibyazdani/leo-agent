@@ -39,7 +39,7 @@ Run it on the VPS `hermes-skills/` (35 packages) after review.
 |---|---|---|
 | Scoped recall + corrections | Muse | Done (#132) |
 | Standing-instruction store and precedence | Muse | Done (#132) |
-| Import existing `USER.md`/`MEMORY.md` directives into standing instructions | Muse | Planned |
+| Import existing `USER.md`/`MEMORY.md` directives into standing instructions | Muse | Open (#154) |
 | Recall with proof (date/source/confidence) | Muse | Done (#132) |
 
 **Next:** `leo memory import-identity` reads directive lines (`Always`,
