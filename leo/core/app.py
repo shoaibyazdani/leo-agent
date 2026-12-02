@@ -3499,9 +3499,13 @@ class LeoApp:
             return
         if channel not in getattr(gateway, "adapters", {}):
             return
-        text = (
-            f"🧠 Context compacted — {summarized} older message(s) summarized; "
-            "the recent thread is intact."
+        from ..models.compaction import compaction_notice
+
+        text = compaction_notice(
+            summarized=summarized,
+            before=int(getattr(result, "tokens_before", 0) or 0),
+            after=int(getattr(result, "tokens_after", 0) or 0),
+            degraded=degraded,
         )
         try:
             await gateway.send(

@@ -1380,17 +1380,14 @@ async def compact_command(ctx: CommandContext) -> CommandResult:
             messages_summarized=summarized, tokens_before=before,
             tokens_after=after, degraded=degraded,
         )
-    note = ""
-    if degraded:
-        note = (
-            " Summary quality is degraded: some older details or identifiers may "
-            "be missing. Resend anything essential, or use /new on a larger model."
-        )
-    verb = "Previewed" if preview else "Compacted"
-    message = (
-        f"{verb} {summarized} older message(s); estimated context {before} -> "
-        f"{after} tokens. The transcript itself is unchanged and every original "
-        f"message stays on disk.{note}"
+    from ..models.compaction import compaction_notice
+
+    message = compaction_notice(
+        summarized=summarized,
+        before=before,
+        after=after,
+        degraded=degraded,
+        preview=preview,
     )
     return _summary(ctx, "compact", message, data)
 
