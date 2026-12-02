@@ -619,12 +619,33 @@ def _command_parts(command: Any, ctx: dict[str, Any]) -> list[str]:
     return _CommandParts(parts, fallback_notice=fallback_notice)
 
 
+def _timeout_arg(args: dict[str, Any], default: float, maximum: float) -> float:
+    """Accept the common aliases a model reaches for (timeout/timeout_seconds)."""
+    raw = args.get("timeout", args.get("timeout_seconds", default))
+    return min(float(raw), float(maximum))
+
+
+def _output_cap(args: dict[str, Any], default: int, maximum: int) -> int:
+    """Accept byte/token aliases instead of failing the whole call."""
+    if "max_output_bytes" in args:
+        raw = int(args["max_output_bytes"])
+    elif "max_bytes" in args:
+        raw = int(args["max_bytes"])
+    elif "max_output_tokens" in args:
+        # A token cap is the model's mental model; 4 bytes/token is the same
+        # conservative estimate used elsewhere in LEO.
+        raw = int(args["max_output_tokens"]) * 4
+    else:
+        raw = int(default)
+    return min(raw, int(maximum))
+
+
 async def terminal(args: dict[str, Any], ctx: dict[str, Any]) -> Any:
     parts = _command_parts(args.get("command"), ctx)
     notice = getattr(parts, "fallback_notice", None)
     cwd = _safe_path(args.get("cwd", "."), ctx)
-    timeout = min(float(args.get("timeout", DEFAULT_TERMINAL_TIMEOUT)), MAX_TERMINAL_TIMEOUT)
-    cap = min(int(args.get("max_output_bytes", MAX_OUTPUT_BYTES)), MAX_OUTPUT_BYTES)
+    timeout = _timeout_arg(args, DEFAULT_TERMINAL_TIMEOUT, MAX_TERMINAL_TIMEOUT)
+    cap = _output_cap(args, MAX_OUTPUT_BYTES, MAX_OUTPUT_BYTES)
     if ctx.get("dry_run"):
         # All allowlist/path/dangerous-flag checks in _command_parts have
         # already run, so a denied command is reported truthfully here.
@@ -679,9 +700,9 @@ async def shell(args: dict[str, Any], ctx: dict[str, Any]) -> Any:
         raise ValueError("command must be a non-empty string")
     cwd = _safe_path(args.get("cwd") or ctx.get("workdir") or str(settings.root), ctx)
     configured_timeout = float(settings.security.shell_timeout_seconds)
-    timeout = min(float(args.get("timeout", configured_timeout)), configured_timeout)
+    timeout = _timeout_arg(args, configured_timeout, configured_timeout)
     configured_cap = int(settings.security.shell_max_output_bytes)
-    cap = min(int(args.get("max_output_bytes", configured_cap)), configured_cap)
+    cap = _output_cap(args, configured_cap, configured_cap)
     if ctx.get("dry_run"):
         return {
             "command": command, "cwd": str(cwd), "dry_run": True,
@@ -1124,7 +1145,19 @@ def register_builtins(registry: ToolRegistry) -> list[str]:
                         "command": {"type": "string", "minLength": 1},
                         "cwd": {"type": "string"},
                         "timeout": {"type": "number", "minimum": 0.1},
+                        "timeout_seconds": {
+                            "type": "number", "minimum": 0.1,
+                            "description": "Alias for timeout.",
+                        },
                         "max_output_bytes": {"type": "integer", "minimum": 1},
+                        "max_output_tokens": {
+                            "type": "integer", "minimum": 1,
+                            "description": "Alias for max_output_bytes (~4 bytes/token).",
+                        },
+                        "max_bytes": {
+                            "type": "integer", "minimum": 1,
+                            "description": "Alias for max_output_bytes.",
+                        },
                     },
                     ["command"],
                 ),
@@ -1146,7 +1179,19 @@ def register_builtins(registry: ToolRegistry) -> list[str]:
                         "command": {"type": "string", "minLength": 1},
                         "cwd": {"type": "string"},
                         "timeout": {"type": "number", "minimum": 0.1},
+                        "timeout_seconds": {
+                            "type": "number", "minimum": 0.1,
+                            "description": "Alias for timeout.",
+                        },
                         "max_output_bytes": {"type": "integer", "minimum": 1000},
+                        "max_output_tokens": {
+                            "type": "integer", "minimum": 250,
+                            "description": "Alias for max_output_bytes (~4 bytes/token).",
+                        },
+                        "max_bytes": {
+                            "type": "integer", "minimum": 1000,
+                            "description": "Alias for max_output_bytes.",
+                        },
                     },
                     ["command"],
                 ),

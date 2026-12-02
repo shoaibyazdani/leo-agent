@@ -430,6 +430,20 @@ async def test_terminal_builtin(builtin_env):
     assert result.output["exit_code"] == 0
     assert "hello" in result.output["stdout"]
 
+    # Models reach for token/byte/timeout aliases; the call must still work.
+    aliased = await _run(env, "terminal", {
+        "command": "echo aliased",
+        "max_output_tokens": 100,
+        "timeout_seconds": 5,
+    })
+    assert aliased.success, aliased.error
+    assert "aliased" in aliased.output["stdout"]
+    for name in ("terminal", "shell"):
+        spec = env.registry.get(name).spec
+        assert {"max_output_tokens", "max_bytes", "timeout_seconds"} <= set(
+            spec.input_schema["properties"]
+        )
+
     for command in ("rm -rf /", "echo a; echo b", "curl http://example.com"):
         denied = await _run(env, "terminal", {"command": command})
         assert not denied.success
