@@ -1710,6 +1710,19 @@ class SkillRegistry:
             if str(usage.get("state") or "active") == "archived":
                 continue
             origin = record.origin if isinstance(record.origin, dict) else {}
+            learned_by = str(origin.get("learned_by") or "")
+            tools = [str(tool) for tool in origin.get("tools") or []]
+            if learned_by == "self_improvement" and not tools:
+                # Older learned manifests predate origin.tools; their body
+                # still records "Pattern: shell, read_file".
+                match = re.search(
+                    r"^Pattern:\s*(.+)$", str(record.documentation or ""), re.MULTILINE
+                )
+                if match:
+                    tools = [
+                        part.strip() for part in match.group(1).split(",")
+                        if part.strip()
+                    ]
             entries.append({
                 "name": record.name,
                 "description": safe_description(record.description),
@@ -1718,8 +1731,8 @@ class SkillRegistry:
                 # Learned-workflow skills carry their observed tool pattern so
                 # the turn matcher can recommend them by task scope, not only
                 # by the generic description words.
-                "learned_by": str(origin.get("learned_by") or ""),
-                "tools": [str(tool) for tool in origin.get("tools") or []],
+                "learned_by": learned_by,
+                "tools": tools,
             })
             if limit is not None and len(entries) >= max(1, limit):
                 break

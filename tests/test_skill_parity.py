@@ -132,6 +132,22 @@ async def test_learned_workflow_matches_by_tool_scope(app):
     assert await app._recommended_skill_block("hello there") == ""
 
 
+async def test_legacy_learned_skill_derives_tools_from_documented_pattern(app):
+    await _add(
+        app.skills, "learned-tool-sequence-22222222",
+        "Recurring work with read_file, shell",
+        category="learned-workflows",
+        origin={"learned_by": "self_improvement", "kind": "recurring_workflow"},
+        documentation=(
+            "Recurring workflow learned from LEO's own completed turns.\n"
+            "Pattern: read_file, shell\n"
+            "Use when the task matches this tool pattern."
+        ),
+    )
+    block = await app._recommended_skill_block("run the tests")
+    assert "RECOMMENDED SKILL: learned-tool-sequence-22222222" in block
+
+
 async def test_single_tool_learned_skill_does_not_match_every_scope_turn(app):
     await _add(
         app.skills, "learned-tool-sequence-11111111",

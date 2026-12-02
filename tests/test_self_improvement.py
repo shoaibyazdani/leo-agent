@@ -91,6 +91,7 @@ async def test_recurring_work_saves_a_skill_without_an_approval(env) -> None:
     record = learned[0]
     assert record.created_by == "agent"
     assert record.origin["kind"] == "recurring_workflow"
+    assert record.origin["tools"] == ["list_files", "read_file"]
     assert record.origin["sources"] == ["turn-0", "turn-1", "turn-2"]
     assert record.origin["occurrences"] == 3
     assert record.origin["learned_at"]

@@ -412,6 +412,9 @@ class SelfImprovementEngine:
             "learned_by": "self_improvement",
             "kind": "recurring_workflow",
             "signature": signature,
+            # The observed tool pattern is the learned skill's real trigger;
+            # the hash name and generic description cannot carry it.
+            "tools": tools,
             "occurrences": int(observation.get("occurrences") or 0),
             "sources": sources[:MAX_SOURCE_IDS],
             "conversations": [str(item) for item in observation.get("conversations") or []][:MAX_SOURCE_IDS],
