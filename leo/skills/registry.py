@@ -1694,8 +1694,13 @@ class SkillRegistry:
 
     # -- prompt index --------------------------------------------------------
 
-    def index_entries(self, limit: int = 50) -> list[dict[str, Any]]:
-        """Active, non-archived skills for the always-loaded system-prompt index."""
+    def index_entries(self, limit: int | None = None) -> list[dict[str, Any]]:
+        """Active, non-archived skills for the always-loaded system-prompt index.
+
+        ``limit=None`` (the default) returns every skill: matching and the
+        prompt index must never silently lose a skill because it sorted past an
+        arbitrary cut-off.
+        """
         entries: list[dict[str, Any]] = []
         for name in sorted(self._skills):
             record = self._skills[name]
@@ -1704,28 +1709,70 @@ class SkillRegistry:
             usage = self._usage.get(name) or {}
             if str(usage.get("state") or "active") == "archived":
                 continue
+            origin = record.origin if isinstance(record.origin, dict) else {}
             entries.append({
                 "name": record.name,
                 "description": safe_description(record.description),
                 "category": record.category,
                 "created_by": record.created_by,
+                # Learned-workflow skills carry their observed tool pattern so
+                # the turn matcher can recommend them by task scope, not only
+                # by the generic description words.
+                "learned_by": str(origin.get("learned_by") or ""),
+                "tools": [str(tool) for tool in origin.get("tools") or []],
             })
-            if len(entries) >= max(1, limit):
+            if limit is not None and len(entries) >= max(1, limit):
                 break
         return entries
 
-    def index_prompt_block(self, limit: int = 50, max_chars: int = 1600) -> str:
-        """A bounded, one-line-per-skill block for the conversation system prompt."""
+    def index_prompt_block(
+        self, limit: int | None = None, max_chars: int = 1600
+    ) -> str:
+        """A bounded skill index for the conversation system prompt.
+
+        Descriptions are used while they fit; remaining skills collapse to a
+        names-only line instead of disappearing. If even the names overflow the
+        budget, the line states how many were omitted rather than dropping them
+        silently.
+        """
         entries = self.index_entries(limit=limit)
         if not entries:
             return ""
-        lines = ["SKILLS (learned procedures; load full text with skill_read before use):"]
-        used = len(lines[0]) + 1
+        header = (
+            "SKILLS (learned procedures): Before replying, scan this index. If a "
+            "skill matches or is even partially relevant, you MUST load it with "
+            "skill_read and follow its instructions; only skip when none is "
+            "relevant."
+        )
+        lines = [header]
+        used = len(header) + 1
+        described: set[str] = set()
         for entry in entries:
             description = entry["description"] or entry["name"]
             line = f"- {entry['name']} — {description} [{entry['category']}]"
             if used + len(line) + 1 > max_chars:
                 break
             lines.append(line)
+            described.add(entry["name"])
             used += len(line) + 1
-        return "\n".join(lines) if len(lines) > 1 else ""
+        remaining = [entry["name"] for entry in entries if entry["name"] not in described]
+        if remaining:
+            prefix = "- names only (load with skill_read): "
+            room = max_chars - used - 1
+            fitted: list[str] = []
+            for name in remaining:
+                candidate = ", ".join([*fitted, name])
+                if len(prefix) + len(candidate) <= room:
+                    fitted.append(name)
+            if fitted:
+                more = len(remaining) - len(fitted)
+                tail = f", … and {more} more" if more else ""
+                lines.append(prefix + ", ".join(fitted) + tail)
+            else:
+                # Never silently disappear: say the budget omitted them and
+                # point at the tool that lists the full catalogue.
+                lines.append(
+                    f"- {len(remaining)} more skills omitted from this prompt "
+                    "budget; use skill_list to see them"
+                )
+        return "\n".join(lines)
