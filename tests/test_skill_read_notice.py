@@ -58,7 +58,7 @@ async def test_a_skill_read_is_announced_on_the_asking_chat(env) -> None:
         reset_turn_context(token)
     target, text, silent = env.adapter.sent[0]
     assert target == "525083981"
-    assert text == "📚 Reading skill graphify"
+    assert text == "📚 Reading skill Graphify"
     assert silent is True
     # Underscores in a skill name must not be read as Markdown emphasis, so the
     # notice is sent as literal text.
@@ -73,7 +73,7 @@ async def test_an_underscored_name_stays_literal(env) -> None:
     finally:
         reset_turn_context(token)
     text = env.adapter.sent[0][1]
-    assert text == "📚 Reading skill approval_friction_analysis"
+    assert text == "📚 Reading skill Approval Friction Analysis"
     assert env.adapter.plain_text is True
 
 
