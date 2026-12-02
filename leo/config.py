@@ -544,6 +544,21 @@ class MemoryConfig(BaseModel):
     upkeep_cron: str = "17 * * * *"
 
 
+class AgentRuntimeConfig(BaseModel):
+    """Specialist delegation policy.
+
+    Scheduled/background jobs are delivery-oriented: the owner wants the digest
+    or reminder, not a strict evidence audit that rejects a good answer. An
+    explicit operator can still turn verification on for scheduled work.
+    """
+
+    verify_scheduled: bool = False
+    # A specialist needs more room than the old global 12 for research work
+    # (read, search, cross-check, answer). Bounded so a loop still cannot run
+    # forever.
+    max_tool_rounds: int = Field(default=20, ge=1, le=80)
+
+
 class LearningConfig(BaseModel):
     auto_notes: AutoNoteConfig = Field(default_factory=AutoNoteConfig)
     review: ReviewConfig = Field(default_factory=ReviewConfig)
@@ -749,6 +764,7 @@ class Settings(BaseModel):
     progress: ProgressConfig = Field(default_factory=ProgressConfig)
     learning: LearningConfig = Field(default_factory=LearningConfig)
     memory: MemoryConfig = Field(default_factory=MemoryConfig)
+    agents: AgentRuntimeConfig = Field(default_factory=AgentRuntimeConfig)
     skills: SkillsConfig = Field(default_factory=SkillsConfig)
     automation: AutomationConfig = Field(default_factory=AutomationConfig)
     server: ServerConfig = Field(default_factory=ServerConfig)

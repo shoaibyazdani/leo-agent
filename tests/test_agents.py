@@ -784,7 +784,7 @@ async def test_model_worker_tool_rounds_are_bounded(scoped_engine):
     spec = AgentSpec(id="loop", name="Loop", purpose="loop", tool_permissions=["utility"])
     with pytest.raises(AgentError, match="tool rounds"):
         await env.engine._model_worker(spec, AgentRequest(objective="loop"), {})
-    assert router.count == MAX_MODEL_TOOL_ROUNDS
+    assert router.count == env.engine.settings.agents.max_tool_rounds
 
 
 async def test_verification_fails_closed_on_self_attestation_and_bad_digests():

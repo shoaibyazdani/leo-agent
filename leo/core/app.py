@@ -1299,6 +1299,15 @@ class LeoApp:
     ) -> Any:
         """The agent adapter shared by default and feed-script schedules."""
         owner = context.get("owner_agent") or getattr(task, "owner_agent", None)
+        # An old schedule may name a retired/coordinator id ("orchestrator").
+        # Falling back to the selector is better than failing every fire with
+        # "agent not available"; the objective still picks the specialist.
+        if owner and await self.agent_registry.get(str(owner)) is None:
+            _LOG.warning(
+                "scheduled owner agent is not registered; selecting from the objective",
+                extra={"owner_agent": str(owner), "task_id": getattr(task, "id", None)},
+            )
+            owner = None
         prepared = await self.schedule_execution.prepare_agent(
             task=task,
             context=context,
@@ -1322,6 +1331,7 @@ class LeoApp:
             origin="scheduled",
             source="scheduled",
         )
+        verify = bool(getattr(self.settings.agents, "verify_scheduled", False))
         with turn_context(scheduled_turn):
             result = await self.agent_engine.delegate(
                 effective_objective,
@@ -1332,6 +1342,7 @@ class LeoApp:
                     "schedule_payload": context.get("schedule_payload"),
                     **prepared.context,
                 },
+                verify=verify,
             )
         payload = result.model_dump(mode="json") if hasattr(result, "model_dump") else result
         evidence = [{
