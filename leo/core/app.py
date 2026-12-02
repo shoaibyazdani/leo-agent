@@ -870,6 +870,15 @@ class LeoApp:
 
         self.skill_read_notice = SkillReadNotice(self.gateway, self.settings, self.events)
         services.update(skill_read_notice=self.skill_read_notice)
+        # "\U0001f9e0 Memory saved — …" whenever durable memory changes, whether the
+        # tool call asked for it or a background pass decided it. Subscribed to
+        # `memory.changed` so every write path is covered once.
+        from ..memory.change_notice import MemoryChangeNotice
+        from ..memory.store import MEMORY_CHANGED
+
+        self.memory_change_notice = MemoryChangeNotice(self.gateway, self.settings)
+        services.update(memory_change_notice=self.memory_change_notice)
+        self.events.subscribe(MEMORY_CHANGED, self.memory_change_notice.on_changed)
         # Task → chat reporting subscribes once the adapters exist. Idempotent.
         await self.task_reporting.start()
         # Only now is the adapter registry populated with enrolled channels.
