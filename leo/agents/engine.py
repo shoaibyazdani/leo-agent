@@ -1219,7 +1219,14 @@ class AgentEngine:
         )
         evidence = list(context.get("evidence") or [])
         content: Any = ""
-        for round_index in range(MAX_MODEL_TOOL_ROUNDS):
+        # Research legitimately needs more rounds than the old global 12
+        # (read, search, cross-check, answer); the old bound failed the whole
+        # job mid-investigation. The operator can still tighten it.
+        configured_rounds = getattr(
+            getattr(self.settings, "agents", None), "max_tool_rounds", 0
+        )
+        max_rounds = max(1, int(configured_rounds or MAX_MODEL_TOOL_ROUNDS))
+        for round_index in range(max_rounds):
             response = await self._complete(llm_request)
             if response is None:
                 raise AgentError("model router did not return a response")
@@ -1227,9 +1234,9 @@ class AgentEngine:
             raw_calls = list(getattr(response, "tool_calls", None) or [])
             if not raw_calls:
                 break
-            if round_index == MAX_MODEL_TOOL_ROUNDS - 1:
+            if round_index == max_rounds - 1:
                 raise AgentError(
-                    f"model worker exceeded {MAX_MODEL_TOOL_ROUNDS} tool rounds for agent {spec.id}"
+                    f"model worker exceeded {max_rounds} tool rounds for agent {spec.id}"
                 )
             # Providers require the assistant message carrying every tool call
             # followed by one tool message per call, in the same order. Without
