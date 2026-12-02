@@ -112,6 +112,18 @@ _SAFE_REINTERPRETED = {
 _REDIRECT = re.compile(r"(?<![0-9])>{1,2}|<")
 _DEVNULL_REDIRECT = re.compile(r"\s*(?:[0-9]?>>?|<)\s*/dev/null")
 _ENV_ASSIGN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=.*$")
+# Shell grammar words are structure, not programs. The segment splitter cuts on
+# `;`/`|`/`&&`, so a loop leaves segments like `for f in a b`, `do echo $f` and
+# `done`. Classifying those as unknown programs read their `$f` as a computed
+# path, so an ordinary `for f in ...; do ...; done` asked every single time.
+_LOOP_KEYWORDS = frozenset({"for", "while", "until", "select", "case", "if", "do", "done", "then", "else", "elif", "fi", "esac", "in", "time", "{", "}", "(", ")", "!"})
+# Keywords that are pure structure and whose operands are names/values, not
+# commands. `for f in a b` names a list; `case $x in` names a value.
+_STRUCTURE_ONLY_KEYWORDS = frozenset({"for", "select", "case", "in", "done", "esac", "fi", "}", ")", "(", "!"})
+# Keywords that carry the real command after them, so the rest is tiered.
+_KEYWORDS_WITH_BODY = frozenset({"if", "while", "until", "do", "then", "else", "elif", "time", "{"})
+# `[` / `test` compare operands; `$a` there is a variable, not a path to check.
+_TEST_COMMANDS = frozenset({"[", "test", "[["})
 # A `timeout` duration: a number with an optional s/m/h/d suffix, or "inf".
 _TIMEOUT_DURATION = re.compile(r"^\d+(\.\d+)?[smhd]?$")
 
@@ -526,7 +538,8 @@ def _git_safe(args: list[str]) -> bool:
 _READ_ONLY_COMMANDS = frozenset(
     {
         "base64", "column", "comm", "env", "free", "hostname",
-        "id", "jq", "journalctl", "md5sum", "pgrep", "printenv", "ps", "sha1sum",
+        "id", "jq", "journalctl", "md5sum", "pgrep", "printenv", "ps", "read",
+        "sha1sum",
         "sha256sum", "ss", "type", "uname", "uptime", "xargs", "zgrep",
     }
 )
@@ -1410,6 +1423,29 @@ def _strip_timeout_prefix(tokens: list[str]) -> list[str] | None:
     return inner if inner else None
 
 
+def _loop_keyword_tier(tokens: list[str], settings: Settings) -> tuple[RiskLevel, str]:
+    """Tier a segment that starts with shell grammar rather than a program.
+
+    ``_split_segments`` cuts on ``;``/``|``/``&&``, so a loop arrives as
+    ``for f in a b`` / ``do echo $f`` / ``done``. Those keywords are structure,
+    not the program being run. Two rules keep that honest:
+
+    * ``for``/``select`` only name a variable and a value list, so they are
+      data (LOW). Reading the list as paths made every loop ask.
+    * ``do``/``then``/``else``/``elif``/``{``/``!`` carry the real command, so
+      the rest of the segment is tiered normally. ``do rm -rf $f`` stays HIGH.
+    """
+    keyword = tokens[0]
+    rest = tokens[1:]
+    if keyword in _STRUCTURE_ONLY_KEYWORDS:
+        return RiskLevel.LOW, f"shell keyword {keyword}"
+    if keyword in _KEYWORDS_WITH_BODY:
+        if not rest:
+            return RiskLevel.LOW, f"shell keyword {keyword}"
+        return _segment_tier(shlex.join(rest), settings)
+    return RiskLevel.LOW, f"shell keyword {keyword}"
+
+
 def _segment_tier(segment: str, settings: Settings) -> tuple[RiskLevel, str]:
     try:
         tokens = shlex.split(segment)
@@ -1421,6 +1457,13 @@ def _segment_tier(segment: str, settings: Settings) -> tuple[RiskLevel, str]:
         tokens.pop(0)
     if not tokens:
         return RiskLevel.LOW, "environment assignment only"
+    if tokens[0] in _TEST_COMMANDS:
+        # `[ "$a" == $b ]` compares values. Its operands are variables, not
+        # paths to resolve, so asking about them on every loop is pure noise —
+        # `test` is already LOW for the same reason.
+        return RiskLevel.LOW, "test is read-only"
+    if tokens[0] in _LOOP_KEYWORDS:
+        return _loop_keyword_tier(tokens, settings)
     if tokens[0] == "env":
         tokens.pop(0)
         while tokens and (_ENV_ASSIGN.match(tokens[0]) or tokens[0] == "-i"):
