@@ -3871,7 +3871,10 @@ class LeoApp:
             if entry.get("learned_by") != "self_improvement":
                 continue
             tools = {str(tool) for tool in entry.get("tools") or []}
-            if not tools or not tools <= scope_tools:
+            # A single-tool "workflow" is not a workflow: it would match every
+            # turn in that scope and inject a generic procedure. Require at
+            # least two observed tools (e.g. shell + read_file).
+            if len(tools) < 2 or not tools <= scope_tools:
                 continue
             score = len(tools)
             if score > best_score:

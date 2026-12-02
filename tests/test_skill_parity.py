@@ -132,6 +132,21 @@ async def test_learned_workflow_matches_by_tool_scope(app):
     assert await app._recommended_skill_block("hello there") == ""
 
 
+async def test_single_tool_learned_skill_does_not_match_every_scope_turn(app):
+    await _add(
+        app.skills, "learned-tool-sequence-11111111",
+        "Recurring workflow using shell",
+        category="learned-workflows",
+        origin={
+            "learned_by": "self_improvement",
+            "tools": ["shell"],
+            "kind": "recurring_workflow",
+        },
+        documentation="Generic single-tool workflow.",
+    )
+    assert await app._recommended_skill_block("run the tests") == ""
+
+
 async def test_recommendation_emits_a_visible_event(app):
     await _add(
         app.skills, "cron-pipeline-operator",
