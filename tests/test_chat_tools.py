@@ -820,15 +820,15 @@ class _HistoryValidatorStreamRouter(_HistoryValidatorRouter):
 
 
 _EXPECTED_HEAVY_IDS = {
-    f"multi-{turn}-{index}" for turn in (2, 3, 4) for index in range(3)
+    f"multi-{turn}-{index}" for turn in (1, 2, 3, 4) for index in range(3)
 }
 
 
 async def test_history_limit_expands_backwards_over_tool_heavy_turns() -> None:
     app = LeoApp(_settings())
     await app.initialize()
-    # 24 rows after four turns; a 14-row window would start inside turn 2's
-    # tool group and produce an orphan tool result without atomic selection.
+    # 24 rows after four turns. Replay is budget-driven now, so every turn is
+    # in view and each tool group must stay whole (no orphan results).
     app.CONVERSATION_HISTORY_LIMIT = 14
     app.router = _MultiToolRouter()
     conversation_id = "conv-heavy-ask"
@@ -839,7 +839,7 @@ async def test_history_limit_expands_backwards_over_tool_heavy_turns() -> None:
     app.router = validator
     followup = await app.ask("Validate history", channel="test", conversation_id=conversation_id)
     assert followup["content"] == "validated"
-    assert validator.calls == 1 and len(validator.seen_tool_ids) == 9
+    assert validator.calls == 1 and len(validator.seen_tool_ids) == 12
     await app.shutdown()
 
 
@@ -858,7 +858,67 @@ async def test_stream_history_limit_expands_backwards_over_tool_heavy_turns() ->
     events = [event async for event in app.ask_stream("Validate history", conversation_id=conversation_id)]
     finished = next(event for event in events if event["type"] == "message.finished")
     assert finished["content"] == "validated"
-    assert validator.calls == 1 and len(validator.seen_tool_ids) == 9
+    assert validator.calls == 1 and len(validator.seen_tool_ids) == 12
+    await app.shutdown()
+
+
+async def test_a_tool_heavy_run_does_not_evict_the_previous_ask(monkeypatch) -> None:
+    """The long-run regression: "move next" must still know what "next" means.
+
+    One coding run writes hundreds of assistant/tool rows. A fixed 50-row
+    replay window starts inside that run, drops the user message that defined
+    the task, and forces the model to reconstruct it with conversation/memory
+    search. Replay must follow the configured model window instead.
+    """
+    import json
+
+    from leo import db
+
+    app = LeoApp(_settings())
+    await app.initialize()
+    monkeypatch.setattr(app, "_context_budget", lambda provider=None: 1_000_000)
+    conversation_id = "conv-long-run-replay"
+    await db.execute(
+        "INSERT OR IGNORE INTO conversations(id,channel,subject,created_at,updated_at) VALUES(?,?,?,?,?)",
+        (conversation_id, "test", None, "2026-01-01T00:00:00Z", "2026-01-01T00:00:00Z"),
+    )
+    await db.execute(
+        "INSERT INTO messages(conversation_id,role,content,created_at) VALUES(?,?,?,?)",
+        (conversation_id, "user",
+         "TASK-MARKER push the approvals work next", "2026-01-01T00:00:00Z"),
+    )
+    for index in range(80):
+        call_id = f"long-{index}"
+        await db.execute(
+            "INSERT INTO messages(conversation_id,role,content,metadata,created_at) VALUES(?,?,?,?,?)",
+            (
+                conversation_id, "assistant", "",
+                json.dumps({"tool_calls": [{
+                    "id": call_id, "name": "shell",
+                    "arguments": {"command": f"echo {index}"},
+                }]}),
+                "2026-01-01T00:00:00Z",
+            ),
+        )
+        await db.execute(
+            "INSERT INTO messages(conversation_id,role,content,metadata,created_at) VALUES(?,?,?,?,?)",
+            (
+                conversation_id, "tool", json.dumps({"marker": index}),
+                json.dumps({"name": "shell", "tool_call_id": call_id}),
+                "2026-01-01T00:00:00Z",
+            ),
+        )
+    await db.execute(
+        "INSERT INTO messages(conversation_id,role,content,created_at) VALUES(?,?,?,?)",
+        (conversation_id, "assistant", "PR 147 is pushed", "2026-01-01T00:00:01Z"),
+    )
+    await db.execute(
+        "INSERT INTO messages(conversation_id,role,content,created_at) VALUES(?,?,?,?)",
+        (conversation_id, "user", "meeged now move next", "2026-01-01T00:00:02Z"),
+    )
+
+    history = await app._conversation_history(conversation_id)
+    assert any("TASK-MARKER" in message.content for message in history)
     await app.shutdown()
 
 
@@ -1310,7 +1370,10 @@ async def test_unmatched_tool_group_is_demoted_not_dropped() -> None:
 
     app = LeoApp(_settings())
     await app.initialize()
-    app.CONVERSATION_HISTORY_LIMIT = 1  # hard cap = 1 + 8 * 1 = 9 rows
+    # Cut before the opener on purpose: replay is budget-driven, so the
+    # synthetic hard cap is what puts the opener outside the window here.
+    app.CONVERSATION_HISTORY_LIMIT = 1
+    app.CONVERSATION_HISTORY_HARD_ROW_CAP = 9
     conversation_id = "conv-demote-group"
     await db.execute(
         "INSERT OR IGNORE INTO conversations(id,channel,subject,created_at,updated_at) VALUES(?,?,?,?,?)",

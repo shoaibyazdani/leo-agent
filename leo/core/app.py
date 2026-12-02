@@ -3111,11 +3111,23 @@ class LeoApp:
                 status["self_improvement"] = {"attached": True, "status_error": str(exc)[:200]}
         return status
 
+    # Minimum rows to consider before the character budget may stop paging. This
+    # is deliberately a floor, never the replay window: a coding run can write
+    # hundreds of assistant/tool rows, and a fixed row window then starts inside
+    # that run and silently drops the operator's ask from just before it.
     CONVERSATION_HISTORY_LIMIT = 50
     # A message count alone is not a bound: fifty rows of shell output can be tens
     # of megabytes, and the model then answers from a flooded prompt (or not at
-    # all). The character budget is the real ceiling.
+    # all). The character budget is the real ceiling; in production it scales
+    # with the configured model window (see ``_history_char_budget``).
     CONVERSATION_HISTORY_MAX_CHARS = 120_000
+    # Absolute safety stop for a pathological transcript. The character budget
+    # normally stops paging far earlier.
+    CONVERSATION_HISTORY_HARD_ROW_CAP = 50_000
+    # Replay may use at most this share of the model's context window. Keep it
+    # above the default compaction threshold (0.9) so compaction, not a silent
+    # row cut, is what bounds a long session.
+    CONVERSATION_HISTORY_WINDOW_SHARE = 0.95
     # Compaction reads the whole durable span behind a boundary, bounded by rows
     # rather than by the replay window: a summarizer that only sees the trimmed
     # window cannot write a summary of what it never read.
@@ -3201,10 +3213,9 @@ class LeoApp:
         """Every durable row behind the current boundary, oldest first.
 
         Compaction must summarize what actually happened, not the trimmed replay
-        window: ``_conversation_rows`` stops at ``CONVERSATION_HISTORY_LIMIT``
-        rows and ``CONVERSATION_HISTORY_MAX_CHARS`` characters, so summarizing it
-        would drop the middle of a long session twice over. This reads the whole
-        span, bounded by ``COMPACTION_ROW_CAP`` rows.
+        window: ``_conversation_rows`` stops at its character ceiling and hard
+        row cap, so summarizing it would drop the middle of a long session twice
+        over. This reads the whole span, bounded by ``COMPACTION_ROW_CAP`` rows.
         """
         boundary = await compaction.latest(conversation_id)
         floor_id = boundary.upto_message_id if boundary is not None else 0
@@ -3635,23 +3646,57 @@ class LeoApp:
             return [compaction.CompactionEngine.summary_message(boundary), *history]
         return history
 
+    def _history_char_budget(self) -> int:
+        """Character ceiling for replay, scaled to the model's real window.
+
+        The old fixed 50-row / 120k-character window used roughly 3% of a
+        1M-token model. A single tool-heavy turn could fill the row window by
+        itself, so the next turn started inside that run and lost the operator's
+        request from a few messages earlier; the model then had to reconstruct
+        it with ``conversation_messages`` and ``memory_search``.
+
+        The ceiling now follows the configured context window, so a long session
+        keeps its recent asks and compaction is what bounds it. An instance-level
+        ``CONVERSATION_HISTORY_MAX_CHARS`` still pins an exact ceiling (tests and
+        small/unknown providers rely on that), and the class constant is the
+        fallback when no context window is known.
+        """
+        pinned = self.__dict__.get("CONVERSATION_HISTORY_MAX_CHARS")
+        if pinned is not None:
+            return max(1, int(pinned))
+        fallback = max(
+            1, int(getattr(self, "CONVERSATION_HISTORY_MAX_CHARS", 120_000) or 120_000)
+        )
+        try:
+            window = int(self._context_budget())
+        except Exception:  # noqa: BLE001 - budget probing must not break replay
+            return fallback
+        share = float(getattr(self, "CONVERSATION_HISTORY_WINDOW_SHARE", 0.95))
+        return max(fallback, int(window * CHARS_PER_TOKEN * share))
+
     async def _conversation_rows(
         self, conversation_id: str, *, exclude_id: int | None = None
     ) -> list[Any]:
         """Select durable rows for replay, honoring the compacted boundary.
 
+        Selection is budget-driven, not row-driven. ``CONVERSATION_HISTORY_LIMIT``
+        is only the minimum number of rows to consider; paging continues until
+        the character ceiling derived from the model window (or a hard safety
+        cap) is reached. That keeps the ask that preceded a long tool run in
+        view instead of starting the window in the middle of that run.
+
         ``exclude_id`` drops one row from the replay window. A transport that
         already stored the inbound message passes its id so the pending turn
         is not sent to the model twice (once as history, once as the new turn).
         """
-        limit = max(1, int(self.CONVERSATION_HISTORY_LIMIT))
-        page_size = max(limit, 8)
-        tool_round_budget = self.round_budget * limit
-        hard_cap = max(limit * 4, limit + tool_round_budget)
+        minimum_rows = max(1, int(self.CONVERSATION_HISTORY_LIMIT))
+        hard_cap = max(minimum_rows, int(self.CONVERSATION_HISTORY_HARD_ROW_CAP))
+        page_size = min(max(256, minimum_rows), hard_cap)
+        char_budget = self._history_char_budget()
         boundary = await compaction.latest(conversation_id)
         floor_id = boundary.upto_message_id if boundary is not None else 0
         rows: list[Any] = []
-        selected: list[Any] = []
+        used = 0
         while len(rows) < hard_cap:
             if exclude_id is None:
                 batch = await db.fetchall(
@@ -3674,16 +3719,12 @@ class LeoApp:
             if not batch:
                 break
             rows.extend(batch)
-            oldest = min(limit, len(rows))
-            selected = list(reversed(rows[:oldest]))
-            while selected and selected[0]["role"] == "tool" and oldest < len(rows):
-                selected.insert(0, rows[oldest])
-                oldest += 1
-            if not selected or selected[0]["role"] != "tool":
-                # An assistant/user/system row (or the oldest stored row)
-                # closes the group: no more history needs to be fetched.
+            used += sum(len(str(row["content"] or "")) for row in batch)
+            if len(rows) < minimum_rows:
+                continue
+            if used >= char_budget:
                 break
-        return self._budget_history(selected)
+        return self._budget_history(list(reversed(rows)))
 
     def _budget_history(self, selected: list[Any]) -> list[Any]:
         """Keep the newest rows that fit the character budget.
@@ -3693,7 +3734,10 @@ class LeoApp:
         the recent exchange intact. Orphaned tool rows are not removed here —
         `_rows_to_messages` demotes them to data text instead.
         """
-        budget = max(4_000, int(getattr(self, "CONVERSATION_HISTORY_MAX_CHARS", 120_000)))
+        try:
+            budget = max(1, int(self._history_char_budget()))
+        except AttributeError:  # duck-typed callers in unit tests
+            budget = max(1, int(getattr(self, "CONVERSATION_HISTORY_MAX_CHARS", 120_000)))
         kept: list[Any] = []
         total = 0
         for row in reversed(selected):
