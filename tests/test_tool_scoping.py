@@ -1,4 +1,4 @@
-"""Issue #83: per-task tool scoping, skill recommendation and cap handoffs."""
+"""Issue #83/#143: full tool catalogue every turn, skill recommendation, caps."""
 
 from __future__ import annotations
 
@@ -20,18 +20,12 @@ from leo.contracts import (
 from leo.core import LeoApp
 from leo.models import ModelRouter
 from leo.task_scope import (
-    CHAT,
-    EDIT,
-    GENERAL,
     OPS,
-    READ,
     SCOPE_TOOLS,
-    SHELL,
     cap_report,
     classify_tool_scope,
     estimate_tool_spec_tokens,
     match_skill,
-    select_tool_specs,
 )
 from leo.tools import register_all_toolsets
 from leo.tools.builtins import register_builtins
@@ -40,35 +34,6 @@ from leo.tools.skill_read_marks import reset_skill_read_marks, was_skill_read
 
 
 # --------------------------------------------------------------------------- R1
-
-
-def test_classifier_gives_no_tools_to_plain_chat_and_scopes_work() -> None:
-    assert classify_tool_scope("Hello there!") == CHAT
-    assert classify_tool_scope("") == CHAT
-    assert classify_tool_scope("Read the file and tell me what it says") == READ
-    assert classify_tool_scope("Run the shell command ls -la") == SHELL
-    assert classify_tool_scope("Search the web for the current docs") != SHELL
-
-
-def test_the_most_common_task_verbs_do_not_come_back_with_no_tools() -> None:
-    """S1: the ordinary "do something" phrasings must reach a tool scope.
-
-    Before this, "run the tests" and "build the project" classified as CHAT
-    and the turn was answered with no tools at all.
-    """
-    for phrase in (
-        "run the tests",
-        "run tests for the gateway",
-        "deploy the app",
-        "restart the server",
-        "build the project",
-        "install the dependencies",
-        "delete the temp files",
-        "write a test for the parser",
-    ):
-        scope = classify_tool_scope(phrase)
-        assert scope != CHAT, phrase
-        assert SCOPE_TOOLS[scope], phrase
 
 
 def test_an_explicit_cron_request_gets_the_scheduler_tools() -> None:
@@ -84,61 +49,11 @@ def test_an_explicit_cron_request_gets_the_scheduler_tools() -> None:
         assert "schedule_run_now" in SCOPE_TOOLS[scope], phrase
 
 
-def test_a_bare_write_verb_does_not_unlock_shell_or_write_tools() -> None:
-    """S2: "write" alone is prose, not a file edit."""
-    scope = classify_tool_scope("help me write a poem about my cat")
-    assert scope != EDIT
-    assert "write_file" not in SCOPE_TOOLS[scope]
-    assert "shell" not in SCOPE_TOOLS[scope]
-    # With a file object attached it is a real edit request again.
-    edit_scope = classify_tool_scope("write a file called notes.txt")
-    assert edit_scope == EDIT
-    assert "write_file" in SCOPE_TOOLS[edit_scope]
-
-
-def test_an_unrecognized_request_does_not_get_write_or_shell_tools() -> None:
-    """S3: the GENERAL fallback is for unclassified text, so it stays read-only."""
-    scope = classify_tool_scope(
-        "tell me about the weather in Lahore tomorrow and what I should wear"
-    )
-    assert scope == GENERAL
-    tools = SCOPE_TOOLS[scope]
-    assert "write_file" not in tools
-    assert "patch" not in tools
-    assert "shell" not in tools
-    assert "file_move" not in tools
-    # The read side is still there, so a general question can still look things up.
-    assert {"read_file", "http_get", "memory_search"} <= tools
-
-
 def _specs() -> list[Any]:
     registry = ToolRegistry()
     register_builtins(registry)
     register_all_toolsets(registry, services={})
     return list(registry.list_specs())
-
-
-@pytest.mark.parametrize(
-    ("scope", "included", "excluded"),
-    [
-        (CHAT, (), ("read_file", "shell", "skill_manage")),
-        (READ, ("read_file", "search_files"), ("write_file", "shell", "skill_manage")),
-        (SHELL, ("shell", "terminal", "read_file", "write_file"),
-         ("skill_manage", "agent_delegate", "channel_send")),
-    ],
-)
-def test_scope_sends_only_relevant_specs(
-    scope: str, included: tuple[str, ...], excluded: tuple[str, ...]
-) -> None:
-    specs = _specs()
-    selected = select_tool_specs(specs, scope)
-    names = {spec["name"] for spec in selected}
-    assert set(included) <= names
-    assert not (set(excluded) & names)
-    assert len(selected) < len(specs), "the full catalogue is never the default"
-    assert [spec["name"] for spec in selected] == [
-        spec.name for spec in specs if spec.name in names
-    ], "registry order is preserved"
 
 
 class _CapturingRouter:
@@ -168,20 +83,27 @@ async def _app_with_router(tmp_path: Path) -> tuple[LeoApp, _CapturingRouter]:
 
 
 @pytest.mark.asyncio
-async def test_chat_turn_advertises_no_tools_and_shell_turn_only_shell_and_files() -> None:
+async def test_every_turn_advertises_the_full_catalogue() -> None:
+    """#143: tool visibility must not depend on the latest message's words.
+
+    Before this, "hello" and a bare "go" classified as chat and the request
+    carried zero tools, so a mid-task confirmation could not apply a patch.
+    """
     app, router = await _app_with_router(Path())
+    expected = {spec.name for spec in app.registry.list_specs()}
     try:
-        await app.ask("Hello there", channel="test")
-        assert router.requests[-1].tools == []
-
-        await app.ask("Run the shell command ls", channel="test")
-        names = {spec["name"] for spec in router.requests[-1].tools}
-        assert {"shell", "terminal", "read_file", "list_files"} <= names
-        assert not (names & {"skill_manage", "agent_delegate", "channel_send"})
-
-        await app.ask("Read the file notes.txt", channel="test")
-        names = {spec["name"] for spec in router.requests[-1].tools}
-        assert "read_file" in names and "write_file" not in names and "shell" not in names
+        for message in (
+            "Hello there",
+            "go",
+            "fix it",
+            "Run the shell command ls",
+            "Read the file notes.txt",
+        ):
+            await app.ask(message, channel="test")
+            sent = {spec["name"] for spec in router.requests[-1].tools}
+            assert sent == expected, message
+            # The tools the old chat/read scopes withheld are visible again.
+            assert {"shell", "patch", "write_file", "schedule_run_now"} <= sent, message
     finally:
         await app.shutdown()
 
@@ -312,8 +234,7 @@ async def test_stream_round_cap_ends_with_a_progress_report() -> None:
             "SELECT metadata FROM messages WHERE role='assistant' ORDER BY id DESC LIMIT 1"
         )
         metadata = json.loads(rows[0]["metadata"])
-        assert metadata["tool_scope"] == "utility"
-        assert 0 < metadata["tools_sent"] < len(_specs())
+        assert metadata["tools_sent"] == len(app.registry.list_specs())
         assert metadata["tool_spec_tokens"] > 0
     finally:
         await app.shutdown()
@@ -366,15 +287,9 @@ async def test_per_task_call_cap_ends_with_a_progress_report() -> None:
 # --------------------------------------------------------------------------- R4
 
 
-def test_tool_spec_token_estimate_is_comparable_before_and_after() -> None:
-    specs = _specs()
-    full = [spec.model_dump(mode="json") for spec in specs]
-    chat = select_tool_specs(specs, CHAT)
-    shell = select_tool_specs(specs, SHELL)
-    general = select_tool_specs(specs, GENERAL)
-    assert estimate_tool_spec_tokens(chat) == 0
-    assert estimate_tool_spec_tokens(shell) < estimate_tool_spec_tokens(full)
-    assert estimate_tool_spec_tokens(general) < estimate_tool_spec_tokens(full)
+def test_tool_spec_token_estimate_is_explicit_chars_over_four() -> None:
+    full = [spec.model_dump(mode="json") for spec in _specs()]
+    assert estimate_tool_spec_tokens(full) > 0
     # The estimate is an explicit chars/4 measure, not a provider measurement.
     payload = json.dumps(full, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     assert estimate_tool_spec_tokens(full) == -(-len(payload) // 4)

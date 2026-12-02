@@ -1,10 +1,9 @@
-"""Per-turn task scoping: tools, skill recommendations and cap reports.
+"""Task helpers: skill recommendation, cap reports and tool-spec estimates.
 
-Nothing here calls a model or changes a provider. The classifier is a small,
-deterministic keyword pass over the user's own words; the tool sets are
-allowlists of already-registered tool names. The chat turn advertises only the
-selected subset, which keeps the full catalogue off the wire for ordinary
-replies without changing how the model provider builds requests.
+Nothing here calls a model or changes a provider. The keyword classifier and
+scope allowlists remain as explicit helpers, but the conversation loop no
+longer filters tools by them: every turn advertises the full catalogue (#143)
+and the approval classifier decides what may run.
 """
 
 from __future__ import annotations
@@ -163,9 +162,9 @@ def _normalize(text: str) -> str:
 def classify_tool_scope(text: str) -> str:
     """Choose one of :data:`SCOPE_TOOLS` from the user's words only.
 
-    No keyword hit (including a bare greeting) means a no-tool conversation
-    turn. An unrecognized but clearly non-trivial request falls back to the
-    curated GENERAL scope, never to the full registry.
+    This is an explicit helper for callers that want a keyword-derived scope.
+    The conversation loop no longer filters tools with it (#143): a turn gets
+    the full catalogue regardless of the latest message.
     """
     value = _normalize(text)
     if not value.strip() or _CHAT_ONLY.fullmatch(value.strip()):
@@ -186,9 +185,9 @@ def select_tool_specs(
 ) -> list[dict[str, Any]]:
     """Dump only the specs allowlisted for ``scope``, in registry order.
 
-    ``extra`` names the tools an explicit action request needs (for example a
-    bare "send again" classified as chat still gets the message tool). It never
-    widens to the full catalogue.
+    ``extra`` names additional tools a caller knows it needs. This is an
+    explicit subsetting helper; the conversation loop passes the full
+    catalogue directly and does not call it (#143).
     """
     allowed = set(SCOPE_TOOLS.get(scope, frozenset())) | set(extra)
     return [

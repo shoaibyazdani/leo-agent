@@ -413,20 +413,14 @@ def test_system_prompt_points_to_task_store_not_binary_database() -> None:
     assert "SQLite" in prompt and "do not grep" in prompt.lower()
 
 
-def test_chat_scope_prompt_does_not_advertise_withheld_tools() -> None:
-    """S5: the chat prompt says no tools were selected, so it must not then
-    describe how to call preview_local_file or http_json."""
-    prompt = LeoApp.__new__(LeoApp)._conversation_system_prompt(tool_scope="chat")
-    assert "No tools were selected for this turn" in prompt
-    assert "PREVIEWS:" not in prompt
-    assert "preview_local_file" not in prompt
-    assert "file:// or hand-written 127.0.0.1" not in prompt
-    assert "WEB JSON:" not in prompt
-    assert "http_json" not in prompt
-    # The scopes that do advertise those tools keep their instructions.
-    other = LeoApp.__new__(LeoApp)._conversation_system_prompt(tool_scope="read")
-    assert "PREVIEWS:" in other
-    assert "WEB JSON:" in other
+def test_system_prompt_always_describes_the_advertised_tools() -> None:
+    """#143: every turn gets the full catalogue, so the prompt always describes it."""
+    prompt = LeoApp.__new__(LeoApp)._conversation_system_prompt()
+    assert "PREVIEWS:" in prompt
+    assert "preview_local_file" in prompt
+    assert "WEB JSON:" in prompt
+    assert "http_json" in prompt
+    assert "task_list" in prompt and "task_status" in prompt
 
 
 def test_system_prompt_requires_real_issue_numbers_and_parked_tasks() -> None:
