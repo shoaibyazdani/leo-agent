@@ -1,0 +1,143 @@
+"""Memory change notice: one plain-text line per durable memory change.
+
+The notice is event-driven: ``MemoryStore.emit_change`` publishes
+``memory.changed`` and this subscriber renders it. The tests exercise the real
+renderer and a fake adapter, so the exact chat text is proven rather than
+assumed.
+"""
+
+from __future__ import annotations
+
+from types import SimpleNamespace
+
+import pytest
+
+from leo.config import Settings
+from leo.contracts import TurnContext, reset_turn_context, set_turn_context
+from leo.events import Event
+from leo.memory.change_notice import MemoryChangeNotice, render
+
+
+class FakeAdapter:
+    channel = "telegram"
+
+    def __init__(self) -> None:
+        self.sent: list[tuple[str, str, bool]] = []
+        self.plain_text = False
+        self.fail = False
+
+    async def send(self, target: str, text: str, *, silent: bool = False,
+                   plain_text: bool = False):
+        if self.fail:
+            raise RuntimeError("network down")
+        self.sent.append((target, text, silent))
+        self.plain_text = plain_text
+        return {"message_id": "1"}
+
+
+class FakeGateway:
+    def __init__(self, adapters: dict) -> None:
+        self.adapters = adapters
+
+    def _adapter(self, channel: str):
+        if channel not in self.adapters:
+            raise RuntimeError("no adapter")
+        return self.adapters[channel]
+
+
+@pytest.fixture
+def env():
+    settings = Settings()
+    settings.memory.notice.enabled = True
+    adapter = FakeAdapter()
+    notice = MemoryChangeNotice(FakeGateway({"telegram": adapter}), settings)
+    return SimpleNamespace(notice=notice, adapter=adapter, settings=settings)
+
+
+def _event(action: str, content: str, version: int = 1) -> Event:
+    return Event(
+        topic="memory.changed",
+        source="memory",
+        payload={
+            "action": action,
+            "actor": "memory",
+            "record": {"id": "mem_x", "content": content, "version": version},
+        },
+    )
+
+
+def test_render_uses_the_operator_verbs() -> None:
+    assert render("created", {"content": "never merge a PR"}) == 'saved — "never merge a PR"'
+    assert render("deleted", {"content": "old fact"}) == 'removed — "old fact"'
+    # A version above 1 is the "updated" case and says which version it is now.
+    assert render("updated", {"content": "fixed", "version": 3}) == 'updated — "fixed" (v3)'
+    # Housekeeping is not the operator's news.
+    assert render("consolidated-duplicate", {"content": "x"}) == ""
+    assert render("created", {"content": "   "}) == ""
+
+
+async def test_a_save_is_announced_on_the_asking_chat(env) -> None:
+    turn = TurnContext(principal="chat", channel="telegram", target="525083981")
+    token = set_turn_context(turn)
+    try:
+        assert await env.notice.on_changed(_event("created", "never merge a PR myself")) is True
+    finally:
+        reset_turn_context(token)
+    target, text, silent = env.adapter.sent[0]
+    assert target == "525083981"
+    assert text == '🧠 Memory saved — "never merge a PR myself"'
+    assert silent is True
+    # A record's own words must not be read as Markdown.
+    assert env.adapter.plain_text is True
+
+
+async def test_a_removal_is_announced_too(env) -> None:
+    turn = TurnContext(principal="chat", channel="telegram", target="525083981")
+    token = set_turn_context(turn)
+    try:
+        assert await env.notice.on_changed(_event("deleted", "hungerg-free is a good default"))
+    finally:
+        reset_turn_context(token)
+    assert env.adapter.sent[0][1] == (
+        '🧠 Memory removed — "hungerg-free is a good default"'
+    )
+
+
+async def test_an_identical_line_is_held_back(env) -> None:
+    turn = TurnContext(principal="chat", channel="telegram", target="525083981")
+    token = set_turn_context(turn)
+    try:
+        assert await env.notice.on_changed(_event("created", "same fact")) is True
+        assert await env.notice.on_changed(_event("created", "same fact")) is False
+    finally:
+        reset_turn_context(token)
+    assert len(env.adapter.sent) == 1
+
+
+async def test_disabled_by_config(env) -> None:
+    env.settings.memory.notice.enabled = False
+    turn = TurnContext(principal="chat", channel="telegram", target="525083981")
+    token = set_turn_context(turn)
+    try:
+        assert await env.notice.on_changed(_event("created", "quiet")) is False
+    finally:
+        reset_turn_context(token)
+    assert env.adapter.sent == []
+
+
+async def test_no_chat_configured_is_silent(env) -> None:
+    # No turn context and no notify channel: nothing is guessed.
+    assert await env.notice.on_changed(_event("created", "background write")) is False
+    assert env.adapter.sent == []
+    assert env.notice.stats()["skipped"] == 1
+
+
+async def test_a_failed_send_is_counted_not_raised(env) -> None:
+    env.adapter.fail = True
+    turn = TurnContext(principal="chat", channel="telegram", target="525083981")
+    token = set_turn_context(turn)
+    try:
+        assert await env.notice.on_changed(_event("created", "boom")) is False
+    finally:
+        reset_turn_context(token)
+    assert env.notice.failed == 1

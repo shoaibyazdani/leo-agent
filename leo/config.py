@@ -559,6 +559,22 @@ class StorageConfig(BaseModel):
     tool_content_chars: int = Field(default=4_000, ge=500, le=100_000)
 
 
+class MemoryNoticeConfig(BaseModel):
+    """One-line chat log when a durable memory is saved, updated or removed.
+
+    A write is otherwise invisible until it changes a future answer, so the
+    operator sees ``\U0001f9e0 Memory saved — "…"`` on the chat that caused it.
+    A repeat of the identical line is held back for ``min_interval_seconds`` so
+    a supersede (created + updated in one accept) cannot double-post. Off by
+    default: a headless deployment has no chat to write into.
+    """
+
+    enabled: bool = False
+    prefix: str = "\U0001f9e0 Memory"
+    silent: bool = True
+    min_interval_seconds: float = Field(default=5.0, ge=0.0, le=3600.0)
+
+
 class MemoryConfig(BaseModel):
     """Durable-memory upkeep (#81). Recall itself always runs; this only
     controls the background dedupe/merge/expiry pass on LEO's scheduler."""
@@ -566,6 +582,7 @@ class MemoryConfig(BaseModel):
     upkeep_enabled: bool = True
     # Hourly by default. The pass is local and cheap; it never calls a model.
     upkeep_cron: str = "17 * * * *"
+    notice: MemoryNoticeConfig = Field(default_factory=MemoryNoticeConfig)
 
 
 class AgentRuntimeConfig(BaseModel):

@@ -21,6 +21,7 @@ Deliberate properties:
 
 from __future__ import annotations
 
+import re as _re
 import time
 from collections.abc import Mapping
 from typing import Any
@@ -31,6 +32,17 @@ from ..logging import get_logger
 _LOG = get_logger(__name__)
 
 DEFAULT_PREFIX = "\U0001f4da Reading skill"
+
+
+def display_name(name: str) -> str:
+    """Human form of a skill id.
+
+    Skill ids are slugs (``approval_friction_analysis``); the operator should read
+    a title (``Approval Friction Analysis``). Words are split on underscores,
+    hyphens and whitespace, then capitalised.
+    """
+    words = [w for w in _re.split(r"[_\-\s]+", str(name or "").strip()) if w]
+    return " ".join(w[:1].upper() + w[1:] for w in words)
 
 
 class SkillReadNotice:
@@ -116,26 +128,34 @@ class SkillReadNotice:
         if not callable(send):
             return False
         prefix = str(getattr(cfg, "prefix", DEFAULT_PREFIX) or DEFAULT_PREFIX).strip()
-        text = f"{prefix} {skill}"
+        text = f"{prefix} {display_name(skill)}"
         silent = bool(getattr(cfg, "silent", True))
-        try:
-            await send(target, text, silent=silent)
-        except TypeError:
+        # Skill ids are slugs ("approval_friction_analysis"). Sending them with
+        # Telegram's parse_mode turns the underscores into italics and the chat
+        # shows "approvalfrictionanalysis", so this line is carried as literal
+        # text; the id itself is rendered as a title. Adapters that do not take
+        # the flag fall back to keyword-less send.
+        for kwargs in (
+            {"silent": silent, "plain_text": True},
+            {"silent": silent},
+            {},
+        ):
             try:
-                await send(target, text)  # adapter without the silent keyword
+                await send(target, text, **kwargs)
+            except TypeError:
+                continue
             except Exception as exc:  # noqa: BLE001 - cosmetic only
                 self.failed += 1
                 _LOG.info("skill read notice failed",
                           extra={"skill": skill, "error": str(exc)})
                 return False
-        except Exception as exc:  # noqa: BLE001 - cosmetic only
-            self.failed += 1
-            _LOG.info("skill read notice failed",
-                      extra={"skill": skill, "error": str(exc)})
-            return False
-        self._last[key] = now
-        self.sent += 1
-        return True
+            self._last[key] = now
+            self.sent += 1
+            return True
+        self.failed += 1
+        _LOG.info("skill read notice failed",
+                  extra={"skill": skill, "error": "adapter rejected every send signature"})
+        return False
 
     def stats(self) -> dict[str, Any]:
         return {"enabled": self.enabled, "sent": self.sent, "failed": self.failed}

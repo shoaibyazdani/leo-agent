@@ -1,0 +1,185 @@
+"""One-line chat log whenever durable memory is written or removed.
+
+A memory write is otherwise invisible: the note lands in SQLite and the operator
+only notices it when it changes a future answer. Hermes-style visibility means a
+short line on the chat that caused the change, and the same line when LEO saves
+something on its own initiative:
+
+    🧠 Memory saved — "never merge a PR myself; Shoaib merges"
+    🧠 Memory updated — "beam-free is the default" (v2)
+    🧠 Memory removed — "hungerg-free is a good default"
+
+Deliberate properties:
+
+* Event-driven. ``MemoryStore.emit_change`` publishes ``memory.changed`` for
+  every path (tool write, accepted learning proposal, consolidation, expiry), so
+  one subscriber covers manual and automatic writes instead of each caller
+  remembering to announce.
+* The asking chat first. The turn context still identifies the conversation when
+  a tool call writes; a background pass falls back to the configured notify
+  channel and then stays silent rather than guessing a destination.
+* Plain text and bounded. The line carries a record's own words, so it is sent
+  literally (Telegram Markdown would eat quotes/underscores) and capped.
+* Cosmetic only. A failed send is counted and logged; it never fails the write
+  that produced it, and a duplicate line inside ``min_interval_seconds`` is
+  held back so a supersede (created + updated) cannot double-post.
+"""
+
+from __future__ import annotations
+
+import re
+import time
+from collections.abc import Mapping
+from typing import Any
+
+from ..contracts import current_turn_context
+from ..logging import get_logger
+
+_LOG = get_logger(__name__)
+
+DEFAULT_PREFIX = "\U0001f9e0 Memory"
+GIST_CHARS = 90
+
+#: Actions worth a chat line. ``consolidated-duplicate`` and ``expired`` are
+#: housekeeping the operator did not ask for; the durable event is the record.
+_VERBS: dict[str, str] = {
+    "created": "saved",
+    "updated": "updated",
+    "deleted": "removed",
+}
+
+_WS = re.compile(r"\s+")
+
+
+def _gist(text: Any) -> str:
+    """Collapse a record's content to one short quoted phrase."""
+    clean = _WS.sub(" ", str(text or "")).strip()
+    if len(clean) > GIST_CHARS:
+        clean = clean[: GIST_CHARS - 1].rstrip() + "\u2026"
+    return clean.replace('"', "'")
+
+
+def render(action: str, record: Mapping[str, Any] | None) -> str:
+    """The exact chat line for one change, or "" when it is housekeeping."""
+    verb = _VERBS.get(str(action or "").strip().lower())
+    if not verb:
+        return ""
+    data = record if isinstance(record, Mapping) else {}
+    gist = _gist(data.get("content"))
+    if not gist:
+        return ""
+    line = f'{verb} \u2014 "{gist}"'
+    if verb == "updated":
+        try:
+            version = int(data.get("version") or 0)
+        except (TypeError, ValueError):
+            version = 0
+        if version > 1:
+            line += f" (v{version})"
+    return line
+
+
+class MemoryChangeNotice:
+    """Post one line per durable memory change on the operator's chat."""
+
+    def __init__(self, gateway: Any, settings: Any) -> None:
+        self.gateway = gateway
+        self.settings = settings
+        self.sent = 0
+        self.failed = 0
+        self.skipped = 0
+        self._last: dict[tuple[str, str, str], float] = {}
+
+    # -- configuration ------------------------------------------------------
+    @property
+    def config(self) -> Any:
+        return getattr(getattr(self.settings, "memory", None), "notice", None)
+
+    @property
+    def enabled(self) -> bool:
+        cfg = self.config
+        return bool(cfg is not None and getattr(cfg, "enabled", False))
+
+    def _dedupe_seconds(self) -> float:
+        try:
+            return max(0.0, float(getattr(self.config, "min_interval_seconds", 5.0)))
+        except (TypeError, ValueError):
+            return 5.0
+
+    # -- routing ------------------------------------------------------------
+    def _destination(self) -> tuple[str, str]:
+        turn = current_turn_context()
+        channel = str(getattr(turn, "channel", "") or "").strip() if turn else ""
+        target = str(getattr(turn, "target", "") or "").strip() if turn else ""
+        if channel and target:
+            return channel, target
+        notify = getattr(getattr(self.settings, "security", None), "notify", None)
+        if notify is not None and bool(getattr(notify, "enabled", False)):
+            return (
+                str(getattr(notify, "channel", "") or "").strip(),
+                str(getattr(notify, "target", "") or "").strip(),
+            )
+        return "", ""
+
+    # -- sending ------------------------------------------------------------
+    async def on_changed(self, event: Any) -> bool:
+        """EventBus handler for ``memory.changed``. Returns True when posted."""
+        if not self.enabled:
+            return False
+        payload = getattr(event, "payload", None)
+        if not isinstance(payload, Mapping):
+            return False
+        body = render(payload.get("action"), payload.get("record"))
+        if not body:
+            self.skipped += 1
+            return False
+        channel, target = self._destination()
+        if not (channel and target):
+            self.skipped += 1
+            return False
+        prefix = str(getattr(self.config, "prefix", DEFAULT_PREFIX) or DEFAULT_PREFIX).strip()
+        text = f"{prefix} {body}"
+        key = (channel, target, text)
+        now = time.monotonic()
+        window = self._dedupe_seconds()
+        last = self._last.get(key)
+        if last is not None and window and now - last < window:
+            self.skipped += 1
+            return False
+        try:
+            adapter = self.gateway._adapter(channel)  # noqa: SLF001 - same package
+        except Exception:  # noqa: BLE001 - an unknown channel is not reportable
+            self.skipped += 1
+            return False
+        send = getattr(adapter, "send", None)
+        if not callable(send):
+            self.skipped += 1
+            return False
+        silent = bool(getattr(self.config, "silent", True))
+        for kwargs in ({"silent": silent, "plain_text": True}, {"silent": silent}, {}):
+            try:
+                await send(target, text, **kwargs)
+            except TypeError:
+                continue
+            except Exception as exc:  # noqa: BLE001 - cosmetic only
+                self.failed += 1
+                _LOG.info("memory change notice failed",
+                          extra={"action": payload.get("action"), "error": str(exc)})
+                return False
+            self._last[key] = now
+            self.sent += 1
+            return True
+        self.failed += 1
+        _LOG.info("memory change notice failed",
+                  extra={"action": payload.get("action"),
+                         "error": "adapter rejected every send signature"})
+        return False
+
+    def stats(self) -> dict[str, Any]:
+        return {
+            "enabled": self.enabled, "sent": self.sent,
+            "failed": self.failed, "skipped": self.skipped,
+        }
+
+
+__all__ = ["MemoryChangeNotice", "render", "DEFAULT_PREFIX"]
