@@ -1972,6 +1972,88 @@ class LeoApp:
             command=str(text or "")[:80],
         )
 
+    def _live_reporter(self, channel: str) -> ProgressReporter | None:
+        """A per-turn reporter that owns the answer text, when configured.
+
+        One reporter per turn is deliberate: the app-wide reporter is a single
+        object, and two concurrent chats must not edit each other's card.
+        """
+        cfg = getattr(self.settings, "streaming", None)
+        if not cfg or not bool(getattr(cfg, "enabled", False)):
+            return None
+        channels = tuple(str(item) for item in (getattr(cfg, "channels", None) or ()))
+        if str(channel) not in channels:
+            return None
+        adapter = getattr(self.gateway, "adapters", {}).get(str(channel))
+        if not callable(getattr(adapter, "edit_message_text", None)):
+            return None
+        reporter = ProgressReporter(self.gateway, self.settings)
+        reporter.enable_live(True)
+        return reporter
+
+    async def _ask_streamed_reply(
+        self,
+        text: str,
+        *,
+        channel: str,
+        subject: str | None,
+        conversation_id: str | None,
+        attachments: list[Any] | None,
+        turn: TurnContext,
+        persist_user: bool,
+        persisted_user_row_id: int | None,
+        reporter: ProgressReporter,
+    ) -> dict[str, Any]:
+        """Consume ``ask_stream`` for a chat turn and return the final payload.
+
+        The blocking ``ask`` shape is preserved so the outbox delivery path does
+        not need a second branch: ``content``, ``status`` and ``command_result``
+        come from the terminal event. Approval cards are delivered by the
+        notifier, exactly as in the blocking path; their stream events are
+        informational here.
+        """
+        final: dict[str, Any] = {}
+        error: dict[str, Any] = {}
+        resolved_id = conversation_id
+        try:
+            async for event in self.ask_stream(
+                text,
+                channel=channel,
+                subject=subject,
+                conversation_id=conversation_id,
+                attachments=attachments,
+                turn=turn,
+                persist_user=persist_user,
+                persisted_user_row_id=persisted_user_row_id,
+                progress=reporter,
+            ):
+                kind = event.get("type")
+                if kind == "run.started":
+                    resolved_id = event.get("conversation_id") or resolved_id
+                elif kind == "message.finished":
+                    final = event
+                elif kind == "error":
+                    error = event
+        finally:
+            # A stream that ended before its own terminal handler must not
+            # leave the live card's ticker running until the stall backstop.
+            if reporter.stats().get("active"):
+                await reporter.end("failed")
+        if final:
+            answer = dict(final)
+            answer["conversation_id"] = resolved_id or final.get("conversation_id")
+            answer.setdefault("command_result", None)
+            return answer
+        if error:
+            message = str(error.get("message") or "the model did not return an answer")
+            return {
+                "conversation_id": resolved_id,
+                "content": f"⚠️ {message}",
+                "status": str(error.get("status") or "error"),
+                "command_result": None,
+            }
+        raise RuntimeError("stream ended without a final message")
+
     async def _gateway_reply(self, payload: dict[str, Any]) -> dict[str, Any]:
         """Answer one admitted inbound message durably, then send its reply."""
         channel = str(payload.get("channel") or "")
@@ -2033,19 +2115,32 @@ class LeoApp:
             ingress_row_id = int(payload["message_id"]) if payload.get("message_id") else None
         except (TypeError, ValueError):
             ingress_row_id = None
-        answer = await self.ask(
-            text + reply_context,
-            channel=channel,
-            subject=str(subject),
-            conversation_id=payload.get("conversation_id"),
-            attachments=payload.get("attachments") or None,
-            turn=turn,
-            reply_to=payload.get("reply_ref"),
+        # A configured chat channel streams the answer into the same card that
+        # shows the work. Everything else keeps the blocking ask path.
+        live_reporter = self._live_reporter(channel)
+        turn_kwargs: dict[str, Any] = {
+            "channel": channel,
+            "subject": str(subject),
+            "conversation_id": payload.get("conversation_id"),
+            "attachments": payload.get("attachments") or None,
+            "turn": turn,
             # Without a usable ingress row id there is nothing to reuse, so the
             # turn must write its own user row rather than losing the message.
-            persist_user=ingress_row_id is None,
-            persisted_user_row_id=ingress_row_id,
-        )
+            "persist_user": ingress_row_id is None,
+            "persisted_user_row_id": ingress_row_id,
+        }
+        if live_reporter is None:
+            answer = await self.ask(
+                text + reply_context,
+                reply_to=payload.get("reply_ref"),
+                **turn_kwargs,
+            )
+        else:
+            answer = await self._ask_streamed_reply(
+                text + reply_context,
+                reporter=live_reporter,
+                **turn_kwargs,
+            )
         # The outbox id is the stable idempotency key: a retried drain can
         # replay the same external send without delivering it twice.
         idempotency_key = payload.get("idempotency_key") or payload.get("outbox_id")
@@ -2057,8 +2152,25 @@ class LeoApp:
             command_result, Mapping) else None
         reply_markup = dict(markup) if isinstance(markup, Mapping) else None
         reply_to = payload.get("reply_ref")
+        streamed_card = ""
+        if live_reporter is not None and live_reporter.owns_reply:
+            # The final answer already replaced the live card. Finalizing it
+            # through gateway.send keeps the normal authorization and delivery
+            # receipt; a slash result that needs a keyboard is the one exception.
+            if (
+                reply_markup is None
+                and command_result is None
+                and str(answer.get("status") or "") == "completed"
+            ):
+                streamed_card = live_reporter.message_id
+            else:
+                await live_reporter.discard()
         sent = await self.gateway.send(
-            channel, str(target), str(answer.get("content") or ""),
+            channel, str(target),
+            # Finalizing a live card must re-send the card's own render (📍 +
+            # steps + ✍️), not the bare answer: the edit would otherwise erase
+            # the work log the operator was watching.
+            live_reporter.delivered_text if streamed_card else str(answer.get("content") or ""),
             subject=str(subject), idempotency_key=idempotency_key,
             reply_markup=reply_markup, reply_to=reply_to,
             # A forum topic is a destination, not decoration: without it the
@@ -2068,6 +2180,7 @@ class LeoApp:
             # The turn above already persisted the final answer; this call is
             # the delivery receipt (kv idempotency), not a second message row.
             persist_message=False,
+            edit_message_id=streamed_card or None,
         )
         delivered = bool(sent.get("success", False)) if isinstance(sent, dict) else False
         if not delivered:
@@ -5237,6 +5350,7 @@ class LeoApp:
         turn: TurnContext | None = None,
         persist_user: bool = True,
         persisted_user_row_id: int | None = None,
+        progress: ProgressReporter | None = None,
     ) -> AsyncIterator[dict[str, Any]]:
         """Stream a chat turn as typed events.
 
@@ -5270,6 +5384,7 @@ class LeoApp:
                 turn=turn,
                 persist_user=persist_user,
                 persisted_user_row_id=persisted_user_row_id,
+                progress=progress,
             ):
                 yield event
         finally:
@@ -5287,9 +5402,11 @@ class LeoApp:
         turn: TurnContext,
         persist_user: bool = True,
         persisted_user_row_id: int | None = None,
+        progress: ProgressReporter | None = None,
     ) -> AsyncIterator[dict[str, Any]]:
         run_id = new_id("run")
-        await self.progress.begin(channel, str(subject or ""), self.round_budget)
+        reporter = progress or self.progress
+        await reporter.begin(channel, str(subject or ""), self.round_budget)
         # Same compatibility snapshot as ask(); authority is the ContextVar.
         self._turn_origin = self._legacy_origin_snapshot(
             turn, subject=subject, channel=channel
@@ -5377,6 +5494,7 @@ class LeoApp:
                 cancellation_guard()
                 # Close the run before the client can observe the terminal
                 # event, exactly as in the model-backed path.
+                await reporter.end("done")
                 self._end_run(run_id, status)
                 yield ev(
                     type="message.finished", content=content, provider="slash", model="",
@@ -5457,7 +5575,7 @@ class LeoApp:
                     "UPDATE conversations SET updated_at=? WHERE id=?",
                     (utcnow(), conversation_id),
                 )
-                await self.progress.end("done")
+                await reporter.end("done")
                 await self.events.emit(
                     "chat.completed", conversation_id=conversation_id,
                     channel=channel, provider="memory",
@@ -5694,6 +5812,7 @@ class LeoApp:
                         marker = dsml_index(safe)
                         lead = safe[:marker]
                         if lead:
+                            await reporter.stream(lead)
                             yield ev(type="message.delta", delta=lead,
                                      message_id=conversation_id)
                         pieces.append(safe)
@@ -5704,6 +5823,7 @@ class LeoApp:
                     if len(safe) > 128:
                         chunk_text, tail = safe[:-128], safe[-128:]
                         pieces.append(chunk_text)
+                        await reporter.stream(chunk_text)
                         yield ev(type="message.delta", delta=chunk_text, message_id=conversation_id)
                     else:
                         tail = safe
@@ -5717,6 +5837,7 @@ class LeoApp:
                 if tail:
                     final_chunk = self._redact(tail)
                     pieces.append(final_chunk)
+                    await reporter.stream(final_chunk)
                     yield ev(type="message.delta", delta=final_chunk, message_id=conversation_id)
                 reasoning_seen = reasoning_seen or round_reasoning_seen
                 # Explicit final state for this model segment: an empty
@@ -5737,6 +5858,7 @@ class LeoApp:
                 if dsml_seen and held:
                     trailing, _ = extract_dsml_tool_calls("".join(held))
                     if trailing:
+                        await reporter.stream(trailing)
                         yield ev(type="message.delta", delta=trailing,
                                  message_id=conversation_id)
                 provider_name = self.router.last_stream_provider or provider_name
@@ -5813,7 +5935,7 @@ class LeoApp:
                 pending_calls = []  # this round's results are about to be fed back
                 # Same narration contract as ask(): the streaming turn's card
                 # carries the model's own status sentence, not only tool rows.
-                self.progress.narrate(content)
+                reporter.narrate(content)
                 # Stable, unique ids let cancellation pair every persisted
                 # assistant tool call with an explicit result row. Duplicate
                 # ids from the model are rewritten here so both calls survive.
@@ -5875,7 +5997,7 @@ class LeoApp:
                             correlation_id=conversation_id, task_id=conversation_id,
                             **turn.tool_fields(),
                         )
-                        self.progress.tool_started(name, arguments)
+                        reporter.tool_started(name, arguments)
                         try:
                             try:
                                 if await self._turn_stop_requested(conversation_id, turn_started):
@@ -5884,10 +6006,10 @@ class LeoApp:
                                     self.executor.execute(call), conversation_id, turn_started
                                 )
                             finally:
-                                self.progress.tool_finished()
+                                reporter.tool_finished()
                             if not call_cap:
                                 call_cap = self._tool_call_cap_error(result)
-                            self.progress.note(name, arguments, getattr(result, "success", None))
+                            reporter.note(name, arguments, getattr(result, "success", None))
                             result_content = json.dumps(result.model_dump(mode="json"), default=str)
                         except ApprovalRequired as exc:
                             result_content = json.dumps({"approval_required": exc.approval_id, "reason": exc.reason})
@@ -6007,7 +6129,10 @@ class LeoApp:
             # attempted by a client while it handles that event is rejected
             # (the run is no longer live) instead of being accepted and then
             # contradicted by run.finished=completed and a durable answer.
-            await self.progress.end("done")
+            # Hand the authoritative answer to the live card before closing it:
+            # streamed deltas are a view, this persisted content is the truth.
+            reporter.final_answer(self._redact(content))
+            await reporter.end("done")
             self._end_run(run_id, final_status)
             yield ev(
                 type="message.finished", content=self._redact(content),
@@ -6036,7 +6161,7 @@ class LeoApp:
                     await db.execute("DELETE FROM messages WHERE id=?", (final_row_id,))
                 except Exception:  # terminal events must survive a cleanup failure
                     _LOG.debug("cancelled run row cleanup failed", exc_info=True)
-            await self.progress.end("stopped")
+            await reporter.end("stopped")
             yield ev(type="status", status="cancelled")
             self._end_run(run_id, "cancelled")
             yield ev(type="run.finished", status="cancelled")
@@ -6046,7 +6171,7 @@ class LeoApp:
             # seal on. Leaving the run registered made a later /stop target a
             # turn that no longer existed.
             await self._clear_turn_stop(conversation_id)
-            await self.progress.end("stopped")
+            await reporter.end("stopped")
             stopped_content = "⏹ Stopped at your request."
             await db.execute(
                 "INSERT INTO messages(conversation_id,role,content,metadata,created_at) "
@@ -6084,7 +6209,7 @@ class LeoApp:
                 else "failed"
             )
             self._end_run(run_id, status)
-            await self.progress.end("failed")
+            await reporter.end("failed")
             message = self._redact(str(exc))[:500]
             # Persist one truthful terminal row so the conversation is not left
             # with only a user message and an error the client may never see.

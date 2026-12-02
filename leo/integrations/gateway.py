@@ -1119,6 +1119,7 @@ class Gateway:
         reply_to: str | None = None,
         thread_id: str | None = None,
         persist_message: bool = True,
+        edit_message_id: str | None = None,
     ) -> dict[str, Any]:
         """Send one outbound message through the channel's adapter.
 
@@ -1135,6 +1136,10 @@ class Gateway:
         ``persist_message=False`` records the idempotency receipt without
         writing a conversation row: the agent turn that produced the text
         already persisted it, and a second row would replay the answer.
+
+        ``edit_message_id`` finalizes a live card in place through the same
+        authorization and receipt path as any other outbound message. If the
+        edit is refused the old card is removed and the text is sent normally.
         """
         adapter = self._adapter(channel)
         subject = subject or str(target)
@@ -1174,6 +1179,10 @@ class Gateway:
             send_arguments["reply_to"] = str(reply_to)
         if thread:
             send_arguments["thread_id"] = thread
+        if edit_message_id:
+            # Reusing a live card is part of the destination: an approval for
+            # one message must not be replayed against another.
+            send_arguments["edit_message_id"] = str(edit_message_id)
         if media_path is not None:
             # Keys are added only when media is actually attached so existing
             # text-only digests stay byte-identical (no spurious approval churn).
@@ -1219,14 +1228,43 @@ class Gateway:
                     **media_extra,
                 )
             else:
-                extra = {"reply_markup": reply_markup} if (
-                    reply_markup and _send_accepts_markup(adapter.send)
-                ) else {}
-                if reply_to and _send_accepts_reply_to(adapter.send):
-                    extra["reply_to"] = str(reply_to)
-                if thread:
-                    extra["thread_id"] = thread
-                result = await adapter.send(target, text, **extra)
+                edited = False
+                if edit_message_id and callable(getattr(adapter, "edit_message_text", None)):
+                    try:
+                        edited = bool(await adapter.edit_message_text(
+                            target, str(edit_message_id), str(text), reply_markup
+                        ))
+                    except TypeError:
+                        # Older adapters accept only (target, message_id, text).
+                        edited = bool(await adapter.edit_message_text(
+                            target, str(edit_message_id), str(text)
+                        ))
+                    except Exception:  # noqa: BLE001 - fall back to a normal send
+                        edited = False
+                if edited:
+                    result = {
+                        "channel": channel, "target": target_str,
+                        "success": True, "message_id": str(edit_message_id),
+                        "edited": True,
+                    }
+                else:
+                    if edit_message_id:
+                        # The card could not become the answer. Remove it so the
+                        # normal send below is not a second, truncated copy.
+                        delete = getattr(adapter, "delete_message", None)
+                        if callable(delete):
+                            try:
+                                await delete(target, str(edit_message_id))
+                            except Exception:  # noqa: BLE001 - best-effort cleanup
+                                pass
+                    extra = {"reply_markup": reply_markup} if (
+                        reply_markup and _send_accepts_markup(adapter.send)
+                    ) else {}
+                    if reply_to and _send_accepts_reply_to(adapter.send):
+                        extra["reply_to"] = str(reply_to)
+                    if thread:
+                        extra["thread_id"] = thread
+                    result = await adapter.send(target, text, **extra)
             if not isinstance(result, Mapping):
                 raise MessagingError(f"{channel} adapter returned an invalid send result")
         except Exception as exc:

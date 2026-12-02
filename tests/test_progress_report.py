@@ -22,6 +22,7 @@ class FakeAdapter:
         self.sent: list[tuple[str, str]] = []
         self.silent: list[bool] = []
         self.edits: list[tuple[str, str, str]] = []
+        self.deleted: list[tuple[str, str]] = []
         self.fail_send = False
 
     async def send(self, target: str, text: str, *, reply_markup=None, silent=False):
@@ -33,6 +34,10 @@ class FakeAdapter:
 
     async def edit_message_text(self, target: str, message_id: str, text: str, reply_markup=None):
         self.edits.append((str(target), str(message_id), text))
+        return True
+
+    async def delete_message(self, target: str, message_id: str) -> bool:
+        self.deleted.append((str(target), str(message_id)))
         return True
 
 
@@ -621,3 +626,108 @@ async def test_whatsapp_stall_is_not_reported_as_done(env) -> None:
     assert reporter.stats()["active"] is False
     assert not any(text.startswith("Done") for text in texts), texts
     assert any("No update for a while" in text for text in texts), texts
+
+
+# ---------------------------------------------------------------------------
+# Live answer inside the same card
+# ---------------------------------------------------------------------------
+
+
+def _live_reporter(env, *, min_chars: int = 20, max_chars: int = 3_800):
+    env.settings.streaming = SimpleNamespace(
+        enabled=True, channels=["telegram"], min_chars=min_chars,
+        interval_seconds=0.0, max_live_chars=max_chars,
+    )
+    reporter = ProgressReporter(env.gateway, env.settings)
+    reporter.enable_live(True)
+    return reporter
+
+
+async def test_live_answer_shares_the_card_with_the_work_log(env) -> None:
+    reporter = _live_reporter(env)
+    await reporter.begin("telegram", "100000001")
+    reporter.note("shell", {"command": "pytest -q"})
+    reporter.narrate("Running the suite")
+
+    await reporter.stream("The fix is in the splitter.")
+    assert len(env.adapter.sent) == 1
+    text = env.adapter.edits[-1][2] if env.adapter.edits else env.adapter.sent[0][1]
+    assert "📍 Running the suite" in text
+    assert "✍️ The fix is in the splitter." in text
+
+    reporter.final_answer("The fix is in the splitter.")
+    await reporter.end("done")
+
+    final = env.adapter.edits[-1][2]
+    assert reporter.owns_reply is True
+    assert "✅" in final
+    assert "✓ `shell`" in final
+    assert "📍 Running the suite" in final
+    assert "✍️ The fix is in the splitter." in final
+    assert env.adapter.deleted == []
+
+
+async def test_a_short_live_answer_does_not_open_a_card(env) -> None:
+    reporter = _live_reporter(env, min_chars=80)
+    await reporter.begin("telegram", "100000001")
+
+    await reporter.stream("ok")
+    reporter.final_answer("ok")
+    await reporter.end("done")
+
+    assert env.adapter.sent == []
+    assert reporter.owns_reply is False
+
+
+async def test_tool_round_narration_is_pinned_and_cleared_from_the_answer(env) -> None:
+    reporter = _live_reporter(env, min_chars=10)
+    await reporter.begin("telegram", "100000001")
+
+    await reporter.stream("I will inspect the logs before answering.")
+    reporter.narrate("I will inspect the logs before answering.")
+    reporter.tool_started("shell", {"command": "tail log"})
+    reporter.tool_finished()
+    reporter.note("shell", {"command": "tail log"})
+
+    await reporter.stream("The error is a timeout.")
+    reporter.final_answer("The error is a timeout.")
+    await reporter.end("done")
+
+    final = env.adapter.edits[-1][2]
+    assert "📍 I will inspect the logs before answering." in final
+    assert "✍️ The error is a timeout." in final
+    assert final.count("inspect the logs") == 1
+
+
+async def test_a_live_final_too_long_deletes_the_card_and_defers_delivery(env) -> None:
+    reporter = _live_reporter(env, min_chars=10, max_chars=500)
+    await reporter.begin("telegram", "100000001")
+
+    await reporter.stream("x" * 400)
+    reporter.final_answer("y" * 1_200)
+    await reporter.end("done")
+
+    assert reporter.owns_reply is False
+    assert env.adapter.deleted, "the oversized live card must be removed"
+
+
+async def test_a_refused_live_edit_deletes_the_card(env) -> None:
+    class Refusing(FakeAdapter):
+        async def edit_message_text(self, *args, **kwargs):
+            return False
+
+    adapter = Refusing()
+    env.settings.streaming = SimpleNamespace(
+        enabled=True, channels=["telegram"], min_chars=10,
+        interval_seconds=0.0, max_live_chars=3_800,
+    )
+    reporter = ProgressReporter(FakeGateway({"telegram": adapter}), env.settings)
+    reporter.enable_live(True)
+    await reporter.begin("telegram", "100000001")
+
+    await reporter.stream("x" * 40)
+    reporter.final_answer("The final answer.")
+    await reporter.end("done")
+
+    assert reporter.owns_reply is False
+    assert adapter.deleted, "a card that cannot be finalized must be removed"

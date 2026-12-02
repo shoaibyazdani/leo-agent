@@ -448,6 +448,21 @@ automation:
       - shoaibyazdani/leo-agent
     github_token_env: GITHUB_TOKEN
 
+streaming:
+  # The assistant's own text streams into the same working card that shows the
+  # tool rows: 📍 narration, the steps, then ✍️ the answer as it is written.
+  # Only an adapter with edit-in-place can do this (Telegram today); WhatsApp
+  # keeps its heartbeat plus one final message.
+  enabled: false
+  channels: [telegram]
+  # Short answers stay normal messages; a card for "Yes" is noise.
+  min_chars: 80
+  # Telegram accepts roughly one edit per second per chat.
+  interval_seconds: 1.2
+  # One live card must stay below Telegram's 4096-char cap. A longer answer is
+  # delivered through the normal split-message path instead.
+  max_live_chars: 3800
+
 server:
   # Channel turns answered at the same time. Each turn belongs to one
   # conversation; turns in the SAME conversation still run one at a time, in
