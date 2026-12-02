@@ -9,6 +9,7 @@ import subprocess
 import tempfile
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
@@ -266,13 +267,18 @@ async def test_agent_message_events(engine):
     engine.events = events
     engine.events.subscribe("agent.message", engine._on_message)
 
+    # Keep the queued task so the test can await the real publish instead of
+    # guessing how many event-loop turns a DB-backed emit takes.
+    queued: list[asyncio.Task[Any]] = []
+
     def handler(objective, context):
-        asyncio.create_task(context["send_message"]("qa", "please review"))
+        queued.append(asyncio.create_task(context["send_message"]("qa", "please review")))
         return {"output": "done", "evidence": evidence("done")}
 
     engine._handlers["general"] = handler
     result = await engine.delegate("Send a note", agent_id="general", context={"to_agent": "documentation"})
-    await asyncio.sleep(0)  # allow the queued message task to publish
+    assert queued, "handler did not queue its agent message"
+    await asyncio.gather(*queued)  # wait for the publish itself, not a fixed yield
 
     history = await events.history("agent.message")
     assert {e.payload["to_agent"] for e in history} == {"qa", "documentation"}

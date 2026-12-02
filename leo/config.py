@@ -565,8 +565,26 @@ class CuratorConfig(BaseModel):
     model: str = ""
 
 
+class SkillReadNoticeConfig(BaseModel):
+    """One-line chat notice when a skill is read ("\U0001f4da Reading skill X").
+
+    A skill read is otherwise invisible: the procedure lands in the prompt and
+    the operator never learns which one was used. The notice goes to the chat
+    that asked for the work, and a repeated read of the same skill is held back
+    for ``min_interval_seconds`` so a retry loop cannot flood the chat. Off by
+    default \u2014 a headless deployment has no chat to write into.
+    """
+
+    enabled: bool = False
+    prefix: str = "\U0001f4da Reading skill"
+    # Silently (no notification sound) keeps a working turn readable.
+    silent: bool = True
+    min_interval_seconds: float = Field(default=30.0, ge=0.0, le=3600.0)
+
+
 class SkillsConfig(BaseModel):
     curator: CuratorConfig = Field(default_factory=CuratorConfig)
+    read_notice: SkillReadNoticeConfig = Field(default_factory=SkillReadNoticeConfig)
 
 
 class WatcherConfig(BaseModel):

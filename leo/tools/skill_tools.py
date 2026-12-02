@@ -185,6 +185,15 @@ async def skill_read(args: dict[str, Any], ctx: dict[str, Any]) -> Any:
     # later skill_manage patch on its own.
     if not ctx.get("skip_read_mark"):
         mark_skill_read(name, target if target else None)
+    services = ctx.get("services")
+    notice = services.get("skill_read_notice") if isinstance(services, Mapping) else None
+    if notice is not None:
+        # Make the read visible in the asking chat instead of a silent prompt
+        # injection. Cosmetic: announce() never raises into the turn.
+        try:
+            await notice.announce(name, ctx)
+        except Exception:  # noqa: BLE001 - a log line must never fail a read
+            pass
     try:
         await skills.bump_usage(name, "views")
     except Exception:  # noqa: BLE001, S110 - telemetry must never fail a read
