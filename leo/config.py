@@ -535,6 +535,28 @@ class SelfImprovementConfig(BaseModel):
     unused_after_days: int = Field(default=30, ge=1, le=3650)
 
 
+class StorageConfig(BaseModel):
+    """Durable-state retention.
+
+    Events and deliveries are append-only by design, so without a pass the
+    audit/outbox tables outgrow the actual conversation data. Retention only
+    removes already-delivered records; pending work and recent rows stay.
+    """
+
+    retention_enabled: bool = True
+    # Daily at 03:30 UTC, after the nightly review at 03:00.
+    retention_cron: str = "30 3 * * *"
+    event_days: int = Field(default=30, ge=1, le=3650)
+    delivery_days: int = Field(default=14, ge=1, le=3650)
+    task_days: int = Field(default=180, ge=7, le=3650)
+    # Terminal task payloads keep their identity and audit row, but the bulky
+    # plan/history/evidence/result JSON is capped after this window.
+    task_payload_chars: int = Field(default=4_000, ge=500, le=100_000)
+    # Old tool output is data, not conversation: cap it after this window.
+    tool_content_days: int = Field(default=30, ge=1, le=3650)
+    tool_content_chars: int = Field(default=4_000, ge=500, le=100_000)
+
+
 class MemoryConfig(BaseModel):
     """Durable-memory upkeep (#81). Recall itself always runs; this only
     controls the background dedupe/merge/expiry pass on LEO's scheduler."""
@@ -773,6 +795,7 @@ class Settings(BaseModel):
     learning: LearningConfig = Field(default_factory=LearningConfig)
     memory: MemoryConfig = Field(default_factory=MemoryConfig)
     agents: AgentRuntimeConfig = Field(default_factory=AgentRuntimeConfig)
+    storage: StorageConfig = Field(default_factory=StorageConfig)
     skills: SkillsConfig = Field(default_factory=SkillsConfig)
     automation: AutomationConfig = Field(default_factory=AutomationConfig)
     server: ServerConfig = Field(default_factory=ServerConfig)

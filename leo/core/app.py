@@ -846,6 +846,9 @@ class LeoApp:
         # Memory upkeep: dedupe/merge/expire on the durable scheduler so the
         # store cannot grow stale duplicates forever (#81 R5).
         await self._register_memory_upkeep_schedule()
+        # Durable-state retention: prune delivered events/outbox rows and cap
+        # old terminal-task/tool payloads so the database cannot grow forever.
+        await self._register_state_retention_schedule()
         # Durable outbox turns are driven by app.ask and answered via Gateway.send.
         self.gateway.set_reply_handler(self._gateway_reply)
         # An interrupt-class command (/stop) is handled at admission time, not
@@ -2693,6 +2696,109 @@ class LeoApp:
         except Exception as exc:  # noqa: BLE001 - audit must not fail upkeep
             _LOG.warning("memory upkeep event failed", extra={"error": str(exc)})
         return report
+
+    async def _register_state_retention_schedule(self) -> None:
+        """Put durable-state retention on LEO's scheduler (idempotent)."""
+        try:
+            from ..tasks.scheduler import every_interval, parse_cron
+
+            cfg = getattr(self.settings, "storage", None)
+            if getattr(cfg, "retention_enabled", True) is False:
+                return
+            expression = str(getattr(cfg, "retention_cron", "30 3 * * *") or "30 3 * * *")
+            if every_interval(expression) is None:
+                parse_cron(expression)
+
+            worker = "state_retention"
+
+            async def retention_worker(task: Any, tasks_engine: Any) -> dict[str, Any]:
+                result = await self.state_retention()
+                evidence = [{
+                    "source": "state_retention",
+                    "claim": (
+                        f"pruned {result['events']} events, "
+                        f"{result['deliveries']} deliveries, "
+                        f"compacted {result['tasks']} tasks and "
+                        f"{result['messages']} tool rows"
+                    ),
+                    "task_id": getattr(task, "id", None),
+                }]
+                await tasks_engine.complete(
+                    getattr(task, "id"), result, evidence, note="state retention"
+                )
+                return result
+
+            self.tasks.register_worker(worker, retention_worker)
+            await self.scheduler.register_cron(
+                "state-retention", expression,
+                "Prune delivered events and compact old terminal task/tool payloads",
+                payload={"worker": worker, "source": "state-retention"},
+            )
+        except Exception as exc:  # noqa: BLE001 - optional upkeep never blocks boot
+            _LOG.warning("state retention could not be registered", extra={"error": str(exc)})
+
+    async def state_retention(self) -> dict[str, int]:
+        """Prune delivered state and cap old task/tool payloads.
+
+        Never deletes pending deliveries, live tasks or recent rows. Tool
+        output is data, so only old tool rows are truncated; user/assistant
+        messages are untouched.
+        """
+        cfg = getattr(self.settings, "storage", Settings().storage)
+        now = datetime.now(UTC)
+        event_cutoff = (now - timedelta(days=int(cfg.event_days))).isoformat()
+        delivery_cutoff = (now - timedelta(days=int(cfg.delivery_days))).isoformat()
+        task_cutoff = (now - timedelta(days=int(cfg.task_days))).isoformat()
+        tool_cutoff = (now - timedelta(days=int(cfg.tool_content_days))).isoformat()
+        payload_cap = int(cfg.task_payload_chars)
+        tool_cap = int(cfg.tool_content_chars)
+        counts = {"events": 0, "deliveries": 0, "outbox": 0, "tasks": 0, "messages": 0}
+
+        async with db.connection() as conn:
+            cursor = await conn.execute(
+                "DELETE FROM event_deliveries WHERE created_at < ? "
+                "AND status IN ('delivered','processed','failed','cancelled')",
+                (delivery_cutoff,),
+            )
+            counts["deliveries"] = max(0, int(cursor.rowcount or 0))
+            cursor = await conn.execute(
+                "DELETE FROM event_outbox WHERE created_at < ? "
+                "AND status IN ('processed','failed','cancelled')",
+                (delivery_cutoff,),
+            )
+            counts["outbox"] = max(0, int(cursor.rowcount or 0))
+            # Keep an event while any delivery/outbox row still references it,
+            # so a pending or failed consumer can still replay it.
+            cursor = await conn.execute(
+                "DELETE FROM events WHERE created_at < ? "
+                "AND NOT EXISTS (SELECT 1 FROM event_deliveries d WHERE d.event_id = events.id) "
+                "AND NOT EXISTS (SELECT 1 FROM event_outbox o WHERE o.id = events.id)",
+                (event_cutoff,),
+            )
+            counts["events"] = max(0, int(cursor.rowcount or 0))
+            cursor = await conn.execute(
+                "UPDATE tasks SET plan='[]', history='[]', checkpoints='[]', evidence='[]', "
+                "result=CASE WHEN result IS NULL THEN NULL ELSE substr(result, 1, ?) END "
+                "WHERE status IN ('completed','failed','cancelled') AND updated_at < ? "
+                "AND (plan != '[]' OR history != '[]' OR checkpoints != '[]' "
+                "OR evidence != '[]' OR length(result) > ?)",
+                (payload_cap, task_cutoff, payload_cap),
+            )
+            counts["tasks"] = max(0, int(cursor.rowcount or 0))
+            cursor = await conn.execute(
+                "UPDATE messages SET content=substr(content, 1, ?) "
+                "WHERE role='tool' AND created_at < ? AND length(content) > ?",
+                (tool_cap, tool_cutoff, tool_cap),
+            )
+            counts["messages"] = max(0, int(cursor.rowcount or 0))
+
+        try:
+            await self.events.emit(
+                "storage.retention.completed", **counts, actor="state-retention"
+            )
+        except Exception as exc:  # noqa: BLE001 - audit must not fail retention
+            _LOG.warning("state retention event failed", extra={"error": str(exc)})
+        return counts
 
     async def _learning_history_has_real_source(self) -> bool:
         """Whether durable history contains a non-harness channel at all."""
