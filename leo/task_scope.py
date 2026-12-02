@@ -133,7 +133,7 @@ _SCOPE_KEYWORDS: tuple[tuple[str, tuple[str, ...]], ...] = (
         "browser", "online search", "web search", "fetch the page",
     )),
     (OPS, (
-        "schedule", "reminder", "task ", "task list", "job", "run the task",
+        "schedule", "reminder", "cron", "task ", "task list", "job", "run the task",
         "agent", "remember", "memory", "cancel the run", "run status",
     )),
     (READ, (

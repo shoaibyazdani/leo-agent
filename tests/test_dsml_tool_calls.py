@@ -76,6 +76,39 @@ def test_a_truncated_block_never_leaves_markup_behind() -> None:
     assert not contains_dsml(clean)
 
 
+def test_fullwidth_bars_are_recognized_and_stripped() -> None:
+    """#139: a model re-emitted the sentinel with fullwidth bars (U+FF5C)."""
+    fullwidth = SHELL_BLOCK.replace("|", "\uff5c")
+    assert contains_dsml(fullwidth)
+    clean, calls = extract_dsml_tool_calls(f"Working.\n\n{fullwidth}\n\nDone.")
+    assert [(call["name"], call["arguments"]) for call in calls] == [
+        ("shell", {"command": "git status --porcelain=v1", "timeout": 60})
+    ]
+    assert clean == "Working.\n\nDone."
+    assert not contains_dsml(clean)
+
+
+def test_mixed_ascii_and_fullwidth_bars_parse() -> None:
+    mixed = (
+        '<｜DSML|calls><|DSML｜invoke name="calculator">'
+        '<｜DSML|parameter name="expression" string="true">21*2</|DSML｜parameter>'
+        "</｜DSML|invoke></|DSML｜calls>"
+    )
+    clean, calls = extract_dsml_tool_calls(mixed)
+    assert calls[0]["arguments"]["expression"] == "21*2"
+    assert clean == ""
+    assert not contains_dsml(clean)
+
+
+def test_a_truncated_fullwidth_block_never_leaks() -> None:
+    clean, calls = extract_dsml_tool_calls(
+        "before <\uff5cDSML\uff5ccalls><\uff5cDSML\uff5cinvoke name=\"shell\">oops"
+    )
+    assert calls == []
+    assert clean == "before"
+    assert not contains_dsml(clean)
+
+
 # ------------------------------------------------------------------- blocking
 class _DsmlThenAnswerRouter:
     def __init__(self) -> None:

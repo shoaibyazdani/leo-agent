@@ -23,6 +23,7 @@ from leo.task_scope import (
     CHAT,
     EDIT,
     GENERAL,
+    OPS,
     READ,
     SCOPE_TOOLS,
     SHELL,
@@ -68,6 +69,19 @@ def test_the_most_common_task_verbs_do_not_come_back_with_no_tools() -> None:
         scope = classify_tool_scope(phrase)
         assert scope != CHAT, phrase
         assert SCOPE_TOOLS[scope], phrase
+
+
+def test_an_explicit_cron_request_gets_the_scheduler_tools() -> None:
+    """#140: "trigger cron now" has no "schedule"/"job"/"reminder" word.
+
+    The classifier only knew "schedule" and "reminder" (plus a bare "job"), so
+    the turn came back as chat with zero tools and LEO truthfully said it could
+    not fire the run.
+    """
+    for phrase in ("trigger cron now", "run the cron now", "cron"):
+        scope = classify_tool_scope(phrase)
+        assert scope == OPS, phrase
+        assert "schedule_run_now" in SCOPE_TOOLS[scope], phrase
 
 
 def test_a_bare_write_verb_does_not_unlock_shell_or_write_tools() -> None:
