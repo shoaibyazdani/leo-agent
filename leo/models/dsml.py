@@ -17,8 +17,9 @@ tool calls and returns the surrounding text with every DSML fragment removed.
 The parser is deliberately forgiving: a truncated block, a stray ``invoke``
 outside a ``calls`` wrapper, or a malformed parameter still yields whatever
 calls can be recovered, and no ``<|DSML|`` markup survives in the returned
-text. That makes the function safe to use as a delivery guard as well as a
-recovery path.
+text. The sentinel's bars may be ASCII (``|``) or fullwidth (``｜``), in any
+combination; models have emitted both. That makes the function safe to use as
+a delivery guard as well as a recovery path.
 """
 
 from __future__ import annotations
@@ -31,21 +32,26 @@ from ..contracts import new_id
 
 DSML = "<|DSML|"
 
+# Some models emit the sentinel with fullwidth vertical bars (U+FF5C) instead of
+# ASCII pipes. Normalizing the model's bytes is not an option, so every pattern
+# accepts either bar; mixing them within one tag is covered too.
+_BAR = r"[|\uff5c]"
+
 _CALLS_BLOCK = re.compile(
-    r"<\|DSML\|calls\b[^>]*>(.*?)</\|DSML\|calls\s*>",
+    rf"<{_BAR}DSML{_BAR}calls\b[^>]*>(.*?)</{_BAR}DSML{_BAR}calls\s*>",
     re.DOTALL | re.IGNORECASE,
 )
 _INVOKE = re.compile(
-    r"<\|DSML\|invoke\b([^>]*)>(.*?)</\|DSML\|invoke>",
+    rf"<{_BAR}DSML{_BAR}invoke\b([^>]*)>(.*?)</{_BAR}DSML{_BAR}invoke>",
     re.DOTALL | re.IGNORECASE,
 )
 _PARAMETER = re.compile(
-    r"<\|DSML\|parameter\b([^>]*)>(.*?)</\|DSML\|parameter>",
+    rf"<{_BAR}DSML{_BAR}parameter\b([^>]*)>(.*?)</{_BAR}DSML{_BAR}parameter>",
     re.DOTALL | re.IGNORECASE,
 )
-_ANY_TAG = re.compile(r"</?\|DSML\|[^>]*>", re.IGNORECASE)
+_ANY_TAG = re.compile(rf"</?{_BAR}DSML{_BAR}[^>]*>", re.IGNORECASE)
 _ATTRIBUTE = re.compile(r"""([\w:-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')""")
-_DSML_MARKER = re.compile(re.escape(DSML), re.IGNORECASE)
+_DSML_MARKER = re.compile(rf"<{_BAR}DSML{_BAR}", re.IGNORECASE)
 
 
 def contains_dsml(text: str | None) -> bool:
