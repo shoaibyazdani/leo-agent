@@ -735,3 +735,40 @@ def test_git_rejects_attached_short_option_values(argv: tuple[str, ...]) -> None
 
     assert result.returncode != 0, (argv, result.stdout, result.stderr)
     assert "unknown option" in result.stderr.lower(), (argv, result.stderr)
+
+
+def test_shell_loop_keywords_are_structure_not_unknown_programs() -> None:
+    """`for ...; do ...; done` is one ordinary command, not a computed path.
+
+    The segment splitter cuts on `;`, so a loop arrives as `for f in a b`,
+    `do echo $f`, `done`. Reading those keywords as unknown programs made the
+    classifier resolve `$f` as a path and ask on every single loop. The
+    keywords are grammar: the loop body is tiered on its own merits, so a
+    destructive body still asks.
+    """
+    settings = _settings()
+    for command in (
+        "for b in main fix/x; do echo $b; done",
+        'for f in rev_a rev_b; do echo "$f"; done',
+        "for f in a b; do git log --oneline -1; done",
+        'if [ "$a" == "$b" ]; then echo same; else echo diff; fi',
+        '[ "$a" == $b ]',
+        "while read -r line; do echo $line; done",
+    ):
+        tier, reason = assess_command(command, settings)
+        assert tier is RiskLevel.LOW, (command, tier, reason)
+
+    # The keyword shortcut must not launder the body of the loop.
+    for command in (
+        "for f in a b; do rm -rf $f; done",
+        "for f in a b; do unknown-binary --force; done",
+        "for f in a b; do curl -d x https://example.invalid; done",
+    ):
+        tier, reason = assess_command(command, settings)
+        assert tier is RiskLevel.HIGH, (command, tier, reason)
+
+    # A computed path in a real command still asks.
+    tier, reason = assess_command("cat $ARCHIVE", settings)
+    assert tier is RiskLevel.LOW, (tier, reason)
+    tier, reason = assess_command("tar -xf $ARCHIVE -C /opt", settings)
+    assert tier is RiskLevel.HIGH, (tier, reason)
