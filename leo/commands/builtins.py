@@ -2119,6 +2119,19 @@ async def memory_command(ctx: CommandContext) -> CommandResult:
         if record is None:
             raise ValueError(f"unknown memory: {memory_id}")
         return _summary(ctx, "memory", f"Memory {memory_id}", {"memory": _dump(record)})
+    if sub in ("import-identity", "import_identity"):
+        counts = await ctx.app.import_identity_instructions()
+        await _audit(
+            ctx, "slash.memory.import_identity", "identity",
+            "imported standing instructions from identity files",
+            metadata=counts,
+        )
+        return _summary(
+            ctx, "memory",
+            f"Imported {counts['added']} standing instruction(s); "
+            f"{counts['skipped']} already present or too short",
+            counts,
+        )
     if sub == "add":
         words, options = _kv(ctx.argv[1:])
         # Option values are consumed by ctx.option separately; remove them from

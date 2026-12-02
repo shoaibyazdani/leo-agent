@@ -5939,6 +5939,50 @@ class LeoApp:
             )
         )
 
+    async def import_identity_instructions(self) -> dict[str, int]:
+        """Import Always/Never/Prefer directives from USER.md and MEMORY.md.
+
+        The identity files already ride in every prompt, but the new standing
+        instruction store started empty (0 rows on the live VPS). This is an
+        explicit, idempotent import: it never rewrites the identity files and
+        never duplicates a directive already in the store.
+        """
+        import re
+
+        directive = re.compile(
+            r"^\s*[-*]\s*(always|never|prefer|remember|do\s+not|don't)\b.+",
+            re.IGNORECASE,
+        )
+        base = self._identity_dir()
+        store = getattr(self, "instructions", None)
+        if store is None:
+            raise RuntimeError("the standing-instruction store is not attached")
+        counts = {"scanned": 0, "added": 0, "skipped": 0}
+        for filename in ("USER.md", "MEMORY.md"):
+            try:
+                text = (base / filename).read_text(encoding="utf-8-sig", errors="replace")
+            except OSError:
+                continue
+            for raw in text.splitlines():
+                line = " ".join(raw.strip().lstrip("-* ").split())
+                if not directive.match(raw):
+                    continue
+                counts["scanned"] += 1
+                if len(line) < 8:
+                    counts["skipped"] += 1
+                    continue
+                existing = await store.find_similar(line, threshold=0.9)
+                if existing is not None:
+                    counts["skipped"] += 1
+                    continue
+                await store.add(
+                    line,
+                    source="identity-import",
+                    metadata={"source_file": filename},
+                )
+                counts["added"] += 1
+        return counts
+
     async def _remember_explicit(
         self, content: str, conversation_id: str | None, *, replace: bool = False
     ) -> tuple[MemoryRecord, bool]:
