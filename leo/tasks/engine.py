@@ -903,6 +903,23 @@ class DurableTaskEngine:
         await self._emit("task.evidence", task, evidence_count=len(task.evidence))
         return task
 
+    async def fail_if_active(self, task_id: str, error: str) -> TaskRecord | None:
+        """Fail a task that is still open; a terminal row is left untouched.
+
+        Teardown paths (worker ``except`` blocks, delegation finalization) use
+        this: a duplicate or replayed run can reach a task whose state another
+        run already settled, and raising ``cannot fail terminal task`` there
+        replaced the real blocker with a state-machine error. Returning ``None``
+        means "already settled, nothing recorded".
+        """
+        try:
+            task = await self._load(task_id)
+        except KeyError:
+            return None
+        if task.status.terminal:
+            return None
+        return await self.fail(task_id, error)
+
     async def fail(self, task_id: str, error: str) -> TaskRecord:
         task = await self._load(task_id)
         self._ensure_mutable(task, "fail")
@@ -1197,7 +1214,14 @@ class DurableTaskEngine:
                 )
                 if isinstance(returned, Mapping) and returned.get("success") is False:
                     error = f"worker reported failure: {returned.get('error', 'no reason given')}"
-                    await self.fail(task_id, error)
+                    # The worker may have settled the row itself before returning
+                    # (complete() with evidence, then a failure-shaped payload).
+                    # Failing a terminal row raised ``cannot fail terminal task:
+                    # completed``, and that state-machine error became the
+                    # blocker the operator was shown. A settled row keeps its
+                    # own outcome; only an open row is failed.
+                    if await self.fail_if_active(task_id, error) is None:
+                        break
                     continue
                 await self.transition(task_id, TaskStatus.VERIFYING, note=error)
                 await self._record_failure(task_id, error)

@@ -693,11 +693,11 @@ class AgentEngine:
             for r in root_results:
                 evidence.extend(dict(item) for item in r.evidence if isinstance(item, dict))
             if evidence:
-                await self.tasks.complete(root_task.id, result_payload, evidence)
+                await self._complete_if_active(root_task.id, result_payload, evidence)
             else:
-                await self.tasks.fail(root_task.id, "delegation completed without evidence")
+                await self._fail_if_active(root_task.id, "delegation completed without evidence")
         else:
-            await self.tasks.fail(
+            await self._fail_if_active(
                 root_task.id,
                 "delegation failed: " + ", ".join(
                     f"{r.agent_id}: {r.error or 'unsuccessful'}" for r in root_results if not r.success
@@ -707,6 +707,57 @@ class AgentEngine:
 
     async def _task_reference(self, reference: str) -> TaskRecord | None:
         return await self.tasks.get(reference)
+
+    async def _fail_if_active(self, task_id: str, error: str) -> None:
+        """Fail a delegated root only while it is still open.
+
+        Delegation finalization can run twice for one task id: a replayed or
+        duplicate schedule occurrence completes the root in one pass and a
+        second pass then reached ``tasks.fail`` on a terminal row. That raised
+        ``cannot fail terminal task``, and the state-machine error overwrote the
+        real failure reason in the task's error list.
+        """
+        await self._settle_active(task_id, error=error)
+
+    async def _complete_if_active(
+        self, task_id: str, result: Any, evidence: list[dict[str, Any]]
+    ) -> None:
+        """Complete a delegated root only while it is still open."""
+        await self._settle_active(task_id, result=result, evidence=evidence)
+
+    async def _settle_active(
+        self,
+        task_id: str,
+        *,
+        error: str | None = None,
+        result: Any = None,
+        evidence: list[dict[str, Any]] | None = None,
+    ) -> None:
+        """Apply one terminal write, tolerating an already-settled task.
+
+        Bookkeeping never outranks the run itself: a duplicate finalization
+        must not raise out of delegation, and it must not replace the recorded
+        reason with a state-machine error.
+        """
+        try:
+            task = await self.tasks.get(task_id)
+            if task is None or task.status.terminal:
+                return
+            if error is not None:
+                await self.tasks.fail(task_id, error)
+            else:
+                await self.tasks.complete(task_id, result, evidence or [])
+        except KeyError:
+            return
+        except ValueError as exc:
+            # A compare-and-swap loser: another run settled the row first.
+            _LOG.debug(
+                "delegation settle skipped", extra={"task_id": task_id, "error": str(exc)}
+            )
+        except Exception as exc:  # noqa: BLE001 - bookkeeping must not mask the run
+            _LOG.warning(
+                "delegation settle failed", extra={"task_id": task_id, "error": str(exc)}
+            )
 
     def _prior_result(self, reference: str, known: TaskRecord) -> AgentResult:
         """Reconstruct a dependency result from a prior task record.
