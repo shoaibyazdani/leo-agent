@@ -716,7 +716,15 @@ class ProgressConfig(BaseModel):
     enabled: bool = False
     min_interval_seconds: float = Field(default=4.0, ge=0.5, le=60.0)
     max_steps: int = Field(default=6, ge=1, le=20)
+    # A channel that cannot edit in place (WhatsApp) sends a fresh status
+    # message. Keep it infrequent enough to stay useful for a 30-minute task.
+    heartbeat_interval_seconds: float = Field(default=60.0, ge=10.0, le=300.0)
+    # Retained for config compatibility. The reporter no longer closes a live
+    # turn at this interval; see stalled_seconds.
     idle_seconds: float = Field(default=45.0, ge=5.0, le=600.0)
+    # The only automatic close: a report with no step and no in-flight call for
+    # this long is abandoned, and is labelled "no update", never "done".
+    stalled_seconds: float = Field(default=600.0, ge=60.0, le=3_600.0)
     # A report is only worth opening for real work. A turn that answers from
     # memory in one call must stay silent: a "done" footer under every reply
     # reads as noise, not as progress.

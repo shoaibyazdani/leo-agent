@@ -4249,6 +4249,7 @@ class LeoApp:
              }, default=str), utcnow()),
         )
         await db.execute("UPDATE conversations SET updated_at=? WHERE id=?", (utcnow(), conversation_id))
+        await self.progress.end("failed")
         await self.events.emit(
             "chat.completed", conversation_id=conversation_id, channel=channel,
             provider="", status="error", error=code,
@@ -4850,12 +4851,18 @@ class LeoApp:
                             task_id=conversation_id,
                             **turn.tool_fields(),
                         )
+                        self.progress.tool_started(name, arguments)
                         try:
-                            if await self._turn_stop_requested(conversation_id, turn_started):
-                                raise TurnStopped(conversation_id)
-                            result = await self._await_with_stop(
-                                self.executor.execute(call), conversation_id, turn_started
-                            )
+                            try:
+                                if await self._turn_stop_requested(conversation_id, turn_started):
+                                    raise TurnStopped(conversation_id)
+                                result = await self._await_with_stop(
+                                    self.executor.execute(call), conversation_id, turn_started
+                                )
+                            finally:
+                                # The call returned (or raised): either way it is
+                                # no longer the in-flight work the card shows.
+                                self.progress.tool_finished()
                             if not call_cap:
                                 call_cap = self._tool_call_cap_error(result)
                             self.progress.note(name, arguments, getattr(result, "success", None))
@@ -5644,12 +5651,16 @@ class LeoApp:
                             correlation_id=conversation_id, task_id=conversation_id,
                             **turn.tool_fields(),
                         )
+                        self.progress.tool_started(name, arguments)
                         try:
-                            if await self._turn_stop_requested(conversation_id, turn_started):
-                                raise TurnStopped(conversation_id)
-                            result = await self._await_with_stop(
-                                self.executor.execute(call), conversation_id, turn_started
-                            )
+                            try:
+                                if await self._turn_stop_requested(conversation_id, turn_started):
+                                    raise TurnStopped(conversation_id)
+                                result = await self._await_with_stop(
+                                    self.executor.execute(call), conversation_id, turn_started
+                                )
+                            finally:
+                                self.progress.tool_finished()
                             if not call_cap:
                                 call_cap = self._tool_call_cap_error(result)
                             self.progress.note(name, arguments, getattr(result, "success", None))
@@ -5772,6 +5783,7 @@ class LeoApp:
             # attempted by a client while it handles that event is rejected
             # (the run is no longer live) instead of being accepted and then
             # contradicted by run.finished=completed and a durable answer.
+            await self.progress.end("done")
             self._end_run(run_id, final_status)
             yield ev(
                 type="message.finished", content=self._redact(content),
@@ -5800,6 +5812,7 @@ class LeoApp:
                     await db.execute("DELETE FROM messages WHERE id=?", (final_row_id,))
                 except Exception:  # terminal events must survive a cleanup failure
                     _LOG.debug("cancelled run row cleanup failed", exc_info=True)
+            await self.progress.end("stopped")
             yield ev(type="status", status="cancelled")
             self._end_run(run_id, "cancelled")
             yield ev(type="run.finished", status="cancelled")
@@ -5847,6 +5860,7 @@ class LeoApp:
                 else "failed"
             )
             self._end_run(run_id, status)
+            await self.progress.end("failed")
             message = self._redact(str(exc))[:500]
             # Persist one truthful terminal row so the conversation is not left
             # with only a user message and an error the client may never see.
