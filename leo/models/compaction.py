@@ -114,6 +114,41 @@ class CompactionConfig:
             raise ValueError("compaction.objective_chars must be >= 200")
 
 
+def compaction_notice(
+    *,
+    summarized: int,
+    before: int = 0,
+    after: int = 0,
+    degraded: bool = False,
+    preview: bool = False,
+) -> str:
+    """One human, chat-sized line for a manual or automatic compaction.
+
+    Hermes says "Context was compacted"; LEO's raw numbers ("784072 -> 30383
+    tokens") read like a log line. Keep the same facts, but say what happened
+    and what the operator should do when quality was degraded.
+    """
+    count = int(summarized or 0)
+    plural = "" if count == 1 else "s"
+    head = (
+        f"🧠 Preview — would summarize {count:,} older message{plural}."
+        if preview
+        else f"🧠 Context compacted — {count:,} older message{plural} summarized."
+    )
+    parts = [head]
+    if before > 0 and after > 0:
+        parts.append(
+            f"Context is now about {int(after):,} tokens instead of {int(before):,}."
+        )
+    parts.append("The full transcript is still on disk; nothing was deleted.")
+    if degraded:
+        parts.append(
+            "Some older details may be missing from the summary — resend anything "
+            "important, or start fresh with /new."
+        )
+    return " ".join(parts)
+
+
 @dataclass
 class CompactionResult:
     """Outcome of one compaction attempt."""
@@ -451,6 +486,10 @@ def build_summary_request(
             ChatMessage(role="user", content=transcript),
         ],
         max_tokens=max(128, int(max_tokens)),
+        # A reasoning model can spend the whole summary budget on hidden
+        # reasoning and return finish_reason=length with no text. The summary
+        # is extraction, not reasoning.
+        reasoning_effort="none",
         task_category="compaction",
     )
 
@@ -483,6 +522,8 @@ def build_audit_request(
             ChatMessage(role="user", content=body),
         ],
         max_tokens=max(32, int(max_tokens)),
+        # The audit must answer OK/MISSING, not think for 200 tokens.
+        reasoning_effort="none",
         task_category="compaction",
     )
 

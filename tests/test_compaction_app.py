@@ -356,7 +356,7 @@ async def test_slash_compact_command_runs_and_audits(app):
     )
 
     assert result.success, result.message
-    assert "Compacted" in result.message
+    assert "🧠 Context compacted" in result.message
     assert await compaction.latest(conversation_id) is not None
     audit = await db.fetchone(
         "SELECT action FROM audit_log WHERE action='slash.compact' ORDER BY id DESC LIMIT 1"
