@@ -99,6 +99,65 @@ async def test_compact_conversation_persists_and_replays_summary(app):
 
 
 @pytest.mark.asyncio
+async def test_compaction_commits_a_visible_chat_notice(app, monkeypatch):
+    from types import SimpleNamespace
+
+    from leo.contracts import TurnContext, turn_context
+
+    sent: list[tuple] = []
+
+    async def fake_send(channel, target, text, **kwargs):
+        sent.append((channel, target, text, kwargs))
+        return {"success": True}
+
+    monkeypatch.setattr(app.gateway, "send", fake_send)
+    captured: list[dict] = []
+
+    async def capture(event):
+        captured.append(event.payload)
+
+    app.events.subscribe("compaction.completed", capture)
+    turn = TurnContext(
+        principal="chat:telegram", channel="telegram", target="525083981",
+        surface="telegram", source="gateway", conversation_id="conv-notice",
+    )
+    with turn_context(turn):
+        await app._announce_compaction(
+            "conv-notice", SimpleNamespace(messages_summarized=7, degraded=False)
+        )
+
+    assert captured[-1]["summarized"] == 7
+    assert sent
+    channel, target, text, kwargs = sent[-1]
+    assert channel == "telegram" and target == "525083981"
+    assert "Context compacted" in text and "7 older" in text
+    assert kwargs["persist_message"] is False
+
+
+async def test_compaction_notice_can_be_disabled(app, monkeypatch):
+    from types import SimpleNamespace
+
+    from leo.contracts import TurnContext, turn_context
+
+    app.settings.compaction.notice = False
+    sent: list = []
+
+    async def fake_send(*args, **kwargs):
+        sent.append((args, kwargs))
+        return {"success": True}
+
+    monkeypatch.setattr(app.gateway, "send", fake_send)
+    turn = TurnContext(
+        principal="chat:telegram", channel="telegram", target="525083981",
+        surface="telegram", source="gateway", conversation_id="conv-notice",
+    )
+    with turn_context(turn):
+        await app._announce_compaction(
+            "conv-notice", SimpleNamespace(messages_summarized=3, degraded=False)
+        )
+    assert sent == []
+
+
 async def test_compact_preview_does_not_commit(app):
     conversation_id = "conv-app-preview"
     await _conversation(app, conversation_id)

@@ -427,6 +427,8 @@ class CompactionConfig(BaseModel):
     on_timeout: str = "deterministic"
     # Optional summarizer override; empty means the active session model.
     model: str = ""
+    # Tell the operator on the asking chat when auto-compaction commits.
+    notice: bool = True
     # Carry the first real user ask through the durable summary verbatim, so an
     # interrupted/resumed turn never loses its objective.
     protect_objective: bool = True

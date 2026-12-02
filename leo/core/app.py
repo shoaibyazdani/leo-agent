@@ -3460,7 +3460,57 @@ class LeoApp:
                 "degraded": result.degraded,
             },
         )
+        await self._announce_compaction(conversation_id, result)
         return replay
+
+    async def _announce_compaction(self, conversation_id: str, result: Any) -> None:
+        """Make a committed compaction visible instead of log-only.
+
+        Hermes tells the operator "Context was compacted"; LEO only wrote a log
+        line, so a long session appeared to change its memory silently. The
+        durable event is always emitted; the chat line follows the turn's own
+        channel and is suppressed by ``compaction.notice``.
+        """
+        summarized = int(getattr(result, "messages_summarized", 0) or 0)
+        degraded = bool(getattr(result, "degraded", False))
+        try:
+            self.progress.note("compaction", {"summarized": summarized}, True)
+        except Exception:  # noqa: BLE001 - progress is cosmetic
+            pass
+        try:
+            await self.events.emit(
+                "compaction.completed",
+                conversation_id=conversation_id,
+                summarized=summarized,
+                degraded=degraded,
+                actor="compaction",
+            )
+        except Exception as exc:  # noqa: BLE001 - audit must not fail the turn
+            _LOG.warning("compaction notice event failed", extra={"error": str(exc)})
+        if not bool(getattr(self.settings.compaction, "notice", True)):
+            return
+        turn = current_turn_context()
+        if turn is None or str(getattr(turn, "source", "") or "") != "gateway":
+            return
+        channel = str(getattr(turn, "channel", "") or "")
+        target = getattr(turn, "target", None)
+        gateway = getattr(self, "gateway", None)
+        if not channel or not target or gateway is None:
+            return
+        if channel not in getattr(gateway, "adapters", {}):
+            return
+        text = (
+            f"🧠 Context compacted — {summarized} older message(s) summarized; "
+            "the recent thread is intact."
+        )
+        try:
+            await gateway.send(
+                channel, str(target), text,
+                idempotency_key=f"compaction:{conversation_id}:{new_id('notice')}",
+                persist_message=False,
+            )
+        except Exception as exc:  # noqa: BLE001 - a notice must never fail the turn
+            _LOG.warning("compaction notice delivery failed", extra={"error": str(exc)})
 
     def _context_budget(self, provider: str | None = None) -> int:
         """Estimated-token budget from the configured provider context window."""
