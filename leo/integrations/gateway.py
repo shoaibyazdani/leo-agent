@@ -331,10 +331,18 @@ class Gateway:
         subject), and the channel has to follow it. Oldest-first pinned the
         first conversation forever, so ``/new`` created a conversation nothing
         ever used.
+
+        System-created ids come first. An explicit API conversation id (for
+        example a live test called ``progress-live-test-2``) is an isolated
+        session: it may share the real chat's subject, but it must never become
+        the channel's route. Otherwise the next inbound message silently moves
+        the operator into the test thread and the main session's context looks
+        lost.
         """
         cursor = await conn.execute(
             "SELECT id FROM conversations WHERE channel=? AND subject=? "
-            "ORDER BY created_at DESC, id DESC LIMIT 1",
+            "ORDER BY (substr(id,1,5)='conv_') DESC, created_at DESC, id DESC "
+            "LIMIT 1",
             (channel, subject),
         )
         row = await cursor.fetchone()
