@@ -155,21 +155,80 @@ async def test_a_failed_send_never_raises(env) -> None:
     assert reporter.stats()["failed"] == 1
 
 
-async def test_the_idle_ticker_finishes_an_abandoned_turn(env) -> None:
-    """A crashed or abandoned turn must not leave "Working" on screen forever."""
+async def test_the_stall_backstop_labels_an_abandoned_turn_without_calling_it_done(env) -> None:
+    """A crashed or abandoned turn must not leave "Working" forever — but it is
+    not *done* either. The old 45s idle timer said ✅ while a 30-minute test run
+    was still executing, then dropped every later step."""
     reporter = env.reporter
     reporter.interval = 0.01
-    reporter.idle_seconds = 5.0
+    reporter.stalled_seconds = 0.02
     await reporter.begin("telegram", "100000001")
     reporter.note("shell", {"command": "ls"})
-    reporter._last_step = reporter._started - 10  # pretend the turn died ten seconds ago
+    reporter._last_step = reporter._started - 10  # pretend nothing happened for a while
     reporter._started -= 10
 
-    await asyncio.sleep(0.05)          # let one tick run
+    await asyncio.sleep(0.06)          # let one tick run
 
     assert reporter.stats()["active"] is False
     closing = [text for _t, text in env.adapter.sent] + [edit[2] for edit in env.adapter.edits]
-    assert any("✅" in text for text in closing), closing
+    assert any("no update" in text for text in closing), closing
+    assert not any("✅" in text for text in closing), closing
+    assert reporter.stats()["verdict"] == "stalled"
+
+
+async def test_a_long_running_tool_keeps_the_card_alive(env) -> None:
+    """One command can outlast every idle threshold; it must still report.
+
+    The card shows the in-flight call and its own clock, and the stall backstop
+    does not fire while that call is running.
+    """
+    import time
+
+    reporter = env.reporter
+    reporter.interval = 0.01
+    reporter.stalled_seconds = 0.05
+    await reporter.begin("telegram", "100000001")
+    reporter.note("shell", {"command": "pytest -q"})
+    reporter.tool_started("shell", {"command": "pytest -q"})
+    reporter._running_since = time.monotonic() - 125   # 2m 05s into the call
+    reporter._last_step = time.monotonic() - 500
+
+    await asyncio.sleep(0.15)          # three times longer than the stall window
+
+    assert reporter.stats()["active"] is True, "a running tool must not be declared done"
+    assert reporter.stats()["running"] is True
+    texts = [text for _t, text in env.adapter.sent] + [edit[2] for edit in env.adapter.edits]
+    assert any("⏳" in text and "2m" in text for text in texts), texts
+    assert not any("✅" in text for text in texts), texts
+
+    reporter.tool_finished()
+    await reporter.end("done")
+    final = env.adapter.edits[-1][2] if env.adapter.edits else env.adapter.sent[-1][1]
+    assert "✅" in final and "done in" in final
+
+
+async def test_a_stalled_card_resumes_instead_of_dropping_later_steps(env) -> None:
+    import time
+
+    reporter = env.reporter
+    reporter.interval = 0.01
+    reporter.stalled_seconds = 0.02
+    await reporter.begin("telegram", "100000001")
+    reporter.note("shell", {"command": "ls"})
+    reporter._last_step = reporter._started - 10
+    reporter._started -= 10
+    await asyncio.sleep(0.06)
+    assert reporter.stats()["active"] is False
+
+    reporter.tool_started("shell", {"command": "pytest -q"})
+    reporter._running_since = time.monotonic() - 30
+    await asyncio.sleep(0.05)
+
+    assert reporter.stats()["active"] is True, "work after a stalled close must reopen"
+    texts = [edit[2] for edit in env.adapter.edits]
+    assert any("⏳" in text for text in texts), texts
+    reporter.tool_finished()
+    await reporter.end("done")
 
 
 async def test_an_unchanged_report_is_not_re_edited(env) -> None:
@@ -512,3 +571,53 @@ async def test_the_ticker_does_not_defeat_the_heartbeat_interval(env) -> None:
     # message per tick.
     assert len(adapter.sent) == 2, adapter.sent
     assert adapter.sent[1][1].startswith("Done — "), adapter.sent[1][1]
+
+
+async def test_whatsapp_keeps_sending_progress_and_never_says_done_early(env) -> None:
+    """A send-only channel gets repeated "Still working (…)" messages while a
+    long tool runs, and "Done — …" only when the turn actually ends."""
+    import time
+
+    adapter = SendOnlyAdapter()
+    settings = SimpleNamespace(progress=SimpleNamespace(
+        enabled=True, min_interval_seconds=0.01, heartbeat_interval_seconds=0.01,
+        max_steps=4, idle_seconds=30.0, stalled_seconds=0.05,
+    ))
+    reporter = ProgressReporter(FakeGateway({"whatsapp_web": adapter}), settings)
+
+    assert await reporter.begin("whatsapp_web", "259721185489091@lid") is True
+    reporter.note("shell", {"command": "pytest -q"})
+    reporter.tool_started("shell", {"command": "pytest -q"})
+    reporter._running_since = time.monotonic() - 125
+    reporter._last_step = time.monotonic() - 500
+
+    await asyncio.sleep(0.08)          # longer than the stall window
+    texts = [text for _target, text in adapter.sent]
+    assert reporter.stats()["active"] is True
+    assert any("Still working (2m" in text for text in texts), texts
+    assert not any(text.startswith("Done") for text in texts), texts
+
+    reporter.tool_finished()
+    await reporter.end("done")
+    assert adapter.sent[-1][1].startswith("Done — "), adapter.sent[-1]
+
+
+async def test_whatsapp_stall_is_not_reported_as_done(env) -> None:
+    """A silent WhatsApp turn closes honestly, never with a false "Done"."""
+    adapter = SendOnlyAdapter()
+    settings = SimpleNamespace(progress=SimpleNamespace(
+        enabled=True, min_interval_seconds=0.01, heartbeat_interval_seconds=0.01,
+        max_steps=4, idle_seconds=30.0, stalled_seconds=0.02,
+    ))
+    reporter = ProgressReporter(FakeGateway({"whatsapp_web": adapter}), settings)
+
+    assert await reporter.begin("whatsapp_web", "259721185489091@lid") is True
+    reporter.note("shell", {"command": "pytest -q"})
+    reporter._last_step = reporter._started - 10
+    reporter._started -= 10
+    await asyncio.sleep(0.06)
+
+    texts = [text for _target, text in adapter.sent]
+    assert reporter.stats()["active"] is False
+    assert not any(text.startswith("Done") for text in texts), texts
+    assert any("No update for a while" in text for text in texts), texts

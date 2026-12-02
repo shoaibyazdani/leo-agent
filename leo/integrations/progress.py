@@ -39,6 +39,10 @@ _LOG = get_logger("integrations.progress")
 DEFAULT_INTERVAL_SECONDS = 4.0
 DEFAULT_HEARTBEAT_INTERVAL_SECONDS = 30.0
 DEFAULT_IDLE_SECONDS = 20.0
+# A stalled turn is closed only after a long silence while nothing is running.
+# The old 45-second idle timer marked a live 30-minute test run as "done" and
+# then dropped every later step, which is the frozen-card bug this guards.
+DEFAULT_STALLED_SECONDS = 600.0
 DEFAULT_MAX_STEPS = 3
 DEFAULT_MIN_STEPS = 6
 DEFAULT_SIGNIFICANT_TOOLS = (
@@ -133,6 +137,23 @@ def _mono(text: str) -> str:
     return "`" + text.replace("`", "'") + "`" if text else ""
 
 
+def _elapsed_text(seconds: float) -> str:
+    """`12m 04s`, `45s`, `1h 02m`: a running step's own clock.
+
+    Seconds are deliberate: the ticker must be able to prove it is still alive
+    during one long command, and a minute-granularity label would leave the
+    rendered text identical for up to a minute at a time.
+    """
+    total = max(0, int(seconds))
+    if total < 60:
+        return f"{total}s"
+    minutes, rest = divmod(total, 60)
+    if minutes < 60:
+        return f"{minutes}m {rest:02d}s"
+    hours, minutes = divmod(minutes, 60)
+    return f"{hours}h {minutes:02d}m"
+
+
 def _command_summary(value: Any) -> str:
     """Reduce a shell command to the one clause a reader recognises.
 
@@ -201,8 +222,14 @@ class ProgressReporter:
             or DEFAULT_HEARTBEAT_INTERVAL_SECONDS
         )
         self.max_steps = int(getattr(cfg, "max_steps", DEFAULT_MAX_STEPS) or DEFAULT_MAX_STEPS)
+        # Kept for config compatibility, but no longer closes a live turn. The
+        # only automatic close is the long stall backstop below.
         self.idle_seconds = float(
             getattr(cfg, "idle_seconds", DEFAULT_IDLE_SECONDS) or DEFAULT_IDLE_SECONDS
+        )
+        self.stalled_seconds = float(
+            getattr(cfg, "stalled_seconds", None)
+            or max(DEFAULT_STALLED_SECONDS, self.idle_seconds)
         )
         self.min_steps = int(getattr(cfg, "min_steps", DEFAULT_MIN_STEPS) or DEFAULT_MIN_STEPS)
         raw_significant = getattr(cfg, "significant_tools", None)
@@ -221,6 +248,11 @@ class ProgressReporter:
         self._last_flush = 0.0
         self._last_step = 0.0
         self._last_text = ""
+        # The call currently executing, if any. A long command reports its own
+        # clock instead of looking like silence, and suppresses the stall close.
+        self._running_tool = ""
+        self._running_args: dict[str, Any] = {}
+        self._running_since = 0.0
         self._active = False
         self._flushing = False
         self._can_edit = True
@@ -264,7 +296,11 @@ class ProgressReporter:
         self._steps.clear()
         self._narration = ""
         self._significant_seen = False
+        self._running_tool = ""
+        self._running_args = {}
+        self._running_since = 0.0
         self._active = True
+        self._verdict = "done"
         self._last_flush = 0.0
         self._loop_iteration = None
         self._loop_max = None
@@ -287,6 +323,10 @@ class ProgressReporter:
             return
         self._active = False
         self._verdict = verdict
+        # A terminated turn is not "still running" anything.
+        self._running_tool = ""
+        self._running_args = {}
+        self._running_since = 0.0
         if self._ticker is not None:
             # end() can be reached from inside the ticker (idle finish); cancelling
             # the running task there would raise before the final line is written.
@@ -294,6 +334,65 @@ class ProgressReporter:
                 self._ticker.cancel()
             self._ticker = None
         await self._flush(force=True)
+
+    def _resume_after_stall(self) -> None:
+        """Reopen a card closed by the stall backstop when work arrives again.
+
+        The backstop exists for an abandoned turn, not for a live one. If the
+        process was merely quiet (a slow provider, a paused tool) and work
+        resumes, dropping the new steps is the same silent failure as the old
+        idle timer. Only a ``stalled`` close is resumable: a real terminal
+        ``done``/``stopped`` means the turn is over.
+        """
+        if self._active or self._verdict != "stalled" or not self._channel or not self._target:
+            return
+        self._active = True
+        self._verdict = "done"
+        self._last_flush = 0.0
+        self._last_step = time.monotonic()
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:  # no loop: the next explicit flush can report
+            self._ticker = None
+        else:
+            self._ticker = loop.create_task(self._tick())
+        _LOG.info("progress report resumed", extra={
+            "channel": self._channel, "message_id": self._message_id})
+
+    def tool_started(
+        self, tool: str, arguments: dict[str, Any] | None = None,
+    ) -> None:
+        """Record that a tool call is executing right now.
+
+        Completion is the only signal the old reporter had, so a thirty-minute
+        test run looked exactly like a dead turn. The start of the call is a
+        truthful progress fact; it opens the card immediately and lets the
+        ticker show the command's own elapsed time until it returns.
+        """
+        if not self._active:
+            self._resume_after_stall()
+        if not self._active:
+            return
+        name = str(tool or "").strip()
+        if not name:
+            return
+        self._running_tool = name
+        self._running_args = dict(arguments) if isinstance(arguments, dict) else {}
+        self._running_since = time.monotonic()
+        self._last_step = self._running_since
+        if self._is_significant(name):
+            self._significant_seen = True
+        if not self._message_id and self._worth_opening():
+            # The first real work opens the card at once, exactly like the
+            # first completed step used to.
+            self._last_flush = 0.0
+
+    def tool_finished(self) -> None:
+        """Record that the in-flight call returned (successfully or not)."""
+        self._running_tool = ""
+        self._running_args = {}
+        self._running_since = 0.0
+        self._last_step = time.monotonic()
 
     def _is_significant(self, tool: str) -> bool:
         """True when this tool call is real work rather than a lookup.
@@ -319,6 +418,8 @@ class ProgressReporter:
              ok: bool | None = None) -> None:
         """Record one executed tool call."""
         if not self._active:
+            self._resume_after_stall()
+        if not self._active:
             return
         self._iteration += 1
         self._last_step = time.monotonic()
@@ -341,10 +442,13 @@ class ProgressReporter:
         latest round wins: one message, so older sentences would displace work.
         """
         if not self._active:
+            self._resume_after_stall()
+        if not self._active:
             return
         line = _narration_text(text)
         if line:
             self._narration = line
+            self._last_step = time.monotonic()
 
     def set_iteration(self, iteration: int, *, max_iterations: int | None = None) -> None:
         """Declare an iterative execution context, e.g. `iter 3/10`.
@@ -409,6 +513,15 @@ class ProgressReporter:
                 lines.append(line)
         return lines[-self.max_steps:]
 
+    def _running_line(self) -> str:
+        """`⏳ `shell` `pytest -q` · 12m 04s` while that call is still running."""
+        if not self._running_tool:
+            return ""
+        row = _step_line(self._running_tool, self._running_args, None)
+        if row.startswith("✓"):
+            row = "⏳" + row[1:]
+        return f"{row} · {_elapsed_text(time.monotonic() - self._running_since)}"
+
     def render(self) -> str:
         """One compact block: a status line, then the work itself.
 
@@ -427,6 +540,9 @@ class ProgressReporter:
         # gets the story first, then the evidence for it.
         if self._narration:
             lines.append(f"📍 {self._narration}")
+        running = self._running_line()
+        if running:
+            lines.append(running)
         lines.extend(body)
         return "\n".join(lines)
 
@@ -439,12 +555,17 @@ class ProgressReporter:
         elapsed = self._duration()
         count = self._iteration
         done = not self._active
-        failed = str(getattr(self, "_verdict", "done")) not in {"done", ""}
+        verdict = str(getattr(self, "_verdict", "done"))
+        failed = verdict not in {"done", ""}
         counted = f"{count} step{'s' if count != 1 else ''}" if count else ""
         loop = self._iteration_line()
         if done:
+            # A turn that merely went quiet is not finished. Calling it "done"
+            # was the frozen-card bug: the work continued and every later step
+            # was discarded.
+            stalled = verdict == "stalled"
             icon = "⚠️" if failed else "✅"
-            verb = "stopped" if failed else "done"
+            verb = "no update" if stalled else ("stopped" if failed else "done")
             # Iteration stays visible on completion: "iter 7/10" in a done
             # line tells the operator exactly how far the loop got.
             tail = (f" · {loop}{counted}" if counted else f" · {loop.rstrip(' ·')}") if loop else (
@@ -484,10 +605,26 @@ class ProgressReporter:
         latest step, so the operator sees work happening without a log."""
         steps = self._coalesced()
         head = self._status_line(steps)
+        running = self._running_line()
         latest = steps[-1] if steps else ""
-        if latest and latest not in head:
-            return f"{head}\n{latest}"
+        tail = running or latest
+        if tail and tail not in head:
+            return f"{head}\n{tail}"
         return head
+
+    @staticmethod
+    def _plain_phrase(label: str, detail: str) -> str:
+        """A plain-English reading of one tool call, with no names or paths."""
+        label = str(label or "")
+        detail = str(detail or "").strip("`").lower()
+        if label in {"shell", "terminal"}:
+            if "pytest" in detail or "test" in detail:
+                return "Running the tests…"
+            if "git diff" in detail:
+                return "Checking what changed…"
+            if detail.startswith("git"):
+                return "Checking the code…"
+        return _PLAIN_STEP_PHRASES.get(label, "")
 
     def _plain_step(self) -> str:
         """A plain-English reading of the latest step, for the story line when
@@ -500,20 +637,29 @@ class ProgressReporter:
         row = steps[-1]
         label = _row_label(row)
         detail = re.sub(r"^.\s+`[a-z_]+`\s*(?:×\d+\s*·\s*)?", "", row)
-        detail = detail.strip("`").lower()
-        if label in {"shell", "terminal"}:
-            if "pytest" in detail or "test" in detail:
-                return "Running the tests…"
-            if "git diff" in detail:
-                return "Checking what changed…"
-            if detail.startswith("git"):
-                return "Checking the code…"
-        return _PLAIN_STEP_PHRASES.get(label, "")
+        return self._plain_phrase(label, detail)
+
+    def _running_story(self) -> str:
+        """The in-flight call as a plain sentence, for channels without edits.
+
+        It includes the call's own clock so an update is visibly new even when
+        the step has not changed — WhatsApp needs a message per heartbeat, and
+        an unchanged string would be deduplicated away.
+        """
+        phrase = self._plain_phrase(
+            self._running_tool,
+            _command_summary(self._running_args.get("command") or "")
+            or str(self._running_args.get("path") or self._running_args.get("query") or ""),
+        )
+        phrase = (phrase or "Working on it").rstrip("…")
+        return f"Still working ({_elapsed_text(time.monotonic() - self._running_since)}) — {phrase}…"
 
     def _story_text(self) -> str:
         """One friendly line for WhatsApp: the model's own story sentence, or a
         plain-English reading of the latest step when it has not narrated yet.
         No tool names, no file paths, no step counts — the story, not the log."""
+        if self._active and self._running_tool:
+            return self._running_story()
         if self._narration:
             line = self._narration
         else:
@@ -522,10 +668,13 @@ class ProgressReporter:
             line = "Working on it…"
         if self._active:
             return line if line.endswith("…") else f"{line}…"
-        failed = str(getattr(self, "_verdict", "done")) not in {"done", ""}
+        verdict = str(getattr(self, "_verdict", "done"))
+        failed = verdict not in {"done", ""}
         line = line.rstrip("…").strip()
-        if re.match(r"(?i)^(done|finished|stopped|failed)\b", line):
+        if re.match(r"(?i)^(done|finished|stopped|failed|stalled)\b", line):
             return line
+        if verdict == "stalled":
+            return f"No update for a while — {line}"
         if failed:
             return f"Stopped — {line}"
         return f"Done — {line}"
@@ -586,12 +735,15 @@ class ProgressReporter:
                 "channel": self._channel, "error": type(exc).__name__})
 
     async def _tick(self) -> None:
-        """Heartbeat the elapsed time, and close the message when work stops.
+        """Refresh the elapsed time, and close only a genuinely stalled turn.
 
-        The turn's own end is not observable from here - the caller may be a chat
-        loop, a task, or a worker finishing over HTTP - so the report ends itself
-        once no new step has arrived for ``idle_seconds``. That keeps a crashed or
-        abandoned turn from leaving "Working..." on screen forever.
+        The turn's own end is not observable from here — the caller may be a chat
+        loop, a task, or a worker finishing over HTTP. The reporter used to end
+        itself after ``idle_seconds`` of no completed step, which marked a live
+        long-running command as "done" and dropped every later step. Completion
+        now belongs to the caller; this only closes a report that has been silent
+        for ``stalled_seconds`` while nothing is running, and labels it stalled
+        rather than done.
         """
         try:
             while self._active:
@@ -599,8 +751,8 @@ class ProgressReporter:
                 if not self._active:
                     return
                 idle = time.monotonic() - max(self._last_step, self._started)
-                if self._iteration and idle >= self.idle_seconds:
-                    await self.end("done")
+                if self._iteration and not self._running_tool and idle >= self.stalled_seconds:
+                    await self.end("stalled")
                     return
                 if self._can_edit:
                     # The heartbeat is always worth a flush on a channel that
@@ -617,4 +769,6 @@ class ProgressReporter:
         return {
             "enabled": self.enabled, "active": self._active,
             "steps": self._iteration, "sent": self.sent, "failed": self.failed,
+            "running": bool(self._running_tool),
+            "verdict": self._verdict,
         }
