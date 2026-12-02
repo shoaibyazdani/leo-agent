@@ -314,6 +314,28 @@ def format_first_run(value: Any, timezone_name: str | None = None) -> str | None
     return moment.strftime("%a %b %d %H:%M UTC")
 
 
+def _gist(prompt: str, limit: int = 90) -> str:
+    """One short clause describing what a job does.
+
+    A stored prompt is an instruction to the agent, not copy for a human: it can
+    run for thousands of characters and repeat the delivery target. The card
+    shows the opening clause only; the full prompt stays in the schedule spec
+    and on the audit row, so nothing is lost by shortening the quoted text.
+    """
+    text = " ".join(str(prompt or "").split())
+    if not text:
+        return ""
+    for marker in (". ", "; ", " - ", " \u2014 "):
+        head = text.split(marker, 1)[0].strip()
+        if 15 <= len(head) <= limit:
+            return head.rstrip(".,;:")
+    if len(text) <= limit:
+        return text.rstrip(".,;:")
+    cut = text[:limit]
+    space = cut.rfind(" ")
+    return (cut[:space] if space > 40 else cut).rstrip(".,;:") + "\u2026"
+
+
 def delivery_description(described: str | None) -> str:
     """Map a DeliveryPlan description onto honest card copy.
 
@@ -381,68 +403,71 @@ def render_schedule_body(spec: ScheduleBodySpec) -> str:
     """
     lines: list[str] = []
 
-    # When it runs.
+    # What it does, first: it is the only line a person must actually read.
+    prompt = str(spec.prompt or "").strip()
+    script = str(spec.script or "").strip()
+    if spec.no_agent and script:
+        does = f"Run script {script}"
+    elif prompt:
+        does = _gist(prompt)
+    elif script:
+        does = f"Run script {script}"
+    else:
+        does = "Scheduled work"
+    if spec.skills and not spec.no_agent:
+        does += f" (skill: {', '.join(str(item) for item in spec.skills)})"
+    lines.append(f"Does: {does}")
+
+    # When it runs, in one line.
     if spec.paused:
         display = str(spec.display or "").strip()
-        head = (
-            f"{display} — created paused: it will not run until resumed"
+        when = (
+            f"{display} — paused until you resume it"
             if display
-            else "Created paused: it will not run until resumed"
+            else "Paused until you resume it"
         )
     else:
         first = format_first_run(spec.first_run_at, spec.timezone)
         if spec.repeat_limit == 1:
-            head = f"Once, {first}" if first else (str(spec.display or "").strip() or "Once")
+            when = f"Once · {first}" if first else (str(spec.display or "").strip() or "Once")
         else:
-            head = str(spec.display or "").strip()
+            when = str(spec.display or "").strip()
             if first:
-                head = f"{head} — first run {first}" if head else f"First run {first}"
+                when = f"{when} · first run {first}" if when else f"First run {first}"
     if spec.repeat_limit is not None:
         if not (spec.repeat_limit == 1 and not spec.paused):
             count = int(spec.repeat_limit)
-            head += f", {count} run{'' if count == 1 else 's'}"
-    elif head:
-        head += ", runs forever"
+            when += f" · {count} run{'' if count == 1 else 's'}"
+    elif when:
+        when += " · runs forever"
     else:
-        head = "Runs forever"
-    lines.append(head)
+        when = "Runs forever"
+    lines.append(f"Runs: {when}")
 
-    # What it does.
-    prompt = str(spec.prompt or "").strip()
-    script = str(spec.script or "").strip()
-    pieces: list[str] = []
-    if spec.no_agent:
-        if script:
-            pieces.append(f"Runs script {script}.")
-        elif prompt:
-            pieces.append(f'"{prompt}"')
-    elif prompt:
-        pieces.append(f'"{prompt}"')
-        if spec.skills:
-            pieces.append(f"(skills: {', '.join(str(item) for item in spec.skills)})")
-        if script:
-            pieces.append(f"(after running script {script})")
-    elif script:
-        pieces.append(f"Runs script {script}.")
-    if pieces:
-        lines.append(" ".join(pieces))
+    # Where the result goes, said plainly rather than as a resolver code.
+    lines.append(f"Result: {spec.delivery}")
+    if spec.failure_delivery and spec.failure_delivery != spec.delivery:
+        lines.append(f"Failures: {spec.failure_delivery}")
 
     # Only the extras that change behavior.
+    extras: list[str] = []
+    if script and not spec.no_agent:
+        extras.append(f"Runs script {script} first")
     if str(spec.monitor or "").strip():
-        lines.append(f"Checks {str(spec.monitor).strip()} first each run.")
+        extras.append(f"Checks {str(spec.monitor).strip()} before each run")
     if str(spec.workdir or "").strip():
-        lines.append(f"Runs in {str(spec.workdir).strip()}.")
+        extras.append(f"Runs in {str(spec.workdir).strip()}")
     if spec.context_from:
-        lines.append(f"Reads output of {', '.join(str(item) for item in spec.context_from)}.")
+        extras.append(f"Reads output of {', '.join(str(item) for item in spec.context_from)}")
     if spec.enabled_toolsets is not None:
         toolsets = [str(item) for item in spec.enabled_toolsets if str(item).strip()]
-        lines.append("Toolsets: " + (", ".join(toolsets) if toolsets else "none") + ".")
+        extras.append("Toolsets: " + (", ".join(toolsets) if toolsets else "none"))
     if spec.attach_to_session:
-        lines.append("Copied into the chat's history.")
+        extras.append("Copied into the chat's history")
     if spec.catch_up is False:
-        lines.append("Skips missed runs (at most one run after downtime).")
+        extras.append("Skips missed runs (at most one run after downtime)")
     elif spec.catch_up is True:
-        lines.append("Catches up missed runs.")
+        extras.append("Catches up missed runs")
     if spec.pinned:
         provider = str(spec.pinned_provider or "").strip()
         model = str(spec.pinned_model or "").strip()
@@ -450,14 +475,14 @@ def render_schedule_body(spec: ScheduleBodySpec) -> str:
             f"{provider}/{model}" if provider and model
             else f"provider {provider}" if provider
             else f"model {model}" if model
-            else "the current provider/model at creation"
+            else "the provider/model current at creation"
         )
-        lines.append(f"Always uses {target}.")
+        extras.append(f"Always uses {target}")
+    if extras:
+        lines.extend(f"{item}." for item in extras)
 
-    # Where the result goes.
-    lines.append(f"Results go to {spec.delivery}.")
-    if spec.failure_delivery and spec.failure_delivery != spec.delivery:
-        lines.append(f"Failure notices go to {spec.failure_delivery}.")
+    # The one sentence that answers "what happens if I tap Allow?".
+    lines.append("Nothing is created until you allow it.")
     return "\n".join(line for line in lines if line.strip())
 
 
