@@ -68,7 +68,6 @@ from ..task_scope import (
     classify_tool_scope,
     estimate_tool_spec_tokens,
     match_skill,
-    select_tool_specs,
 )
 from .stall import is_direct_reply, looks_like_stall
 from .turn_intent import (
@@ -3945,16 +3944,16 @@ class LeoApp:
             return ""
 
     def _conversation_system_prompt(
-        self, *, create_grant: bool = False, tool_scope: str | None = None,
+        self, *, create_grant: bool = False,
         recommendation: str = "", instructions: str = "",
-        assigned_task: str = "", has_tools: bool | None = None,
+        assigned_task: str = "",
     ) -> str:
         """Production system prompt for the conversation tool loop.
 
-        Tool specs are scoped per task (see :mod:`leo.task_scope`); the prompt
-        describes only the tools advertised for this turn and keeps external
-        content (attachments, tool results, retrieved memory) in the data
-        plane rather than the instruction plane.
+        Every turn advertises the full tool catalogue (issue #143); the prompt
+        describes those tools and keeps external content (attachments, tool
+        results, retrieved memory) in the data plane rather than the
+        instruction plane.
         """
         tools_line = (
             "TOOLS: When a question needs a calculation, file listing/reading/searching, a "
@@ -3967,30 +3966,12 @@ class LeoApp:
             "file. Use task_list/task_status to inspect them. .leo/data/leo.db is a "
             "binary SQLite file: do not grep/strings it for task data.\n"
         )
-        # A tool-specific instruction is only true when that tool is actually
-        # advertised. Under the chat scope the block above says no tools were
-        # selected, so these lines would contradict it and invite calls to
-        # tools the model cannot see.
         previews_line = (
             "PREVIEWS: to show a local HTML/text/image file, call preview_local_file with a workspace path, then open the exact URL it returns with browser_navigate (token-bound loopback allowance only for that URL); never use file:// or hand-written 127.0.0.1 URLs; use preview_close or the TTL when done.\n"
         )
         web_json_line = (
             "WEB JSON: to read a value from a web JSON API, call http_json with the URL and dotted path in ONE call and quote its returned value verbatim; never pass remembered JSON as data to json_query or invent a value after a tool failure.\n"
         )
-        if tool_scope == "chat":
-            previews_line = ""
-            web_json_line = ""
-        if tool_scope == "chat" and has_tools is not True:
-            tools_line = (
-                "TOOLS: No tools were selected for this turn. Answer directly from the "
-                "conversation; if the request actually needs a tool, say what is missing "
-                "instead of inventing a result.\n"
-            )
-            tasks_line = (
-                "TASKS: Task objectives live in the durable task store, not in the "
-                "database file. No task tools are advertised for this turn; .leo/data/"
-                "leo.db is a binary SQLite file, not task data.\n"
-            )
         base = (
             "You are LEO, a local autonomous agent operating inside the user's own workspace.\n"
             + tools_line
@@ -4648,18 +4629,16 @@ class LeoApp:
         # Memories are injected exactly once by ContextOptimizer, which applies
         # relevance selection and a dedicated token budget.
         action_request = await self._enrich_action_request(assess_action_request(text))
-        tool_scope = classify_tool_scope(text)
-        tool_specs = select_tool_specs(
-            self.registry.list_specs(), tool_scope,
-            extra=action_request.tools if action_request else (),
-        )
+        # Tool visibility is not scoped per turn (#143): the model sees the full
+        # registered catalogue, and the approval classifier decides what may run.
+        tool_specs = [
+            spec.model_dump(mode="json") for spec in self.registry.list_specs()
+        ]
         system = self._conversation_system_prompt(
             create_grant=await self._turn_has_create_grant(turn),
-            tool_scope=tool_scope,
             recommendation=await self._recommended_skill_block(text),
             instructions=await self._standing_instruction_block(),
             assigned_task=assigned_task_block(text, action_request),
-            has_tools=bool(tool_specs),
         )
         user_message = ChatMessage(role="user", content=turn_text, images=images)
         # One effective selection per turn: session override > global default >
@@ -4936,7 +4915,6 @@ class LeoApp:
             # terminal status on every final row so blocking and streaming
             # transports persist identical, truthful metadata.
             assistant_meta["tool_calls_pending"] = pending_names
-            assistant_meta["tool_scope"] = tool_scope
             assistant_meta["tools_sent"] = len(tool_specs)
             assistant_meta["tool_spec_tokens"] = estimate_tool_spec_tokens(tool_specs)
             assistant_meta["run_status"] = final_status
@@ -5272,18 +5250,15 @@ class LeoApp:
                 if self.search else []
             )
             action_request = await self._enrich_action_request(assess_action_request(text))
-            tool_scope = classify_tool_scope(text)
-            tool_specs = select_tool_specs(
-                self.registry.list_specs(), tool_scope,
-                extra=action_request.tools if action_request else (),
-            )
+            # Full catalogue every turn, same as the blocking path (#143).
+            tool_specs = [
+                spec.model_dump(mode="json") for spec in self.registry.list_specs()
+            ]
             system = self._conversation_system_prompt(
                 create_grant=await self._turn_has_create_grant(turn),
-                tool_scope=tool_scope,
                 recommendation=await self._recommended_skill_block(text),
                 instructions=await self._standing_instruction_block(),
                 assigned_task=assigned_task_block(text, action_request),
-                has_tools=bool(tool_specs),
             )
             user_message = ChatMessage(role="user", content=prompt, images=images)
             selection = await self.reasoning_selection(conversation_id)
@@ -5759,7 +5734,6 @@ class LeoApp:
                      # they have no tool_result and break the next request.
                      "tool_calls": [],
                      "tool_calls_pending": pending_names,
-                     "tool_scope": tool_scope,
                      "tools_sent": len(tool_specs),
                      "tool_spec_tokens": estimate_tool_spec_tokens(tool_specs),
                      "run_status": final_status,
