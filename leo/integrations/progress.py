@@ -260,6 +260,40 @@ class ProgressReporter:
         self._ticker: asyncio.Task[Any] | None = None
         self.sent = 0
         self.failed = 0
+        # Streaming state. A live card appends the model's own text below the
+        # step rows; the narration pin (📍) stays above them, so the reader gets
+        # the story, the evidence, and the answer in one message.
+        self._wants_live = False
+        self._live = False
+        self._answer = ""
+        self._answer_final = False
+        self._owns_reply = False
+        streaming = getattr(settings, "streaming", None)
+        self._stream_min_chars = int(
+            getattr(streaming, "min_chars", 80) or 80
+        )
+        self._stream_interval = float(
+            getattr(streaming, "interval_seconds", 1.2) or 1.2
+        )
+        self._stream_max_chars = int(
+            getattr(streaming, "max_live_chars", 3_800) or 3_800
+        )
+        self._stream_channels = tuple(
+            str(item) for item in (getattr(streaming, "channels", None) or ("telegram",))
+        )
+
+    def enable_live(self, enabled: bool = True) -> None:
+        """Ask this reporter to own the answer text as well as the work rows.
+
+        A per-turn reporter enables this when the channel is configured for
+        streaming. The app-wide reporter never does, so blocking transports keep
+        the existing one-card-plus-final-message behavior.
+        """
+        self._wants_live = bool(enabled)
+        if enabled:
+            # Streaming is its own switch. A deployment may want the answer to
+            # stream while keeping the step-card progress lines off.
+            self.enabled = True
 
     # -- lifecycle ---------------------------------------------------------
     async def begin(self, channel: str, target: str, budget: int = 0) -> bool:
@@ -287,6 +321,11 @@ class ProgressReporter:
         # Remember it here; _flush sends a short heartbeat on a long interval
         # on such a channel, and the full summary when the turn ends.
         self._can_edit = callable(getattr(adapter, "edit_message_text", None))
+        self._live = bool(
+            self._wants_live
+            and self._can_edit
+            and str(channel) in self._stream_channels
+        )
         self._channel, self._target = str(channel), str(target)
         self._budget = int(budget or 0)
         self._iteration = 0
@@ -295,6 +334,9 @@ class ProgressReporter:
         self._last_text = ""
         self._steps.clear()
         self._narration = ""
+        self._answer = ""
+        self._answer_final = False
+        self._owns_reply = False
         self._significant_seen = False
         self._running_tool = ""
         self._running_args = {}
@@ -380,6 +422,12 @@ class ProgressReporter:
         self._running_args = dict(arguments) if isinstance(arguments, dict) else {}
         self._running_since = time.monotonic()
         self._last_step = self._running_since
+        if self._live:
+            # Text that preceded a tool call was the round's narration, not the
+            # answer. It is pinned above (📍) by narrate(); the answer section
+            # starts clean for the next round.
+            self._answer = ""
+            self._answer_final = False
         if self._is_significant(name):
             self._significant_seen = True
         if not self._message_id and self._worth_opening():
@@ -411,6 +459,8 @@ class ProgressReporter:
 
     def _worth_opening(self) -> bool:
         """Whether this turn has done enough to deserve a message at all."""
+        if self._live and len(self._answer) >= self._stream_min_chars:
+            return True
         return self._significant_seen or self._iteration >= self.min_steps
 
     # -- content -----------------------------------------------------------
@@ -449,6 +499,92 @@ class ProgressReporter:
         if line:
             self._narration = line
             self._last_step = time.monotonic()
+
+    async def stream(self, delta: Any) -> None:
+        """Append model text to the live answer section of the working card.
+
+        Called once per text delta. The first ``min_chars`` are buffered so a
+        one-line answer never opens a card; after that the card is opened and
+        edited on a fixed cadence, not once per token. A channel without edit
+        support is never live, so this is a no-op there.
+        """
+        if not self._live or not self._active:
+            return
+        text = str(delta or "")
+        if not text:
+            return
+        self._answer += text
+        self._last_step = time.monotonic()
+        if not self._message_id:
+            if len(self._answer) < self._stream_min_chars:
+                return
+            self._last_flush = 0.0
+        elif time.monotonic() - self._last_flush < self._stream_interval:
+            return
+        else:
+            self._last_flush = 0.0
+        await self._flush(force=True)
+
+    def final_answer(self, content: Any) -> None:
+        """Hand the authoritative final answer to the live card.
+
+        Streamed deltas are a view; the turn's persisted ``content`` is the
+        truth (DSML removed, carried replies merged, redaction applied). The
+        final render uses this text, never the raw delta buffer.
+        """
+        if not self._live:
+            return
+        self._answer = str(content or "")
+        self._answer_final = True
+
+    @property
+    def owns_reply(self) -> bool:
+        """True when the final answer already reached the chat in the card."""
+        return bool(self._owns_reply)
+
+    @property
+    def message_id(self) -> str:
+        return str(self._message_id or "")
+
+    @property
+    def delivered_text(self) -> str:
+        """The exact text the live card last rendered."""
+        return str(self._last_text or "")
+
+    async def discard(self) -> None:
+        """Remove the card and let the caller deliver the reply normally."""
+        self._owns_reply = False
+        await self._delete_message()
+
+    def _answer_text(self) -> str:
+        text = str(self._answer or "").strip()
+        if not text:
+            return ""
+        if self._answer_final:
+            return text
+        # While the model is writing, keep the newest text. A live card that
+        # grows past Telegram's cap would be rejected and freeze at its last
+        # good state; the tail is what the operator is watching anyway.
+        room = max(200, self._stream_max_chars - 800)
+        if len(text) > room:
+            return "…" + text[-room:]
+        return text
+
+    async def _delete_message(self) -> None:
+        """Remove a card the final answer cannot safely replace."""
+        message_id, self._message_id = self._message_id, ""
+        self._last_text = ""
+        if not message_id:
+            return
+        try:
+            adapter = self.gateway._adapter(self._channel)  # noqa: SLF001
+            delete = getattr(adapter, "delete_message", None)
+            if callable(delete):
+                await delete(self._target, message_id)
+        except Exception as exc:  # noqa: BLE001 - cosmetic cleanup only
+            self.failed += 1
+            _LOG.warning("progress cleanup failed", extra={
+                "channel": self._channel, "error": type(exc).__name__})
 
     def set_iteration(self, iteration: int, *, max_iterations: int | None = None) -> None:
         """Declare an iterative execution context, e.g. `iter 3/10`.
@@ -544,6 +680,12 @@ class ProgressReporter:
         if running:
             lines.append(running)
         lines.extend(body)
+        answer = self._answer_text()
+        if answer:
+            # A blank line separates the work log from the writing so the eye
+            # does not read the answer as another tool row.
+            lines.append("")
+            lines.append(f"✍️ {answer}")
         return "\n".join(lines)
 
     def _status_line(self, steps: list[str]) -> str:
@@ -694,11 +836,23 @@ class ProgressReporter:
             text = self._story_text()
         else:
             text = self.render()
+        if self._live and self._answer_final:
+            # The final answer owns the card only if it fits and can replace the
+            # live text. Otherwise the card is removed and the caller delivers
+            # the answer through the normal, authorized send path.
+            if not self._message_id:
+                return
+            if len(text) > self._stream_max_chars:
+                await self._delete_message()
+                self._owns_reply = False
+                return
         if text == self._last_text and self._message_id:
             # Nothing new to say, and the message already shows this text.
             # Re-editing identical text is what Telegram answers with
             # "message is not modified", and the retry storm that followed
             # opened a fresh message every few seconds.
+            if self._live and self._answer_final:
+                self._owns_reply = True
             return
         try:
             adapter = self.gateway._adapter(self._channel)  # noqa: SLF001 - same package
@@ -718,6 +872,17 @@ class ProgressReporter:
                 )
                 if edited:
                     self._last_text = text
+                    if self._live and self._answer_final:
+                        self._owns_reply = True
+                elif self._live:
+                    # Never open a second live card because one edit was
+                    # refused: the older card would freeze beside the new one.
+                    # A final card that cannot be edited is removed so the
+                    # normal delivery path can send the answer once.
+                    if self._answer_final:
+                        await self._delete_message()
+                        self._owns_reply = False
+                    return
                 else:
                     # The edit did not land. Only then is a fresh message the
                     # right answer; setting `_last_text` first made a failed edit
@@ -731,6 +896,9 @@ class ProgressReporter:
                     self.sent += 1
         except Exception as exc:  # noqa: BLE001 - cosmetic only
             self.failed += 1
+            if self._live and self._answer_final:
+                await self._delete_message()
+                self._owns_reply = False
             _LOG.warning("progress update failed", extra={
                 "channel": self._channel, "error": type(exc).__name__})
 

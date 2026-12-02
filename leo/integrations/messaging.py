@@ -583,6 +583,15 @@ class MessagingAdapter:
         """
         return False
 
+    async def delete_message(self, target: str, message_id: str) -> bool:
+        """Remove one message this bot sent. Channels without it return False.
+
+        Used only for cleanup: a live card whose final answer must be delivered
+        as normal split messages is removed first, so the chat does not keep a
+        truncated copy beside the real one.
+        """
+        return False
+
     async def send(
         self, target: str, text: str, *, reply_markup: dict[str, Any] | None = None,
         silent: bool = False,
@@ -961,6 +970,19 @@ class TelegramAdapter(MessagingAdapter):
             "channel": self.channel, "status": response.status_code,
             "description": description[:120]})
         return False
+
+    async def delete_message(self, target: str, message_id: str) -> bool:
+        """deleteMessage for a card that the final answer will replace."""
+        token = credential("TELEGRAM_BOT_TOKEN")
+        if not token or not message_id:
+            return False
+        url = f"{self.API_BASE}/bot{token}/deleteMessage"
+        payload = {"chat_id": str(target), "message_id": str(message_id)}
+        try:
+            response = await self._http().post(url, json=payload, timeout=self.timeout)
+        except httpx.HTTPError:
+            return False
+        return response.status_code < 400
 
     async def _send_one(
         self, token: str, target: str, text: str,

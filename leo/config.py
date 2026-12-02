@@ -784,6 +784,30 @@ class ProgressConfig(BaseModel):
     task_max_steps: int = Field(default=6, ge=1, le=20)
 
 
+class StreamingConfig(BaseModel):
+    """Live assistant text on a chat channel that can edit one message.
+
+    The working card and the answer share one message: the operator sees the
+    model write, the tool rows accumulate, and the finished answer replaces the
+    streamed tail. Off by default until a deployment has smoke-tested it; a
+    channel without ``edit_message_text`` never streams, because every flush
+    would open a new message.
+    """
+
+    enabled: bool = False
+    # Telegram is the only adapter that can edit a message in place today.
+    channels: list[str] = Field(default_factory=lambda: ["telegram"])
+    # A one-line answer must stay a normal message: opening a working card for
+    # "Yes, done" is noise, not visibility.
+    min_chars: int = Field(default=80, ge=20, le=2_000)
+    # Telegram accepts roughly one edit per second per chat. A faster cadence
+    # turns into 429s and dropped updates.
+    interval_seconds: float = Field(default=1.2, ge=0.5, le=10.0)
+    # The live card must stay under Telegram's 4096-char message cap. The full
+    # answer above this size is delivered as normal split messages instead.
+    max_live_chars: int = Field(default=3_800, ge=500, le=4_000)
+
+
 class Settings(BaseModel):
     app_name: str = "LEO"
     environment: str = "local"
@@ -794,6 +818,7 @@ class Settings(BaseModel):
     context: ContextConfig = Field(default_factory=ContextConfig)
     stall_guard: StallGuardConfig = Field(default_factory=StallGuardConfig)
     progress: ProgressConfig = Field(default_factory=ProgressConfig)
+    streaming: StreamingConfig = Field(default_factory=StreamingConfig)
     learning: LearningConfig = Field(default_factory=LearningConfig)
     memory: MemoryConfig = Field(default_factory=MemoryConfig)
     agents: AgentRuntimeConfig = Field(default_factory=AgentRuntimeConfig)

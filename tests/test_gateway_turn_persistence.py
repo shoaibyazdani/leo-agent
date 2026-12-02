@@ -13,6 +13,7 @@ from leo.config import (
     ModelConfig,
     ModelProviderConfig,
     Settings,
+    StreamingConfig,
 )
 from leo.contracts import ModelResponse, Usage
 from leo.core import LeoApp
@@ -41,13 +42,29 @@ class _FakeAdapter(MessagingAdapter):
     def __init__(self) -> None:
         super().__init__()
         self.sent: list[tuple[str, str]] = []
+        self.edits: list[tuple[str, str, str]] = []
+        self.deleted: list[tuple[str, str]] = []
 
-    async def send(self, target: str, text: str) -> dict[str, Any]:
+    async def send(
+        self, target: str, text: str, *, reply_markup=None, silent: bool = False,
+        reply_to: str | None = None, thread_id: str | None = None,
+    ) -> dict[str, Any]:
         self.sent.append((str(target), str(text)))
         return {
             "channel": self.channel, "target": str(target),
-            "success": True, "message_id": "prov-1",
+            "success": True, "message_id": f"prov-{len(self.sent)}",
         }
+
+    async def edit_message_text(
+        self, target: str, message_id: str, text: str, reply_markup=None, *,
+        thread_id: str | None = None, plain_text: bool = False,
+    ) -> bool:
+        self.edits.append((str(target), str(message_id), str(text)))
+        return True
+
+    async def delete_message(self, target: str, message_id: str) -> bool:
+        self.deleted.append((str(target), str(message_id)))
+        return True
 
 
 def _settings() -> Settings:
@@ -62,8 +79,8 @@ def _settings() -> Settings:
     return settings
 
 
-async def _app_with_adapter() -> tuple[LeoApp, _FakeAdapter]:
-    app = LeoApp(_settings())
+async def _app_with_adapter(settings: Settings | None = None) -> tuple[LeoApp, _FakeAdapter]:
+    app = LeoApp(settings or _settings())
     await app.initialize()
     adapter = _FakeAdapter()
     app.gateway.adapters["fake"] = adapter
@@ -206,5 +223,71 @@ async def test_gateway_send_still_persists_by_default() -> None:
         assert await _role_counts(routed["conversation_id"]) == {
             "user": 1, "assistant": 1,
         }
+    finally:
+        await app.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_streaming_reply_uses_one_live_card_and_skips_a_second_send() -> None:
+    """The answer is edited into the working card, not sent again beside it."""
+    settings = _settings()
+    settings.streaming = StreamingConfig(
+        enabled=True, channels=["fake"], min_chars=20,
+        interval_seconds=0.5, max_live_chars=3_800,
+    )
+    app, adapter = await _app_with_adapter(settings)
+    try:
+        routed = await app.gateway.receive(_msg("hello there, this is a longer question"))
+        summary = await app.gateway.drain_outbox()
+
+        assert summary["processed"] == 1
+        assert len(adapter.sent) == 1, adapter.sent   # the live card only
+        assert adapter.edits, adapter.edits
+        final = adapter.edits[-1][2]
+        assert "✍️ mock: hello there" in final
+        assert "✅" in final
+        assert adapter.deleted == []
+        assert await _role_counts(routed["conversation_id"]) == {
+            "user": 1, "assistant": 1,
+        }
+    finally:
+        await app.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_gateway_send_finalizes_a_live_card_in_place() -> None:
+    app, adapter = await _app_with_adapter()
+    try:
+        sent = await app.gateway.send(
+            "fake", "chat-1", "final answer", subject="chat-1",
+            edit_message_id="card-1", persist_message=False,
+        )
+        assert sent["success"] is True
+        assert sent["message_id"] == "card-1"
+        assert sent.get("edited") is True
+        assert adapter.edits == [("chat-1", "card-1", "final answer")]
+        assert adapter.sent == []
+    finally:
+        await app.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_gateway_send_falls_back_when_a_live_card_cannot_be_edited() -> None:
+    class _Refusing(_FakeAdapter):
+        async def edit_message_text(self, *args, **kwargs) -> bool:
+            return False
+
+    app = LeoApp(_settings())
+    await app.initialize()
+    adapter = _Refusing()
+    app.gateway.adapters["fake"] = adapter
+    try:
+        sent = await app.gateway.send(
+            "fake", "chat-1", "final answer", subject="chat-1",
+            edit_message_id="card-1", persist_message=False,
+        )
+        assert sent["success"] is True
+        assert adapter.deleted == [("chat-1", "card-1")]
+        assert adapter.sent == [("chat-1", "final answer")]
     finally:
         await app.shutdown()
