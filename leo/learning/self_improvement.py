@@ -397,7 +397,9 @@ class SelfImprovementEngine:
         sources = [str(item) for item in observation.get("sources") or []]
         now = utcnow()
         name = f"learned-tool-sequence-{signature[:8]}"
-        description = safe_description("Recurring work with " + ", ".join(tools[:3]))
+        description = safe_description(
+            "Recurring workflow using " + ", ".join(tools[:3])
+        )
         documentation = "\n".join((
             "Recurring workflow learned from LEO's own completed turns.",
             "Pattern: " + ", ".join(tools),
