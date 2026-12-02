@@ -1,9 +1,11 @@
 """Counting messages is not a context bound.
 
-Fifty rows of shell output can be tens of megabytes. Without a character budget the
+Rows of shell output can be tens of megabytes. Without a character budget the
 model is handed a flooded prompt: it answers an older topic, or returns nothing at
 all (ModelEmptyOutputError). The budget keeps the recent exchange and drops the
 oldest rows, never orphaning a tool result from the assistant row that opened it.
+These unit tests pin a small ceiling; in production the ceiling scales with the
+configured model window so a long session keeps its recent asks.
 """
 
 from __future__ import annotations
