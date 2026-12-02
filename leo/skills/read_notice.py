@@ -118,24 +118,31 @@ class SkillReadNotice:
         prefix = str(getattr(cfg, "prefix", DEFAULT_PREFIX) or DEFAULT_PREFIX).strip()
         text = f"{prefix} {skill}"
         silent = bool(getattr(cfg, "silent", True))
-        try:
-            await send(target, text, silent=silent)
-        except TypeError:
+        # Skill names are identifiers ("approval_friction_analysis"). Sending them
+        # with Telegram's parse_mode turns the underscores into italics and the
+        # chat shows "approvalfrictionanalysis", so this line is always plain
+        # text. Adapters that do not take the flag fall back to keyword-less send.
+        for kwargs in (
+            {"silent": silent, "plain_text": True},
+            {"silent": silent},
+            {},
+        ):
             try:
-                await send(target, text)  # adapter without the silent keyword
+                await send(target, text, **kwargs)
+            except TypeError:
+                continue
             except Exception as exc:  # noqa: BLE001 - cosmetic only
                 self.failed += 1
                 _LOG.info("skill read notice failed",
                           extra={"skill": skill, "error": str(exc)})
                 return False
-        except Exception as exc:  # noqa: BLE001 - cosmetic only
-            self.failed += 1
-            _LOG.info("skill read notice failed",
-                      extra={"skill": skill, "error": str(exc)})
-            return False
-        self._last[key] = now
-        self.sent += 1
-        return True
+            self._last[key] = now
+            self.sent += 1
+            return True
+        self.failed += 1
+        _LOG.info("skill read notice failed",
+                  extra={"skill": skill, "error": "adapter rejected every send signature"})
+        return False
 
     def stats(self) -> dict[str, Any]:
         return {"enabled": self.enabled, "sent": self.sent, "failed": self.failed}

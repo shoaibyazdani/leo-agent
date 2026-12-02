@@ -17,11 +17,14 @@ class FakeAdapter:
     def __init__(self) -> None:
         self.sent: list[tuple[str, str, bool]] = []
         self.fail = False
+        self.plain_text = False
 
-    async def send(self, target: str, text: str, *, silent: bool = False):
+    async def send(self, target: str, text: str, *, silent: bool = False,
+                   plain_text: bool = False):
         if self.fail:
             raise RuntimeError("network down")
         self.sent.append((target, text, silent))
+        self.plain_text = plain_text
         return {"message_id": "1"}
 
 
@@ -57,6 +60,21 @@ async def test_a_skill_read_is_announced_on_the_asking_chat(env) -> None:
     assert target == "525083981"
     assert text == "📚 Reading skill graphify"
     assert silent is True
+    # Underscores in a skill name must not be read as Markdown emphasis, so the
+    # notice is sent as literal text.
+    assert env.adapter.plain_text is True
+
+
+async def test_an_underscored_name_stays_literal(env) -> None:
+    turn = TurnContext(principal="chat", channel="telegram", target="525083981")
+    token = set_turn_context(turn)
+    try:
+        assert await env.notice.announce("approval_friction_analysis", {}) is True
+    finally:
+        reset_turn_context(token)
+    text = env.adapter.sent[0][1]
+    assert text == "📚 Reading skill approval_friction_analysis"
+    assert env.adapter.plain_text is True
 
 
 async def test_a_repeat_read_is_held_back(env) -> None:
