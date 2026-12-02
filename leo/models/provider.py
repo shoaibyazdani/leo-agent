@@ -254,12 +254,25 @@ class ModelHTTPError(ModelError):
         # "key" (this credential/window is throttled) or "upstream" (the
         # provider behind a healthy key is throttled). Internal only.
         self.throttle_scope = throttle_scope
+        # The provider's own words, kept so the caller can show them instead of
+        # a canned sentence. It is the response body text.
+        self.detail = message
         if status_code == 429:
             self.code = "model_rate_limited"
         elif status_code in {408, 409, 425}:
             self.code = "model_transient"
         elif status_code >= 500:
             self.code = "model_upstream_error"
+        elif status_code in {401, 403}:
+            self.code = "model_unauthorized"
+        elif status_code == 402:
+            self.code = "model_payment_required"
+        elif status_code == 404:
+            self.code = "model_not_found"
+        elif status_code == 413:
+            self.code = "model_context_too_large"
+        elif status_code == 400:
+            self.code = "model_bad_request"
 
 
 class ModelTimeoutError(ModelError):
