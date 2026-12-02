@@ -4213,6 +4213,14 @@ class LeoApp:
         """Return a sanitized, stable (code, user-facing message) pair."""
         code = str(getattr(exc, "code", None) or type(exc).__name__)[:80]
         text = _MODEL_ERROR_TEXT_BY_CODE.get(code, _MODEL_ERROR_TEXT)
+        # Show the provider's own explanation when it gave one, so a bad model
+        # name, key or balance is readable instead of a bare "model_error".
+        detail = str(getattr(exc, "detail", "") or "").strip()
+        if "HTTP " in detail:
+            detail = detail.split(": ", 1)[-1]
+        detail = " ".join(detail.split())[:200]
+        if detail:
+            text = f"{text.rstrip('.')} - {detail}"
         suffix = f" (code: {code})"
         retry_after = getattr(exc, "retry_after", None)
         if isinstance(retry_after, (int, float)) and retry_after > 0:
