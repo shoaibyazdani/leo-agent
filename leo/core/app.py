@@ -861,6 +861,12 @@ class LeoApp:
         # Live progress on the channel that asked: one message, edited in place.
         self.progress = ProgressReporter(self.gateway, self.settings)
         services.update(progress=self.progress)
+        # "\U0001f4da Reading skill X" on the asking chat, so a loaded skill is never
+        # loaded invisibly. Off unless skills.read_notice.enabled is set.
+        from ..skills.read_notice import SkillReadNotice
+
+        self.skill_read_notice = SkillReadNotice(self.gateway, self.settings, self.events)
+        services.update(skill_read_notice=self.skill_read_notice)
         # Task → chat reporting subscribes once the adapters exist. Idempotent.
         await self.task_reporting.start()
         # Only now is the adapter registry populated with enrolled channels.
