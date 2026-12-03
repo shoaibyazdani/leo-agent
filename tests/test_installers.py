@@ -51,6 +51,11 @@ def test_powershell_installer_installs_and_onboards_without_remote_code() -> Non
     assert "Invoke-Expression" not in code
     assert "iex" not in code.lower()
     assert "System.Net.WebClient" in PS_INSTALLER
+    # `irm <url> | iex` has no script file, so $PSScriptRoot is empty. Guard it
+    # instead of handing the empty path to Join-Path (#165).
+    assert "$scriptRoot = if ($PSScriptRoot)" in PS_INSTALLER
+    assert "Test-LeoCheckout $PSScriptRoot" not in code
+    assert "if (-not $Directory) { return $false }" in PS_INSTALLER
     assert PS_INSTALLER.count("@'") == 1 and PS_INSTALLER.count("\n'@") == 1  # balanced here-string
     assert not LEGACY.search(PS_INSTALLER)
 
