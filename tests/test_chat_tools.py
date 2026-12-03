@@ -493,6 +493,13 @@ def test_system_prompt_points_to_task_store_not_binary_database() -> None:
     assert "SQLite" in prompt and "do not grep" in prompt.lower()
 
 
+def test_system_prompt_keeps_a_same_chat_reply_in_the_assistant_message() -> None:
+    prompt = LeoApp.__new__(LeoApp)._conversation_system_prompt()
+    assert "channel_send" in prompt
+    assert "assistant message" in prompt
+    assert "live reply can stream" in prompt
+
+
 def test_system_prompt_always_describes_the_advertised_tools() -> None:
     """#143: every turn gets the full catalogue, so the prompt always describes it."""
     prompt = LeoApp.__new__(LeoApp)._conversation_system_prompt()

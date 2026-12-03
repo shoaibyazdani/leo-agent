@@ -231,6 +231,26 @@ async def _channel_send(args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, 
             ctx, channel, target, f"channel '{channel}' is denied by policy"
         )
 
+    # A reply to the chat that asked is the assistant message, not a second
+    # outbound send. The live-answer path streams assistant text; tool
+    # arguments are invisible to it, so this made an essay arrive as a plain
+    # separate message. Media to the same chat is still a real outbound action.
+    turn = ctx.get("turn_context") if isinstance(ctx, Mapping) else None
+    if isinstance(turn, Mapping) and not args.get("media"):
+        current_channel = str(turn.get("channel") or "").strip()
+        current_target = str(turn.get("target") or "").strip()
+        if (
+            current_target
+            and current_channel == str(channel).strip()
+            and current_target == str(target).strip()
+        ):
+            return await _blocked(
+                ctx, channel, target,
+                "this is the chat you are already in: answer in your assistant "
+                "message so it can stream. Use channel_send only for another "
+                "target or to attach media.",
+            )
+
     try:
         result = await gateway.send(
             channel, target, text, subject=args.get("subject"),
