@@ -271,6 +271,7 @@ class ProgressReporter:
         self._owns_reply = False
         self._answer_message_id = ""
         self._answer_last_text = ""
+        self._answer_edit_logged = False
         self._answer_flushing = False
         self._last_answer_flush = 0.0
         self._answer_discard_task: asyncio.Task[Any] | None = None
@@ -345,6 +346,7 @@ class ProgressReporter:
         self._owns_reply = False
         self._answer_message_id = ""
         self._answer_last_text = ""
+        self._answer_edit_logged = False
         self._answer_flushing = False
         self._last_answer_flush = 0.0
         self._answer_discard_task = None
@@ -599,6 +601,7 @@ class ProgressReporter:
                 if isinstance(result, dict):
                     self._answer_message_id = str(result.get("message_id") or "")
                 self._answer_last_text = text
+                self._answer_edit_logged = False
                 self.sent += 1
                 _LOG.info("live answer opened", extra={
                     "channel": self._channel,
@@ -611,6 +614,12 @@ class ProgressReporter:
                 )
                 if edited:
                     self._answer_last_text = text
+                    if not self._answer_edit_logged:
+                        self._answer_edit_logged = True
+                        _LOG.info("live answer editing", extra={
+                            "channel": self._channel,
+                            "message_id": self._answer_message_id,
+                        })
                 # A refused edit keeps the last good text; the next interval
                 # retries. It must never open a second answer message.
         except Exception as exc:  # noqa: BLE001 - cosmetic only
@@ -656,6 +665,9 @@ class ProgressReporter:
         if edited:
             self._answer_last_text = text
             self._owns_reply = True
+            _LOG.info("live answer finalized", extra={
+                "channel": self._channel, "message_id": self._answer_message_id,
+            })
         else:
             # The card could not become the answer. Normal delivery below will
             # send the text once; never leave a truncated copy beside it.
@@ -678,6 +690,7 @@ class ProgressReporter:
         """Remove the provisional answer message, leaving the tool log."""
         message_id, self._answer_message_id = self._answer_message_id, ""
         self._answer_last_text = ""
+        self._answer_edit_logged = False
         if not message_id:
             return
         try:

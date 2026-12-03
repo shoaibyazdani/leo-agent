@@ -15,7 +15,13 @@ import pytest
 
 from leo import db
 from leo.config import ChannelsConfig, ChannelPolicyConfig, Settings
-from leo.contracts import RiskLevel, ToolCall
+from leo.contracts import (
+    RiskLevel,
+    ToolCall,
+    TurnContext,
+    reset_turn_context,
+    set_turn_context,
+)
 from leo.events import EventBus
 from leo.integrations import enrollment
 from leo.integrations.admission import ChannelAdmission
@@ -284,6 +290,51 @@ async def test_channel_send_routes_through_gateway_with_real_effects(env, monkey
     assert [event.payload["target"] for event in sent] == ["chat-42"]
     assert [event.payload["tool"] for event in tool_events] == ["channel_send"]
     assert (await records_for("channel_send"))[0]["decision"] == "allowed"
+
+
+async def test_channel_send_to_the_current_chat_is_refused(env, monkeypatch):
+    """The essay bug: a same-chat reply belongs in the assistant message.
+
+    Tool arguments are not assistant deltas, so channel_send to the chat that
+    asked bypasses the live-answer stream and arrives as a second message.
+    """
+    monkeypatch.setenv(TOKEN_ENV, FAKE_TOKEN)
+    gateway, adapter, admission = build_gateway(env)
+    install_services(env, gateway, admission, adapter)
+    turn = TurnContext(
+        principal="chat", channel=CHANNEL, target="chat-42", source="gateway",
+    )
+    token = set_turn_context(turn)
+    try:
+        result = await run(env, "channel_send", {
+            "channel": CHANNEL, "target": "chat-42", "text": "hello",
+        })
+    finally:
+        reset_turn_context(token)
+
+    assert result.success is False
+    assert result.output["status"] == "blocked"
+    assert "assistant message" in result.output["reason"]
+    assert adapter.calls == []
+
+
+async def test_channel_send_to_another_chat_is_still_allowed(env, monkeypatch):
+    monkeypatch.setenv(TOKEN_ENV, FAKE_TOKEN)
+    gateway, adapter, admission = build_gateway(env)
+    install_services(env, gateway, admission, adapter)
+    turn = TurnContext(
+        principal="chat", channel=CHANNEL, target="chat-42", source="gateway",
+    )
+    token = set_turn_context(turn)
+    try:
+        result = await run(env, "channel_send", {
+            "channel": CHANNEL, "target": "chat-99", "text": "hello",
+        })
+    finally:
+        reset_turn_context(token)
+
+    assert result.success is True, result.error
+    assert adapter.calls == [("chat-99", "hello")]
 
 
 async def test_channel_send_blocked_without_credentials(env):
