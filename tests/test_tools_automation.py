@@ -279,7 +279,7 @@ async def test_model_create_on_answerable_surface_presents_one_card(env):
     assert out["status"] == "approval_required"
     assert out["applied"] is False and out["scheduled"] is False
     assert out["approval_id"] and out["proposal_id"] and out["card"]
-    assert "Drink water." in out["card"]["body"]
+    assert "Does: Drink water" in out["card"]["body"]
     assert out["card"]["choices"] == ["once", "session", "always", "deny"]
     assert await db.fetchone("SELECT id FROM schedules WHERE name='water'") is None
     approval = await db.fetchone(
