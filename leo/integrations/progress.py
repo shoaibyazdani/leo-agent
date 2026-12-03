@@ -260,14 +260,20 @@ class ProgressReporter:
         self._ticker: asyncio.Task[Any] | None = None
         self.sent = 0
         self.failed = 0
-        # Streaming state. A live card appends the model's own text below the
-        # step rows; the narration pin (📍) stays above them, so the reader gets
-        # the story, the evidence, and the answer in one message.
+        # Streaming state. The answer is its own message; the tool card stays a
+        # log. During a tool round the model's text is narration, so it is
+        # pinned on the log card (📍) and the provisional answer message is
+        # removed, never left to masquerade as the reply.
         self._wants_live = False
         self._live = False
         self._answer = ""
         self._answer_final = False
         self._owns_reply = False
+        self._answer_message_id = ""
+        self._answer_last_text = ""
+        self._answer_flushing = False
+        self._last_answer_flush = 0.0
+        self._answer_discard_task: asyncio.Task[Any] | None = None
         streaming = getattr(settings, "streaming", None)
         self._stream_min_chars = int(
             getattr(streaming, "min_chars", 80) or 80
@@ -337,6 +343,11 @@ class ProgressReporter:
         self._answer = ""
         self._answer_final = False
         self._owns_reply = False
+        self._answer_message_id = ""
+        self._answer_last_text = ""
+        self._answer_flushing = False
+        self._last_answer_flush = 0.0
+        self._answer_discard_task = None
         self._significant_seen = False
         self._running_tool = ""
         self._running_args = {}
@@ -376,6 +387,7 @@ class ProgressReporter:
                 self._ticker.cancel()
             self._ticker = None
         await self._flush(force=True)
+        await self._finish_answer(verdict)
 
     def _resume_after_stall(self) -> None:
         """Reopen a card closed by the stall backstop when work arrives again.
@@ -424,10 +436,12 @@ class ProgressReporter:
         self._last_step = self._running_since
         if self._live:
             # Text that preceded a tool call was the round's narration, not the
-            # answer. It is pinned above (📍) by narrate(); the answer section
-            # starts clean for the next round.
+            # answer. It is pinned on the log card (📍) by narrate(); the
+            # provisional answer message is removed so it cannot be mistaken
+            # for the final reply.
             self._answer = ""
             self._answer_final = False
+            self._discard_answer_soon()
         if self._is_significant(name):
             self._significant_seen = True
         if not self._message_id and self._worth_opening():
@@ -458,9 +472,7 @@ class ProgressReporter:
         return False
 
     def _worth_opening(self) -> bool:
-        """Whether this turn has done enough to deserve a message at all."""
-        if self._live and len(self._answer) >= self._stream_min_chars:
-            return True
+        """Whether this turn has done enough to deserve a work card at all."""
         return self._significant_seen or self._iteration >= self.min_steps
 
     # -- content -----------------------------------------------------------
@@ -501,12 +513,12 @@ class ProgressReporter:
             self._last_step = time.monotonic()
 
     async def stream(self, delta: Any) -> None:
-        """Append model text to the live answer section of the working card.
+        """Append model text to the separate live answer message.
 
-        Called once per text delta. The first ``min_chars`` are buffered so a
-        one-line answer never opens a card; after that the card is opened and
-        edited on a fixed cadence, not once per token. A channel without edit
-        support is never live, so this is a no-op there.
+        Called once per text delta. The answer is its own message, never the
+        tool log: the log stays a log, and the reply stays a reply. The first
+        ``min_chars`` are buffered so a one-line answer never opens a message;
+        after that edits are throttled to the configured interval.
         """
         if not self._live or not self._active:
             return
@@ -515,22 +527,21 @@ class ProgressReporter:
             return
         self._answer += text
         self._last_step = time.monotonic()
-        if not self._message_id:
+        if not self._answer_message_id:
             if len(self._answer) < self._stream_min_chars:
                 return
-            self._last_flush = 0.0
-        elif time.monotonic() - self._last_flush < self._stream_interval:
+            await self._flush_answer(force=True)
             return
-        else:
-            self._last_flush = 0.0
-        await self._flush(force=True)
+        if time.monotonic() - self._last_answer_flush < self._stream_interval:
+            return
+        await self._flush_answer(force=True)
 
     def final_answer(self, content: Any) -> None:
-        """Hand the authoritative final answer to the live card.
+        """Hand the authoritative final answer to its own message.
 
         Streamed deltas are a view; the turn's persisted ``content`` is the
         truth (DSML removed, carried replies merged, redaction applied). The
-        final render uses this text, never the raw delta buffer.
+        final edit uses this text, never the raw delta buffer.
         """
         if not self._live:
             return
@@ -539,22 +550,17 @@ class ProgressReporter:
 
     @property
     def owns_reply(self) -> bool:
-        """True when the final answer already reached the chat in the card."""
+        """True when the final answer was finalized in its own message."""
         return bool(self._owns_reply)
 
     @property
     def message_id(self) -> str:
-        return str(self._message_id or "")
-
-    @property
-    def delivered_text(self) -> str:
-        """The exact text the live card last rendered."""
-        return str(self._last_text or "")
+        return str(self._answer_message_id or "")
 
     async def discard(self) -> None:
-        """Remove the card and let the caller deliver the reply normally."""
+        """Remove the provisional answer message; the tool log stays."""
         self._owns_reply = False
-        await self._delete_message()
+        await self._delete_answer_message()
 
     def _answer_text(self) -> str:
         text = str(self._answer or "").strip()
@@ -562,18 +568,116 @@ class ProgressReporter:
             return ""
         if self._answer_final:
             return text
-        # While the model is writing, keep the newest text. A live card that
+        # While the model is writing, keep the newest text. A live message that
         # grows past Telegram's cap would be rejected and freeze at its last
         # good state; the tail is what the operator is watching anyway.
-        room = max(200, self._stream_max_chars - 800)
+        room = max(200, self._stream_max_chars - 200)
         if len(text) > room:
             return "…" + text[-room:]
         return text
 
-    async def _delete_message(self) -> None:
-        """Remove a card the final answer cannot safely replace."""
-        message_id, self._message_id = self._message_id, ""
-        self._last_text = ""
+    async def _flush_answer(self, *, force: bool = False) -> None:
+        """Open or edit the answer message, never the work card."""
+        if not self._live or not self._answer or not self._target:
+            return
+        if self._answer_flushing:
+            return
+        now = time.monotonic()
+        if not force and now - self._last_answer_flush < self._stream_interval:
+            return
+        self._answer_flushing = True
+        self._last_answer_flush = now
+        try:
+            text = self._answer_text()
+            if not text:
+                return
+            if text == self._answer_last_text and self._answer_message_id:
+                return
+            adapter = self.gateway._adapter(self._channel)  # noqa: SLF001
+            if not self._answer_message_id:
+                result = await adapter.send(self._target, text, silent=True)
+                if isinstance(result, dict):
+                    self._answer_message_id = str(result.get("message_id") or "")
+                self._answer_last_text = text
+                self.sent += 1
+                _LOG.info("live answer opened", extra={
+                    "channel": self._channel,
+                    "message_id": self._answer_message_id,
+                })
+            else:
+                edited = await adapter.edit_message_text(  # type: ignore[attr-defined]
+                    self._target, self._answer_message_id, text,
+                    {"inline_keyboard": []},
+                )
+                if edited:
+                    self._answer_last_text = text
+                # A refused edit keeps the last good text; the next interval
+                # retries. It must never open a second answer message.
+        except Exception as exc:  # noqa: BLE001 - cosmetic only
+            self.failed += 1
+            _LOG.warning("live answer update failed", extra={
+                "channel": self._channel, "error": type(exc).__name__})
+        finally:
+            self._answer_flushing = False
+
+    async def _finish_answer(self, verdict: str) -> None:
+        """Finalize the separate answer message, or defer to normal delivery."""
+        if not self._live:
+            return
+        if self._answer_discard_task is not None and not self._answer_discard_task.done():
+            try:
+                await self._answer_discard_task
+            except Exception:  # noqa: BLE001 - cleanup already logged
+                pass
+            self._answer_discard_task = None
+        if verdict != "done" or not self._answer_final:
+            await self._delete_answer_message()
+            self._owns_reply = False
+            return
+        if not self._answer_message_id:
+            self._owns_reply = False
+            return
+        text = self._answer_text()
+        if not text or len(text) > self._stream_max_chars:
+            await self._delete_answer_message()
+            self._owns_reply = False
+            return
+        try:
+            adapter = self.gateway._adapter(self._channel)  # noqa: SLF001
+            edited = await adapter.edit_message_text(  # type: ignore[attr-defined]
+                self._target, self._answer_message_id, text,
+                {"inline_keyboard": []},
+            )
+        except Exception as exc:  # noqa: BLE001 - fall back to normal send
+            edited = False
+            self.failed += 1
+            _LOG.warning("live answer final edit failed", extra={
+                "channel": self._channel, "error": type(exc).__name__})
+        if edited:
+            self._answer_last_text = text
+            self._owns_reply = True
+        else:
+            # The card could not become the answer. Normal delivery below will
+            # send the text once; never leave a truncated copy beside it.
+            await self._delete_answer_message()
+            self._owns_reply = False
+
+    def _discard_answer_soon(self) -> None:
+        """Delete the provisional answer when a tool round begins."""
+        if not self._answer_message_id:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            self._answer_message_id = ""
+            self._answer_last_text = ""
+            return
+        self._answer_discard_task = loop.create_task(self._delete_answer_message())
+
+    async def _delete_answer_message(self) -> None:
+        """Remove the provisional answer message, leaving the tool log."""
+        message_id, self._answer_message_id = self._answer_message_id, ""
+        self._answer_last_text = ""
         if not message_id:
             return
         try:
@@ -583,7 +687,7 @@ class ProgressReporter:
                 await delete(self._target, message_id)
         except Exception as exc:  # noqa: BLE001 - cosmetic cleanup only
             self.failed += 1
-            _LOG.warning("progress cleanup failed", extra={
+            _LOG.warning("live answer cleanup failed", extra={
                 "channel": self._channel, "error": type(exc).__name__})
 
     def set_iteration(self, iteration: int, *, max_iterations: int | None = None) -> None:
@@ -680,12 +784,6 @@ class ProgressReporter:
         if running:
             lines.append(running)
         lines.extend(body)
-        answer = self._answer_text()
-        if answer:
-            # A blank line separates the work log from the writing so the eye
-            # does not read the answer as another tool row.
-            lines.append("")
-            lines.append(f"✍️ {answer}")
         return "\n".join(lines)
 
     def _status_line(self, steps: list[str]) -> str:
@@ -836,23 +934,11 @@ class ProgressReporter:
             text = self._story_text()
         else:
             text = self.render()
-        if self._live and self._answer_final:
-            # The final answer owns the card only if it fits and can replace the
-            # live text. Otherwise the card is removed and the caller delivers
-            # the answer through the normal, authorized send path.
-            if not self._message_id:
-                return
-            if len(text) > self._stream_max_chars:
-                await self._delete_message()
-                self._owns_reply = False
-                return
         if text == self._last_text and self._message_id:
             # Nothing new to say, and the message already shows this text.
             # Re-editing identical text is what Telegram answers with
             # "message is not modified", and the retry storm that followed
             # opened a fresh message every few seconds.
-            if self._live and self._answer_final:
-                self._owns_reply = True
             return
         try:
             adapter = self.gateway._adapter(self._channel)  # noqa: SLF001 - same package
@@ -872,16 +958,9 @@ class ProgressReporter:
                 )
                 if edited:
                     self._last_text = text
-                    if self._live and self._answer_final:
-                        self._owns_reply = True
                 elif self._live:
-                    # Never open a second live card because one edit was
+                    # Never open a second work card because one edit was
                     # refused: the older card would freeze beside the new one.
-                    # A final card that cannot be edited is removed so the
-                    # normal delivery path can send the answer once.
-                    if self._answer_final:
-                        await self._delete_message()
-                        self._owns_reply = False
                     return
                 else:
                     # The edit did not land. Only then is a fresh message the
@@ -896,9 +975,6 @@ class ProgressReporter:
                     self.sent += 1
         except Exception as exc:  # noqa: BLE001 - cosmetic only
             self.failed += 1
-            if self._live and self._answer_final:
-                await self._delete_message()
-                self._owns_reply = False
             _LOG.warning("progress update failed", extra={
                 "channel": self._channel, "error": type(exc).__name__})
 
