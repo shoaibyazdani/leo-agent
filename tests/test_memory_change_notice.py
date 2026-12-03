@@ -16,6 +16,7 @@ from leo import db
 from leo.config import Settings
 from leo.contracts import TurnContext, reset_turn_context, set_turn_context
 from leo.events import Event
+from leo.logging import JsonFormatter
 from leo.memory.change_notice import MemoryChangeNotice, render
 
 
@@ -93,6 +94,7 @@ def test_render_uses_the_operator_verbs() -> None:
     assert render("updated", {"content": "fixed", "version": 3}) == 'updated — "fixed" (v3)'
     # Housekeeping is not the operator's news.
     assert render("consolidated-duplicate", {"content": "x"}) == ""
+    assert render("expired", {"content": "old fact"}) == ""
     assert render("created", {"content": "   "}) == ""
 
 
@@ -189,15 +191,33 @@ async def test_turn_context_still_wins_over_the_event_route(env) -> None:
     assert env.adapter.sent[0][0] == "525083981"
 
 
-async def test_a_skip_logs_its_reason(env, caplog) -> None:
+async def test_a_skip_logs_its_reason_in_the_sink(env, caplog) -> None:
+    """The operator's JSON sink must carry the reason, not just a LogRecord."""
     caplog.set_level("INFO")
     assert await env.notice.on_changed(_event("created", "nowhere")) is False
-    reasons = [
-        getattr(record, "reason", "")
-        for record in caplog.records
-        if record.message == "memory change notice skipped"
+    skipped = [
+        record for record in caplog.records
+        if "memory change notice skipped" in record.getMessage()
     ]
-    assert "no-destination" in reasons
+    assert skipped
+    rendered = JsonFormatter().format(skipped[-1])
+    assert '"reason": "no-destination"' in rendered
+    assert "no-destination" in rendered
+
+
+async def test_a_route_lookup_failure_is_named(env, monkeypatch, caplog) -> None:
+    caplog.set_level("INFO")
+
+    async def boom(*args, **kwargs):
+        raise RuntimeError("db down")
+
+    monkeypatch.setattr("leo.memory.change_notice.db.fetchone", boom)
+    assert await env.notice.on_changed(
+        _event("created", "unroutable", conversation_id="conv-x")
+    ) is False
+    rendered = "\n".join(JsonFormatter().format(record) for record in caplog.records)
+    assert "route-lookup-failed" in rendered
+    assert '"conversation_id": "conv-x"' in rendered
 
 
 async def test_a_failed_send_is_counted_not_raised(env) -> None:

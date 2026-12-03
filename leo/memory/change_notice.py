@@ -126,15 +126,20 @@ class MemoryChangeNotice:
             return str(record.get("conversation_id") or "").strip()
         return ""
 
-    async def _destination(self, payload: Mapping[str, Any]) -> tuple[str, str]:
+    async def _destination(self, payload: Mapping[str, Any]) -> tuple[str, str, str]:
+        """Return (channel, target, route_error) for this event.
+
+        Turn context is authoritative while it exists. After the turn it is
+        gone, so the event's conversation id is the next routing fact. A failed
+        lookup is returned separately: it must not be reported later as a plain
+        "no destination".
+        """
         turn = current_turn_context()
         channel = str(getattr(turn, "channel", "") or "").strip() if turn else ""
         target = str(getattr(turn, "target", "") or "").strip() if turn else ""
         if channel and target:
-            return channel, target
-        # The event is published from background paths (and after-commit
-        # callbacks) where the turn context is gone. The conversation id in the
-        # payload still names the chat that caused the write.
+            return channel, target, ""
+        route_error = ""
         conversation_id = self._conversation_id(payload)
         if conversation_id:
             try:
@@ -143,23 +148,25 @@ class MemoryChangeNotice:
                     (conversation_id,),
                 )
             except Exception as exc:  # noqa: BLE001 - a notice must not fail a write
+                route_error = f"{type(exc).__name__}: {exc}"
                 _LOG.info(
                     "memory change notice route lookup failed",
-                    extra={"conversation_id": conversation_id, "error": str(exc)},
+                    extra={"conversation_id": conversation_id, "reason": route_error},
                 )
                 row = None
             if row is not None:
                 channel = str(row["channel"] or "").strip()
                 target = str(row["subject"] or "").strip()
                 if channel and target:
-                    return channel, target
+                    return channel, target, ""
         notify = getattr(getattr(self.settings, "security", None), "notify", None)
         if notify is not None and bool(getattr(notify, "enabled", False)):
             return (
                 str(getattr(notify, "channel", "") or "").strip(),
                 str(getattr(notify, "target", "") or "").strip(),
+                route_error,
             )
-        return "", ""
+        return "", "", route_error
 
     # -- sending ------------------------------------------------------------
     async def on_changed(self, event: Any) -> bool:
@@ -167,28 +174,30 @@ class MemoryChangeNotice:
         payload = getattr(event, "payload", None)
         if not isinstance(payload, Mapping):
             self.skipped += 1
-            _LOG.info("memory change notice skipped",
+            _LOG.info("memory change notice skipped: %s", "payload-not-mapping",
                       extra={"reason": "payload-not-mapping"})
             return False
         if not self.enabled:
             self.skipped += 1
-            _LOG.info("memory change notice skipped",
+            _LOG.info("memory change notice skipped: %s", "disabled",
                       extra={"reason": "disabled", "action": payload.get("action")})
             return False
         body = render(payload.get("action"), payload.get("record"))
         if not body:
             self.skipped += 1
-            _LOG.debug("memory change notice skipped",
+            _LOG.debug("memory change notice skipped: %s", "not-newsworthy",
                        extra={"reason": "not-newsworthy",
                               "action": payload.get("action")})
             return False
-        channel, target = await self._destination(payload)
+        channel, target, route_error = await self._destination(payload)
         if not (channel and target):
             self.skipped += 1
+            reason = "route-lookup-failed" if route_error else "no-destination"
             _LOG.info(
-                "memory change notice skipped",
+                "memory change notice skipped: %s",
+                reason,
                 extra={
-                    "reason": "no-destination",
+                    "reason": reason,
                     "action": payload.get("action"),
                     "conversation_id": self._conversation_id(payload),
                 },
@@ -202,21 +211,21 @@ class MemoryChangeNotice:
         last = self._last.get(key)
         if last is not None and window and now - last < window:
             self.skipped += 1
-            _LOG.debug("memory change notice skipped",
-                       extra={"reason": "duplicate", "action": payload.get("action")})
+            _LOG.info("memory change notice skipped: %s", "duplicate",
+                      extra={"reason": "duplicate", "action": payload.get("action")})
             return False
         try:
             adapter = self.gateway._adapter(channel)  # noqa: SLF001 - same package
         except Exception:  # noqa: BLE001 - an unknown channel is not reportable
             self.skipped += 1
-            _LOG.info("memory change notice skipped",
+            _LOG.info("memory change notice skipped: %s", "no-adapter",
                       extra={"reason": "no-adapter", "channel": channel,
                              "action": payload.get("action")})
             return False
         send = getattr(adapter, "send", None)
         if not callable(send):
             self.skipped += 1
-            _LOG.info("memory change notice skipped",
+            _LOG.info("memory change notice skipped: %s", "adapter-has-no-send",
                       extra={"reason": "adapter-has-no-send", "channel": channel,
                              "action": payload.get("action")})
             return False
@@ -228,17 +237,17 @@ class MemoryChangeNotice:
                 continue
             except Exception as exc:  # noqa: BLE001 - cosmetic only
                 self.failed += 1
-                _LOG.info("memory change notice failed",
+                _LOG.info("memory change notice failed: %s", "send",
                           extra={"action": payload.get("action"), "channel": channel,
                                  "error": str(exc)})
                 return False
             self._last[key] = now
             self.sent += 1
-            _LOG.info("memory change notice sent",
+            _LOG.info("memory change notice sent: %s", payload.get("action"),
                       extra={"action": payload.get("action"), "channel": channel})
             return True
         self.failed += 1
-        _LOG.info("memory change notice failed",
+        _LOG.info("memory change notice failed: %s", "no-send-signature",
                   extra={"action": payload.get("action"), "channel": channel,
                          "error": "adapter rejected every send signature"})
         return False

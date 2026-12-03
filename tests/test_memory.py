@@ -293,7 +293,7 @@ async def test_deduplication_and_consolidation_preserve_provenance(env):
 
 # ----------------------------------------------------------- retention / delete
 async def test_retention_expires_records_and_purge_removes_them(env):
-    store, search, _ = env
+    store, search, bus = env
     past = (datetime.now(timezone.utc) - timedelta(days=1)).isoformat()
     future = (datetime.now(timezone.utc) + timedelta(days=1)).isoformat()
     expired = await store.add(_record(content="old temporary note", expires_at=past))
@@ -311,6 +311,14 @@ async def test_retention_expires_records_and_purge_removes_them(env):
     assert await store.get(expired.id) is None
     assert await store.purge_expired() == 0
     assert await store.get(live.id) is not None
+    # Retention is housekeeping, not a user deletion: the notice must not
+    # announce it as "Memory removed".
+    events = await bus.history("memory.changed")
+    assert any(
+        event.payload["action"] == "expired" and event.payload["id"] == expired.id
+        for event in events
+    )
+    assert not any(event.payload["action"] == "deleted" for event in events)
 
 
 # ------------------------------------------------------------- kind integrity

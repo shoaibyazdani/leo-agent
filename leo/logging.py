@@ -62,6 +62,10 @@ class JsonFormatter(logging.Formatter):
         # else, which is indistinguishable from every other channel failure.
         "channel",
         "error",
+        # Notification routing diagnostics: a skipped memory/notice line must
+        # say why, and a conversation id must survive into the log sink.
+        "conversation_id",
+        "reason",
         # Poll-vote decrypt diagnostics: the JID forms and candidate lists
         # the bridge tried, so a failed vote leaves usable evidence (#110).
         "poll_id",
