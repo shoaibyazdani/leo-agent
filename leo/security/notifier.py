@@ -65,6 +65,7 @@ from .notices import (
     REVIEW_UPDATED_PREFIX,
 )
 from .permissions import delegation_allowed
+from ..naming import display_name
 
 _LOG = get_logger("security.notifier")
 
@@ -752,7 +753,7 @@ class ApprovalNotifier:
         else:
             lines = [REVIEW_UPDATED_PREFIX]
         for item in created[:MAX_NAMED_CREATED]:
-            skill = " ".join(str(item.get("skill") or "?").split())[:64]
+            skill = display_name(str(item.get("skill") or "?"))
             category = " ".join(str(item.get("category") or "uncategorized").split())[:64]
             description = " ".join(str(item.get("description") or "").split())[:160]
             lines.append(f"{skill} [{category}]")
@@ -765,7 +766,7 @@ class ApprovalNotifier:
             if created or staged:
                 lines.append(REVIEW_UPDATED_PREFIX)
             for item in changed[:MAX_NAMED_CREATED]:
-                skill = " ".join(str(item.get("skill") or "?").split())[:64]
+                skill = display_name(str(item.get("skill") or "?"))
                 action = str(item.get("action") or "updated").strip().lower()
                 description = " ".join(str(item.get("description") or "").split())[:160]
                 lines.append(f"{skill} — {action}")
@@ -775,7 +776,7 @@ class ApprovalNotifier:
             if created:
                 lines.append(REVIEW_STAGED_PREFIX)
             for item in staged[:MAX_NAMED_STAGED]:
-                skill = " ".join(str(item.get("skill") or "?").split())[:64]
+                skill = display_name(str(item.get("skill") or "?"))
                 action = str(item.get("action") or "write").strip().lower()
                 category = " ".join(str(item.get("category") or "").split())[:64]
                 description = " ".join(str(item.get("description") or "").split())[:160]
@@ -810,7 +811,13 @@ class ApprovalNotifier:
             return
         try:
             adapter = self.gateway._adapter(channel)  # noqa: SLF001 - same package
-            await adapter.send(target, text)
+            # Skill ids are slugs. Telegram's Markdown would eat the underscores
+            # and the line would read "installscriptdiagnosis", so the notice is
+            # carried as literal text on adapters that support it.
+            if self._accepts_plain(adapter.send):
+                await adapter.send(target, text, plain_text=True)
+            else:
+                await adapter.send(target, text)
         except Exception as exc:  # noqa: BLE001 - never break the review
             self._failed += 1
             _LOG.warning(
