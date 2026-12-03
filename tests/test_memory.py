@@ -194,6 +194,22 @@ async def test_versioning_events_and_user_controlled_deletion(env):
 
 
 # -------------------------------------------------------- dedup / consolidation
+async def test_a_change_event_carries_the_conversation_id(env):
+    """Routing survives the turn: the asking chat is top-level on the event."""
+    store, _, bus = env
+    record = await store.add(
+        _record(content="scoped fact", conversation_id="conv-scoped")
+    )
+
+    event = next(
+        item for item in await bus.history("memory.changed")
+        if item.payload.get("id") == record.id
+    )
+    assert event.payload["conversation_id"] == "conv-scoped"
+    assert event.payload["record"]["conversation_id"] == "conv-scoped"
+    assert event.correlation_id == "conv-scoped"
+
+
 async def test_deduplication_and_consolidation_preserve_provenance(env):
     store, search, bus = env
     first = await store.add(

@@ -655,6 +655,13 @@ class MemoryStore:
                     "record": record.model_dump(mode="json"),
                 }
             )
+            if record.conversation_id:
+                # A top-level routing fact, not just a field buried in the
+                # record: the chat notice must still find the asking chat after
+                # the turn context is gone. EventBus promotes correlation_id to
+                # the first-class trace field.
+                payload["conversation_id"] = record.conversation_id
+                payload["correlation_id"] = record.conversation_id
         if reason is not None:
             payload["reason"] = reason
         payload.update(extra)

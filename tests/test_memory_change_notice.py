@@ -12,6 +12,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from leo import db
 from leo.config import Settings
 from leo.contracts import TurnContext, reset_turn_context, set_turn_context
 from leo.events import Event
@@ -54,15 +55,34 @@ def env():
     return SimpleNamespace(notice=notice, adapter=adapter, settings=settings)
 
 
-def _event(action: str, content: str, version: int = 1) -> Event:
-    return Event(
-        topic="memory.changed",
-        source="memory",
-        payload={
-            "action": action,
-            "actor": "memory",
-            "record": {"id": "mem_x", "content": content, "version": version},
-        },
+def _event(
+    action: str,
+    content: str,
+    version: int = 1,
+    *,
+    conversation_id: str | None = None,
+    top_level: bool = True,
+) -> Event:
+    record: dict[str, object] = {
+        "id": "mem_x", "content": content, "version": version,
+    }
+    payload: dict[str, object] = {
+        "action": action, "actor": "memory", "record": record,
+    }
+    if conversation_id:
+        if top_level:
+            payload["conversation_id"] = conversation_id
+        else:
+            record["conversation_id"] = conversation_id
+    return Event(topic="memory.changed", source="memory", payload=payload)
+
+
+async def _conversation(conversation_id: str, subject: str = "525083981") -> None:
+    await db.execute(
+        "INSERT INTO conversations(id,channel,subject,created_at,updated_at)"
+        " VALUES(?,?,?,?,?)",
+        (conversation_id, "telegram", subject,
+         "2026-01-01T00:00:00+00:00", "2026-01-01T00:00:00+00:00"),
     )
 
 
@@ -130,6 +150,54 @@ async def test_no_chat_configured_is_silent(env) -> None:
     assert await env.notice.on_changed(_event("created", "background write")) is False
     assert env.adapter.sent == []
     assert env.notice.stats()["skipped"] == 1
+
+
+async def test_a_background_event_routes_from_its_conversation(env) -> None:
+    """No turn context: the event's conversation id still names the chat."""
+    await _conversation("conv-bg")
+
+    assert await env.notice.on_changed(
+        _event("created", "background fact", conversation_id="conv-bg")
+    ) is True
+    target, text, _ = env.adapter.sent[0]
+    assert target == "525083981"
+    assert text == '🧠 Memory saved — "background fact"'
+
+
+async def test_an_older_event_routes_from_record_conversation_id(env) -> None:
+    """Durable events written before the top-level field still route."""
+    await _conversation("conv-old")
+
+    assert await env.notice.on_changed(
+        _event(
+            "created", "old event", conversation_id="conv-old", top_level=False,
+        )
+    ) is True
+    assert env.adapter.sent[0][0] == "525083981"
+
+
+async def test_turn_context_still_wins_over_the_event_route(env) -> None:
+    await _conversation("conv-bg", subject="111")
+    turn = TurnContext(principal="chat", channel="telegram", target="525083981")
+    token = set_turn_context(turn)
+    try:
+        assert await env.notice.on_changed(
+            _event("created", "asking chat", conversation_id="conv-bg")
+        ) is True
+    finally:
+        reset_turn_context(token)
+    assert env.adapter.sent[0][0] == "525083981"
+
+
+async def test_a_skip_logs_its_reason(env, caplog) -> None:
+    caplog.set_level("INFO")
+    assert await env.notice.on_changed(_event("created", "nowhere")) is False
+    reasons = [
+        getattr(record, "reason", "")
+        for record in caplog.records
+        if record.message == "memory change notice skipped"
+    ]
+    assert "no-destination" in reasons
 
 
 async def test_a_failed_send_is_counted_not_raised(env) -> None:
