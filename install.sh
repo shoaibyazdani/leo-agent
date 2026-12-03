@@ -37,12 +37,30 @@ download() {
     url=$1
     out=$2
     if need curl; then
-        curl -fsSL "$url" -o "$out"
+        curl -fsSL --connect-timeout 15 --max-time 300 "$url" -o "$out"
     elif need wget; then
-        wget -qO "$out" "$url"
+        wget -q --timeout=30 --tries=2 -O "$out" "$url"
     else
         die "curl or wget is required to download the installer prerequisites."
     fi
+}
+
+clone_repo() {
+    # A slow or stalled GitHub connection must not hang the installer forever.
+    # Git aborts a low-speed transfer; the watchdog caps the whole attempt.
+    GIT_TERMINAL_PROMPT=0 git -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=30 \
+        clone --depth 1 "$repo_url" "$install_dir" &
+    clone_pid=$!
+    ( sleep 180; kill "$clone_pid" 2>/dev/null ) &
+    watchdog_pid=$!
+    if wait "$clone_pid"; then
+        status=0
+    else
+        status=$?
+    fi
+    kill "$watchdog_pid" 2>/dev/null || true
+    wait "$watchdog_pid" 2>/dev/null || true
+    return $status
 }
 
 sha256() {
@@ -134,12 +152,17 @@ elif is_leo_checkout "$install_dir"; then
     repo_dir=$install_dir
 else
     cloned=0
+    install_existed=0
+    [ -e "$install_dir" ] && install_existed=1
     if need git; then
         echo "→ fetching LEO source into $install_dir"
         mkdir -p "$(dirname -- "$install_dir")"
-        if git clone --depth 1 "$repo_url" "$install_dir"; then
+        if clone_repo; then
             cloned=1
         fi
+    fi
+    if [ "$cloned" -ne 1 ] && [ "$install_existed" -eq 0 ]; then
+        rm -rf "$install_dir"
     fi
     if [ "$cloned" -ne 1 ]; then
         echo "→ downloading LEO source archive"

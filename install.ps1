@@ -112,11 +112,30 @@ if (Test-LeoCheckout $scriptRoot) {
     $repoDir = $InstallDir
 } else {
     $cloned = $false
-    if (Get-Command git -ErrorAction SilentlyContinue) {
+    $installExisted = Test-Path $InstallDir
+    $git = Get-Command git -ErrorAction SilentlyContinue
+    if ($git) {
         Write-Host '-> fetching LEO source'
         New-Item -ItemType Directory -Force -Path (Split-Path -Parent $InstallDir) | Out-Null
-        git clone --depth 1 $RepoUrl $InstallDir
-        if ($LASTEXITCODE -eq 0 -and (Test-LeoCheckout $InstallDir)) { $cloned = $true }
+        $process = $null
+        try {
+            $gitArgs = @(
+                '-c', 'http.lowSpeedLimit=1000', '-c', 'http.lowSpeedTime=30',
+                'clone', '--depth', '1', "`"$RepoUrl`"", "`"$InstallDir`""
+            )
+            $process = Start-Process -FilePath $git.Source -ArgumentList $gitArgs -PassThru -NoNewWindow
+            $process | Wait-Process -Timeout 180 -ErrorAction Stop
+        } catch {
+            if ($null -ne $process -and -not $process.HasExited) {
+                $process | Stop-Process -Force
+            }
+        }
+        if ($null -ne $process -and $process.HasExited -and $process.ExitCode -eq 0 -and (Test-LeoCheckout $InstallDir)) {
+            $cloned = $true
+        }
+    }
+    if (-not $cloned -and -not $installExisted) {
+        Remove-Item -Recurse -Force $InstallDir -ErrorAction SilentlyContinue
     }
     if ($cloned) { $repoDir = $InstallDir } else { $repoDir = Install-RepoFromArchive }
 }
