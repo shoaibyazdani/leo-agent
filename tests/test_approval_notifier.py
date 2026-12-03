@@ -468,7 +468,7 @@ async def test_staged_skill_write_is_announced() -> None:
     target, text = adapter.sent[0]
     assert target == "525083981"
     assert text.startswith(REVIEW_STAGED_PREFIX)
-    assert "repo_change_review" in text
+    assert "Repo Change Review" in text
     assert "development" in text
     assert "Use when reviewing repository changes." in text
     assert "/skills approve sprop_abc" in text
@@ -500,7 +500,7 @@ async def test_applied_skill_creation_is_announced_with_purpose() -> None:
     target, text = adapter.sent[0]
     assert target == "525083981"
     assert text.startswith(REVIEW_CREATED_PREFIX)
-    assert "release_checklist [development]" in text
+    assert "Release Checklist [development]" in text
     assert "Use when preparing a release checklist." in text
     assert "/skills approve" not in text
 
@@ -518,7 +518,10 @@ def test_many_applied_creations_are_summarized_not_dumped() -> None:
         "status": "completed", "mode": "review", "created": created, "staged": [],
     })
     assert text is not None
-    assert text.count("skill-") == MAX_NAMED_CREATED
+    # Three names are shown, and the "+4 more created" roll-up is one line.
+    assert text.count("[development]") == MAX_NAMED_CREATED
+    assert "Skill 0 [development]" in text
+    assert "Skill 3" not in text
     assert "+4 more created" in text
 
 
@@ -567,7 +570,7 @@ def test_a_capped_review_with_a_change_names_it_and_says_it_stopped() -> None:
     })
     assert text is not None
     assert text.startswith(REVIEW_UPDATED_PREFIX)
-    assert "reminder_scheduling — patch" in text
+    assert "Reminder Scheduling — patch" in text
     assert "stopped early" in text
     assert REVIEW_UPDATED_PREFIX in SELF_NOTICE_PREFIXES
 
