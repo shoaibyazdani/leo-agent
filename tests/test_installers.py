@@ -60,6 +60,23 @@ def test_powershell_installer_installs_and_onboards_without_remote_code() -> Non
     assert not LEGACY.search(PS_INSTALLER)
 
 
+def test_powershell_installer_parses_when_pwsh_is_available() -> None:
+    pwsh = shutil.which("pwsh")
+    if not pwsh:
+        return
+    command = (
+        "$errors = $null; "
+        f"[System.Management.Automation.Language.Parser]::ParseFile("
+        f"'{ROOT / 'install.ps1'}', [ref]$null, [ref]$errors) | Out-Null; "
+        "if ($errors.Count) { $errors | ForEach-Object { Write-Error $_.Message }; exit 1 }"
+    )
+    check = subprocess.run(
+        [pwsh, "-NoProfile", "-NonInteractive", "-Command", command],
+        capture_output=True, text=True,
+    )
+    assert check.returncode == 0, check.stderr
+
+
 def test_installers_bootstrap_a_pinned_uv_binary() -> None:
     assert "0.12.2" in SHELL_INSTALLER and "0.12.2" in PS_INSTALLER
     for digest in (
