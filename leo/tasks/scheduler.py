@@ -156,8 +156,17 @@ def _cron_matches_day(moment: datetime, days: set[int], weekdays: set[int]) -> b
     return True
 
 
-def next_run(kind: str, expression: str, after: datetime) -> datetime:
-    """Return the first run strictly after ``after`` for a schedule definition."""
+def next_run(
+    kind: str, expression: str, after: datetime, timezone_name: str | None = None
+) -> datetime:
+    """Return the first run strictly after ``after`` for a schedule definition.
+
+    ``timezone_name`` is the IANA zone the schedule was created in. A cron
+    expression is wall-clock text ("0 19 * * *" = 19:00 where the user lives),
+    so it must be advanced in that zone and converted back to UTC. Without this
+    the stored zone was ignored on every advance: a 19:00 PKT job fired at
+    19:00 UTC (midnight locally), and only its first run was correct.
+    """
     if expression.strip().lower().startswith("@every"):
         delta = every_interval(expression)
         if delta is None:
@@ -176,6 +185,11 @@ def next_run(kind: str, expression: str, after: datetime) -> datetime:
             # round to zero and stall the schedule forever.
             raise ValueError("interval seconds must be at least one microsecond")
         return after + delta
+    zone = _zone_for(timezone_name)
+    if zone is not None:
+        # Advance in the schedule's wall clock, then answer in UTC.
+        local_after = after.astimezone(zone)
+        return _next_cron_in_zone(kind, expression, after, local_after, zone)
     fields = parse_cron(expression)
     minutes, hours, days, months, weekdays = fields
     start = after.replace(second=0, microsecond=0)
@@ -196,8 +210,54 @@ def next_run(kind: str, expression: str, after: datetime) -> datetime:
     raise ValueError(f"no matching time found for cron expression: {expression!r}")
 
 
+def _zone_for(timezone_name: str | None):
+    """The schedule's IANA zone, or None when it has none (legacy rows)."""
+    name = str(timezone_name or "").strip()
+    if not name:
+        return None
+    try:
+        from zoneinfo import ZoneInfo
+
+        return ZoneInfo(name)
+    except Exception:  # noqa: BLE001 - a bad zone must not stop the scheduler
+        return None
+
+
+def _next_cron_in_zone(
+    kind: str,
+    expression: str,
+    after: datetime,
+    local_after: datetime,
+    zone,
+) -> datetime:
+    """First occurrence after ``after`` for a cron read in ``zone``.
+
+    Reuses the same day-walk matcher as the UTC path so a leap-day expression
+    and a weekday restriction behave identically; only the wall clock differs.
+    """
+    minutes, hours, days, months, weekdays = parse_cron(expression)
+    start = local_after.replace(second=0, microsecond=0)
+    day = start.replace(hour=0, minute=0)
+    ordered_hours = sorted(hours)
+    ordered_minutes = sorted(minutes)
+    after_utc = after if after.tzinfo else after.replace(tzinfo=timezone.utc)
+    for _ in range(366 * 4 + 1):
+        if day.month in months and _cron_matches_day(day, days, weekdays):
+            for hour in ordered_hours:
+                for minute in ordered_minutes:
+                    wall = day.replace(hour=hour, minute=minute, tzinfo=zone)
+                    instant = wall.astimezone(timezone.utc)
+                    # A DST fold makes one wall clock occur twice; the early
+                    # candidate then fails this check and the later one wins.
+                    if instant > after_utc:
+                        return instant
+        day += timedelta(days=1)
+    raise ValueError(f"no matching time found for cron expression: {expression!r}")
+
+
 def _advance_past_due(
-    kind: str, expression: str, cursor: datetime, moment: datetime
+    kind: str, expression: str, cursor: datetime, moment: datetime,
+    timezone_name: str | None = None,
 ) -> tuple[datetime, int]:
     """Return the first occurrence after ``moment`` and the number skipped.
 
@@ -224,7 +284,7 @@ def _advance_past_due(
         return cursor + count * delta, count
     skipped = 0
     while cursor <= moment:
-        cursor = next_run(kind, expression, cursor)
+        cursor = next_run(kind, expression, cursor, timezone_name)
         skipped += 1
     return cursor, skipped
 
@@ -267,7 +327,7 @@ class Scheduler:
         stored = dict(payload or {})
         stored["objective"] = objective
         now = self.clock.now()
-        next_at = next_run(kind, expression, now)
+        next_at = next_run(kind, expression, now, stored.get("timezone"))
         row = await db.fetchone("SELECT * FROM schedules WHERE name=?", (name,))
         if row is None:
             schedule_id = new_id("sch")
@@ -749,7 +809,9 @@ class Scheduler:
                         missed_one_shot = True
                         cursor = None  # type: ignore[assignment]
                         break
-                    cursor = next_run(row["kind"], row["expression"], cursor)
+                    cursor = next_run(
+                        row["kind"], row["expression"], cursor, row["timezone"]
+                    )
                     continue
 
                 occurrence_objective = objective
@@ -768,7 +830,9 @@ class Scheduler:
                         if one_shot:
                             cursor = None  # type: ignore[assignment]
                             break
-                        cursor = next_run(row["kind"], row["expression"], cursor)
+                        cursor = next_run(
+                        row["kind"], row["expression"], cursor, row["timezone"]
+                    )
                         continue
                     if decision.objective:
                         occurrence_objective = str(decision.objective)
@@ -782,7 +846,9 @@ class Scheduler:
                 if not one_shot:
                     # A once schedule has no recurrence to compute. Migrated
                     # rows use kind='once', which next_run() cannot parse.
-                    cursor = next_run(row["kind"], row["expression"], cursor)
+                    cursor = next_run(
+                        row["kind"], row["expression"], cursor, row["timezone"]
+                    )
 
             created = 0
             claimed_any = False
@@ -881,7 +947,8 @@ class Scheduler:
                     # More occurrences were missed than the cap: skip the rest
                     # and record the truncation instead of replaying history.
                     cursor, more = _advance_past_due(
-                        row["kind"], row["expression"], cursor, moment
+                        row["kind"], row["expression"], cursor, moment,
+                        row["timezone"],
                     )
                     skipped += more
                     await self.events.emit(
@@ -1009,7 +1076,9 @@ class Scheduler:
             # No recurrence for a migrated/legacy one-shot; it is retired below.
             cursor = moment
         else:
-            following = next_run(row["kind"], row["expression"], moment)
+            following = next_run(
+                row["kind"], row["expression"], moment, row["timezone"]
+            )
             cursor = as_utc(row["next_run_at"]) if row["next_run_at"] else following
             if following > cursor:
                 cursor = following
