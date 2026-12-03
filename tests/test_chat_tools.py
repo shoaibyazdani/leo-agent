@@ -389,6 +389,86 @@ async def test_stream_executes_identical_calls_once_then_requests_no_tools(monke
     await app.shutdown()
 
 
+class _InterleavedCallsRouter:
+    """A, B, A in one round. The second A follows another tool, so it must run."""
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    async def complete(self, request) -> ModelResponse:
+        self.calls += 1
+        if self.calls == 1:
+            return ModelResponse(
+                content="", model="fake", provider="fake",
+                tool_calls=[
+                    {"id": "first-a", "name": "calculator",
+                     "arguments": {"expression": "1+1"}},
+                    {"id": "middle-b", "name": "calculator",
+                     "arguments": {"expression": "2+2"}},
+                    {"id": "second-a", "name": "calculator",
+                     "arguments": {"expression": "1+1"}},
+                ],
+                usage=Usage(input_tokens=10, output_tokens=2),
+            )
+        return ModelResponse(
+            content="done", model="fake", provider="fake",
+            usage=Usage(input_tokens=5, output_tokens=2),
+        )
+
+
+class _InterleavedCallsStreamRouter(_InterleavedCallsRouter):
+    def __init__(self) -> None:
+        super().__init__()
+        self.last_stream_provider = "fake"
+        self.last_stream_content = ""
+        self.last_stream_tool_calls: list[dict] = []
+        self.last_stream_usage = Usage()
+
+    async def stream(self, request):
+        response = await self.complete(request)
+        self.last_stream_content = response.content
+        self.last_stream_tool_calls = response.tool_calls
+        self.last_stream_usage = response.usage
+        yield response.content
+
+
+async def test_a_repeated_call_after_another_tool_runs_again(monkeypatch) -> None:
+    """Regression: patch then the same pytest command must re-run.
+
+    The old cache keyed only on (tool, arguments), so the post-patch test command
+    reused the pre-patch result. LEO read the stale red output, concluded the
+    fix had not applied, and stopped.
+    """
+    app = LeoApp(_settings())
+    await app.initialize()
+    app.router = _InterleavedCallsRouter()
+    executions = await _count_executions(app, monkeypatch)
+
+    response = await app.ask("Calculate", channel="test")
+
+    assert response["status"] == "completed"
+    assert [item["arguments"]["expression"] for item in executions] == [
+        "1+1", "2+2", "1+1",
+    ]
+    await app.shutdown()
+
+
+async def test_stream_a_repeated_call_after_another_tool_runs_again(monkeypatch) -> None:
+    app = LeoApp(_settings())
+    await app.initialize()
+    app.router = _InterleavedCallsStreamRouter()
+    executions = await _count_executions(app, monkeypatch)
+
+    events = [event async for event in app.ask_stream("Calculate")]
+
+    finished = next(event for event in events if event["type"] == "message.finished")
+    assert finished["status"] == "completed"
+    assert [item["arguments"]["expression"] for item in executions] == [
+        "1+1", "2+2", "1+1",
+    ]
+    await app.shutdown()
+
+
 async def test_model_still_asking_for_tools_after_synthesis_stays_incomplete(monkeypatch) -> None:
     app = LeoApp(_settings())
     await app.initialize()

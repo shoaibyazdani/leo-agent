@@ -3692,8 +3692,11 @@ class LeoApp:
     def _tool_call_key(call: Any, arguments: Any = None) -> tuple[str, str]:
         """Identity of a tool operation, independent of the provider's call id.
 
-        Two calls asking for the same tool with the same arguments are the same
-        operation: even with different ids, executing them twice is a loop.
+        Two consecutive calls asking for the same tool with the same arguments
+        are the same operation: even with different ids, executing them twice is
+        a loop. Once another tool has run, the workspace may have changed, so a
+        repeat is a new observation (``patch`` then the same test command must
+        re-run, not reuse the pre-patch result).
         """
         name = ""
         if isinstance(call, dict):
@@ -5023,9 +5026,11 @@ class LeoApp:
         request.messages = self.context.optimize(request.messages, budget=budget, memories=memories, provider=self.router)
         tool_results: list[dict[str, Any]] = []
         pending_calls: list[dict[str, Any]] = []
-        # One execution per distinct operation in this turn. A repeat with a
-        # fresh provider id still reuses the first result.
-        executed_results: dict[tuple[str, str], str] = {}
+        # One execution per distinct operation, but only while no other tool has
+        # run in between. A patch/write can change what the same command returns;
+        # reusing the pre-patch result made LEO think a fixed test was still red.
+        executed_results: dict[tuple[str, str], tuple[str, int]] = {}
+        execution_epoch = 0
         force_final = False
         call_cap = ""
         executed_tools: set[str] = set()
@@ -5167,8 +5172,11 @@ class LeoApp:
                             arguments = {}
                     arguments = arguments if isinstance(arguments, dict) else {}
                     key = self._tool_call_key(raw_call, arguments)
-                    cached = executed_results.get(key)
-                    duplicate = cached is not None
+                    cached_entry = executed_results.get(key)
+                    duplicate = (
+                        cached_entry is not None
+                        and cached_entry[1] == execution_epoch
+                    )
                     # Any attempted call — including one that stops at an
                     # approval card — is evidence the requested action ran.
                     executed_tools.add(name)
@@ -5177,7 +5185,7 @@ class LeoApp:
                         # Same operation, no second execution: reuse its exact
                         # result so the provider still receives one answer per
                         # announced tool_use and the transcript stays pairable.
-                        result_content = cached
+                        result_content = cached_entry[0]
                     else:
                         executed_calls.append((name, dict(arguments)))
                         call = ToolCall(
@@ -5208,7 +5216,8 @@ class LeoApp:
                             result_content = json.dumps({"approval_required": exc.approval_id, "reason": exc.reason})
                         except (KeyError, ValueError) as exc:
                             result_content = json.dumps({"error": self._redact(str(exc))})
-                        executed_results[key] = result_content
+                        execution_epoch += 1
+                        executed_results[key] = (result_content, execution_epoch)
                         new_executions += 1
                         # Only real executions are reported to the caller;
                         # repeats get a cached provider answer but no new result.
@@ -5654,9 +5663,11 @@ class LeoApp:
             pending_calls: list[dict[str, Any]] = []
             current_calls: list[dict[str, Any]] = []
             executed_ids: set[str] = set()
-            # Deduplication is scoped to this turn: repeated operations reuse
-            # one execution, while the same operation in a later turn still runs.
-            executed_results: dict[tuple[str, str], str] = {}
+            # Deduplication is scoped to this turn and to the current execution
+            # epoch: a repeat after any other tool has run is a new observation,
+            # because that tool may have changed the workspace.
+            executed_results: dict[tuple[str, str], tuple[str, int]] = {}
+            execution_epoch = 0
             force_final = False
             call_cap = ""
             executed_tools: set[str] = set()
@@ -5974,8 +5985,11 @@ class LeoApp:
                             arguments = {}
                     arguments = arguments if isinstance(arguments, dict) else {}
                     key = self._tool_call_key(raw_call, arguments)
-                    cached = executed_results.get(key)
-                    duplicate = cached is not None
+                    cached_entry = executed_results.get(key)
+                    duplicate = (
+                        cached_entry is not None
+                        and cached_entry[1] == execution_epoch
+                    )
                     executed_tools.add(name)
                     registration = self.registry.get(name)
                     risk = getattr(getattr(registration, "spec", None), "risk", None)
@@ -5989,7 +6003,7 @@ class LeoApp:
                         round_duplicates += 1
                         # Identical request within this turn: reuse the first
                         # result instead of running the operation again.
-                        result_content = cached
+                        result_content = cached_entry[0]
                     else:
                         executed_calls.append((name, dict(arguments)))
                         call = ToolCall(
@@ -6020,7 +6034,8 @@ class LeoApp:
                             )
                         except (KeyError, ValueError) as exc:
                             result_content = json.dumps({"error": self._redact(str(exc))})
-                        executed_results[key] = result_content
+                        execution_epoch += 1
+                        executed_results[key] = (result_content, execution_epoch)
                         new_executions += 1
                         # A repeat is answered from cache, not executed again;
                         # report only the one real execution to the caller.
