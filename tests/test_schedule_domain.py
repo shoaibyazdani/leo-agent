@@ -287,3 +287,23 @@ async def test_approval_expiry_uses_the_injected_clock() -> None:
         "agent-a", "tool:send", None, RiskLevel.HIGH, approval_id=decision.approval_id
     )
     assert not expired.allowed and "not valid" in expired.reason
+
+
+def test_changes_between_gists_a_long_prompt_instead_of_dumping_it() -> None:
+    """An edit card must not print the operator's whole internal instruction."""
+    from leo.schedules.proposals import changes_between
+
+    old_prompt = "Old internal instruction. " + "old detail " * 40
+    new_prompt = (
+        "Give Shoaib a one-line nudge for tonight's walk. "
+        + "Vary the wording each day; never repeat the same sentence. " * 6
+    )
+    changes = changes_between(
+        _spec(prompt=old_prompt), _spec(prompt=new_prompt)
+    )
+    line = next(item for item in changes if item.startswith("prompt:"))
+    assert old_prompt not in line
+    assert new_prompt not in line
+    assert "Give Shoaib a one-line nudge for tonight's walk" in line
+    assert "\u2026" in line
+    assert len(line) <= 260

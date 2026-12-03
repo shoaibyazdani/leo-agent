@@ -36,6 +36,62 @@ def _schema(
     }
 
 
+# A model-facing schedule read must not hand the model the full stored prompt.
+# The prompt is an instruction to the scheduler, not chat copy; the model only
+# needs enough to describe the job and can replace the prompt on an update.
+SCHEDULE_PROMPT_PREVIEW_CHARS = 120
+
+
+def _prompt_preview(value: Any, limit: int = SCHEDULE_PROMPT_PREVIEW_CHARS) -> str:
+    text = " ".join(str(value or "").split())
+    if len(text) <= limit:
+        return text
+    cut = text[:limit]
+    space = cut.rfind(" ")
+    return (cut[:space] if space > 60 else cut).rstrip(".,;:") + "\u2026"
+
+
+def _redact_schedule_prompt(view: Any) -> Any:
+    """Replace a schedule view's full prompt with a bounded preview.
+
+    The full objective lives in the view's ``payload`` and ``config``. Returning
+    it to the model made the model quote the operator's internal instruction in
+    chat. The scheduler still reads the full row; only this model-facing read is
+    shortened.
+    """
+    if not isinstance(view, Mapping):
+        return view
+    data = dict(view)
+    prompt = str(data.pop("prompt", "") or "")
+
+    config = data.get("config")
+    if isinstance(config, Mapping):
+        config = dict(config)
+        config_prompt = str(config.pop("prompt", "") or "")
+        prompt = prompt or config_prompt
+        if config_prompt:
+            config["prompt_preview"] = _prompt_preview(config_prompt)
+            config["prompt_chars"] = len(config_prompt)
+        data["config"] = config
+
+    payload = data.get("payload")
+    if isinstance(payload, Mapping):
+        payload = dict(payload)
+        objective = str(payload.pop("objective", "") or "")
+        payload_prompt = str(payload.pop("prompt", "") or "")
+        source = objective or payload_prompt
+        prompt = prompt or source
+        if source:
+            payload["objective_preview"] = _prompt_preview(source)
+            payload["prompt_chars"] = len(source)
+        data["payload"] = payload
+
+    if prompt:
+        data["prompt_preview"] = _prompt_preview(prompt)
+        data["prompt_chars"] = len(prompt)
+    return data
+
+
 # Every surviving final-head model field. ``provider``/``model``/``base_url``/
 # ``grace_minutes`` are deliberately absent: only an operator/programmatic
 # caller may set them, and the compiler rejects them from this surface.
@@ -237,23 +293,34 @@ async def _create(args: dict[str, Any], ctx: dict[str, Any], registered: Any) ->
 
 async def _list(args: dict[str, Any], ctx: dict[str, Any], registered: Any) -> Any:
     try:
-        return await _service(ctx, registered).list(
+        result = await _service(ctx, registered).list(
             enabled_only=bool(args.get("enabled_only", False)),
             include_paused=bool(args.get("include_paused", True)),
         )
     except (ScheduleServiceError, ValueError, KeyError) as exc:
         _fail(exc, "list")
+    if isinstance(result, dict) and isinstance(result.get("schedules"), list):
+        result = {
+            **result,
+            "schedules": [
+                _redact_schedule_prompt(item) for item in result["schedules"]
+            ],
+        }
+    return result
 
 
 async def _get(args: dict[str, Any], ctx: dict[str, Any], registered: Any) -> Any:
     payload, _, _ = _control(args)
     schedule_id, name = _target(payload)
     try:
-        return await _service(ctx, registered).get(
+        result = await _service(ctx, registered).get(
             schedule_id=schedule_id, name=name
         )
     except (ScheduleServiceError, ValueError, KeyError) as exc:
         _fail(exc, "get", name=name)
+    if isinstance(result, dict) and isinstance(result.get("schedule"), Mapping):
+        result = {**result, "schedule": _redact_schedule_prompt(result["schedule"])}
+    return result
 
 
 async def _update(args: dict[str, Any], ctx: dict[str, Any], registered: Any) -> Any:
