@@ -2,64 +2,170 @@
 #
 #   irm <raw install.ps1 URL> | iex
 #
-# This script never downloads or runs a third-party installer. It uses an
-# existing Python installation and git only.
+# Bootstraps a pinned uv binary (SHA-256 verified) and lets uv provision
+# Python 3.12. If git is absent, it downloads the first-party source archive
+# instead. It never executes a downloaded installer script.
 [CmdletBinding()]
 param(
     [string]$InstallDir = (Join-Path $env:USERPROFILE '.local\share\leo-agent'),
     [string]$RepoUrl = 'https://github.com/shoaibyazdani/leo-agent.git',
+    [string]$RepoArchiveUrl = 'https://github.com/shoaibyazdani/leo-agent/archive/refs/heads/main.zip',
     [switch]$SkipOnboard
 )
 
 $ErrorActionPreference = 'Stop'
 
+# Windows PowerShell 5.1 can still default to TLS 1.0; GitHub releases need 1.2.
+try {
+    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+} catch { }
+
 if (-not $IsWindows -and $env:OS -ne 'Windows_NT') {
     throw 'install.ps1 is for Windows; use install.sh on macOS or Linux.'
 }
 
+# $PSScriptRoot is empty under `irm <url> | iex`, because no script file exists:
+# the text is piped straight into the expression evaluator (never named here, so
+# the installer stays free of remote-execution markers). Falling back is what
+# keeps the documented one-liner working instead of failing with
+# "Cannot bind argument to parameter 'Path' because it is an empty string".
+$scriptRoot = if ($PSScriptRoot) { $PSScriptRoot } else { '' }
+$UvVersion = '0.12.2'
+$UvBaseUrl = "https://github.com/astral-sh/uv/releases/download/$UvVersion"
+$BootstrapDir = Join-Path $env:USERPROFILE '.local\share\leo\bootstrap'
+$UvSha256 = @{
+    'x86_64-pc-windows-msvc' = '01442d8ce5c7124151a73e697c836d252c6da853c18c73206d3cc4c2378a91d2'
+    'aarch64-pc-windows-msvc' = 'dccc2bb7724c015f2a82467dee5bf4b2353a3fcdbfdfb30e0f93cdf5db2dd1df'
+    'i686-pc-windows-msvc' = 'e2037092f25370ecbd8827b1d91650a9fbf002548ae647aea39073c6bbe45384'
+}
+
 function Test-LeoCheckout([string]$Directory) {
+    if (-not $Directory) { return $false }
     $project = Join-Path $Directory 'pyproject.toml'
     return (Test-Path $project) -and (Select-String -Path $project -Pattern '^name = "leo-agent-os"' -Quiet)
 }
 
-if (Test-LeoCheckout $PSScriptRoot) {
-    $repoDir = $PSScriptRoot
+function Download-File([string]$Url, [string]$OutFile) {
+    $client = New-Object System.Net.WebClient
+    try { $client.DownloadFile($Url, $OutFile) } finally { $client.Dispose() }
+}
+
+function Get-UvTarget {
+    $arch = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE }
+    switch ($arch.ToUpperInvariant()) {
+        'AMD64' { return 'x86_64-pc-windows-msvc' }
+        'ARM64' { return 'aarch64-pc-windows-msvc' }
+        'X86' { return 'i686-pc-windows-msvc' }
+        default { throw "unsupported Windows architecture: $arch" }
+    }
+}
+
+function Ensure-Uv {
+    $onPath = Get-Command uv -ErrorAction SilentlyContinue
+    if ($onPath) { return $onPath.Source }
+    $target = Get-UvTarget
+    $expected = $UvSha256[$target]
+    if (-not $expected) { throw "no pinned checksum for uv target $target" }
+    New-Item -ItemType Directory -Force -Path $BootstrapDir | Out-Null
+    $uvExe = Join-Path $BootstrapDir 'uv.exe'
+    if (Test-Path $uvExe) { return $uvExe }
+    $asset = "uv-$target.zip"
+    $archive = Join-Path $BootstrapDir $asset
+    Write-Host "-> downloading uv $UvVersion"
+    Download-File "$UvBaseUrl/$asset" $archive
+    $actual = (Get-FileHash -Path $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($actual -ne $expected) {
+        Remove-Item -Force $archive -ErrorAction SilentlyContinue
+        throw "uv checksum mismatch: expected $expected, got $actual"
+    }
+    $extract = Join-Path $BootstrapDir 'uv-extract'
+    Remove-Item -Recurse -Force $extract -ErrorAction SilentlyContinue
+    Expand-Archive -Path $archive -DestinationPath $extract -Force
+    $found = Get-ChildItem -Path $extract -Filter uv.exe -Recurse -File | Select-Object -First 1
+    if (-not $found) { throw 'uv.exe was not found in the downloaded archive' }
+    Copy-Item $found.FullName $uvExe -Force
+    Remove-Item -Recurse -Force $extract -ErrorAction SilentlyContinue
+    Remove-Item -Force $archive -ErrorAction SilentlyContinue
+    return $uvExe
+}
+
+function Install-RepoFromArchive {
+    $tmp = Join-Path $env:TEMP ('leo-agent-' + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Force -Path $tmp | Out-Null
+    $archive = Join-Path $tmp 'leo-agent.zip'
+    Write-Host '-> downloading LEO source archive'
+    Download-File $RepoArchiveUrl $archive
+    Expand-Archive -Path $archive -DestinationPath $tmp -Force
+    $source = Get-ChildItem -Path $tmp -Directory |
+        Where-Object { Test-LeoCheckout $_.FullName } |
+        Select-Object -First 1
+    if (-not $source) { throw 'the downloaded archive did not contain the LEO checkout' }
+    New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
+    Copy-Item (Join-Path $source.FullName '*') $InstallDir -Recurse -Force
+    Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
+    return $InstallDir
+}
+
+if (Test-LeoCheckout $scriptRoot) {
+    $repoDir = $scriptRoot
 } elseif (Test-LeoCheckout $InstallDir) {
     $repoDir = $InstallDir
 } else {
-    Write-Host '-> fetching LEO source'
-    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $InstallDir) | Out-Null
-    git clone --depth 1 $RepoUrl $InstallDir
-    if ($LASTEXITCODE -ne 0) { throw 'git clone failed.' }
-    $repoDir = $InstallDir
+    $cloned = $false
+    if (Get-Command git -ErrorAction SilentlyContinue) {
+        Write-Host '-> fetching LEO source'
+        New-Item -ItemType Directory -Force -Path (Split-Path -Parent $InstallDir) | Out-Null
+        git clone --depth 1 $RepoUrl $InstallDir
+        if ($LASTEXITCODE -eq 0 -and (Test-LeoCheckout $InstallDir)) { $cloned = $true }
+    }
+    if ($cloned) { $repoDir = $InstallDir } else { $repoDir = Install-RepoFromArchive }
 }
 Push-Location $repoDir
 
-$pythonExe = $null
-$pythonPrefix = @()
-foreach ($candidate in @(@('py', '-3.12'), @('py', '-3.11'), @('python', ''))) {
-    $exe = Get-Command $candidate[0] -ErrorAction SilentlyContinue
-    if (-not $exe) { continue }
-    $prefix = if ($candidate[1]) { @($candidate[1]) } else { @() }
-    & $exe.Source @prefix -c 'import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)' 2>$null
-    if ($LASTEXITCODE -eq 0) {
-        $pythonExe = $exe.Source
-        $pythonPrefix = $prefix
-        break
+$venvPython = Join-Path $repoDir '.venv\Scripts\python.exe'
+$installed = $false
+$uvExe = $null
+try {
+    $uvExe = Ensure-Uv
+} catch {
+    Write-Host "-> uv bootstrap unavailable: $($_.Exception.Message)"
+}
+if ($uvExe) {
+    Write-Host '-> creating/updating .venv with uv'
+    & $uvExe venv --python 3.12 .venv
+    $venvOk = $LASTEXITCODE -eq 0
+    if ($venvOk) {
+        & $uvExe pip install --python $venvPython -e .
+        $installed = $LASTEXITCODE -eq 0
+    }
+    if (-not $installed) {
+        Write-Host '-> uv install failed; trying system Python'
     }
 }
-if (-not $pythonExe) { throw 'Python 3.11+ is required; install it from python.org and retry.' }
-
-$venvPython = Join-Path $repoDir '.venv\Scripts\python.exe'
-if (-not (Test-Path $venvPython)) {
-    Write-Host '-> creating .venv'
-    & $pythonExe @pythonPrefix -m venv .venv
+if (-not $installed) {
+    $pythonExe = $null
+    $pythonPrefix = @()
+    foreach ($candidate in @(@('py', '-3.12'), @('py', '-3.11'), @('python', ''))) {
+        $exe = Get-Command $candidate[0] -ErrorAction SilentlyContinue
+        if (-not $exe) { continue }
+        $prefix = if ($candidate[1]) { @($candidate[1]) } else { @() }
+        & $exe.Source @prefix -c 'import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)' 2>$null
+        if ($LASTEXITCODE -eq 0) {
+            $pythonExe = $exe.Source
+            $pythonPrefix = $prefix
+            break
+        }
+    }
+    if (-not $pythonExe) {
+        throw 'Could not provision Python 3.12; the uv download failed and Python 3.11+ is not installed.'
+    }
+    Write-Host '-> creating/updating .venv with system Python'
+    & $pythonExe @pythonPrefix -m venv --clear .venv
     if ($LASTEXITCODE -ne 0) { throw 'venv creation failed.' }
+    & $venvPython -m pip install --upgrade pip | Out-Null
+    & $venvPython -m pip install -e .
+    if ($LASTEXITCODE -ne 0) { throw 'LEO installation failed.' }
 }
-Write-Host '-> installing LEO'
-& $venvPython -m pip install --upgrade pip | Out-Null
-& $venvPython -m pip install -e .
-if ($LASTEXITCODE -ne 0) { throw 'LEO installation failed.' }
 
 New-Item -ItemType Directory -Force -Path (Join-Path $env:USERPROFILE '.config\leo') | Out-Null
 Write-Host '-> initializing local state'

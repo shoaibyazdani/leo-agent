@@ -4,12 +4,17 @@
 # Run from a checkout:   sh install.sh
 # For the one-command form, see the README Quick Install section.
 #
-# This script never downloads or executes a third-party installer. It uses
-# `uv` if it is already installed, otherwise the system Python.
+# Bootstraps a pinned uv binary (SHA-256 verified) and lets uv provision
+# Python 3.12. If git is absent, it downloads the first-party source archive
+# instead. It never executes a downloaded installer script.
 set -eu
 
 repo_url=${LEO_REPO_URL:-https://github.com/shoaibyazdani/leo-agent.git}
+archive_url=${LEO_ARCHIVE_URL:-https://github.com/shoaibyazdani/leo-agent/archive/refs/heads/main.tar.gz}
 install_dir=${LEO_INSTALL_DIR:-$HOME/.local/share/leo-agent}
+bootstrap_dir=${LEO_BOOTSTRAP_DIR:-$HOME/.local/share/leo/bootstrap}
+uv_version=0.12.2
+uv_base_url="https://github.com/astral-sh/uv/releases/download/$uv_version"
 script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 
 case $(uname -s) in
@@ -19,8 +24,108 @@ case $(uname -s) in
 esac
 echo "→ detected $os_name"
 
+die() {
+    echo "$*" >&2
+    exit 1
+}
+
+need() {
+    command -v "$1" >/dev/null 2>&1
+}
+
+download() {
+    url=$1
+    out=$2
+    if need curl; then
+        curl -fsSL "$url" -o "$out"
+    elif need wget; then
+        wget -qO "$out" "$url"
+    else
+        die "curl or wget is required to download the installer prerequisites."
+    fi
+}
+
+sha256() {
+    file=$1
+    if need sha256sum; then
+        sha256sum "$file" | awk '{print $1}'
+    elif need shasum; then
+        shasum -a 256 "$file" | awk '{print $1}'
+    else
+        die "sha256sum or shasum is required to verify the uv download."
+    fi
+}
+
 is_leo_checkout() {
     [ -f "$1/pyproject.toml" ] && grep -q '^name = "leo-agent-os"' "$1/pyproject.toml"
+}
+
+uv_asset=
+uv_sha=
+os=$(uname -s)
+arch=$(uname -m)
+case "$os" in
+    Darwin)
+        case "$arch" in
+            x86_64) uv_asset=uv-x86_64-apple-darwin.tar.gz ;;
+            arm64)  uv_asset=uv-aarch64-apple-darwin.tar.gz ;;
+        esac
+        ;;
+    Linux)
+        libc=gnu
+        if ldd --version 2>&1 | grep -qi musl; then libc=musl; fi
+        case "$arch" in
+            x86_64)          uv_asset="uv-x86_64-unknown-linux-$libc.tar.gz" ;;
+            aarch64|arm64)   uv_asset="uv-aarch64-unknown-linux-$libc.tar.gz" ;;
+        esac
+        ;;
+esac
+case "$uv_asset" in
+    uv-x86_64-apple-darwin.tar.gz)          uv_sha=a6e6506a9109801222d65d17461abf4ed13bdecc5d2b13af0495418a82972c6b ;;
+    uv-aarch64-apple-darwin.tar.gz)         uv_sha=fa909fea3bc06f460db79017030a221fdbc43ec4478f089cb554d8335c090817 ;;
+    uv-x86_64-unknown-linux-gnu.tar.gz)     uv_sha=d66e96b5f1ca3b99806eee283a8125d33a0bd669e6e6d9bc4ab7ffda63c41bf4 ;;
+    uv-aarch64-unknown-linux-gnu.tar.gz)    uv_sha=19b7f1f66895261fbaa07f8ea91da0f86337ad4e47efa594e87641c1718ffc52 ;;
+    uv-x86_64-unknown-linux-musl.tar.gz)    uv_sha=2dbe8209c9592f6d1009b8565f4bf29813427907bee2236023c013101ede343f ;;
+    uv-aarch64-unknown-linux-musl.tar.gz)   uv_sha=73b87f0d65d7dfcd39753a51ce65592360b02c29f8e1bc2c85cc4190fe914499 ;;
+esac
+
+UV_BIN=
+ensure_uv() {
+    if need uv; then
+        UV_BIN=$(command -v uv)
+        return 0
+    fi
+    if [ -x "$bootstrap_dir/uv" ]; then
+        UV_BIN="$bootstrap_dir/uv"
+        return 0
+    fi
+    [ -n "$uv_asset" ] && [ -n "$uv_sha" ] || return 1
+    need tar || return 1
+    mkdir -p "$bootstrap_dir"
+    archive="$bootstrap_dir/$uv_asset"
+    echo "→ downloading uv $uv_version"
+    if ! download "$uv_base_url/$uv_asset" "$archive"; then
+        rm -f "$archive"
+        return 1
+    fi
+    actual=$(sha256 "$archive")
+    if [ "$actual" != "$uv_sha" ]; then
+        rm -f "$archive"
+        echo "uv checksum mismatch; falling back to system Python." >&2
+        return 1
+    fi
+    if ! tar -xzf "$archive" -C "$bootstrap_dir"; then
+        rm -f "$archive"
+        return 1
+    fi
+    rm -f "$archive"
+    candidate=$(find "$bootstrap_dir" -type f -name uv | head -n 1)
+    if [ -z "$candidate" ]; then
+        return 1
+    fi
+    chmod +x "$candidate"
+    UV_BIN=$candidate
+    return 0
 }
 
 if is_leo_checkout "$script_dir"; then
@@ -28,33 +133,58 @@ if is_leo_checkout "$script_dir"; then
 elif is_leo_checkout "$install_dir"; then
     repo_dir=$install_dir
 else
-    echo "→ fetching LEO source into $install_dir"
-    mkdir -p "$(dirname -- "$install_dir")"
-    git clone --depth 1 "$repo_url" "$install_dir"
+    cloned=0
+    if need git; then
+        echo "→ fetching LEO source into $install_dir"
+        mkdir -p "$(dirname -- "$install_dir")"
+        if git clone --depth 1 "$repo_url" "$install_dir"; then
+            cloned=1
+        fi
+    fi
+    if [ "$cloned" -ne 1 ]; then
+        echo "→ downloading LEO source archive"
+        need tar || die "tar is required to unpack the LEO source archive."
+        tmp=$(mktemp -d)
+        download "$archive_url" "$tmp/leo.tar.gz" || die "could not download the LEO source archive."
+        tar -xzf "$tmp/leo.tar.gz" -C "$tmp" || die "could not unpack the LEO source archive."
+        src=
+        for candidate in "$tmp"/*; do
+            if [ -d "$candidate" ] && is_leo_checkout "$candidate"; then
+                src=$candidate
+                break
+            fi
+        done
+        [ -n "$src" ] || die "the downloaded archive did not contain the LEO checkout."
+        mkdir -p "$install_dir"
+        cp -R "$src"/. "$install_dir"/
+        rm -rf "$tmp"
+    fi
     repo_dir=$install_dir
 fi
 cd "$repo_dir"
 
-if command -v uv >/dev/null 2>&1; then
+installed=0
+if ensure_uv; then
     echo "→ creating/updating .venv with uv"
-    if [ ! -x .venv/bin/python ]; then
-        uv venv --python 3.12 .venv
+    if "$UV_BIN" venv --python 3.12 .venv && \
+       "$UV_BIN" pip install --python .venv/bin/python -e .; then
+        installed=1
+    else
+        echo "→ uv install failed; trying system Python" >&2
     fi
-    uv pip install --python .venv/bin/python -e .
-elif command -v python3 >/dev/null 2>&1; then
-    if ! python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)'; then
-        echo "Python 3.11+ is required (or install uv to provision Python 3.12)." >&2
-        exit 1
+fi
+if [ "$installed" -ne 1 ]; then
+    if need python3; then
+        if ! python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)'; then
+            die "Could not provision Python 3.12; uv failed and python3 is older than 3.11."
+        fi
+        echo "→ creating/updating .venv with python3"
+        python3 -m venv --clear .venv
+        .venv/bin/python -m pip install --upgrade pip >/dev/null
+        .venv/bin/python -m pip install -e .
+    else
+        die "Could not provision Python 3.12; uv failed and python3 is not installed."
     fi
-    echo "→ creating/updating .venv with python3"
-    if [ ! -x .venv/bin/python ]; then
-        python3 -m venv .venv
-    fi
-    .venv/bin/python -m pip install --upgrade pip >/dev/null
-    .venv/bin/python -m pip install -e .
-else
-    echo "Neither uv nor python3 is available; install Python 3.11+ and retry." >&2
-    exit 1
 fi
 
 echo "→ initializing local state"

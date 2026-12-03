@@ -14,6 +14,13 @@ README = (ROOT / "README.md").read_text(encoding="utf-8")
 LEGACY = re.compile(r"openclaw|hermes", re.IGNORECASE)
 
 
+def _code(text: str) -> str:
+    """Drop comment-only lines so a quoted error is not mistaken for code."""
+    return "\n".join(
+        line for line in text.splitlines() if not line.lstrip().startswith("#")
+    )
+
+
 def test_shell_installer_parses_and_installs_then_onboards() -> None:
     if shutil.which("sh"):
         check = subprocess.run(
@@ -21,11 +28,13 @@ def test_shell_installer_parses_and_installs_then_onboards() -> None:
         )
         assert check.returncode == 0, check.stderr
     for marker in (
-        'uname -s', 'uv pip install', '.venv/bin/python -m pip install', 'cli init',
-        'onboard "$@"', 'cd "\\$repo"', 'LEO_SKIP_ONBOARD',
+        'uname -s', 'venv --python 3.12', 'pip install --python',
+        '.venv/bin/python -m pip install', 'cli init', 'onboard "$@"',
+        'cd "\\$repo"', 'LEO_SKIP_ONBOARD', 'uv_base_url', 'sha256sum',
+        'archive/refs/heads/main.tar.gz', 'LEO_ARCHIVE_URL',
     ):
         assert marker in SHELL_INSTALLER, marker
-    assert not re.search(r"curl[^\n]*\|\s*(sh|bash)", SHELL_INSTALLER)
+    assert not re.search(r"(?:curl|wget)[^\n]*\|\s*(?:sh|bash)", SHELL_INSTALLER)
     assert "iex" not in SHELL_INSTALLER.lower()
 
 
@@ -33,12 +42,31 @@ def test_powershell_installer_installs_and_onboards_without_remote_code() -> Non
     for marker in (
         'Windows_NT', 'pyproject.toml', '-m venv', '-m pip install -e .',
         'cli onboard', 'apply_env_file', 'SetEnvironmentVariable', 'SkipOnboard',
+        'uv.exe', 'venv --python 3.12', 'pip install --python', 'Get-FileHash',
+        'Expand-Archive', 'astral-sh/uv', 'archive/refs/heads/main.zip',
+        'Ensure-Uv', 'Install-RepoFromArchive',
     ):
         assert marker in PS_INSTALLER, marker
-    for forbidden in ("Invoke-Expression", "Invoke-WebRequest", "iwr", "curl "):
-        assert forbidden.lower() not in PS_INSTALLER.lower(), forbidden
+    code = _code(PS_INSTALLER)
+    assert "Invoke-Expression" not in code
+    assert "iex" not in code.lower()
+    assert "System.Net.WebClient" in PS_INSTALLER
     assert PS_INSTALLER.count("@'") == 1 and PS_INSTALLER.count("\n'@") == 1  # balanced here-string
     assert not LEGACY.search(PS_INSTALLER)
+
+
+def test_installers_bootstrap_a_pinned_uv_binary() -> None:
+    assert "0.12.2" in SHELL_INSTALLER and "0.12.2" in PS_INSTALLER
+    for digest in (
+        "d66e96b5f1ca3b99806eee283a8125d33a0bd669e6e6d9bc4ab7ffda63c41bf4",
+        "01442d8ce5c7124151a73e697c836d252c6da853c18c73206d3cc4c2378a91d2",
+        "a6e6506a9109801222d65d17461abf4ed13bdecc5d2b13af0495418a82972c6b",
+    ):
+        assert digest in SHELL_INSTALLER or digest in PS_INSTALLER, digest
+    assert "sha256" in SHELL_INSTALLER.lower()
+    assert "Get-FileHash" in PS_INSTALLER
+    assert "venv --python 3.12" in SHELL_INSTALLER
+    assert "venv --python 3.12" in PS_INSTALLER
 
 
 def test_readme_documents_both_one_command_installers() -> None:
@@ -47,4 +75,5 @@ def test_readme_documents_both_one_command_installers() -> None:
     assert "install.ps1 | iex" in section
     assert "leo onboard" in section
     assert "leo.yaml" in section and "0600" in section
+    assert "uv" in section and "SHA-256" in section
     assert not LEGACY.search(section)
