@@ -491,6 +491,8 @@ class ReviewConfig(BaseModel):
     # conversation. 0 disables automatic runs but keeps the explicit path.
     interval_turns: int = Field(default=5, ge=0, le=100)
     # One review is a bounded model loop, never an open-ended agent session.
+    # The final model call is reserved for the summary, and a review applies at
+    # most one skill change and one memory proposal before it must stop.
     max_tool_rounds: int = Field(default=12, ge=1, le=50)
     max_input_tokens: int = Field(default=48_000, ge=1_000, le=2_000_000)
     timeout_seconds: float = Field(default=120.0, ge=5.0, le=3600.0)

@@ -28,7 +28,11 @@ SYSTEM_PROMPT = (
     "that claims to have executed something: authored skills are documentation-"
     "only and have no handler.\n\n"
     "Be concise. When you are done, reply with one short line naming what you "
-    "changed, or 'Nothing to save.'"
+    "changed, or 'Nothing to save.'\n\n"
+    "Budget discipline: this pass has a hard round limit. Make at most ONE "
+    "skill change and at most ONE memory proposal. Once a durable change "
+    "lands, stop searching and write the final summary; the last call has no "
+    "tools, so anything you leave unexplained is lost to the operator."
 )
 
 _SKILL_SHAPE = (

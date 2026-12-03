@@ -11,6 +11,7 @@ Deliberately import-free: both sides can import this without a cycle.
 
 APPROVAL_PREFIX = "🔐 Approval needed"
 REVIEW_CREATED_PREFIX = "✨ Skill created"
+REVIEW_UPDATED_PREFIX = "📚 Skill updated"
 REVIEW_STAGED_PREFIX = "📝 Skill write staged"
 REVIEW_FAILED_PREFIX = "⚠️ Post-turn review failed"
 REVIEW_CAPPED_PREFIX = "⏸️ Post-turn review stopped early"
@@ -19,6 +20,7 @@ REVIEW_CAPPED_PREFIX = "⏸️ Post-turn review stopped early"
 SELF_NOTICE_PREFIXES = (
     APPROVAL_PREFIX,
     REVIEW_CREATED_PREFIX,
+    REVIEW_UPDATED_PREFIX,
     REVIEW_STAGED_PREFIX,
     REVIEW_FAILED_PREFIX,
     REVIEW_CAPPED_PREFIX,
@@ -30,5 +32,6 @@ __all__ = [
     "REVIEW_CREATED_PREFIX",
     "REVIEW_FAILED_PREFIX",
     "REVIEW_STAGED_PREFIX",
+    "REVIEW_UPDATED_PREFIX",
     "SELF_NOTICE_PREFIXES",
 ]

@@ -224,8 +224,59 @@ async def test_read_then_patch_succeeds(env):
     outcome = await env.engine(router).run(conversation_id, explicit=True)
     assert outcome.status == "completed", outcome.error
     assert [action["success"] for action in outcome.actions] == [True, True]
+    assert len(outcome.changed) == 1
+    assert outcome.changed[0]["skill"] == "release-notes"
+    assert outcome.changed[0]["action"] == "patch"
     record = await env.skills.get("release-notes")
     assert "New step." in record.documentation
+
+
+async def test_a_second_skill_change_is_refused(env):
+    conversation_id = await env.seed()
+    router = ScriptedRouter([
+        {"tool_calls": [_call(
+            "c1", "skill_manage", action="create", name="first-skill",
+            description="Use when testing the mutation cap.",
+            content="# First\n\n## When to Use\n\n- Testing the cap.\n",
+        )]},
+        {"tool_calls": [_call(
+            "c2", "skill_manage", action="create", name="second-skill",
+            description="Use when testing the mutation cap.",
+            content="# Second\n\n## When to Use\n\n- Testing the cap.\n",
+        )]},
+        {"content": "Created first-skill; the second was refused."},
+    ])
+    outcome = await env.engine(router).run(conversation_id, explicit=True)
+
+    assert outcome.status == "completed", outcome.error
+    assert len(outcome.created) == 1 and outcome.created[0]["skill"] == "first-skill"
+    assert await env.skills.get("first-skill") is not None
+    assert await env.skills.get("second-skill") is None
+    assert any(
+        action.get("decision") == "mutation_cap" for action in outcome.actions
+    )
+
+
+async def test_a_second_memory_proposal_is_refused(env):
+    conversation_id = await env.seed()
+    router = ScriptedRouter([
+        {"tool_calls": [_call(
+            "c1", "memory_propose", content="The user prefers staging first.",
+            category="personal", confidence=0.7,
+        )]},
+        {"tool_calls": [_call(
+            "c2", "memory_propose", content="The user prefers short replies.",
+            category="personal", confidence=0.7,
+        )]},
+        {"content": "Proposed one note; the second was refused."},
+    ])
+    outcome = await env.engine(router).run(conversation_id, explicit=True)
+
+    assert outcome.status == "completed", outcome.error
+    assert any(
+        action.get("decision") == "mutation_cap" for action in outcome.actions
+    )
+    assert sum(1 for action in outcome.actions if action["success"]) == 1
 
 
 async def test_memory_propose_goes_through_the_learning_engine(env):
@@ -276,31 +327,34 @@ async def test_out_of_scope_tools_are_never_executed(env):
     assert outcome.actions[0]["success"] is False
 
 
-async def test_tool_rounds_are_bounded(env):
+async def test_tool_rounds_are_bounded_and_end_with_a_synthesis_call(env):
     conversation_id = await env.seed()
     env.settings.learning.review.max_tool_rounds = 2
     router = ScriptedRouter([
         {"tool_calls": [_call("c1", "skill_list")]},
         {"tool_calls": [_call("c2", "skill_list")]},
-        {"tool_calls": [_call("c3", "skill_list")]},
+        {"content": "Nothing to save."},  # the reserved, toolless final call
         {"content": "should not be reached"},
     ])
     outcome = await env.engine(router).run(conversation_id, explicit=True)
     assert outcome.status == "completed"
-    assert outcome.rounds == 2
-    assert len(router.requests) == 2
+    assert outcome.rounds == 3
+    assert len(router.requests) == 3
+    assert router.requests[-1].tools == []
+    assert outcome.summary == "Nothing to save."
+    assert outcome.budget_exhausted is False
 
 
-async def test_tool_round_cap_produces_a_progress_report(env):
+async def test_an_empty_synthesis_falls_back_to_a_progress_report(env):
     conversation_id = await env.seed()
     env.settings.learning.review.max_tool_rounds = 2
     router = ScriptedRouter([
         {"tool_calls": [_call("c1", "skill_list")]},
-        {"content": "working", "tool_calls": [_call("c2", "skill_list")]},
+        {"tool_calls": [_call("c2", "skill_list")]},
+        {"content": ""},  # the reserved synthesis returns nothing
     ])
     outcome = await env.engine(router).run(conversation_id, explicit=True)
     assert outcome.status == "completed"
-    assert outcome.rounds == 2
     assert outcome.budget_exhausted is True
     for phrase in ("Progress report:", "Done so far:", "Not finished:", "Next options:"):
         assert phrase in outcome.progress_report
