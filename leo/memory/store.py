@@ -410,6 +410,16 @@ class MemoryStore:
 
     async def delete(self, id: str) -> bool:
         """User-controlled deletion. Removes the record, links and versions."""
+        return await self._delete(
+            id, action="deleted", reason="user-controlled deletion",
+        )
+
+    async def _delete(self, id: str, *, action: str, reason: str) -> bool:
+        """Remove one record and emit the action that actually happened.
+
+        Retention is not a user deletion: it emits ``expired``, which the chat
+        notice treats as housekeeping and never posts as "Memory removed".
+        """
         row = await db.fetchone("SELECT * FROM memory_items WHERE id=?", (id,))
         if row is None:
             return False
@@ -418,7 +428,7 @@ class MemoryStore:
             await conn.execute("DELETE FROM memory_links WHERE source=? OR target=?", (id, id))
             await conn.execute("DELETE FROM memory_versions WHERE memory_id=?", (id,))
             await conn.execute("DELETE FROM memory_items WHERE id=?", (id,))
-        await self.emit_change("deleted", record, reason="user-controlled deletion")
+        await self.emit_change(action, record, reason=reason)
         return True
 
     async def purge_expired(self) -> int:
@@ -434,7 +444,9 @@ class MemoryStore:
             if (ts := parse_timestamp(row["expires_at"])) is not None and ts <= now
         ]
         for memory_id in expired:
-            await self.delete(memory_id)
+            await self._delete(
+                memory_id, action="expired", reason="retention window elapsed",
+            )
         return len(expired)
 
     async def correct(
@@ -655,6 +667,13 @@ class MemoryStore:
                     "record": record.model_dump(mode="json"),
                 }
             )
+            if record.conversation_id:
+                # A top-level routing fact, not just a field buried in the
+                # record: the chat notice must still find the asking chat after
+                # the turn context is gone. EventBus promotes correlation_id to
+                # the first-class trace field.
+                payload["conversation_id"] = record.conversation_id
+                payload["correlation_id"] = record.conversation_id
         if reason is not None:
             payload["reason"] = reason
         payload.update(extra)
