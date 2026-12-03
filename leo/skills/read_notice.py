@@ -21,28 +21,17 @@ Deliberate properties:
 
 from __future__ import annotations
 
-import re as _re
 import time
 from collections.abc import Mapping
 from typing import Any
 
 from ..contracts import current_turn_context
 from ..logging import get_logger
+from ..naming import display_name
 
 _LOG = get_logger(__name__)
 
 DEFAULT_PREFIX = "\U0001f4da Reading skill"
-
-
-def display_name(name: str) -> str:
-    """Human form of a skill id.
-
-    Skill ids are slugs (``approval_friction_analysis``); the operator should read
-    a title (``Approval Friction Analysis``). Words are split on underscores,
-    hyphens and whitespace, then capitalised.
-    """
-    words = [w for w in _re.split(r"[_\-\s]+", str(name or "").strip()) if w]
-    return " ".join(w[:1].upper() + w[1:] for w in words)
 
 
 class SkillReadNotice:

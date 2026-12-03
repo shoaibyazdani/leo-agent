@@ -52,6 +52,7 @@ from ..security.approval_cards import (
     render_schedule_body,
 )
 from ..security.permissions import arguments_digest
+from ..naming import display_name
 from .clock import Clock, SystemClock
 from .compiler import CompileResult, ScheduleCompileError, ScheduleCompiler
 from .delivery import DeliveryContext, Origin, delivery_context_from_settings
@@ -1358,6 +1359,9 @@ class ScheduleService:
         card = await self.permissions.create_schedule_card(
             kind=KIND_SCHEDULE_CREATE,
             body=body,
+            # The heading names the job in readable form; the stored schedule
+            # name stays the stable key the scheduler and /schedules use.
+            title=f"\u23f0 New job \u2014 {display_name(spec.name)}",
             proposal_digest=proposal.digest,
             proposal_id=proposal.id,
             schedule_id=proposal.schedule_id,
@@ -1401,7 +1405,8 @@ class ScheduleService:
         )
         card = await self.permissions.create_schedule_card(
             kind=KIND_SCHEDULE_EDIT,
-            body=render_edit_body(spec.name, changes),
+            body=render_edit_body(display_name(spec.name), changes),
+            title=f"\u270f\ufe0f Change \u2014 {display_name(spec.name)}",
             proposal_digest=proposal.digest,
             proposal_id=proposal.id,
             schedule_id=schedule_id,

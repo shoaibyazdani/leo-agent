@@ -121,7 +121,7 @@ async def test_answerable_surface_presents_one_create_card(env):
     card = out["card"]
     assert card["kind"] == KIND_SCHEDULE_CREATE
     assert card["choices"] == ["once", "session", "always", "deny"]
-    assert "Drink water." in card["body"]
+    assert "Does: Drink water" in card["body"]
     assert card["shown_at"] and card["presented_surface"] == "tui"
     assert await db.fetchone("SELECT id FROM schedules WHERE name='water'") is None
     assert await db.fetchone("SELECT id FROM approvals WHERE id=?", (card["approval_id"],)) is not None

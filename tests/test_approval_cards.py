@@ -454,17 +454,18 @@ def test_schedule_body_renderer_is_literal_complete_and_honest() -> None:
         )
     )
     for fragment in (
-        "every day at 8am — first run Wed Nov 25 08:00 UTC, runs forever",
-        '"Summarize updates."',
-        "(skills: maps)",
-        "(after running script collect.py)",
-        "Checks https://example.com/price first each run.",
+        "every day at 8am · first run Wed Nov 25 08:00 UTC · runs forever",
+        "Does: Summarize updates",
+        "(skill: maps)",
+        "Runs script collect.py first.",
+        "Checks https://example.com/price before each run.",
         "Runs in /workspace/brief.",
         "Reads output of source-job.",
         "Toolsets: none.",
         "Copied into the chat's history.",
-        "Results go to nowhere (saved to the job's history only).",
-        "Failure notices go to no destination",
+        "Result: nowhere (saved to the job's history only)",
+        "Failures: no destination",
+        "Nothing is created until you allow it.",
     ):
         assert fragment in body
     # Defaults stay out of the text; the job name is an internal handle.
@@ -492,7 +493,7 @@ def test_schedule_body_renderer_is_literal_complete_and_honest() -> None:
             repeat_limit=3, prompt="Drink water.",
         )
     )
-    assert "created paused: it will not run until resumed" in paused
+    assert "paused until you resume it" in paused
     assert "first run" not in paused
 
     script_only = render_schedule_body(
@@ -502,7 +503,7 @@ def test_schedule_body_renderer_is_literal_complete_and_honest() -> None:
         )
     )
     assert 'Schedule "Check"' not in script_only
-    assert "Runs script check.py." in script_only
+    assert "Does: Run script check.py" in script_only
 
     assert render_edit_body("Water", ["prompt: water -> tea"]) == (
         'Change "Water": prompt: water -> tea'
@@ -538,9 +539,10 @@ def test_card_body_reads_like_a_message_to_a_human() -> None:
         )
     )
     assert body == (
-        "Once, Sun Nov 29 08:00 PKT\n"
-        '"Aaj 9:00 AM tak pahunchna hai."\n'
-        "Results go to telegram chat."
+        "Does: Aaj 9:00 AM tak pahunchna hai\n"
+        "Runs: Once · Sun Nov 29 08:00 PKT\n"
+        "Result: telegram chat\n"
+        "Nothing is created until you allow it."
     )
 
 
