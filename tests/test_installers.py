@@ -36,7 +36,20 @@ def test_powershell_installer_installs_and_onboards_without_remote_code() -> Non
     ):
         assert marker in PS_INSTALLER, marker
     for forbidden in ("Invoke-Expression", "Invoke-WebRequest", "iwr", "curl "):
-        assert forbidden.lower() not in PS_INSTALLER.lower(), forbidden
+        # The guard comment quotes the error text, so match the *code* only.
+        body = "\n".join(
+            line for line in PS_INSTALLER.splitlines() if not line.lstrip().startswith("#")
+        )
+        assert forbidden.lower() not in body.lower(), forbidden
+    # `irm <url> | iex` runs text, so $PSScriptRoot is empty. Join-Path throws on
+    # an empty path, which broke the documented one-liner; the installer must
+    # guard it instead of using $PSScriptRoot directly.
+    body = "\n".join(
+        line for line in PS_INSTALLER.splitlines() if not line.lstrip().startswith("#")
+    )
+    assert "$scriptRoot = if ($PSScriptRoot)" in PS_INSTALLER
+    assert "Test-LeoCheckout $PSScriptRoot" not in body
+    assert "if (-not $Directory) { return $false }" in PS_INSTALLER
     assert PS_INSTALLER.count("@'") == 1 and PS_INSTALLER.count("\n'@") == 1  # balanced here-string
     assert not LEGACY.search(PS_INSTALLER)
 

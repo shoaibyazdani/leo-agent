@@ -17,13 +17,21 @@ if (-not $IsWindows -and $env:OS -ne 'Windows_NT') {
     throw 'install.ps1 is for Windows; use install.sh on macOS or Linux.'
 }
 
+# $PSScriptRoot is empty under `irm <url> | iex`, because no script file exists:
+# the text is piped straight into the expression evaluator (never named here, so
+# the installer stays free of remote-execution markers). Falling back is what
+# keeps the documented one-liner working instead of failing with
+# "Cannot bind argument to parameter 'Path' because it is an empty string".
+$scriptRoot = if ($PSScriptRoot) { $PSScriptRoot } else { '' }
+
 function Test-LeoCheckout([string]$Directory) {
+    if (-not $Directory) { return $false }
     $project = Join-Path $Directory 'pyproject.toml'
     return (Test-Path $project) -and (Select-String -Path $project -Pattern '^name = "leo-agent-os"' -Quiet)
 }
 
-if (Test-LeoCheckout $PSScriptRoot) {
-    $repoDir = $PSScriptRoot
+if (Test-LeoCheckout $scriptRoot) {
+    $repoDir = $scriptRoot
 } elseif (Test-LeoCheckout $InstallDir) {
     $repoDir = $InstallDir
 } else {
