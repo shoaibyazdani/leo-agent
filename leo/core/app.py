@@ -4320,6 +4320,12 @@ class LeoApp:
         web_json_line = (
             "WEB JSON: to read a value from a web JSON API, call http_json with the URL and dotted path in ONE call and quote its returned value verbatim; never pass remembered JSON as data to json_query or invent a value after a tool failure.\n"
         )
+        web_privacy_line = (
+            "WEB SEARCH PRIVACY: when calling web_search, use generic public terms. "
+            "Never put the operator's name, email, phone, address, office, schedule, "
+            "memory content or other personal data into a search query. Search the "
+            "public topic, not the person; do not repeat private data from a result.\n"
+        )
         base = (
             "You are LEO, a local autonomous agent operating inside the user's own workspace.\n"
             + tools_line
@@ -4332,6 +4338,7 @@ class LeoApp:
             "IDENTIFIERS: Copy issue/PR numbers verbatim from the API response's `number` field (for example #76). A list position or array index is not an identifier; never report one as a number. If a tool did not give you a number, say you do not have it.\n"
             + previews_line
             + web_json_line
+            + web_privacy_line
             + "SCHEDULES: A schedule's stored prompt is internal. Never quote or paraphrase "
             "it verbatim in chat; describe what the job does in one short sentence. When a "
             "schedule read provides a prompt preview, use that instead of asking for the "

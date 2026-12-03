@@ -500,6 +500,13 @@ def test_system_prompt_keeps_a_same_chat_reply_in_the_assistant_message() -> Non
     assert "live reply can stream" in prompt
 
 
+def test_system_prompt_keeps_web_search_queries_free_of_operator_data() -> None:
+    prompt = LeoApp.__new__(LeoApp)._conversation_system_prompt()
+    assert "WEB SEARCH PRIVACY" in prompt
+    assert "Never put the operator's name" in prompt
+    assert "personal data" in prompt
+
+
 def test_system_prompt_always_describes_the_advertised_tools() -> None:
     """#143: every turn gets the full catalogue, so the prompt always describes it."""
     prompt = LeoApp.__new__(LeoApp)._conversation_system_prompt()

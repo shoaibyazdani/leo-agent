@@ -2,18 +2,24 @@
 
 LEO had URL *fetching* (``http_get``) but no way to discover a URL from a query:
 the model had to guess links or read a page it already knew. This tool closes
-that gap with Brave Search, the same provider and endpoint Hermes uses
-(``GET https://api.search.brave.com/res/v1/web/search``, header
-``X-Subscription-Token``).
+that gap with Brave Search (``GET https://api.search.brave.com/res/v1/web/search``,
+header ``X-Subscription-Token``), the same endpoint used by Hermes' Brave
+provider.
 
 Deliberate properties:
 
 * One real HTTP request per call, and only results decoded from that response
   are returned. Nothing is invented or cached from a previous call.
-* The provider is explicit. With no ``BRAVE_API_KEY`` the tool fails closed with
-  a clear reason instead of silently returning synthetic results.
-* ``http_get``'s host validation is reused, so a redirect to a private address
-  or a DNS-rebinding answer cannot turn a search into an SSRF primitive.
+* The provider is explicit. With no ``BRAVE_SEARCH_API_KEY`` (or the legacy
+  ``BRAVE_API_KEY`` fallback) the tool fails closed with a clear reason instead
+  of silently returning synthetic results.
+* Operator privacy is enforced before the network: a query carrying an email,
+  a phone number or a configured private term is refused, and returned rows
+  carrying those identifiers are dropped. The model is also instructed never
+  to put operator data into a search query.
+* The Brave host is fixed and redirects are disabled. A future provider or
+  caller-supplied URL must reuse ``http_get``'s resolver before this becomes
+  an SSRF-capable surface.
 * Results are normalized to ``{title, url, snippet}`` and bounded, because a
   search response is untrusted data and must not become an unbounded prompt.
 """
@@ -22,7 +28,10 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import urllib.parse
+from collections.abc import Mapping
+from datetime import datetime, timezone
 from typing import Any
 
 import httpx
@@ -34,11 +43,23 @@ MAX_RESULTS = 20
 DEFAULT_RESULTS = 5
 MAX_BODY_BYTES = 512 * 1024
 SNIPPET_CHARS = 400
+_PRIVATE_TERMS_ENV = "LEO_WEB_SEARCH_PRIVATE_TERMS"
+_EMAIL = re.compile(r"(?i)\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b")
+_PHONE = re.compile(r"(?<!\d)\+?\d[\d\s().-]{8,}\d(?!\d)")
 
 
 def _api_key() -> str:
-    """The provider key, read at call time so a restart is not required."""
-    return str(os.environ.get("BRAVE_API_KEY") or "").strip()
+    """The provider key, read at call time so a restart is not required.
+
+    Hermes' built-in Brave provider uses ``BRAVE_SEARCH_API_KEY``. The legacy
+    name is accepted for an existing Hermes deployment that already has
+    ``BRAVE_API_KEY``; neither value is ever logged or put in a URL.
+    """
+    for name in ("BRAVE_SEARCH_API_KEY", "BRAVE_API_KEY"):
+        value = str(os.environ.get(name) or "").strip()
+        if value:
+            return value
+    return ""
 
 
 def _limit(value: Any, default: int = DEFAULT_RESULTS) -> int:
@@ -52,6 +73,45 @@ def _limit(value: Any, default: int = DEFAULT_RESULTS) -> int:
 def _clean(value: Any, limit: int) -> str:
     text = " ".join(str(value or "").split())
     return text[:limit]
+
+
+def _private_terms(ctx: Any) -> list[str]:
+    """Configured private terms from Settings plus the deployment env.
+
+    The env form exists so a private list can live in the protected LEO env
+    file without editing YAML. Terms are case-insensitive and deduplicated.
+    """
+    raw: list[str] = []
+    settings = ctx.get("settings") if isinstance(ctx, Mapping) else None
+    cfg = getattr(settings, "web_search", None) if settings is not None else None
+    if cfg is not None:
+        raw.extend(str(item) for item in (getattr(cfg, "private_terms", []) or []))
+    raw.extend(
+        part for part in str(os.environ.get(_PRIVATE_TERMS_ENV) or "").split(",")
+    )
+    terms: list[str] = []
+    seen: set[str] = set()
+    for item in raw:
+        term = " ".join(str(item or "").split())
+        key = term.casefold()
+        if len(term) < 2 or key in seen:
+            continue
+        seen.add(key)
+        terms.append(term)
+    return terms
+
+
+def _privacy_violation(text: str, terms: list[str]) -> str:
+    """Name the private data in ``text``, or "" when it is safe to handle."""
+    if _EMAIL.search(text):
+        return "an email address"
+    if _PHONE.search(text):
+        return "a phone number"
+    folded = str(text or "").casefold()
+    for term in terms:
+        if term.casefold() in folded:
+            return "a configured private term"
+    return ""
 
 
 def normalize_results(payload: dict[str, Any], *, count: int) -> list[dict[str, str]]:
@@ -84,15 +144,27 @@ async def web_search(args: dict[str, Any], ctx: dict[str, Any]) -> Any:
     query = args.get("query")
     if not isinstance(query, str) or not query.strip():
         raise ValueError("query must be a non-empty string")
+    query = query.strip()
+    terms = _private_terms(ctx)
+    violation = _privacy_violation(query, terms)
+    if violation:
+        raise ValueError(
+            "web_search refused: the query contains "
+            f"{violation}. Use generic public terms; never put the operator's "
+            "name, email, phone, address, office, schedule or memory content "
+            "into a search query."
+        )
+
     count = _limit(args.get("count"))
     freshness = args.get("freshness")
     key = _api_key()
     if not key:
         raise RuntimeError(
-            "web_search is not configured: set BRAVE_API_KEY in the LEO environment"
+            "web_search is not configured: set BRAVE_SEARCH_API_KEY "
+            "(or BRAVE_API_KEY) in the LEO environment"
         )
 
-    params = {"q": query.strip(), "count": str(count)}
+    params = {"q": query, "count": str(count)}
     if isinstance(freshness, str) and freshness.strip():
         # Brave accepts pd/pw/pm/py; pass a caller's token through unchanged and
         # let the provider reject an invalid one rather than guessing.
@@ -128,14 +200,23 @@ async def web_search(args: dict[str, Any], ctx: dict[str, Any]) -> Any:
     if not isinstance(payload, dict):
         raise RuntimeError("web_search returned an unexpected JSON shape")
 
-    results = normalize_results(payload, count=count)
+    rows = normalize_results(payload, count=count)
+    results: list[dict[str, str]] = []
+    filtered = 0
+    for row in rows:
+        haystack = " ".join(row.values())
+        if _privacy_violation(haystack, terms):
+            filtered += 1
+            continue
+        results.append(row)
     return {
         "success": True,
         "provider": "brave",
-        "query": query.strip(),
+        "query": query,
         "count": len(results),
+        "privacy_filtered": filtered,
         "results": results,
-        "fetched_at": payload.get("fetched_at") or None,
+        "fetched_at": datetime.now(timezone.utc).isoformat(),
     }
 
 
@@ -143,7 +224,8 @@ _SPEC = ToolSpec(
     name="web_search",
     description=(
         "Search the public web (Brave) and return bounded {title, url, snippet} "
-        "results. Use it to discover sources; fetch a chosen page with http_get."
+        "results. Use generic public terms; never put the operator's personal "
+        "data into the query. Fetch a chosen page with http_get."
     ),
     category="research",
     risk=RiskLevel.MEDIUM,
@@ -171,4 +253,7 @@ def register(registry: Any, services: Any = None) -> list[str]:
     return [_SPEC.name]
 
 
-__all__ = ["web_search", "register", "normalize_results", "BRAVE_ENDPOINT"]
+__all__ = [
+    "web_search", "register", "normalize_results", "BRAVE_ENDPOINT",
+    "MAX_RESULTS", "DEFAULT_RESULTS",
+]

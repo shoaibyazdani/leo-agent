@@ -1,4 +1,4 @@
-"""web_search: real Brave HTTP call, strict normalization, honest failures.
+"""web_search: real Brave HTTP call, privacy guard, strict normalization.
 
 The provider is never mocked into the implementation under test: the transport
 is patched at the httpx client boundary, so what these tests exercise is the
@@ -54,7 +54,9 @@ def _patch(monkeypatch):
     _Client.captured = {}
     _Client.error = None
     monkeypatch.setattr(web_search_tools.httpx, "AsyncClient", _Client)
-    monkeypatch.setenv("BRAVE_API_KEY", "test-brave-key")
+    monkeypatch.setenv("BRAVE_SEARCH_API_KEY", "test-brave-key")
+    monkeypatch.delenv("BRAVE_API_KEY", raising=False)
+    monkeypatch.delenv("LEO_WEB_SEARCH_PRIVATE_TERMS", raising=False)
     return _Client
 
 
@@ -73,15 +75,30 @@ async def test_a_search_returns_normalized_bounded_results() -> None:
 
     assert out["provider"] == "brave"
     assert out["count"] == 2
+    assert out["privacy_filtered"] == 0
     assert out["results"][0] == {
         "title": "DeepSeek V4.1 Flash",
         "url": "https://example.com/a",
         "snippet": "First result with newline",
     }
+    assert out["fetched_at"].endswith("+00:00")
     # The real endpoint and the documented auth header, not an invented one.
     assert _Client.captured["url"].startswith(web_search_tools.BRAVE_ENDPOINT + "?")
     assert "q=deepseek+v4.1+flash" in _Client.captured["url"]
     assert _Client.captured["headers"]["X-Subscription-Token"] == "test-brave-key"
+
+
+async def test_the_legacy_brave_api_key_name_is_accepted(monkeypatch) -> None:
+    monkeypatch.delenv("BRAVE_SEARCH_API_KEY", raising=False)
+    monkeypatch.setenv("BRAVE_API_KEY", "legacy-key")
+    _Client.response = _Response(_payload(
+        {"title": "ok", "url": "https://example.com/ok", "description": "x"},
+    ))
+
+    out = await web_search_tools.web_search({"query": "generic query"}, {})
+
+    assert out["count"] == 1
+    assert _Client.captured["headers"]["X-Subscription-Token"] == "legacy-key"
 
 
 async def test_a_result_without_a_usable_url_is_dropped() -> None:
@@ -98,9 +115,10 @@ async def test_a_result_without_a_usable_url_is_dropped() -> None:
 
 
 async def test_a_missing_key_fails_closed(monkeypatch) -> None:
+    monkeypatch.delenv("BRAVE_SEARCH_API_KEY", raising=False)
     monkeypatch.delenv("BRAVE_API_KEY", raising=False)
 
-    with pytest.raises(RuntimeError, match="BRAVE_API_KEY"):
+    with pytest.raises(RuntimeError, match="BRAVE_SEARCH_API_KEY"):
         await web_search_tools.web_search({"query": "q"}, {})
 
 
@@ -127,6 +145,51 @@ async def test_an_empty_query_is_rejected_before_any_request() -> None:
     with pytest.raises(ValueError, match="query"):
         await web_search_tools.web_search({"query": "   "}, {})
     assert _Client.captured == {}
+
+
+async def test_an_email_in_the_query_is_refused_before_any_request() -> None:
+    with pytest.raises(ValueError, match="email address"):
+        await web_search_tools.web_search({"query": "reach me at person@example.com"}, {})
+    assert _Client.captured == {}
+
+
+async def test_a_phone_number_in_the_query_is_refused_before_any_request() -> None:
+    with pytest.raises(ValueError, match="phone number"):
+        await web_search_tools.web_search({"query": "call +92 300 1234567"}, {})
+    assert _Client.captured == {}
+
+
+async def test_a_configured_private_term_is_refused(monkeypatch) -> None:
+    monkeypatch.setenv("LEO_WEB_SEARCH_PRIVATE_TERMS", "Project Bluebird, Acme Labs")
+
+    with pytest.raises(ValueError, match="configured private term"):
+        await web_search_tools.web_search({"query": "Project Bluebird profile"}, {})
+    assert _Client.captured == {}
+
+
+async def test_private_terms_from_settings_are_refused() -> None:
+    ctx = {"settings": SimpleNamespace(
+        web_search=SimpleNamespace(private_terms=["Secret Project"]),
+    )}
+
+    with pytest.raises(ValueError, match="configured private term"):
+        await web_search_tools.web_search({"query": "Secret Project details"}, ctx)
+    assert _Client.captured == {}
+
+
+async def test_results_carrying_private_data_are_dropped(monkeypatch) -> None:
+    monkeypatch.setenv("LEO_WEB_SEARCH_PRIVATE_TERMS", "Project Bluebird")
+    _Client.response = _Response(_payload(
+        {"title": "Project Bluebird profile", "url": "https://example.com/secret",
+         "description": "private"},
+        {"title": "Safe result", "url": "https://example.com/safe", "description": "public"},
+    ))
+
+    out = await web_search_tools.web_search({"query": "generic topic"}, {})
+
+    assert out["count"] == 1
+    assert out["privacy_filtered"] == 1
+    assert out["results"][0]["url"] == "https://example.com/safe"
 
 
 def test_register_is_idempotent_and_declares_network_risk() -> None:
