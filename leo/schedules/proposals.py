@@ -336,6 +336,28 @@ def _targets_text(targets: Sequence[DeliveryTarget]) -> str:
     return ", ".join(parts) if parts else "nowhere"
 
 
+PROMPT_PREVIEW_CHARS = 90
+
+
+def _prompt_preview(prompt: str) -> str:
+    """A bounded, human-readable preview of a stored schedule prompt.
+
+    The prompt is an instruction to the agent, not consent copy. A long prompt
+    in an edit card would dump the whole instruction into the chat (and into the
+    model's tool result), so the card shows one clause; the full text stays in
+    the schedule spec and on the audit row. Short prompts are preserved
+    verbatim so an ordinary one-line reminder still reads exactly as written.
+    """
+    text = " ".join(str(prompt or "").split())
+    if not text:
+        return ""
+    if len(text) <= PROMPT_PREVIEW_CHARS:
+        return text
+    cut = text[:PROMPT_PREVIEW_CHARS]
+    space = cut.rfind(" ")
+    return (cut[:space] if space > 40 else cut).rstrip(".,;:") + "\u2026"
+
+
 def changes_between(base: ScheduleSpec, new: ScheduleSpec) -> list[str]:
     """Human-readable edit copy for an allow/deny card: every change lists
     old -> new, as Teknium's 'Change this job?' card does."""
@@ -349,7 +371,12 @@ def changes_between(base: ScheduleSpec, new: ScheduleSpec) -> list[str]:
             f"schedule: {display_expression(base)} -> {display_expression(new)}"
         )
     if base.prompt != new.prompt:
-        changes.append(f"prompt: {base.prompt} -> {new.prompt}")
+        old_text = _prompt_preview(base.prompt)
+        new_text = _prompt_preview(new.prompt)
+        if old_text == new_text:
+            changes.append(f"prompt: {old_text} -> {new_text} (details differ)")
+        else:
+            changes.append(f"prompt: {old_text} -> {new_text}")
     if base.repeat_limit != new.repeat_limit:
         changes.append(
             f"runs: {_repeat_text(base.repeat_limit)} -> {_repeat_text(new.repeat_limit)}"

@@ -2038,3 +2038,10 @@ async def test_slash_unknown_command_is_honest_and_denied_operator_command_never
     assert events[-1]["type"] == "run.finished" and events[-1]["status"] == "denied"
     assert router.calls == 0
     await app.shutdown()
+
+
+def test_system_prompt_treats_schedule_prompts_as_internal() -> None:
+    prompt = LeoApp.__new__(LeoApp)._conversation_system_prompt()
+    assert "SCHEDULES:" in prompt
+    assert "Never quote or paraphrase" in prompt
+    assert "prompt preview" in prompt

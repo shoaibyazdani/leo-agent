@@ -4332,6 +4332,10 @@ class LeoApp:
             "IDENTIFIERS: Copy issue/PR numbers verbatim from the API response's `number` field (for example #76). A list position or array index is not an identifier; never report one as a number. If a tool did not give you a number, say you do not have it.\n"
             + previews_line
             + web_json_line
+            + "SCHEDULES: A schedule's stored prompt is internal. Never quote or paraphrase "
+            "it verbatim in chat; describe what the job does in one short sentence. When a "
+            "schedule read provides a prompt preview, use that instead of asking for the "
+            "full text.\n"
             + "LIVE MODEL: mock answers are simulated and blocked in live mode; if no live provider is routable, report the blocked reason instead of answering.\n"
             "STYLE: Lead with the answer in the first line, in plain words, with no heading. Default to "
             "2-6 short lines and expand only when the user asks for detail. Use a code block only when the "

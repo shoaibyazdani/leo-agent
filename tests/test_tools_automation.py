@@ -214,6 +214,35 @@ async def test_operator_direct_create_get_list_and_audit(env):
     }
 
 
+async def test_schedule_reads_hide_the_full_prompt(env):
+    """The model gets a preview; the scheduler keeps the full instruction."""
+    prompt = (
+        "Give Shoaib a one-line nudge for tonight's 30-minute walk. "
+        + "Vary the wording each day; never repeat the same sentence. " * 8
+    )
+    created = await run_operator(env, "schedule_create", {
+        "name": "quiet-prompt", "schedule": "1h", "prompt": prompt,
+    })
+    assert created.success, created.error
+
+    got = await run_operator(env, "schedule_get", {"name": "quiet-prompt"})
+    assert got.success, got.error
+    view = got.output["schedule"]
+    dumped = json.dumps(got.output, default=str)
+    assert prompt not in dumped
+    assert "prompt" not in view
+    assert "prompt" not in view["config"]
+    assert "prompt" not in view["payload"]
+    assert "objective" not in view["payload"]
+    assert view["payload"]["objective_preview"]
+    assert view["payload"]["prompt_chars"] > 200
+    assert len(view["payload"]["objective_preview"]) <= 121
+
+    listed = await run_operator(env, "schedule_list")
+    assert listed.success, listed.error
+    assert prompt not in json.dumps(listed.output, default=str)
+
+
 async def test_operator_update_noop_cas_and_repeat_merge(env):
     created = await run_operator(env, "schedule_create", {
         "name": "digest", "schedule": "1h", "prompt": "first", "repeat": 5,
