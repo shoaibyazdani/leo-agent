@@ -12,7 +12,10 @@ from .. import db
 from ..config import Settings
 from ..contracts import TaskRecord, new_id
 from ..events import Event, EventBus
+from ..logging import get_logger
 from ..schedules.clock import Clock, SystemClock
+
+_LOG = get_logger("tasks.scheduler")
 
 _EVERY = re.compile(
     r"^@every\s+(\d+(?:\.\d+)?)\s*"
@@ -187,9 +190,13 @@ def next_run(
         return after + delta
     zone = _zone_for(timezone_name)
     if zone is not None:
-        # Advance in the schedule's wall clock, then answer in UTC.
-        local_after = after.astimezone(zone)
-        return _next_cron_in_zone(kind, expression, after, local_after, zone)
+        # Advance in the schedule's wall clock, then answer in UTC. A naive
+        # value is a UTC instant here (every stored timestamp is UTC), so it is
+        # annotated first: astimezone() on a naive value would read it in the
+        # host's local zone and shift the whole schedule.
+        after_utc = after.replace(tzinfo=timezone.utc) if after.tzinfo is None else after
+        local_after = after_utc.astimezone(zone)
+        return _next_cron_in_zone(kind, expression, after_utc, local_after, zone)
     fields = parse_cron(expression)
     minutes, hours, days, months, weekdays = fields
     start = after.replace(second=0, microsecond=0)
@@ -220,6 +227,12 @@ def _zone_for(timezone_name: str | None):
 
         return ZoneInfo(name)
     except Exception:  # noqa: BLE001 - a bad zone must not stop the scheduler
+        # Falling back to UTC runs the job at the wrong hour, which is exactly
+        # the bug this path exists to fix. Keep the scheduler alive, but say so.
+        _LOG.warning(
+            "schedule timezone is not a valid IANA name; advancing in UTC",
+            extra={"timezone": name[:64]},
+        )
         return None
 
 
@@ -245,12 +258,17 @@ def _next_cron_in_zone(
         if day.month in months and _cron_matches_day(day, days, weekdays):
             for hour in ordered_hours:
                 for minute in ordered_minutes:
-                    wall = day.replace(hour=hour, minute=minute, tzinfo=zone)
-                    instant = wall.astimezone(timezone.utc)
-                    # A DST fold makes one wall clock occur twice; the early
-                    # candidate then fails this check and the later one wins.
-                    if instant > after_utc:
-                        return instant
+                    wall = day.replace(hour=hour, minute=minute)
+                    # A DST fold makes one wall clock occur twice (01:30 EDT and
+                    # 01:30 EST). Building only fold=0 silently skips the second
+                    # occurrence, so both folds are resolved and the earliest
+                    # instant that is genuinely after ``after`` wins.
+                    for fold in (0, 1):
+                        instant = wall.replace(tzinfo=zone, fold=fold).astimezone(
+                            timezone.utc
+                        )
+                        if instant > after_utc:
+                            return instant
         day += timedelta(days=1)
     raise ValueError(f"no matching time found for cron expression: {expression!r}")
 
@@ -947,8 +965,7 @@ class Scheduler:
                     # More occurrences were missed than the cap: skip the rest
                     # and record the truncation instead of replaying history.
                     cursor, more = _advance_past_due(
-                        row["kind"], row["expression"], cursor, moment,
-                        row["timezone"],
+                        row["kind"], row["expression"], cursor, moment, row["timezone"],
                     )
                     skipped += more
                     await self.events.emit(

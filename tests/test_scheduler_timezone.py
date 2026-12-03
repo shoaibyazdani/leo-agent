@@ -1,66 +1,164 @@
 """A cron schedule advances in its own timezone, not in UTC.
 
-Regression: a 19:00 Asia/Karachi job fired at 19:00 UTC (midnight locally)
-after its first run, because the advance path ignored the stored zone.
+Unit tests pin ``next_run``; the scheduler-level test drives a real due tick so
+the wiring (row["timezone"] reaching the advance) is proven, not assumed.
 """
 
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
+from zoneinfo import ZoneInfo
 
 import pytest
 
+from leo import db
+from leo.config import Settings
+from leo.events import EventBus
+from leo.schedules.clock import FrozenClock
+from leo.tasks import DurableTaskEngine, Scheduler
 from leo.tasks.scheduler import next_run
+
+KARACHI = ZoneInfo("Asia/Karachi")
+NEW_YORK = ZoneInfo("America/New_York")
 
 
 def test_cron_advances_in_the_schedule_timezone() -> None:
-    """19:00 PKT means 14:00 UTC, and the next one is 24h later."""
+    """19:00 PKT means 14:00 UTC, not 19:00 UTC."""
     after = datetime(2026, 12, 3, 19, 0, 10, tzinfo=timezone.utc)  # 00:00 PKT
     nxt = next_run("cron", "0 19 * * *", after, "Asia/Karachi")
 
-    assert nxt.tzinfo is not None
+    assert nxt.astimezone(timezone.utc) == datetime(
+        2026, 12, 4, 14, 0, tzinfo=timezone.utc
+    )
+
+
+def test_a_naive_after_is_read_as_utc_not_host_local() -> None:
+    """A naive stamp is a UTC instant; astimezone() alone would use the host zone."""
+    naive = datetime(2026, 12, 3, 19, 0, 10)
+    nxt = next_run("cron", "0 19 * * *", naive, "Asia/Karachi")
+
     assert nxt.astimezone(timezone.utc) == datetime(
         2026, 12, 4, 14, 0, tzinfo=timezone.utc
     )
 
 
 def test_the_same_expression_without_a_zone_stays_utc() -> None:
-    """Legacy rows have no zone; their behaviour must not change."""
     after = datetime(2026, 12, 3, 19, 0, 10, tzinfo=timezone.utc)
-    nxt = next_run("cron", "0 19 * * *", after)
-
-    assert nxt == datetime(2026, 12, 4, 19, 0, tzinfo=timezone.utc)
+    assert next_run("cron", "0 19 * * *", after) == datetime(
+        2026, 12, 4, 19, 0, tzinfo=timezone.utc
+    )
 
 
 def test_a_daily_job_keeps_its_local_wall_clock() -> None:
-    """Every advance lands on 19:00 local, not on a drifting UTC hour."""
     cursor = datetime(2026, 12, 3, 0, 0, tzinfo=timezone.utc)
     for _ in range(5):
         cursor = next_run("cron", "0 19 * * *", cursor, "Asia/Karachi")
-        assert cursor.astimezone(timezone.utc).astimezone(
-            __import__("zoneinfo").ZoneInfo("Asia/Karachi")
-        ).strftime("%H:%M") == "19:00"
+        assert cursor.astimezone(KARACHI).strftime("%H:%M") == "19:00"
 
 
 def test_a_weekday_job_matches_the_local_weekday() -> None:
-    """0 9 * * 1 is Monday 09:00 locally, which is 04:00 UTC in Karachi."""
-    # Friday 2026-12-04 00:00 PKT == Thursday 19:00 UTC.
+    """0 9 * * 1 is Monday 09:00 PKT = 04:00 UTC."""
     after = datetime(2026, 12, 3, 19, 0, tzinfo=timezone.utc)
     nxt = next_run("cron", "0 9 * * 1", after, "Asia/Karachi")
-
     assert nxt.astimezone(timezone.utc) == datetime(
         2026, 12, 7, 4, 0, tzinfo=timezone.utc
     )
 
 
-def test_an_unknown_zone_falls_back_to_utc_instead_of_raising() -> None:
+def test_a_dst_fold_offers_both_01_30_occurrences() -> None:
+    """On 2026-11-01 New York repeats 01:30 (EDT then EST); both must be reachable.
+
+    Before the fix only fold=0 existed, so a 01:30 job never ran the second
+    occurrence and the next one was a day away.
+    """
+    # 05:45 UTC = 01:45 EDT, i.e. just after the first 01:30 local pass.
+    after = datetime(2026, 11, 1, 5, 45, tzinfo=timezone.utc)
+    nxt = next_run("cron", "30 1 * * *", after, "America/New_York")
+
+    # The second pass is 01:30 EST = 06:30 UTC, 45 minutes later.
+    assert nxt == datetime(2026, 11, 1, 6, 30, tzinfo=timezone.utc)
+
+
+def test_a_spring_gap_resolves_to_the_next_real_instant() -> None:
+    """02:30 does not exist on 2026-03-08 in New York; nothing is invented."""
+    after = datetime(2026, 3, 8, 5, 0, tzinfo=timezone.utc)  # 00:00 EST
+    nxt = next_run("cron", "30 2 * * *", after, "America/New_York")
+
+    local = nxt.astimezone(NEW_YORK)
+    # Either the job lands at 03:30 ED T-equivalent wall time or the following
+    # day; it must never claim a 02:30 that the clock skipped.
+    assert local.hour != 2 or local.day != 8
+    assert nxt > after
+
+
+def test_an_unknown_zone_falls_back_to_utc_and_warns(caplog) -> None:
     after = datetime(2026, 12, 3, 19, 0, 10, tzinfo=timezone.utc)
-    nxt = next_run("cron", "0 19 * * *", after, "Not/AZone")
+    with caplog.at_level("WARNING"):
+        nxt = next_run("cron", "0 19 * * *", after, "Not/AZone")
 
     assert nxt == datetime(2026, 12, 4, 19, 0, tzinfo=timezone.utc)
+    assert any("not a valid IANA" in record.message for record in caplog.records)
 
 
 def test_interval_and_every_kinds_ignore_the_zone() -> None:
     after = datetime(2026, 12, 3, 19, 0, tzinfo=timezone.utc)
     assert next_run("interval", "60", after, "Asia/Karachi") == after + timedelta(minutes=1)
     assert next_run("cron", "@every 2h", after, "Asia/Karachi") == after + timedelta(hours=2)
+
+
+# --------------------------------------------------------------------------
+# Scheduler-level: the row's timezone must reach the advance, or the unit
+# tests above would still pass while the live tick fired at the wrong hour.
+# --------------------------------------------------------------------------
+NOW_UTC = datetime(2026, 12, 3, 19, 0, tzinfo=timezone.utc)  # 00:00 PKT
+
+
+@pytest.fixture
+async def env(tmp_path):
+    db.set_db_path(tmp_path / "tz.db")
+    await db.initialize()
+    settings = Settings()
+    events = EventBus()
+    clock = FrozenClock(NOW_UTC)
+    engine = DurableTaskEngine(settings, events)
+    scheduler = Scheduler(engine, settings, events, clock=clock)
+    return SimpleNamespace(
+        settings=settings, events=events, clock=clock, engine=engine, scheduler=scheduler
+    )
+
+
+async def _insert_cron(name: str, expression: str, zone: str, due: datetime) -> None:
+    await db.execute(
+        "INSERT INTO schedules(id,name,kind,expression,payload,enabled,next_run_at,"
+        "schedule_type,timezone,created_at,updated_at) "
+        "VALUES(?,?,?,?,?,1,?,?,?,?,?)",
+        (
+            f"sch_{name}", name, "cron", expression, "{}", due.isoformat(),
+            "cron", zone, NOW_UTC.isoformat(), NOW_UTC.isoformat(),
+        ),
+    )
+
+
+async def test_a_due_tick_advances_in_the_rows_timezone(env) -> None:
+    """A 19:00 PKT job that just fired must next run at 14:00 UTC tomorrow."""
+    await _insert_cron("walk", "0 19 * * *", "Asia/Karachi", NOW_UTC)
+    created = await env.scheduler.tick(now=NOW_UTC)
+
+    assert created, "the due occurrence should have produced a task"
+    row = await db.fetchone("SELECT next_run_at FROM schedules WHERE name='walk'")
+    advanced = datetime.fromisoformat(row["next_run_at"])
+    assert advanced.astimezone(timezone.utc) == datetime(
+        2026, 12, 4, 14, 0, tzinfo=timezone.utc
+    ), "advance ignored the row timezone and used UTC wall clock"
+
+
+async def test_catch_up_truncation_also_uses_the_row_timezone(env) -> None:
+    """The truncation path calls _advance_past_due; it needs the zone too."""
+    stale = datetime(2026, 11, 1, 14, 0, tzinfo=timezone.utc)  # 19:00 PKT
+    await _insert_cron("walk", "0 19 * * *", "Asia/Karachi", stale)
+    await env.scheduler.tick(now=NOW_UTC)
+
+    row = await db.fetchone("SELECT next_run_at FROM schedules WHERE name='walk'")
+    advanced = datetime.fromisoformat(row["next_run_at"])
+    assert advanced.astimezone(KARACHI).strftime("%H:%M") == "19:00"
