@@ -629,7 +629,7 @@ async def test_whatsapp_stall_is_not_reported_as_done(env) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Live answer inside the same card
+# Live answer is its own message, separate from the work log
 # ---------------------------------------------------------------------------
 
 
@@ -643,31 +643,43 @@ def _live_reporter(env, *, min_chars: int = 20, max_chars: int = 3_800):
     return reporter
 
 
-async def test_live_answer_shares_the_card_with_the_work_log(env) -> None:
+def _edits_for(env, message_id: str) -> list[str]:
+    return [
+        text for _target, mid, text in env.adapter.edits
+        if str(mid) == str(message_id)
+    ]
+
+
+async def test_live_answer_is_a_separate_message_from_the_work_card(env) -> None:
     reporter = _live_reporter(env)
     await reporter.begin("telegram", "100000001")
     reporter.note("shell", {"command": "pytest -q"})
     reporter.narrate("Running the suite")
+    await reporter._flush(force=True)
+
+    assert len(env.adapter.sent) == 1, "the work card is its own message"
+    work_target, work_text = env.adapter.sent[0]
+    assert work_target == "100000001"
+    assert "🛠" in work_text and "📍 Running the suite" in work_text
 
     await reporter.stream("The fix is in the splitter.")
-    assert len(env.adapter.sent) == 1
-    text = env.adapter.edits[-1][2] if env.adapter.edits else env.adapter.sent[0][1]
-    assert "📍 Running the suite" in text
-    assert "✍️ The fix is in the splitter." in text
+    assert len(env.adapter.sent) == 2, "the answer opens a second message"
+    assert env.adapter.sent[1][1] == "The fix is in the splitter."
 
     reporter.final_answer("The fix is in the splitter.")
     await reporter.end("done")
 
-    final = env.adapter.edits[-1][2]
+    card_final = _edits_for(env, "1")[-1]
+    answer_final = _edits_for(env, "2")[-1]
+    assert "✅" in card_final
+    assert "📍 Running the suite" in card_final
+    assert "✍️" not in card_final, "the log card must not contain the answer"
+    assert answer_final == "The fix is in the splitter."
     assert reporter.owns_reply is True
-    assert "✅" in final
-    assert "✓ `shell`" in final
-    assert "📍 Running the suite" in final
-    assert "✍️ The fix is in the splitter." in final
-    assert env.adapter.deleted == []
+    assert reporter.message_id == "2"
 
 
-async def test_a_short_live_answer_does_not_open_a_card(env) -> None:
+async def test_a_short_live_answer_does_not_open_a_message(env) -> None:
     reporter = _live_reporter(env, min_chars=80)
     await reporter.begin("telegram", "100000001")
 
@@ -679,27 +691,52 @@ async def test_a_short_live_answer_does_not_open_a_card(env) -> None:
     assert reporter.owns_reply is False
 
 
-async def test_tool_round_narration_is_pinned_and_cleared_from_the_answer(env) -> None:
+async def test_narration_before_a_tool_call_removes_the_provisional_answer(env) -> None:
     reporter = _live_reporter(env, min_chars=10)
     await reporter.begin("telegram", "100000001")
 
     await reporter.stream("I will inspect the logs before answering.")
+    assert len(env.adapter.sent) == 1
+
     reporter.narrate("I will inspect the logs before answering.")
     reporter.tool_started("shell", {"command": "tail log"})
+    await asyncio.sleep(0)          # let the discard task run
+    assert env.adapter.deleted == [("100000001", "1")]
+
     reporter.tool_finished()
     reporter.note("shell", {"command": "tail log"})
-
+    await reporter._flush(force=True)
     await reporter.stream("The error is a timeout.")
     reporter.final_answer("The error is a timeout.")
     await reporter.end("done")
 
-    final = env.adapter.edits[-1][2]
-    assert "📍 I will inspect the logs before answering." in final
-    assert "✍️ The error is a timeout." in final
-    assert final.count("inspect the logs") == 1
+    card_final = _edits_for(env, "2")[-1]
+    answer_final = _edits_for(env, "3")[-1]
+    assert "📍 I will inspect the logs before answering." in card_final
+    assert "✍️" not in card_final
+    assert answer_final == "The error is a timeout."
+    assert reporter.owns_reply is True
 
 
-async def test_a_live_final_too_long_deletes_the_card_and_defers_delivery(env) -> None:
+async def test_a_short_answer_after_tools_stays_a_separate_reply(env) -> None:
+    """The work card is a log; the short answer is delivered by the caller."""
+    reporter = _live_reporter(env, min_chars=80)
+    await reporter.begin("telegram", "100000001")
+    reporter.note("shell", {"command": "pytest -q"})
+    await reporter._flush(force=True)
+
+    await reporter.stream("ok")
+    reporter.final_answer("ok")
+    await reporter.end("done")
+
+    assert len(env.adapter.sent) == 1          # only the work card
+    assert reporter.owns_reply is False
+    card_final = _edits_for(env, "1")[-1]
+    assert "✅" in card_final
+    assert "ok" not in card_final
+
+
+async def test_a_live_final_too_long_deletes_the_answer_message(env) -> None:
     reporter = _live_reporter(env, min_chars=10, max_chars=500)
     await reporter.begin("telegram", "100000001")
 
@@ -708,10 +745,10 @@ async def test_a_live_final_too_long_deletes_the_card_and_defers_delivery(env) -
     await reporter.end("done")
 
     assert reporter.owns_reply is False
-    assert env.adapter.deleted, "the oversized live card must be removed"
+    assert env.adapter.deleted, "the oversized answer message must be removed"
 
 
-async def test_a_refused_live_edit_deletes_the_card(env) -> None:
+async def test_a_refused_live_edit_deletes_the_answer_message(env) -> None:
     class Refusing(FakeAdapter):
         async def edit_message_text(self, *args, **kwargs):
             return False
@@ -730,4 +767,4 @@ async def test_a_refused_live_edit_deletes_the_card(env) -> None:
     await reporter.end("done")
 
     assert reporter.owns_reply is False
-    assert adapter.deleted, "a card that cannot be finalized must be removed"
+    assert adapter.deleted, "an answer message that cannot be finalized must be removed"

@@ -228,8 +228,8 @@ async def test_gateway_send_still_persists_by_default() -> None:
 
 
 @pytest.mark.asyncio
-async def test_streaming_reply_uses_one_live_card_and_skips_a_second_send() -> None:
-    """The answer is edited into the working card, not sent again beside it."""
+async def test_streaming_reply_is_its_own_message() -> None:
+    """The answer streams separately; it is not folded into a log card."""
     settings = _settings()
     settings.streaming = StreamingConfig(
         enabled=True, channels=["fake"], min_chars=20,
@@ -241,11 +241,11 @@ async def test_streaming_reply_uses_one_live_card_and_skips_a_second_send() -> N
         summary = await app.gateway.drain_outbox()
 
         assert summary["processed"] == 1
-        assert len(adapter.sent) == 1, adapter.sent   # the live card only
+        assert len(adapter.sent) == 1, adapter.sent   # the answer message
         assert adapter.edits, adapter.edits
         final = adapter.edits[-1][2]
-        assert "✍️ mock: hello there" in final
-        assert "✅" in final
+        assert final == "mock: hello there, this is a longer question"
+        assert "✍️" not in final, "the answer message carries no log decoration"
         assert adapter.deleted == []
         assert await _role_counts(routed["conversation_id"]) == {
             "user": 1, "assistant": 1,

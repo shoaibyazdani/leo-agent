@@ -2152,9 +2152,9 @@ class LeoApp:
             command_result, Mapping) else None
         reply_markup = dict(markup) if isinstance(markup, Mapping) else None
         reply_to = payload.get("reply_ref")
-        streamed_card = ""
+        streamed_reply = ""
         if live_reporter is not None and live_reporter.owns_reply:
-            # The final answer already replaced the live card. Finalizing it
+            # The final answer already has its own message. Finalizing it
             # through gateway.send keeps the normal authorization and delivery
             # receipt; a slash result that needs a keyboard is the one exception.
             if (
@@ -2162,15 +2162,11 @@ class LeoApp:
                 and command_result is None
                 and str(answer.get("status") or "") == "completed"
             ):
-                streamed_card = live_reporter.message_id
+                streamed_reply = live_reporter.message_id
             else:
                 await live_reporter.discard()
         sent = await self.gateway.send(
-            channel, str(target),
-            # Finalizing a live card must re-send the card's own render (📍 +
-            # steps + ✍️), not the bare answer: the edit would otherwise erase
-            # the work log the operator was watching.
-            live_reporter.delivered_text if streamed_card else str(answer.get("content") or ""),
+            channel, str(target), str(answer.get("content") or ""),
             subject=str(subject), idempotency_key=idempotency_key,
             reply_markup=reply_markup, reply_to=reply_to,
             # A forum topic is a destination, not decoration: without it the
@@ -2180,7 +2176,7 @@ class LeoApp:
             # The turn above already persisted the final answer; this call is
             # the delivery receipt (kv idempotency), not a second message row.
             persist_message=False,
-            edit_message_id=streamed_card or None,
+            edit_message_id=streamed_reply or None,
         )
         delivered = bool(sent.get("success", False)) if isinstance(sent, dict) else False
         if not delivered:
