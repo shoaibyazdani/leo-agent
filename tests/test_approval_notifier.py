@@ -12,6 +12,7 @@ from leo.security.notices import (
     REVIEW_CREATED_PREFIX,
     REVIEW_FAILED_PREFIX,
     REVIEW_STAGED_PREFIX,
+    REVIEW_UPDATED_PREFIX,
     SELF_NOTICE_PREFIXES,
 )
 from leo.security.notifier import (
@@ -522,11 +523,11 @@ def test_many_applied_creations_are_summarized_not_dumped() -> None:
 
 
 @pytest.mark.asyncio
-async def test_a_capped_review_reports_what_it_did_not_finish() -> None:
-    """S4: a capped pass is news, and the report is the whole message.
+async def test_a_capped_review_without_a_change_stays_quiet() -> None:
+    """A capped background pass is journal news, not chat news.
 
-    Without this the operator got either silence or "completed" for a pass that
-    stopped early, and never learned the work was unfinished.
+    The engine logs the progress report. The operator is only interrupted when
+    the pass actually changed a skill.
     """
     bus = EventBus(persist=False)
     adapter = FakeAdapter()
@@ -540,26 +541,35 @@ async def test_a_capped_review_reports_what_it_did_not_finish() -> None:
 
     await bus.emit(
         "review.completed", review_id="rev_cap", status="completed",
-        mode="review", actions=2, created=[], staged=[],
+        mode="review", actions=2, created=[], changed=[], staged=[],
         budget_exhausted=True, progress_report=report,
     )
 
-    assert len(adapter.sent) == 1
-    text = adapter.sent[0][1]
-    assert text.startswith(REVIEW_CAPPED_PREFIX)
-    assert "Not finished" in text
-    assert "artifact" in text
-    # The capped notice is a self-notice: the channel must not ingest it back.
+    assert adapter.sent == []
     assert REVIEW_CAPPED_PREFIX in SELF_NOTICE_PREFIXES
 
 
-def test_a_capped_review_without_a_report_still_says_it_stopped() -> None:
+def test_a_capped_review_without_a_report_stays_quiet() -> None:
+    assert ApprovalNotifier._review_message({
+        "status": "completed", "mode": "review", "created": [], "changed": [],
+        "staged": [], "budget_exhausted": True, "progress_report": "",
+    }) is None
+
+
+def test_a_capped_review_with_a_change_names_it_and_says_it_stopped() -> None:
     text = ApprovalNotifier._review_message({
         "status": "completed", "mode": "review", "created": [], "staged": [],
-        "budget_exhausted": True, "progress_report": "",
+        "changed": [{
+            "skill": "reminder_scheduling", "action": "patch",
+            "description": "Add the pending-approval recovery step.",
+        }],
+        "budget_exhausted": True, "progress_report": "Progress report: ...",
     })
     assert text is not None
-    assert text.startswith(REVIEW_CAPPED_PREFIX)
+    assert text.startswith(REVIEW_UPDATED_PREFIX)
+    assert "reminder_scheduling — patch" in text
+    assert "stopped early" in text
+    assert REVIEW_UPDATED_PREFIX in SELF_NOTICE_PREFIXES
 
 
 @pytest.mark.asyncio

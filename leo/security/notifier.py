@@ -59,10 +59,10 @@ from .approval_cards import (
 )
 from .notices import (
     APPROVAL_PREFIX,
-    REVIEW_CAPPED_PREFIX,
     REVIEW_CREATED_PREFIX,
     REVIEW_FAILED_PREFIX,
     REVIEW_STAGED_PREFIX,
+    REVIEW_UPDATED_PREFIX,
 )
 from .permissions import delegation_allowed
 
@@ -729,27 +729,28 @@ class ApprovalNotifier:
                 lines.append(f"error: {error}")
             lines.append("nothing was written; the artifact names the cause")
             return "\n".join(lines)
-        # A capped pass stops before its last step. Saying "completed" with
-        # nothing else would tell the operator the work is done, so the report
-        # of what was reached and what is unfinished is the message itself.
-        if bool(payload.get("budget_exhausted")):
-            report = str(payload.get("progress_report") or "").strip()
-            lines = [REVIEW_CAPPED_PREFIX, f"pass: {label}"]
-            if report:
-                lines.append(report)
-            lines.append("the artifact has the full action list")
-            return "\n".join(lines)
         created = [
             item for item in (payload.get("created") or [])
+            if isinstance(item, Mapping) and item.get("skill")
+        ]
+        changed = [
+            item for item in (payload.get("changed") or [])
             if isinstance(item, Mapping) and item.get("skill")
         ]
         staged = [
             item for item in (payload.get("staged") or [])
             if isinstance(item, Mapping) and item.get("skill")
         ]
-        if not created and not staged:
+        if not created and not changed and not staged:
+            # A capped pass that changed nothing is journal news, not chat
+            # news. The engine logs the reason; the operator is not interrupted.
             return None
-        lines = [REVIEW_CREATED_PREFIX if created and not staged else REVIEW_STAGED_PREFIX]
+        if created:
+            lines = [REVIEW_CREATED_PREFIX]
+        elif staged:
+            lines = [REVIEW_STAGED_PREFIX]
+        else:
+            lines = [REVIEW_UPDATED_PREFIX]
         for item in created[:MAX_NAMED_CREATED]:
             skill = " ".join(str(item.get("skill") or "?").split())[:64]
             category = " ".join(str(item.get("category") or "uncategorized").split())[:64]
@@ -760,6 +761,16 @@ class ApprovalNotifier:
         remaining_created = len(created) - min(len(created), MAX_NAMED_CREATED)
         if remaining_created > 0:
             lines.append(f"+{remaining_created} more created")
+        if changed:
+            if created or staged:
+                lines.append(REVIEW_UPDATED_PREFIX)
+            for item in changed[:MAX_NAMED_CREATED]:
+                skill = " ".join(str(item.get("skill") or "?").split())[:64]
+                action = str(item.get("action") or "updated").strip().lower()
+                description = " ".join(str(item.get("description") or "").split())[:160]
+                lines.append(f"{skill} — {action}")
+                if description:
+                    lines.append(description)
         if staged:
             if created:
                 lines.append(REVIEW_STAGED_PREFIX)
@@ -782,6 +793,8 @@ class ApprovalNotifier:
                 "/skills pending",
                 f"/skills approve {staged[0].get('proposal_id')}",
             ]
+        if bool(payload.get("budget_exhausted")):
+            lines.append("The review stopped early; the change above was applied.")
         return "\n".join(lines)
 
     async def _on_review(self, event: Event) -> None:

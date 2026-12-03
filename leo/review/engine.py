@@ -17,7 +17,9 @@ Safety properties enforced here, not merely documented:
   outcome) and one audit row; a no-op review is a successful outcome;
 * a failed transcript load, blocked router or malformed output performs zero
   writes and emits ``review.failed`` with a truthful reason;
-* reviews are serialized per conversation and globally; shutdown cancels them.
+* reviews are serialized per conversation and globally; shutdown cancels them;
+* the final model call is reserved for the summary, and a review applies at
+  most one skill change and one memory proposal before it must stop.
 
 The engine never applies a memory note or skill outside the normal tool path,
 never accepts an approval on the operator's behalf, and never deletes a skill.
@@ -71,6 +73,10 @@ LEARN_SCOPE: frozenset[str] = frozenset({
 _UNSUCCESSFUL_TURN_STATUSES = frozenset({"error", "failed", "cancelled", "canceled"})
 _TOOL_MESSAGE_LIMIT = 4_000
 _SUMMARY_LIMIT = 600
+# OpenClaw's review contract: one durable lesson per category. A second
+# mutation is refused so the pass stops exploring and writes its summary.
+MAX_SKILL_CHANGES = 1
+MAX_MEMORY_PROPOSALS = 1
 
 
 @dataclass
@@ -87,6 +93,10 @@ class ReviewOutcome:
     # carried on the outcome/artifact and completion event so a channel notifier
     # can name them without re-reading durable state.
     created: list[dict[str, Any]] = field(default_factory=list)
+    # Applied updates to existing skills (patch/write_file/remove_file/delete),
+    # so the operator can see a learned change even when nothing was created
+    # and nothing is waiting for approval.
+    changed: list[dict[str, Any]] = field(default_factory=list)
     staged: list[dict[str, Any]] = field(default_factory=list)
     summary: str = ""
     error: str | None = None
@@ -454,15 +464,20 @@ class ReviewEngine:
         actor = LEARN_ACTOR if learn_mode else REVIEW_ACTOR
         actions: list[dict[str, Any]] = []
         created_skills: list[dict[str, Any]] = []
+        changed_skills: list[dict[str, Any]] = []
         staged_writes: list[dict[str, Any]] = []
         summary = ""
         rounds = 0
         budget_exhausted = False
         pending_names: list[str] = []
         cap_reason = ""
+        skill_changes = 0
+        memory_proposals = 0
 
         async def loop() -> None:
             nonlocal summary, rounds, budget_exhausted, pending_names, cap_reason
+            nonlocal skill_changes, memory_proposals
+            pending_synthesis = False
             for index in range(max_rounds):
                 pending_names = []
                 if self._estimate_tokens(messages, tool_specs) > max_input_tokens:
@@ -500,6 +515,44 @@ class ReviewEngine:
                         ))
                         actions.append({"tool": name, "success": False, "decision": "out_of_scope"})
                         continue
+                    if (
+                        not learn_mode
+                        and name == "skill_manage"
+                        and skill_changes >= MAX_SKILL_CHANGES
+                    ):
+                        result = {
+                            "success": False,
+                            "error": (
+                                "this review already made its one skill change; "
+                                "no more skill changes in this pass — write the "
+                                "final summary now."
+                            ),
+                        }
+                        messages.append(self._tool_message(call_id, result))
+                        actions.append({
+                            "tool": name, "mode": mode, "success": False,
+                            "decision": "mutation_cap",
+                        })
+                        continue
+                    if (
+                        not learn_mode
+                        and name == "memory_propose"
+                        and memory_proposals >= MAX_MEMORY_PROPOSALS
+                    ):
+                        result = {
+                            "success": False,
+                            "error": (
+                                "this review already made its one memory proposal; "
+                                "no more memory proposals in this pass — write the "
+                                "final summary now."
+                            ),
+                        }
+                        messages.append(self._tool_message(call_id, result))
+                        actions.append({
+                            "tool": name, "mode": mode, "success": False,
+                            "decision": "mutation_cap",
+                        })
+                        continue
                     if name == "memory_propose":
                         arguments.setdefault("conversation_id", conversation_id)
                         arguments.setdefault("evidence_ids", transcript.evidence_ids(8))
@@ -523,7 +576,10 @@ class ReviewEngine:
                         "decision": str(result.get("decision") or ""),
                     }
                     actions.append(action)
-                    if action["staged"] and str(result.get("proposal_id") or ""):
+                    staged = bool(
+                        action["staged"] and str(result.get("proposal_id") or "")
+                    )
+                    if staged:
                         staged_writes.append({
                             "proposal_id": str(result.get("proposal_id")),
                             "skill": str(result.get("skill") or arguments.get("name") or ""),
@@ -535,25 +591,85 @@ class ReviewEngine:
                                 result.get("description") or arguments.get("description"), 160
                             ),
                         })
-                    elif (
-                        action["success"]
-                        and name == "skill_manage"
-                        and str(result.get("action") or arguments.get("action") or "") == "create"
-                    ):
-                        record = result.get("record")
-                        record = record if isinstance(record, Mapping) else {}
-                        created_skills.append({
-                            "skill": str(result.get("skill") or arguments.get("name") or ""),
-                            "category": _bounded(record.get("category") or arguments.get("category"), 64),
-                            "description": _bounded(
-                                record.get("description") or arguments.get("description"), 160
-                            ),
-                        })
+                    action_name = str(
+                        result.get("action") or arguments.get("action") or ""
+                    )
+                    if not learn_mode and action["success"]:
+                        if name == "skill_manage" and action_name:
+                            skill_changes += 1
+                            if not staged:
+                                record = result.get("record")
+                                record = record if isinstance(record, Mapping) else {}
+                                item = {
+                                    "skill": str(
+                                        result.get("skill")
+                                        or arguments.get("name") or ""
+                                    ),
+                                    "description": _bounded(
+                                        result.get("description")
+                                        or record.get("description")
+                                        or arguments.get("description"),
+                                        160,
+                                    ),
+                                }
+                                if action_name == "create":
+                                    item["category"] = _bounded(
+                                        record.get("category")
+                                        or arguments.get("category"),
+                                        64,
+                                    )
+                                    created_skills.append(item)
+                                else:
+                                    item["action"] = action_name
+                                    changed_skills.append(item)
+                        elif name == "memory_propose":
+                            memory_proposals += 1
 
                 if index == max_rounds - 1:
-                    # The last round's results were executed but the model never
-                    # got a following call to synthesize them into an answer.
+                    # The last round's results were executed. Reserve one more
+                    # call, with no tools, so the operator gets a summary
+                    # instead of a raw progress report.
                     pending_names = [_tool_call(raw)[1] for raw in raw_calls]
+                    pending_synthesis = True
+
+            if pending_synthesis:
+                if self._estimate_tokens(messages, []) > max_input_tokens:
+                    budget_exhausted = True
+                    cap_reason = "input token cap reached"
+                    return
+                messages.append(ChatMessage(
+                    role="user",
+                    content=(
+                        "The tool-round budget is spent. Do not call tools. "
+                        "Write the final one-line summary now: name what you "
+                        "changed, or say 'Nothing to save.'"
+                    ),
+                ))
+                try:
+                    request = ModelRequest(
+                        messages=list(messages),
+                        tools=[],
+                        task_category="skill_learn" if learn_mode else "skill_review",
+                        task_id=review_id,
+                        agent_id="learn" if learn_mode else "review",
+                        model=model,
+                        max_tokens=512,
+                    )
+                    response = await self.router.complete(request)
+                except Exception as exc:  # noqa: BLE001 - no writes remain
+                    budget_exhausted = True
+                    cap_reason = f"final synthesis failed: {type(exc).__name__}"
+                    return
+                rounds += 1
+                synthesis = _bounded(
+                    getattr(response, "content", ""), _SUMMARY_LIMIT
+                )
+                if synthesis:
+                    summary = synthesis
+                    pending_names = []
+                else:
+                    budget_exhausted = True
+                    cap_reason = "empty final synthesis"
 
         try:
             await asyncio.wait_for(loop(), timeout=timeout)
@@ -561,14 +677,16 @@ class ReviewEngine:
             return ReviewOutcome(
                 review_id, conversation_id, status="failed", mode=mode, rounds=rounds,
                 actions=actions, transcript_digest=transcript.digest,
-                created=list(created_skills), staged=list(staged_writes),
+                created=list(created_skills), changed=list(changed_skills),
+                staged=list(staged_writes),
                 error=f"{mode} exceeded {timeout:.0f}s",
             )
         except Exception as exc:  # noqa: BLE001 - model/provider failure: no writes remain
             return ReviewOutcome(
                 review_id, conversation_id, status="failed", mode=mode, rounds=rounds,
                 actions=actions, transcript_digest=transcript.digest,
-                created=list(created_skills), staged=list(staged_writes),
+                created=list(created_skills), changed=list(changed_skills),
+                staged=list(staged_writes),
                 error=_bounded(f"{type(exc).__name__}: {exc}", 400),
             )
 
@@ -599,6 +717,7 @@ class ReviewEngine:
             rounds=rounds,
             actions=actions,
             created=list(created_skills),
+            changed=list(changed_skills),
             transcript_digest=transcript.digest,
             staged=list(staged_writes),
             summary=summary,
@@ -710,6 +829,13 @@ class ReviewEngine:
             self._stats["skipped"] += 1
         outcome.artifact_path = self._write_artifact(outcome)
         await self._audit(outcome)
+        if outcome.budget_exhausted:
+            # A capped background pass is diagnosed in the journal, not posted
+            # into the chat. The notifier only speaks when it changed something.
+            _LOG.info(
+                "review capped without a final summary",
+                extra={"review_id": outcome.review_id, "actions": len(outcome.actions)},
+            )
         prefix = "learn" if outcome.mode == "learn" else "review"
         topic = f"{prefix}.{outcome.status}"
         try:
@@ -724,6 +850,7 @@ class ReviewEngine:
                 # still has to decide on, bounded so a long run cannot bloat
                 # the event payload.
                 created=outcome.created[:10],
+                changed=outcome.changed[:10],
                 staged=outcome.staged[:10],
                 error=_safe_text(outcome.error, 200) if outcome.error else None,
                 # A capped pass is not a finished pass: its progress report is
@@ -747,6 +874,7 @@ class ReviewEngine:
                 "rounds": outcome.rounds,
                 "actions": outcome.actions,
                 "created": outcome.created,
+                "changed": outcome.changed,
                 "staged": outcome.staged,
                 "transcript_digest": outcome.transcript_digest,
                 "summary": _safe_text(outcome.summary),
@@ -780,6 +908,7 @@ class ReviewEngine:
                         "review_id": outcome.review_id,
                         "transcript_digest": outcome.transcript_digest,
                         "actions": outcome.actions,
+                        "changed": outcome.changed[:10],
                         "artifact": outcome.artifact_path,
                         "rounds": outcome.rounds,
                         "budget_exhausted": outcome.budget_exhausted,

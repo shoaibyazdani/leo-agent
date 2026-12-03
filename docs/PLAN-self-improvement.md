@@ -80,6 +80,21 @@ mechanisms into LEO's contracts (not a source copy):
   subscription, status block, bounded drain on shutdown.
 - Tests: [`tests/test_review_engine.py`](../tests/test_review_engine.py).
 
+## Review focus contract (2026-12-03)
+
+The review follows OpenClaw's operator-facing contract, with one Hermes
+mechanism that makes it truthful at the budget edge:
+
+- at most **one skill change** and **one memory proposal** per pass; a second
+  mutation is refused with a tool result that tells the reviewer to summarize;
+- the tool-round budget is followed by one **reserved, toolless synthesis
+  call**, so a full tool loop still ends with a summary (or an honest cap);
+- a capped pass that changed nothing is logged, not posted into the chat;
+- a capped pass that did change a skill posts the change notice with
+  "stopped early" and the existing skill history provides the undo path;
+- updated skills now reach the artifact, audit row and notice (not only
+  created/staged ones).
+
 ## P3 file map
 
 - [`leo/skills/staging.py`](../leo/skills/staging.py): bounded `kv` staging,
