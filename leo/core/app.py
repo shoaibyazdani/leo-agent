@@ -1672,19 +1672,26 @@ class LeoApp:
         result = getattr(task, "result", None)
         objective = str(getattr(task, "objective", "") or "").strip()
         task_id = str(getattr(task, "id", "") or "")
-        icon = {"completed": "✅", "cancelled": "⏹", "failed": "❌"}.get(status, "•")
-        verb = {"completed": "Completed", "cancelled": "Cancelled", "failed": "Failed"}.get(
-            status, status or "Finished"
-        )
-        # The headline names the job, never a 36-char row id: on a phone the
-        # operator recognises "Pakistan news 10am", not "task_2843050c...".
-        schedule_label = LeoApp._delivery_label(task)
-        label = schedule_label or LeoApp._clip(objective, 90) or task_id
-        lines = [f"{icon} **{verb}** · {label}"]
+        icon = {"cancelled": "⏹", "failed": "❌"}.get(status, "•")
+        # A successful job's own output IS the message. The "✅ Completed · name"
+        # banner above every digest and reminder was pure chrome: the operator
+        # had to read past a status word to reach what they asked for. A
+        # failure or cancellation still gets a headline, because that is news.
+        if status == "completed":
+            lines: list[str] = []
+        else:
+            verb = {"cancelled": "Cancelled", "failed": "Failed"}.get(
+                status, status or "Finished"
+            )
+            # The headline names the job, never a 36-char row id: on a phone the
+            # operator recognises "Pakistan news 10am", not "task_2843050c...".
+            schedule_label = LeoApp._delivery_label(task)
+            label = schedule_label or LeoApp._clip(objective, 90) or task_id
+            lines = [f"{icon} **{verb}** · {label}"]
 
         # A plain string result is already the answer; a dict is summarized.
         if isinstance(result, str) and result.strip():
-            lines.extend(["", LeoApp._clip(result, 1200)])
+            lines.append(LeoApp._clip(result, 1200))
         elif isinstance(result, dict):
             answer = (
                 result.get("content")
@@ -1708,7 +1715,7 @@ class LeoApp:
                 # news summary off mid-story. The 4000-char total cap still holds.
                 # A blank line separates the answer from the header so it reads
                 # as the report rather than another header field.
-                lines.extend(["", LeoApp._clip(answer, 3000)])
+                lines.append(LeoApp._clip(answer, 3000))
             files = result.get("files") or result.get("files_modified")
             if isinstance(files, list) and files:
                 shown = ", ".join(str(item) for item in files[:10])
@@ -1725,8 +1732,10 @@ class LeoApp:
         # A count of evidence rows is bookkeeping, not information the operator
         # can use; it was arriving as a stray "Evidence: 2 item(s)" line on every
         # report, so it is only shown when there is genuinely nothing else.
+        # With the completion banner gone, a normal report has exactly one line
+        # (the answer), so the test is "no lines at all", not "one line".
         evidence = getattr(task, "evidence", None) or []
-        if evidence and len(lines) == 1:
+        if evidence and not lines:
             lines.append(f"Evidence: {len(evidence)} item(s)")
         return "\n".join(lines)[:4000]
 

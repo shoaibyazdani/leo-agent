@@ -249,8 +249,10 @@ def test_completion_summary_is_readable_not_raw_json():
         evidence=[{"source": "agent_engine"}],
     )
     text = LeoApp._task_summary(task, "completed")
-    assert "✅" in text and "Completed" in text
-    assert "refactor the gateway" in text
+    # A successful job's own output is the message: no banner.
+    assert "Completed" not in text and "✅" not in text
+    assert not text.startswith("\n")
+    assert text.startswith("Moved the poll loop")
     assert "Moved the poll loop" in text
     assert "leo/gateway/server.py" in text
     # Evidence bookkeeping is not part of a readable report.
@@ -325,15 +327,13 @@ def test_scheduled_report_is_labelled_and_not_cut_mid_word():
         evidence=[{"source": "agent_engine"}, {"source": "http_get"}],
     )
     text = LeoApp._task_summary(task, "completed")
-    first = text.splitlines()[0]
-    # The headline is the job name, not the raw row id.
-    assert "Pakistan news 10am" in first
-    assert "task_2843050c" not in first
-    # The objective is no longer printed as a truncated, comma-dangling prefix.
+    # A digest is the message: it opens with the report, not a status banner.
+    assert "Completed" not in text
+    assert not text.startswith("\n")
+    assert text.startswith(digest.splitlines()[0])
+    assert "task_2843050c" not in text
+    # The objective is not printed as a truncated, comma-dangling prefix.
     assert "Objective:" not in text
-    assert not text.splitlines()[1].endswith(",")
-    # The report is separated from the header by a blank line.
-    assert text.split("\n")[1] == ""
     # No stray bookkeeping footer.
     assert "Evidence:" not in text
     # Any truncation is marked, and the text does not end mid-word.
