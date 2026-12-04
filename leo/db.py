@@ -370,6 +370,35 @@ CREATE TABLE IF NOT EXISTS kv (
 # CREATE ... IF NOT EXISTS statements serialize cleanly via busy_timeout.
 _SCHEMA_STATEMENTS = tuple(s.strip() for s in SCHEMA.split(";") if s.strip())
 
+# Full-text index over the durable transcript, kept out of ``SCHEMA`` on
+# purpose: trigger bodies contain semicolons and ``SCHEMA`` is split on them.
+# External content — the index stores only tokens, ``messages`` stays the
+# single source of truth, and ``rebuild`` re-reads it. The triggers cover the
+# three ways a message row changes (insert, content edit, delete);
+# metadata-only updates are deliberately not indexed. Query side:
+# :func:`search_messages`.
+_MESSAGES_FTS_STATEMENTS: tuple[str, ...] = (
+    "CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5("
+    "content, content='messages', content_rowid='id')",
+    """CREATE TRIGGER IF NOT EXISTS messages_fts_insert AFTER INSERT ON messages
+       BEGIN
+         INSERT INTO messages_fts(rowid, content) VALUES (new.id, new.content);
+       END""",
+    """CREATE TRIGGER IF NOT EXISTS messages_fts_update AFTER UPDATE OF content ON messages
+       BEGIN
+         INSERT INTO messages_fts(messages_fts, rowid, content) VALUES('delete', old.id, old.content);
+         INSERT INTO messages_fts(rowid, content) VALUES (new.id, new.content);
+       END""",
+    """CREATE TRIGGER IF NOT EXISTS messages_fts_delete AFTER DELETE ON messages
+       BEGIN
+         INSERT INTO messages_fts(messages_fts, rowid, content) VALUES('delete', old.id, old.content);
+       END""",
+)
+
+# kv key marking that the one-time backfill of pre-existing transcript rows has
+# run. Without it, every restart would re-read the whole messages table.
+_FTS_BACKFILL_KEY = "messages_fts_backfilled"
+
 
 def set_db_path(path: str | Path) -> None:
     global _db_path
@@ -901,11 +930,82 @@ async def initialize(path: str | Path | None = None) -> Path:
             await _enable_wal(conn)
             for statement in _SCHEMA_STATEMENTS:
                 await conn.execute(statement)
+            await _ensure_messages_fts(conn)
             await _migrate(conn)
     except ScheduleMigrationBlocked as exc:
         await _record_blockers(exc.blockers)
         raise
     return target
+
+
+async def _ensure_messages_fts(conn: aiosqlite.Connection) -> None:
+    """Create the transcript index and backfill pre-existing rows once.
+
+    The backfill is guarded by a kv flag, not by table emptiness: a database
+    whose messages were all deleted must not be re-scanned on every start.
+    A concurrent initializer may win the flag race; that is harmless because
+    ``rebuild`` is idempotent over the same rows.
+    """
+    for statement in _MESSAGES_FTS_STATEMENTS:
+        await conn.execute(statement)
+    cursor = await conn.execute("SELECT value FROM kv WHERE key=?", (_FTS_BACKFILL_KEY,))
+    if await cursor.fetchone() is not None:
+        return
+    await conn.execute("INSERT INTO messages_fts(messages_fts) VALUES('rebuild')")
+    await conn.execute(
+        "INSERT INTO kv(key,value,updated_at) VALUES(?,?,?) "
+        "ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
+        (_FTS_BACKFILL_KEY, "1", _now_iso()),
+    )
+
+
+def _fts_match_query(text: str) -> str:
+    """Turn free text into a safe FTS5 MATCH expression.
+
+    Every whitespace-separated token is wrapped in double quotes, so provider
+    punctuation (``c++``, ``node_modules/``, ``(pending)``) can neither raise a
+    MATCH syntax error nor reach the column-filter/binary-operator grammar.
+    Tokens are OR-ed: recall prefers a wider net, and bm25 ranks the hits.
+    """
+    tokens = [token for token in str(text or '').split() if token.strip()]
+    if not tokens:
+        return ''
+    return " OR ".join('"' + token.replace('"', '""') + '"' for token in tokens)
+
+
+async def search_messages(
+    query: str,
+    *,
+    limit: int = 20,
+    conversation_id: str | None = None,
+) -> list[dict[str, Any]]:
+    """Full-text search over the durable transcript, best match first.
+
+    Returns bounded rows with a snippet of the matching text. The transcript is
+    the operator's own history; nothing here is redacted beyond what the caller
+    already stored, so callers that surface results to a model must apply the
+    usual secret/injection sanitizer as they would for any stored content.
+    """
+    match = _fts_match_query(query)
+    if not match:
+        return []
+    limit = max(1, min(int(limit), 100))
+    sql = (
+        "SELECT m.id, m.conversation_id, m.role, m.created_at, c.channel, c.subject, "
+        "snippet(messages_fts, 0, '[', ']', ' … ', 16) AS snippet "
+        "FROM messages_fts f "
+        "JOIN messages m ON m.id = f.rowid "
+        "JOIN conversations c ON c.id = m.conversation_id "
+        "WHERE messages_fts MATCH ? "
+    )
+    params: list[Any] = [match]
+    if conversation_id:
+        sql += "AND m.conversation_id = ? "
+        params.append(conversation_id)
+    sql += "ORDER BY bm25(messages_fts) LIMIT ?"
+    params.append(limit)
+    rows = await fetchall(sql, params)
+    return [dict(row) for row in rows]
 
 
 async def schedule_migration_blockers() -> list[dict[str, Any]]:

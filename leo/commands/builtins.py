@@ -1220,6 +1220,66 @@ async def sessions_command(ctx: CommandContext) -> CommandResult:
     return _summary(ctx, "sessions", f"{len(items)} conversations", {"sessions": items})
 
 
+
+async def recall_command(ctx: CommandContext) -> CommandResult:
+    """Search the durable transcript (FTS5) and show ranked hits.
+
+    Usage: /recall <query> [--in <conversation_id>] [--limit N]. Unlike
+    /history, which reads one conversation in order, /recall searches every
+    stored conversation and returns pointers, so an operator can find the turn
+    where something was decided without remembering which channel it happened
+    in.
+    """
+    words: list[str] = []
+    conversation_id: str | None = None
+    limit = _token_limit(ctx)
+    index = 0
+    while index < len(ctx.argv):
+        token = str(ctx.argv[index])
+        if token in ("--in", "-c"):
+            if index + 1 >= len(ctx.argv):
+                raise ValueError("--in needs a conversation id")
+            conversation_id = str(ctx.argv[index + 1])
+            index += 2
+            continue
+        if token.startswith("--in="):
+            conversation_id = token.split("=", 1)[1]
+            index += 1
+            continue
+        if token in ("--limit", "-l"):
+            if index + 1 >= len(ctx.argv):
+                raise ValueError("--limit needs an integer")
+            try:
+                limit = max(1, min(int(ctx.argv[index + 1]), 100))
+            except ValueError as exc:
+                raise ValueError("--limit needs an integer") from exc
+            index += 2
+            continue
+        if token.startswith("--limit="):
+            try:
+                limit = max(1, min(int(token.split("=", 1)[1]), 100))
+            except ValueError as exc:
+                raise ValueError("--limit needs an integer") from exc
+            index += 1
+            continue
+        words.append(token)
+        index += 1
+    query = " ".join(words).strip()
+    if not query:
+        raise ValueError("usage: /recall <query> [--in <conversation_id>] [--limit N]")
+    rows = await db.search_messages(query, limit=limit, conversation_id=conversation_id)
+    header = f"{len(rows)} transcript hit(s) for '{query}'"
+    if conversation_id:
+        header += f" in {conversation_id}"
+    return _summary(
+        ctx,
+        "recall",
+        header,
+        {"query": query, "conversation_id": conversation_id, "limit": limit,
+         "results": rows},
+    )
+
+
 async def history_command(ctx: CommandContext) -> CommandResult:
     conversation_id = ctx.conversation_id
     if not conversation_id:
@@ -2878,6 +2938,11 @@ def register_builtins(registry: CommandRegistry | None = None) -> CommandRegistr
     registry.register(_spec(
         "history", "Show recent durable transcript rows for this conversation",
         history_command, args_hint="[limit]", category="session",
+    ))
+    registry.register(_spec(
+        "recall", "Search every stored conversation (full-text, ranked)",
+        recall_command, args_hint="<query> [--in <id>] [--limit N]",
+        category="session",
     ))
     registry.register(_spec(
         "export", "Export this conversation to one redacted md/json/txt file",
