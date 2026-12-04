@@ -842,6 +842,20 @@ class WebSearchConfig(BaseModel):
     private_terms: list[str] = Field(default_factory=list)
 
 
+class PluginsConfig(BaseModel):
+    """Declarative plugin manifests: configuration only, never executed code.
+
+    A manifest may reference existing tools, registrar modules and channel
+    adapters, and declare MCP servers for the future. Nothing in a plugin is
+    imported or run; see ``leo/plugins/manifest.py`` for the boundary.
+    """
+
+    enabled: bool = True
+    # Directories scanned for ``plugin.yaml`` files, in order. A path under the
+    # operator's home keeps third-party plugins out of the checkout.
+    paths: list[Path] = Field(default_factory=list)
+
+
 class Settings(BaseModel):
     app_name: str = "LEO"
     environment: str = "local"
@@ -863,6 +877,7 @@ class Settings(BaseModel):
     server: ServerConfig = Field(default_factory=ServerConfig)
     computer: ComputerConfig = Field(default_factory=ComputerConfig)
     channels: ChannelsConfig = Field(default_factory=ChannelsConfig)
+    plugins: PluginsConfig = Field(default_factory=PluginsConfig)
     # Tool-executing rounds one chat turn may use before it must answer. Bounded
     # so a runaway loop cannot burn a budget, but large enough for the normal
     # read -> edit -> test -> retry cycle to finish inside one turn.

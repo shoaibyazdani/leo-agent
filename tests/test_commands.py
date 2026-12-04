@@ -206,7 +206,7 @@ async def test_medium_risk_policy_denial_is_truthful(registry, app):
 
 
 async def test_unavailable_commands_report_a_reason_instead_of_executing(registry, app):
-    for text in ("/resume", "/voice", "/retry", "/plugins", "/steer hi"):
+    for text in ("/resume", "/voice", "/retry", "/steer hi"):
         result = await call(registry, app, text)
         assert result.status is CommandStatus.UNSUPPORTED, text
         assert result.code == "unsupported"
