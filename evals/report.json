@@ -1,0 +1,100 @@
+{
+  "total": 5,
+  "passed": 5,
+  "failed": 0,
+  "results": [
+    {
+      "id": "calculator-arithmetic",
+      "ok": true,
+      "failures": [],
+      "seconds": 0.606,
+      "tool_results": [
+        {
+          "name": "calculator",
+          "arguments": null
+        }
+      ],
+      "audit_rows": [
+        {
+          "tool": "calculator",
+          "args": "{\"expression\": \"21*2\"}",
+          "success": 1,
+          "decision": "allowed"
+        }
+      ],
+      "reply": "The answer is 42."
+    },
+    {
+      "id": "current-time-tool",
+      "ok": true,
+      "failures": [],
+      "seconds": 0.501,
+      "tool_results": [
+        {
+          "name": "current_time",
+          "arguments": null
+        }
+      ],
+      "audit_rows": [
+        {
+          "tool": "current_time",
+          "args": "{\"timezone\": \"utc\"}",
+          "success": 1,
+          "decision": "allowed"
+        }
+      ],
+      "reply": "The current UTC time is in the tool result above."
+    },
+    {
+      "id": "explicit-remember-fast-path",
+      "ok": true,
+      "failures": [],
+      "seconds": 0.449,
+      "tool_results": [],
+      "audit_rows": [],
+      "reply": "Saved that to memory (id mem_3e5b74f1238c4740bda09b98cab1c839); it is available in all of your chats."
+    },
+    {
+      "id": "memory-add-recallable",
+      "ok": true,
+      "failures": [],
+      "seconds": 0.533,
+      "tool_results": [
+        {
+          "name": "memory_add",
+          "arguments": null
+        }
+      ],
+      "audit_rows": [
+        {
+          "tool": "memory_add",
+          "args": "{\"content\": \"The deploy window is 14:00 UTC.\", \"category\": \"semantic\"}",
+          "success": 1,
+          "decision": "allowed"
+        }
+      ],
+      "reply": "Stored: the deploy window is 14:00 UTC."
+    },
+    {
+      "id": "read-file-workspace",
+      "ok": true,
+      "failures": [],
+      "seconds": 0.521,
+      "tool_results": [
+        {
+          "name": "read_file",
+          "arguments": null
+        }
+      ],
+      "audit_rows": [
+        {
+          "tool": "read_file",
+          "args": "{\"path\": \"notes.txt\"}",
+          "success": 1,
+          "decision": "allowed"
+        }
+      ],
+      "reply": "The release is on track for friday, with the deploy window at 14:00 UTC."
+    }
+  ]
+}
