@@ -55,13 +55,15 @@ ADDRESS_CASES = [
     # NAT64 well-known prefix
     ("64:ff9b::8.8.8.8", False),
     ("64:ff9b::7f00:1", False),
-    # 6to4 wrapping a private address, then a public one. Python 3.12 rejects
-    # the whole 2002::/16 range, so both are internal there; the module also
-    # rejects them on 3.11 by checking the embedded address.
+    # 6to4 wrapping a private address, then a public one. Current interpreters
+    # reject the whole 2002::/16 range; the embedded check is defence in depth
+    # for versions that classify it as global.
     ("2002:7f00:1::1", False),
     ("2002:808:808::1", False),
-    # Teredo wraps the client address in the last 32 bits, XOR 0xffffffff
-    ("2001:0:4136:e378:8000:63bf:80ff:fffd", False),
+    # Teredo wraps the client address in the last 32 bits, XOR 0xffffffff.
+    # The earlier 32 bits are the Teredo server; either half may be private.
+    ("2001:0:4136:e378:8000:63bf:80ff:fffd", False),  # public server, private client
+    ("2001:0:0a00:1:8000:63bf:f7f7:f7f7", False),  # private server, public client
     # genuinely public
     ("8.8.8.8", True),
     ("1.1.1.1", True),

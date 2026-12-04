@@ -20,10 +20,11 @@ Explicitly rejected even though ``ipaddress.is_global`` accepts them:
 * IPv4-mapped IPv6 (``::ffff:a.b.c.d``) — unwrapped first, so the embedded
   address is judged by IPv4 rules rather than IPv6 ones.
 
-6to4 and Teredo embed an IPv4 address. Python 3.12 rejects both ranges
-outright, and the project floor is 3.11, where it does not; the embedded
-address is therefore checked explicitly so the answer does not depend on the
-interpreter version.
+6to4 and Teredo wrap an IPv4 address (Teredo wraps both a server and a
+client). Current 3.11/3.12 releases already classify those outer ranges as
+non-public, but that classification has changed across interpreter patches;
+every embedded address is therefore checked explicitly so the answer does not
+depend on the interpreter patch level.
 
 Not a security boundary on its own: a public reverse proxy can still forward a
 request to an internal origin. See the note at the top of ``leo.tools.builtins``.
@@ -84,12 +85,17 @@ def is_public_ip(address: Address) -> bool:
     if isinstance(address, ipaddress.IPv6Address):
         if any(address in network for network in NON_PUBLIC_V6):
             return False
-        # 6to4 / Teredo embed an IPv4 address that the outer flags miss on 3.11.
-        embedded = address.sixtofour or address.teredo
-        if embedded is not None:
-            inner = embedded[0] if isinstance(embedded, tuple) else embedded
-            if not is_public_ip(inner):
-                return False
+        # 6to4 / Teredo wrap an IPv4 address that the outer flags may miss.
+        # Teredo carries both a server and a client, so every embedded half is
+        # checked: a private address must not hide behind a public one.
+        sixtofour = address.sixtofour
+        if sixtofour is not None and not is_public_ip(sixtofour):
+            return False
+        teredo = address.teredo
+        if teredo is not None:
+            for inner in teredo:
+                if inner is not None and not is_public_ip(inner):
+                    return False
     return not (
         address.is_private
         or address.is_loopback

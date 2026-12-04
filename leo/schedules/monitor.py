@@ -29,6 +29,8 @@ from .script_runner import ScriptExecutionError, ScriptResult, ScriptRunner
 from .store import ScheduleStore
 
 BASELINE_KEY = "monitor_baseline"
+
+
 class MonitorError(RuntimeError):
     """A stable monitor rejection/failure."""
 
