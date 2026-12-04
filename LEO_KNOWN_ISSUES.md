@@ -154,13 +154,19 @@ Details and evidence: deep research synthesis.
   counters are per-process and non-durable; memory recall has no per-request
   opt-out yet.
 
-- **Design decisions, documented not hidden**: the orchestrator mints its
-  own evidence entry at root completion (`delegated agent X returned
-  success`) and the root result never passes through
-  `VerificationEngine`; evidence validity is structural (a truthy `claim`
-  passes); `AgentSpec.context_budget` is seeded and persisted but read
-  nowhere; agent isolation is cooperative (worktrees for files, no
-  process/network/DB sandbox).
+- **Design decisions, documented not hidden**: agent isolation is
+  cooperative (worktrees for files, no process/network/DB sandbox).
+- **Fixed since this entry was written** (verified against the code and
+  `tests/test_agents.py`): the root result no longer bypasses
+  `VerificationEngine` — the orchestrator completes a root task only on
+  genuine agent evidence and fails it with "delegation completed without
+  evidence" otherwise (`agents/engine.py`); evidence validity is no longer
+  structural — self-attested `claim`/`verified` fields are never sufficient
+  and a concrete anchor (a recorded tool call or an artifact digest
+  recomputed from disk) is required (`agents/verification.py`);
+  `AgentSpec.context_budget` is applied — `_bounded_context` truncates a
+  subagent's shared context to the agent's declared budget
+  (`agents/engine.py`, asserted in `tests/test_agents.py`).
 - **Compatibility scope**: importing a legacy `SKILL.md` produces an
   *inert manifest*, not an executable skill. Bundled scripts, path tokens and
   availability-gate enforcement are not implemented; never claim runtime
