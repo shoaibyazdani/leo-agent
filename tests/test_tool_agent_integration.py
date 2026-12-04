@@ -61,26 +61,28 @@ async def app(monkeypatch: pytest.MonkeyPatch) -> LeoApp:
 async def test_full_tool_roster_is_registered_once(app: LeoApp) -> None:
     names = [spec.name for spec in app.registry.list_specs()]
     assert names and len(names) == len(set(names)), "duplicate tool names"
-    # 28 non-operator registrar modules advertise 90 specs: the two additions
+    # 29 non-operator registrar modules advertise 91 specs: the two additions
     # are the explicit schedule_pause/schedule_resume tools, an intentional
     # final-parity roster update rather than accidental duplicates. json_query
     # stays withdrawn from the model-callable catalogue because its
     # caller-supplied data/default arguments let a model feed invented numbers
-    # back as evidence. The remaining rosters are asserted explicitly below.
-    assert len(app.tool_roster) == 29, (
-        "expected the live 29-module tool roster including preview_tools, "
-        f"http_tools, conversation_tools, edit_tools, vision_tools and "
-        f"skill_manage_tools; got {sorted(app.tool_roster)}"
+    # back as evidence. web_search_tools adds the Brave-backed search primitive.
+    # The remaining rosters are asserted explicitly below.
+    assert len(app.tool_roster) == 30, (
+        "expected the live 30-module tool roster including preview_tools, "
+        f"http_tools, conversation_tools, edit_tools, vision_tools, "
+        f"skill_manage_tools and web_search_tools; got {sorted(app.tool_roster)}"
     )
     registrars = {key: value for key, value in app.tool_roster.items() if key != "operator_tools"}
-    assert len(registrars) == 28, sorted(registrars)
+    assert len(registrars) == 29, sorted(registrars)
     assert {
         "preview_tools", "http_tools", "conversation_tools", "edit_tools",
         "vision_tools", "memory_propose_tools", "skill_manage_tools",
+        "web_search_tools",
     } <= set(registrars)
-    # Intentional roster update: 88 advertised non-operator specs -> 90 with
-    # explicit schedule_pause/schedule_resume.
-    assert sum(len(value) for value in registrars.values()) == 90
+    # Intentional roster update: 88 advertised non-operator specs -> 91 with
+    # explicit schedule_pause/schedule_resume and web_search.
+    assert sum(len(value) for value in registrars.values()) == 91
     # The operator registrar declares 9 specs, but four of them drive the macOS
     # desktop through osascript/screencapture/pbcopy and are only registered on
     # darwin - on any other platform they would be advertised and then fail at
@@ -89,7 +91,7 @@ async def test_full_tool_roster_is_registered_once(app: LeoApp) -> None:
     # computer tools can actually run.
     operator_specs = 9 if sys.platform == "darwin" else 5
     assert len(app.tool_roster["operator_tools"]) == operator_specs
-    assert len(names) == 99 + operator_specs
+    assert len(names) == 100 + operator_specs
     assert "json_query" not in names  # operator/offline only, never model-callable
     assert all(app.tool_roster.values())
     for roster_names in app.tool_roster.values():
@@ -211,6 +213,40 @@ async def test_every_toolset_executes_through_real_executor(
     app.vision.slot = lambda: "glm-5.3-flash"
     app.vision.describe = _stub_describe
 
+    # web_search talks only to Brave's fixed endpoint, so patch its module-level
+    # httpx at the transport boundary. The executor path stays real; no public
+    # network call is made and the app's own HTTP tools keep the real client.
+    from leo.tools import web_search_tools
+
+    class _SearchResponse:
+        status_code = 200
+        content = json.dumps({"web": {"results": [{
+            "title": "Integration probe",
+            "url": "https://example.com/probe",
+            "description": "offline probe",
+        }]}}).encode()
+        text = content.decode()
+
+    class _SearchClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+        async def get(self, url, headers=None):
+            return _SearchResponse()
+
+    monkeypatch.setattr(
+        web_search_tools, "httpx",
+        SimpleNamespace(AsyncClient=_SearchClient, HTTPError=httpx.HTTPError),
+    )
+    monkeypatch.setenv("BRAVE_SEARCH_API_KEY", "integration-probe")
+    monkeypatch.delenv("LEO_WEB_SEARCH_PRIVATE_TERMS", raising=False)
+
     calls: list[tuple[str, dict]] = [
         ("agent_tools", "agent_list", {}),
         ("approval_tools", "approval_list", {}),
@@ -251,6 +287,7 @@ async def test_every_toolset_executes_through_real_executor(
         ("task_tools", "task_list", {}),
         ("vision_tools", "vision_analyze", {"path": str(vision_probe)}),
         ("webhook_tools", "webhook_routes", {}),
+        ("web_search_tools", "web_search", {"query": "leo integration probe", "count": 1}),
         ("model_config_tools", "model_add", {
             "name": "probe", "preset": "openrouter", "model": "probe/model",
             "config_path": str(app.settings.resolve(app.settings.paths.workspaces)
@@ -278,7 +315,7 @@ async def test_every_toolset_executes_through_real_executor(
         outputs[module] = result.output
         seen_modules.add(module)
     app.settings.security.high_risk_requires_approval = high_risk_backup
-    assert len(seen_modules) == 29
+    assert len(seen_modules) == 30
     # The added toolsets really ran: a value decoded from the fetched HTTP
     # response, the process-local preview table's close handler, and a real
     # page read from the seeded durable conversation.

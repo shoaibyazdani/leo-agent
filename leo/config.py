@@ -827,6 +827,18 @@ class StreamingConfig(BaseModel):
     max_live_chars: int = Field(default=3_800, ge=500, le=4_000)
 
 
+class WebSearchConfig(BaseModel):
+    """Privacy controls for the public web-search tool.
+
+    Searches must not carry operator data. Emails and phone numbers are always
+    refused by the tool; this list adds the operator's own names, employers,
+    addresses and other distinctive private terms. Matching results are dropped
+    before the model can repeat them.
+    """
+
+    private_terms: list[str] = Field(default_factory=list)
+
+
 class Settings(BaseModel):
     app_name: str = "LEO"
     environment: str = "local"
@@ -838,6 +850,7 @@ class Settings(BaseModel):
     stall_guard: StallGuardConfig = Field(default_factory=StallGuardConfig)
     progress: ProgressConfig = Field(default_factory=ProgressConfig)
     streaming: StreamingConfig = Field(default_factory=StreamingConfig)
+    web_search: WebSearchConfig = Field(default_factory=WebSearchConfig)
     learning: LearningConfig = Field(default_factory=LearningConfig)
     memory: MemoryConfig = Field(default_factory=MemoryConfig)
     agents: AgentRuntimeConfig = Field(default_factory=AgentRuntimeConfig)
