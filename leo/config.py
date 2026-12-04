@@ -425,6 +425,9 @@ class CompactionConfig(BaseModel):
     memory_flush: bool = True
     # Automatic behaviour when summarization times out or returns nothing.
     on_timeout: str = "deterministic"
+    # Wall-clock ceiling on one summarizer/audit model call, so a hung provider
+    # degrades to the deterministic boundary instead of hanging the turn.
+    summarizer_timeout_seconds: float = Field(default=120.0, ge=5, le=3600)
     # Optional summarizer override; empty means the active session model.
     model: str = ""
     # Tell the operator on the asking chat when auto-compaction commits.

@@ -3395,6 +3395,9 @@ class LeoApp:
             identifier_policy=str(getattr(raw, "identifier_policy", "strict")),
             memory_flush=bool(getattr(raw, "memory_flush", True)),
             on_timeout=str(getattr(raw, "on_timeout", "deterministic")),
+            summarizer_timeout_seconds=float(
+                getattr(raw, "summarizer_timeout_seconds", 120.0)
+            ),
             protect_objective=bool(getattr(raw, "protect_objective", True)),
             objective_chars=int(getattr(raw, "objective_chars", 4_000)),
         )

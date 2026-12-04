@@ -90,6 +90,11 @@ class CompactionConfig:
     memory_flush: bool = True
     # What an automatic compaction does when the summarizer times out.
     on_timeout: str = "deterministic"
+    # Wall-clock ceiling on one summarizer/audit model call. Without it a hung
+    # provider hangs the whole compaction — and since automatic compaction runs
+    # inside a turn, it hangs the turn. Expiring lands in the same retry/
+    # deterministic-boundary path as any other summarizer failure.
+    summarizer_timeout_seconds: float = 120.0
     # Carry the first real user ask through the summary verbatim, so the
     # objective survives an interrupted/resumed turn.
     protect_objective: bool = True
@@ -112,6 +117,10 @@ class CompactionConfig:
             )
         if int(self.objective_chars) < 200:
             raise ValueError("compaction.objective_chars must be >= 200")
+        if not 5.0 <= float(self.summarizer_timeout_seconds) <= 3600.0:
+            raise ValueError(
+                "compaction.summarizer_timeout_seconds must be in [5, 3600]"
+            )
 
 
 def compaction_notice(
@@ -845,7 +854,25 @@ class CompactionEngine:
                 focus=focus,
             )
             try:
-                response = await provider.complete(request)
+                response = await asyncio.wait_for(
+                    provider.complete(request),
+                    timeout=self.config.summarizer_timeout_seconds,
+                )
+            except asyncio.TimeoutError:
+                # A hung provider must degrade to the deterministic boundary,
+                # not hold the turn open forever. Same recovery path as any
+                # other summarizer failure, with a reason that says why.
+                log.warning("compaction summarizer timed out", extra={
+                    "attempt": attempts,
+                    "timeout_seconds": self.config.summarizer_timeout_seconds})
+                reason = (
+                    f"summarizer timed out after "
+                    f"{self.config.summarizer_timeout_seconds:g}s"
+                )
+                summary = ""
+                if attempts < max_attempts:
+                    await asyncio.sleep(min(2.0, 0.4 * attempts))
+                continue
             except Exception as exc:  # noqa: BLE001 - summarized below
                 # A provider that returns nothing (ModelEmptyOutputError) is usually
                 # transient. Breaking here left the session uncompacted forever:
@@ -973,10 +1000,11 @@ class CompactionEngine:
         if not missing:
             return None
         try:
-            response = await provider.complete(
-                build_audit_request(transcript, summary, missing)
+            response = await asyncio.wait_for(
+                provider.complete(build_audit_request(transcript, summary, missing)),
+                timeout=self.config.summarizer_timeout_seconds,
             )
-        except Exception:  # noqa: BLE001 - audit is advisory, the local check rules
+        except Exception:  # noqa: BLE001 - audit is advisory; a timeout lands here too
             return ", ".join(missing[:10])
         verdict = str(getattr(response, "content", "") or "").strip()
         if verdict.upper().startswith("OK"):
