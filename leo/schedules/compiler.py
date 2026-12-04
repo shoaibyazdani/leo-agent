@@ -13,7 +13,6 @@ the clock, the filesystem (script/workdir validation) and injected rosters.
 
 from __future__ import annotations
 
-import ipaddress
 import re
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -21,6 +20,7 @@ from pathlib import Path
 from typing import Any, Mapping, Sequence
 from urllib.parse import urlsplit
 
+from ..security import netpolicy
 from .clock import Clock, SystemClock
 from .delivery import (
     DeliveryContext,
@@ -1270,11 +1270,7 @@ class ScheduleCompiler:
         text = str(host or "").strip("[]").lower()
         if text in {"localhost", "localhost.localdomain", "ip6-localhost"}:
             return True
-        try:
-            address = ipaddress.ip_address(text)
-        except ValueError:
-            return False
-        return not address.is_global or address.is_private or address.is_loopback
+        return netpolicy.is_internal_host(text)
 
     def _normalize_wrap_response(self, value: Any, *, operator: bool) -> str | None:
         if value is None or (isinstance(value, str) and not value.strip()):

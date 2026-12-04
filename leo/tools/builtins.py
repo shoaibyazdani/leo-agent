@@ -42,6 +42,7 @@ from urllib.parse import urlparse
 import httpx
 
 from ..contracts import RiskLevel, ToolSpec
+from ..security import netpolicy
 from .registry import ToolRegistry
 from .shell_policy import preflight as shell_preflight
 
@@ -745,16 +746,14 @@ async def shell(args: dict[str, Any], ctx: dict[str, Any]) -> Any:
 
 
 def is_public_ip(address: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
-    """Shared egress policy; also used by the browser operator."""
-    return not (
-        address.is_private
-        or address.is_loopback
-        or address.is_link_local
-        or address.is_multicast
-        or address.is_reserved
-        or address.is_unspecified
-        or not address.is_global
-    )
+    """Shared egress policy; also used by the browser operator.
+
+    The predicate lives in ``leo.security.netpolicy`` so the HTTP tools, the
+    browser operator, the monitor adapter and the schedule compiler cannot
+    drift apart. Kept as a module-level name because existing call sites and
+    tests import it from here.
+    """
+    return netpolicy.is_public_ip(address)
 
 
 async def _assert_public_host(host: str) -> list[str]:

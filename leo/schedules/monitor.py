@@ -18,25 +18,17 @@ not part of the schedule schema and are rejected here as defence in depth.
 from __future__ import annotations
 
 import hashlib
-import ipaddress
 import json
 from dataclasses import dataclass, field
 from typing import Any, Callable, Mapping
 from urllib.parse import urlsplit
 
+from ..security import netpolicy
 from .clock import Clock, SystemClock
 from .script_runner import ScriptExecutionError, ScriptResult, ScriptRunner
 from .store import ScheduleStore
 
 BASELINE_KEY = "monitor_baseline"
-_PRIVATE_HOSTS = {
-    "localhost",
-    "localhost.localdomain",
-    "ip6-localhost",
-    "ip6-loopback",
-}
-
-
 class MonitorError(RuntimeError):
     """A stable monitor rejection/failure."""
 
@@ -68,15 +60,13 @@ class MonitorResult:
 
 
 def _is_private_literal(host: str) -> bool:
-    """Reject a literal private/loopback address before any connection."""
-    text = str(host or "").strip("[]").lower()
-    if text in _PRIVATE_HOSTS:
-        return True
-    try:
-        address = ipaddress.ip_address(text)
-    except ValueError:
-        return False
-    return not address.is_global or address.is_private or address.is_loopback
+    """Reject a literal private/loopback address before any connection.
+
+    Delegates to the one egress policy in ``leo.security.netpolicy``; the
+    local-name set and the address rules are shared with the HTTP tools, the
+    browser operator and the schedule compiler.
+    """
+    return netpolicy.is_internal_host(host)
 
 
 def validate_monitor_url(url: Any) -> str:
