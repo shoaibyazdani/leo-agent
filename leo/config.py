@@ -856,6 +856,23 @@ class PluginsConfig(BaseModel):
     paths: list[Path] = Field(default_factory=list)
 
 
+class MCPServerConfig(BaseModel):
+    """One configured MCP server. ``env`` holds variable NAMES, never values."""
+
+    command: str
+    args: list[str] = Field(default_factory=list)
+    env: list[str] = Field(default_factory=list)
+    enabled: bool = True
+    timeout_seconds: float = Field(default=30.0, gt=0.0, le=3600.0)
+    allowed_tools: list[str] = Field(default_factory=list)
+    denied_tools: list[str] = Field(default_factory=list)
+    risk: Literal["low", "medium", "high"] = "medium"
+
+
+class MCPConfig(BaseModel):
+    servers: dict[str, MCPServerConfig] = Field(default_factory=dict)
+
+
 class Settings(BaseModel):
     app_name: str = "LEO"
     environment: str = "local"
@@ -878,6 +895,9 @@ class Settings(BaseModel):
     computer: ComputerConfig = Field(default_factory=ComputerConfig)
     channels: ChannelsConfig = Field(default_factory=ChannelsConfig)
     plugins: PluginsConfig = Field(default_factory=PluginsConfig)
+    # MCP servers whose tools join the normal registry (mcp_ prefix, same
+    # permissions/audit path as native tools). stdio transport only.
+    mcp: MCPConfig = Field(default_factory=MCPConfig)
     # Tool-executing rounds one chat turn may use before it must answer. Bounded
     # so a runaway loop cannot burn a budget, but large enough for the normal
     # read -> edit -> test -> retry cycle to finish inside one turn.
