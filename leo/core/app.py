@@ -833,6 +833,15 @@ class LeoApp:
         # behalf: only an operator can consume the HIGH-risk approval.
         self._attach_self_evolution(services)
 
+        # Lifetime counters survive restarts; without this the review engine
+        # boots at zero over a lifetime of runs. Hydration is best-effort and
+        # optional-module-safe: a missing engine or a fresh database is fine.
+        if self.review is not None:
+            try:
+                await self.review.hydrate_stats()
+            except Exception as exc:  # noqa: BLE001 - optional module must not block boot
+                _LOG.warning("review stats could not be hydrated", extra={"error": str(exc)})
+
         # Runtime enrollment: decrypt stored credentials and merge persisted
         # channel policies before any webhook can arrive.
         await self.gateway.admission.load_policies()
@@ -6563,12 +6572,81 @@ class LeoApp:
             report["self_evolution"] = await self._evolution_health()
         return report
 
-    async def metrics(self) -> dict[str, Any]:
-        rows = await db.fetchall("SELECT name, value, labels, ts FROM metrics ORDER BY ts DESC LIMIT 500")
-        usage = await db.fetchall("SELECT provider, model, input_tokens, output_tokens, cost, latency_ms, success FROM model_usage ORDER BY id DESC LIMIT 500")
-        tool_calls = await db.fetchall("SELECT tool, risk, decision, success, duration_ms, created_at FROM tool_calls ORDER BY created_at DESC LIMIT 500")
+    async def metrics(
+        self,
+        *,
+        after: str | None = None,
+        before: str | None = None,
+        limit: int = 500,
+    ) -> dict[str, Any]:
+        """Durable metrics slices with optional keyset windowing.
+
+        ``after``/``before`` are exclusive ISO-8601 bounds — any offset or the
+        ``Z`` form is accepted; bounds are compared as parsed instants, not
+        raw text — applied to each table's own timestamp column, so a client
+        can poll for rows newer than its last cursor (``after``) or walk
+        history backwards (``before``). Without them this is the unchanged
+        newest-``limit`` snapshot. The bounds are validated here and
+        ValueError propagates so the API layer answers 400 instead of
+        silently ignoring a typo.
+        """
+        for name, bound in (("after", after), ("before", before)):
+            if bound is None:
+                continue
+            try:
+                datetime.fromisoformat(bound.replace("Z", "+00:00"))
+            except ValueError as exc:
+                raise ValueError(
+                    f"{name} must be an ISO-8601 timestamp, got {bound!r}"
+                ) from exc
+        limit = max(1, min(int(limit), 5000))
+
+        def normalize(bound: str) -> str:
+            """Canonical UTC form in the exact shape utcnow() writes, so the
+            plain indexed predicates (column > ?) compare correctly for Z
+            cursors, non-UTC offsets and same-second microseconds alike.
+            The default timespec (microseconds dropped when zero) matters:
+            forcing '.000000' would sort an exact-second stored row
+            ('...02+00:00') before an equal-instant upper bound and wrongly
+            include it."""
+            parsed = datetime.fromisoformat(bound.replace("Z", "+00:00"))
+            return parsed.astimezone(UTC).isoformat()
+
+        def window(column: str) -> tuple[str, list[Any]]:
+            # Plain predicates on the bare column so idx_usage_ts and
+            # idx_tool_calls_created stay usable — wrapping the column in
+            # julianday() turned every windowed /metrics request into a scan
+            # plus sort, the opposite of what keyset pagination is for.
+            clauses, params = [], []
+            for op, bound in ((">", after), ("<", before)):
+                if bound is not None:
+                    clauses.append(f"{column} {op} ?")
+                    params.append(normalize(bound))
+            return (" AND " + " AND ".join(clauses) if clauses else ""), params
+
+        m_where, m_params = window("ts")
+        u_where, u_params = window("ts")
+        c_where, c_params = window("created_at")
+        rows = await db.fetchall(
+            f"SELECT name, value, labels, ts FROM metrics WHERE 1=1{m_where} "
+            f"ORDER BY ts DESC LIMIT ?",
+            [*m_params, limit],
+        )
+        usage = await db.fetchall(
+            f"SELECT provider, model, input_tokens, output_tokens, cost, "
+            f"latency_ms, success, ts FROM model_usage WHERE 1=1{u_where} "
+            f"ORDER BY ts DESC LIMIT ?",
+            [*u_params, limit],
+        )
+        tool_calls = await db.fetchall(
+            f"SELECT tool, risk, decision, success, duration_ms, created_at "
+            f"FROM tool_calls WHERE 1=1{c_where} "
+            f"ORDER BY created_at DESC LIMIT ?",
+            [*c_params, limit],
+        )
         return {
             "metrics": [dict(r) for r in rows],
             "model_usage": [dict(r) for r in usage],
             "tool_calls": [dict(r) for r in tool_calls],
+            "window": {"after": after, "before": before, "limit": limit},
         }
