@@ -10,7 +10,7 @@ narrative changelog.
   native tools and skills, approvals with audit, integrations adapters.
 - Measured from the live `LeoApp.initialize()` composition root: 106
   registered tools on Linux (110 on macOS, which adds the four `computer_*`
-  operator tools), 43 available slash commands (127 registered slash
+  operator tools), 44 available slash commands (127 registered slash
   commands in total) and 24 specialist agents.
 - Agent-managed skills: `skill_manage` creates documentation-only skills
   (no executable handler) with a fresh-read requirement, a 60-character

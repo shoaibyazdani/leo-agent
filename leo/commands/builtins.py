@@ -1280,6 +1280,51 @@ async def recall_command(ctx: CommandContext) -> CommandResult:
     )
 
 
+async def plugins_command(ctx: CommandContext) -> CommandResult:
+    """Report declarative plugins: what loaded, what was rejected, and why.
+
+    Plugins are configuration, not code: a manifest references tools, channels
+    and MCP servers that already exist. This command is the visibility half of
+    that promise — an operator should never have to guess what a plugin
+    granted or why one was refused.
+    """
+    app = ctx.app
+    plugins = list(getattr(app, "plugins", []) or [])
+    problems = list(getattr(app, "plugin_problems", []) or [])
+    settings = getattr(app, "settings", None)
+    enabled = bool(getattr(settings, "plugins", None) and settings.plugins.enabled)
+    if not enabled:
+        return _summary(ctx, "plugins", "plugins are disabled (plugins.enabled: false)",
+                        {"enabled": False, "plugins": [], "problems": []})
+    lines: list[str] = []
+    for record in plugins:
+        lines.append(
+            f"{record.name} {record.version} ({record.risk} risk): "
+            f"tools={list(record.resolved_tools or record.tools)} "
+            f"channels={list(record.channels)}"
+        )
+    if problems:
+        rejected = [p for p in problems if not p.startswith("warning: ")]
+        warned = [p for p in problems if p.startswith("warning: ")]
+        if rejected:
+            lines.append(f"{len(rejected)} manifest(s) rejected:")
+            lines.extend(f"  - {problem}" for problem in rejected)
+        if warned:
+            lines.append(f"{len(warned)} loaded with a warning:")
+            lines.extend(f"  - {problem.removeprefix('warning: ')}" for problem in warned)
+    if not lines:
+        lines.append("no plugins loaded; drop a plugin.yaml into plugins.paths")
+    return _summary(
+        ctx, "plugins", "\n".join(lines),
+        {
+            "enabled": True,
+            "plugins": [record.summary() for record in plugins],
+            "problems": [p for p in problems if not p.startswith("warning: ")],
+            "warnings": [p.removeprefix("warning: ") for p in problems if p.startswith("warning: ")],
+        },
+    )
+
+
 async def history_command(ctx: CommandContext) -> CommandResult:
     conversation_id = ctx.conversation_id
     if not conversation_id:
@@ -2767,8 +2812,6 @@ UNAVAILABLE: tuple[tuple[str, tuple[str, ...], str, str, str], ...] = (
      "Display theming is client-local; no backend slash handler exists."),
     ("theme", (), "[auto|light|dark]", "Pin the client color theme",
      "Display theming is client-local; no backend slash handler exists."),
-    ("plugins", ("plugin",), "[update|auto-update [on|off]]", "List or update plugins",
-     "LEO has no plugin marketplace or plugin update handler."),
     ("bundles", (), "", "List skill bundles",
      "LEO skills have declarative bundles but no slash-visible bundle hub."),
     ("curator", (), "[status|run|pause]", "Background skill maintenance",
@@ -2943,6 +2986,10 @@ def register_builtins(registry: CommandRegistry | None = None) -> CommandRegistr
         "recall", "Search every stored conversation (full-text, ranked)",
         recall_command, args_hint="<query> [--in <id>] [--limit N]",
         category="session",
+    ))
+    registry.register(_spec(
+        "plugins", "List loaded declarative plugins and any rejected manifests",
+        plugins_command, args_hint="", category="system",
     ))
     registry.register(_spec(
         "export", "Export this conversation to one redacted md/json/txt file",

@@ -722,6 +722,26 @@ class LeoApp:
         self.tool_roster = register_all_toolsets(
             self.registry, services, settings=self.settings, permissions=self.permissions
         )
+        # Declarative plugins: manifests only, never executed code. Loaded after
+        # the shipped toolsets so their references resolve against the real
+        # registry; problems are recorded, never fatal, and every plugin is
+        # visible through /plugins.
+        self.plugins: list[Any] = []
+        self.plugin_problems: list[str] = []
+        if getattr(self.settings, "plugins", None) and self.settings.plugins.enabled:
+            from ..plugins import load_and_resolve
+
+            self.plugins, self.plugin_problems = load_and_resolve(
+                [Path(p) for p in self.settings.plugins.paths],
+                registry=self.registry,
+                tool_roster=self.tool_roster,
+            )
+            for problem in self.plugin_problems:
+                # "warning: " lines are non-fatal (inert mcp_servers
+                # declarations); labeling them "rejected" would show a plugin
+                # as both loaded and rejected.
+                kind = "plugin warning" if problem.startswith("warning: ") else "plugin rejected"
+                _LOG.warning(kind, extra={"detail": problem.removeprefix("warning: ")[:300]})
         # Human/operator approval decisions live on a *separate* privileged
         # registry. Chat and agents only ever see ``self.registry``, which has
         # no approval_resolve tool; API/CLI callers use this executor instead.
