@@ -253,3 +253,36 @@ def test_probes_run_in_a_stable_order(tmp_path) -> None:
         "api_exposure", "api_token_strength", "pending_approvals",
         "allowed_roots", "schedule_scripts",
     ]
+
+def test_default_env_file_reaches_the_security_probes(tmp_path, monkeypatch) -> None:
+    """`doctor --security` with no --env-file must load the default env file.
+
+    run_diagnostics always resolves default_env_file() when the option is
+    omitted; the security branch did the load only when --env-file was passed,
+    so a token in ~/.config/leo/env (or LEO_ENV_FILE) was still reported as
+    unset. LEO_ENV_FILE points the default at a scratch file here.
+    """
+    import os
+
+    from typer.testing import CliRunner
+
+    import leo.interfaces.cli as cli_module
+    import leo.security.probes as probes_module
+
+    env_file = tmp_path / "default.env"
+    env_file.write_text("LEO_TEST_DEFAULT_TOKEN=fedcba4321\n")
+    monkeypatch.setenv("LEO_ENV_FILE", str(env_file))
+    monkeypatch.delenv("LEO_TEST_DEFAULT_TOKEN", raising=False)
+    seen: dict[str, str] = {}
+
+    real_run = probes_module.run_security_probes
+
+    def spy(settings, db_path, *, env=None):
+        seen.update(dict(os.environ) if env is None else env)
+        return real_run(settings, db_path, env=env)
+
+    monkeypatch.setattr(probes_module, "run_security_probes", spy)
+    result = CliRunner().invoke(cli_module.cli, ["doctor", "--security"])
+    assert result.exit_code in (0, 1)
+    assert os.environ.get("LEO_TEST_DEFAULT_TOKEN") == "fedcba4321"
+    assert seen.get("LEO_TEST_DEFAULT_TOKEN") == "fedcba4321"

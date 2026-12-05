@@ -145,8 +145,11 @@ def doctor(
         # exported it. apply_env_file never overrides an explicit export.
         from ..onboarding_wizard import apply_env_file
 
-        if env_file:
-            apply_env_file(env_file)
+        # Called unconditionally: with --env-file omitted it resolves the
+        # default env file (LEO_ENV_FILE or ~/.config/leo/env), exactly like
+        # run_diagnostics does on the health branch. A token stored only in
+        # the default file must reach the probes too.
+        apply_env_file(env_file)
         _run_security_probes(
             Settings.load(config) if config else Settings.load(), as_json=as_json
         )
