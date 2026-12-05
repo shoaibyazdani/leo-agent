@@ -117,6 +117,16 @@ def _is_loopback_host(host: str) -> bool:
 
 
 @cli.command()
+def acp() -> None:
+    """Serve LEO over the Agent Client Protocol (ACP) on stdio, for editors."""
+    app = ready()
+    from ..interfaces.acp_adapter import serve_stdio
+
+    served = run(serve_stdio(app))
+    typer.echo(f"served {served} request(s)")
+
+
+@cli.command()
 def doctor(
     as_json: bool = typer.Option(
         False, "--json", help="print the unchanged health JSON snapshot"
