@@ -122,12 +122,38 @@ def doctor(
         False, "--json", help="print the unchanged health JSON snapshot"
     ),
     fix: bool = typer.Option(False, "--fix", help="apply safe repairs and recheck"),
+    security: bool = typer.Option(
+        False, "--security",
+        help="run the exposure probes instead of the health checks",
+    ),
     config: str | None = typer.Option(None, "--config", help="config file to diagnose"),
     env_file: str | None = typer.Option(
         None, "--env-file", help="private env file that holds the key names"
     ),
 ) -> None:
     """Run pass/fail diagnostics; exits non-zero if any check fails."""
+    if security:
+        if fix:
+            fail(
+                "doctor --security runs read-only probes; it does not accept --fix, "
+                "because a 'safe repair' of an exposure decision is the operator's call",
+                code=2,
+            )
+        # The security branch must honor --env-file like the health branch:
+        # a token stored only in the private env file would otherwise be read
+        # as unset and reported as a false failure unless the launcher already
+        # exported it. apply_env_file never overrides an explicit export.
+        from ..onboarding_wizard import apply_env_file
+
+        # Called unconditionally: with --env-file omitted it resolves the
+        # default env file (LEO_ENV_FILE or ~/.config/leo/env), exactly like
+        # run_diagnostics does on the health branch. A token stored only in
+        # the default file must reach the probes too.
+        apply_env_file(env_file)
+        _run_security_probes(
+            Settings.load(config) if config else Settings.load(), as_json=as_json
+        )
+        return
     if as_json:
         # --json is the unchanged health snapshot, not the seven-row report; it
         # reads neither --config nor --env-file, so reject the combination
@@ -1191,6 +1217,28 @@ def _db_path_for_backup() -> "Path":
     from ..config import Settings
 
     return Settings.load().db_path
+
+
+def _run_security_probes(settings: Any, *, as_json: bool) -> None:
+    """Run the exposure probes and exit non-zero on any fail."""
+    from ..security.probes import run_security_probes, worst_status
+
+    results = run_security_probes(settings, settings.db_path)
+    if as_json:
+        show([
+            {"name": r.name, "status": r.status, "detail": r.detail}
+            for r in results
+        ])
+    else:
+        for r in results:
+            typer.echo(f"{r.status.upper()} {r.name}: {r.detail}")
+        worst = worst_status(results)
+        typer.echo(
+            f"{sum(1 for r in results if r.status == 'pass')}/{len(results)} "
+            f"probes passed (worst: {worst})"
+        )
+    if worst_status(results) in ("fail", "error"):
+        raise typer.Exit(1)
 
 
 def _should_open_tui() -> bool:
