@@ -255,7 +255,7 @@ def test_oversized_file_is_rejected_before_it_is_read(tmp_path: Path) -> None:
     from leo.plugins.manifest import MAX_MANIFEST_BYTES
 
     path = _write(tmp_path, "name: ok\nversion: 1.0.0\ntools: [calculator]\n")
-    with path.open("ab") as handle:
+    with path.open("r+b") as handle:
         handle.seek(MAX_MANIFEST_BYTES + 10)
         handle.write(b"x")
     with pytest.raises(PluginManifestError, match="larger than"):
