@@ -139,6 +139,14 @@ def doctor(
                 "because a 'safe repair' of an exposure decision is the operator's call",
                 code=2,
             )
+        # The security branch must honor --env-file like the health branch:
+        # a token stored only in the private env file would otherwise be read
+        # as unset and reported as a false failure unless the launcher already
+        # exported it. apply_env_file never overrides an explicit export.
+        from ..onboarding_wizard import apply_env_file
+
+        if env_file:
+            apply_env_file(env_file)
         _run_security_probes(
             Settings.load(config) if config else Settings.load(), as_json=as_json
         )

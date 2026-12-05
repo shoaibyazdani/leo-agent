@@ -146,8 +146,9 @@ def _probe_allowed_roots(settings: Any) -> ProbeResult:
             resolved = resolved.resolve()
         except OSError:
             resolved = Path(str(resolved))
-        if resolved == Path("/") or resolved not in (home, *home.parents) and home not in resolved.parents:
-            wide.append(str(resolved))
+        if resolved == home or home in resolved.parents:
+            continue
+        wide.append(str(resolved))
     if not wide:
         return ProbeResult(
             "allowed_roots", "pass",

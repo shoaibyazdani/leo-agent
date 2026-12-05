@@ -136,6 +136,59 @@ def test_home_scoped_roots_pass(tmp_path) -> None:
     assert result.status == "pass"
 
 
+def test_home_ancestors_are_wide_not_safe(tmp_path) -> None:
+    """`/Users` (an ancestor of $HOME) exposes every sibling user's home.
+
+    The original predicate treated anything in home.parents as narrow, so
+    allowed_roots: [/Users] reported PASS. An ancestor of home is the opposite
+    of narrow: it must warn like / does.
+    """
+    home = Path.home()
+    ancestor = home.parent  # e.g. /Users or /home
+    if ancestor == Path("/"):
+        pytest.skip("home is one level under /; / already covers this case")
+    settings = _real_settings(security={"allowed_roots": [ancestor]})
+    result = _by_name(_run(settings, tmp_path), "allowed_roots")
+    assert result.status == "warn"
+    assert str(ancestor) in result.detail
+
+
+def test_env_file_feeds_the_security_probes(tmp_path, monkeypatch) -> None:
+    """--env-file on `doctor --security` must actually load the file.
+
+    A token stored only in the private env file was read as unset and reported
+    as a false failure unless the launcher had already exported it.
+    """
+    import os
+
+    from typer.testing import CliRunner
+
+    import leo.interfaces.cli as cli_module
+
+    env_file = tmp_path / "private.env"
+    env_file.write_text("LEO_TEST_TOKEN_FOR_PROBES=abcdef1234\n")
+    monkeypatch.delenv("LEO_TEST_TOKEN_FOR_PROBES", raising=False)
+    seen: dict[str, str] = {}
+
+    import leo.security.probes as probes_module
+    real_run = probes_module.run_security_probes
+
+    def spy(settings, db_path, *, env=None):
+        # Mirror run_security_probes: with no explicit env it reads os.environ,
+        # which is exactly the surface --env-file must have populated.
+        seen.update(dict(os.environ) if env is None else env)
+        return real_run(settings, db_path, env=env)
+
+    monkeypatch.setattr(probes_module, "run_security_probes", spy)
+    result = CliRunner().invoke(
+        cli_module.cli,
+        ["doctor", "--security", "--env-file", str(env_file)],
+    )
+    assert result.exit_code in (0, 1)
+    assert os.environ.get("LEO_TEST_TOKEN_FOR_PROBES") == "abcdef1234"
+    assert seen.get("LEO_TEST_TOKEN_FOR_PROBES") == "abcdef1234"
+
+
 # -- schedule scripts --------------------------------------------------------
 
 def test_scripts_disabled_passes(tmp_path) -> None:
