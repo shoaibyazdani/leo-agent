@@ -13,6 +13,8 @@ from __future__ import annotations
 import sqlite3
 from pathlib import Path
 
+import pytest
+
 from leo.core.backup import BackupError, create_backup, restore_backup
 from leo.db import SCHEMA
 
@@ -132,4 +134,65 @@ async def test_restored_database_passes_a_write_roundtrip(tmp_path) -> None:
     )
     fresh.commit()
     assert _row_count(fresh, "conversations") == 2
+    fresh.close()
+
+async def test_a_failed_copy_never_destroys_the_live_database(
+    tmp_path, monkeypatch,
+) -> None:
+    """Fault injection: if the copy raises, the operator still has a database.
+
+    The original fix unlinked the live file before the copy, so a failed copy
+    (disk full, I/O error) left NO database at all — the one failure mode a
+    restore command must not have. The copy now goes to a temp file and the
+    live file is atomically replaced only after the copy passes its integrity
+    check.
+    """
+    live = tmp_path / "leo.db"
+    conn = _open(live)
+    conn.execute(
+        "INSERT INTO conversations(id,channel,subject,created_at,updated_at) "
+        "VALUES('conv-1','cli','s','2026-01-01T00:00:00+00:00','2026-01-01T00:00:00+00:00')"
+    )
+    conn.commit()
+    conn.close()
+    create_backup(live)
+    snapshot = Path(list_backups_latest(live))
+    before = live.read_bytes()
+
+    import sqlite3 as _sqlite3
+
+    from leo.core import backup as backup_module
+
+    real_connect = _sqlite3.connect
+
+    class _FailingConn:
+        """Delegates everywhere except backup, which fails like a full disk."""
+
+        def __init__(self, real):
+            self._real = real
+
+        def __getattr__(self, name):
+            return getattr(self._real, name)
+
+        def backup(self, dest, **kwargs):
+            raise OSError("disk full (injected)")
+
+    def failing_connect(*args, **kwargs):
+        return _FailingConn(real_connect(*args, **kwargs))
+
+    monkeypatch.setattr(backup_module.sqlite3, "connect", failing_connect)
+    with pytest.raises(OSError):
+        restore_backup(live, snapshot, force=True)
+    monkeypatch.undo()
+
+    assert live.exists(), "a failed restore must not delete the live database"
+    assert live.read_bytes() == before, "the live file must be byte-identical"
+    fresh = sqlite3.connect(live)
+    assert _row_count(fresh, "conversations") == 1
+    fresh.close()
+
+    # And the same restore succeeds once the fault is gone.
+    restore_backup(live, snapshot, force=True)
+    fresh = sqlite3.connect(live)
+    assert _row_count(fresh, "conversations") == 1
     fresh.close()

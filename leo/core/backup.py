@@ -21,6 +21,7 @@ more than it does.
 
 from __future__ import annotations
 
+import os
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
@@ -167,21 +168,31 @@ def restore_backup(
 
     src = sqlite3.connect(f"file:{source}?mode=ro", uri=True)
     try:
-        # A force-restore over a CORRUPT target must clear the file first:
-        # sqlite3's backup API reads the destination's header (page size), so
-        # a garbage live file breaks the copy exactly when an operator needs
-        # it most. force already means 'overwrite an existing database', so
-        # the stale file goes aside first — and any sidecars with it, since a
-        # stale -wal would corrupt the restored pages.
-        if target.exists():
-            target.unlink()
-        for sidecar in _sidecars(target):
-            Path(sidecar).unlink(missing_ok=True)
-        dst = sqlite3.connect(target)
+        # The copy never touches the live file directly. sqlite3's backup API
+        # reads the destination's header (page size), so a corrupt live file
+        # would break the copy exactly when an operator needs it most — and
+        # unlinking the live file before the copy would leave the operator
+        # with NO database at all if the copy then failed (disk full, I/O
+        # error). Instead: copy into a temp file in the same directory,
+        # integrity-check the copy, and only then atomically replace the
+        # live file. Sidecars go after the replacement succeeds; removing
+        # them earlier would lose data a WAL checkpoint still holds.
+        tmp = target.with_name(target.name + ".restore-tmp")
+        dst = sqlite3.connect(tmp)
         try:
             src.backup(dst)
         finally:
             dst.close()
+        copied_integrity = _integrity(tmp)
+        if copied_integrity != "ok":
+            tmp.unlink(missing_ok=True)
+            raise BackupError(
+                f"the restored copy failed its integrity check ({copied_integrity}); "
+                "the live database is untouched"
+            )
+        os.replace(tmp, target)
+        for sidecar in _sidecars(target):
+            Path(sidecar).unlink(missing_ok=True)
     finally:
         src.close()
 
