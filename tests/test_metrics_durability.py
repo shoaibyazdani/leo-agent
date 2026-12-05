@@ -201,3 +201,31 @@ async def test_after_accepts_the_Z_form_including_microseconds(seeded_metrics) -
     await _seed_metric("micro", "2026-01-01T00:00:02.500000+00:00")
     report = await app.metrics(after="2026-01-01T00:00:02Z")
     assert "micro" in [m["name"] for m in report["metrics"]]
+
+async def test_windowed_queries_use_the_timestamp_indexes(seeded_metrics) -> None:
+    """Keyset pagination that scans is not pagination.
+
+    Wrapping the column in julianday() made every windowed request a scan +
+    sort of the largest tables. The plan must search the indexes instead.
+    """
+    from leo.core import LeoApp
+
+    app = LeoApp.__new__(LeoApp)
+    await app.metrics(after="2026-01-01T00:00:01Z")  # binds the normalized param
+    import leo.db as db_module
+
+    plan = await db_module.fetchall(
+        "EXPLAIN QUERY PLAN SELECT provider FROM model_usage "
+        "WHERE ts > ? ORDER BY ts DESC LIMIT 10",
+        ("2026-01-01T00:00:01+00:00",),
+    )
+    detail = " ".join(str(row["detail"]) for row in plan)
+    assert "USING INDEX" in detail and "SCAN" not in detail.replace("USING INDEX", "")
+
+    plan = await db_module.fetchall(
+        "EXPLAIN QUERY PLAN SELECT tool FROM tool_calls "
+        "WHERE created_at > ? ORDER BY created_at DESC LIMIT 10",
+        ("2026-01-01T00:00:01+00:00",),
+    )
+    detail = " ".join(str(row["detail"]) for row in plan)
+    assert "USING INDEX" in detail
