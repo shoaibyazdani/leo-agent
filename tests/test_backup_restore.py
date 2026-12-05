@@ -119,3 +119,29 @@ async def test_backup_requires_an_existing_database(tmp_path) -> None:
 
 async def test_list_backups_empty_when_never_backed_up(tmp_path) -> None:
     assert list_backups(tmp_path / "leo.db") == []
+
+
+def test_db_path_follows_the_configured_data_dir(tmp_path, monkeypatch) -> None:
+    """Backup/restore must resolve the live database, not a cwd guess.
+
+    ``Settings()`` ignores the config file and env overrides, so with
+    ``paths.data`` configured the helper answered ``<cwd>/.leo/data/leo.db``
+    while the app ran on the configured directory — backing up the wrong
+    database and reporting success. ``Settings.load()`` is the resolver the
+    app itself uses, and the helper must agree with it.
+    """
+    from leo.interfaces.cli import _db_path_for_backup
+
+    configured_root = tmp_path / "configured"
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "leo.yaml").write_text(
+        "paths:\n"
+        f"  data: {configured_root / 'data'}\n"
+    )
+    # The db-module fast path is a live-session pin, not the config path; a
+    # bare test process must not trip it.
+    import leo.db as db_module
+
+    monkeypatch.setattr(db_module, "_db_path", None)
+    assert _db_path_for_backup() == configured_root / "data" / "leo.db"
+    assert _db_path_for_backup() != tmp_path / ".leo" / "data" / "leo.db"

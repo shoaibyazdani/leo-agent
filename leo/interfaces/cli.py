@@ -1175,14 +1175,22 @@ def restore(
 
 
 def _db_path_for_backup() -> "Path":
-    """The database path without initializing it — restore must not create one."""
+    """The database path without initializing it — restore must not create one.
+
+    ``Settings()`` ignores ``LEO_CONFIG`` and YAML/env path overrides, so it
+    answered ``<cwd>/.leo/data/leo.db`` even with ``paths.data`` configured —
+    backing up the wrong database while reporting success. ``Settings.load()``
+    is what the app and ``leo doctor`` resolve, so it is what backup/restore
+    must resolve too. The db-module fast path stays for a live session that
+    already pinned the path.
+    """
     from .. import db as db_module
 
     if db_module.database_path_configured():
         return db_module.get_db_path()
     from ..config import Settings
 
-    return Settings().db_path
+    return Settings.load().db_path
 
 
 def _should_open_tui() -> bool:
