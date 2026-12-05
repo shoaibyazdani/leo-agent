@@ -1123,6 +1123,76 @@ def integrations(sync: bool = typer.Option(False, "--sync", help="upsert channel
     show([record.model_dump(mode="json") for record in integration_records()])
 
 
+@cli.command("backup")
+def backup(
+    list_only: bool = typer.Option(False, "--list", help="list existing backups, newest first"),
+    keep: int = typer.Option(7, "--keep", min=1, help="how many backups to retain"),
+) -> None:
+    """Snapshot the database to <db_dir>/backups/<utc>.db (safe while LEO runs)."""
+    from ..core.backup import BackupError, backup_dir, create_backup, list_backups
+
+    if list_only:
+        rows = list_backups(_db_path_for_backup())
+        if not rows:
+            typer.echo(f"no backups in {backup_dir(_db_path_for_backup())}")
+            return
+        show(rows)
+        return
+    try:
+        result = create_backup(_db_path_for_backup(), keep=keep)
+    except BackupError as exc:
+        fail(str(exc), code=1)
+        return
+    typer.echo(f"backup written: {result['path']}")
+    typer.echo(
+        f"integrity: {result['integrity']} | {result['bytes']} bytes | "
+        f"{result['kept']} retained"
+    )
+    if result["pruned"]:
+        typer.echo(f"pruned: {', '.join(result['pruned'])}")
+
+
+@cli.command("restore")
+def restore(
+    backup_file: str = typer.Argument(..., help="path to a <utc>.db backup file"),
+    force: bool = typer.Option(False, "--force", help="overwrite an existing database / ignore WAL sidecars"),
+) -> None:
+    """Replace the live database with a backup. Stop LEO first."""
+    from ..core.backup import BackupError, restore_backup
+
+    try:
+        result = restore_backup(_db_path_for_backup(), backup_file, force=force)
+    except BackupError as exc:
+        fail(str(exc), code=1)
+        return
+    typer.echo(f"restored from: {result['restored_from']}")
+    typer.echo(f"integrity: {result['integrity']}")
+    counts = result.get("counts", {})
+    if counts:
+        typer.echo("rows: " + ", ".join(f"{name}={count}" for name, count in sorted(counts.items())))
+    if result["forced"]:
+        typer.echo("(forced: existing database was overwritten)")
+
+
+def _db_path_for_backup() -> "Path":
+    """The database path without initializing it — restore must not create one.
+
+    ``Settings()`` ignores ``LEO_CONFIG`` and YAML/env path overrides, so it
+    answered ``<cwd>/.leo/data/leo.db`` even with ``paths.data`` configured —
+    backing up the wrong database while reporting success. ``Settings.load()``
+    is what the app and ``leo doctor`` resolve, so it is what backup/restore
+    must resolve too. The db-module fast path stays for a live session that
+    already pinned the path.
+    """
+    from .. import db as db_module
+
+    if db_module.database_path_configured():
+        return db_module.get_db_path()
+    from ..config import Settings
+
+    return Settings.load().db_path
+
+
 def _should_open_tui() -> bool:
     """Bare ``leo`` opens the chat only for an interactive terminal."""
     import sys
