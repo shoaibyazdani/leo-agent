@@ -338,6 +338,7 @@ class LeoApp:
         self.learning: Any = None
         self.self_improvement: Any = None
         self.review: Any = None
+        self.mcp: Any = None  # MCPManager once mcp.servers are configured
         self.curator: Any = None
         self.consolidation: Any = None
         self.services: dict[str, Any] = {}
@@ -832,6 +833,27 @@ class LeoApp:
         # They are real services (not stubs) but never apply a change on our
         # behalf: only an operator can consume the HIGH-risk approval.
         self._attach_self_evolution(services)
+
+        # MCP servers: their tools join the normal registry with an mcp_
+        # prefix, so permissions, scoping, quota and the audit table apply
+        # unchanged. stdio only; one unreachable server is a problem line,
+        # never a boot failure.
+        if getattr(self.settings, "mcp", None) and self.settings.mcp.servers:
+            try:
+                from ..tools.mcp_client import MCPManager, register_mcp_tools
+                manager = MCPManager(self.settings.mcp)
+                descriptors, problems = await manager.reload()
+                registered = register_mcp_tools(self.registry, manager)
+            except Exception as exc:  # noqa: BLE001 - a broken server must not block boot
+                _LOG.warning("MCP servers failed to load", extra={"error": str(exc)})
+            else:
+                self.mcp = manager
+                for problem in problems:
+                    _LOG.warning("MCP server failed", extra={"detail": problem[:300]})
+                _LOG.info(
+                    "MCP servers loaded",
+                    extra={"servers": len(manager.clients), "tools": len(registered)},
+                )
 
         # Runtime enrollment: decrypt stored credentials and merge persisted
         # channel policies before any webhook can arrive.
@@ -2407,6 +2429,7 @@ class LeoApp:
                     # ``chat.completed`` and ``run.finished``; subscribing to
                     # both would count one turn twice against the interval.
                     self._subscribe_evolution("chat.completed", self.review.observe)
+
 
         try:
             from ..learning.self_improvement import SelfImprovementEngine

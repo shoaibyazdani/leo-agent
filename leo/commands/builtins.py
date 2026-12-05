@@ -26,6 +26,7 @@ from ..contracts import MemoryCategory, MemoryKind, RiskLevel, ToolCall, new_id,
 from ..security.permissions import ApprovalRequired
 from ..skills import staging
 from ..tools import conversation_tools
+from ..tools.mcp_client import register_mcp_tools
 from .registry import (
     ALL_SURFACES,
     ArgumentSpec,
@@ -1497,6 +1498,35 @@ async def compact_command(ctx: CommandContext) -> CommandResult:
     return _summary(ctx, "compact", message, data)
 
 
+async def reload_mcp_command(ctx: CommandContext) -> CommandResult:
+    """Reload MCP servers from configuration and re-register their tools.
+
+    The honest scope: stdio servers configured under ``mcp.servers``. One
+    unreachable server is reported as a problem line; the rest still load,
+    mirroring the plugin-manifest contract. Tools register with an ``mcp_``
+    prefix through the ordinary executor, so permissions and audit apply.
+    """
+    manager = getattr(ctx.app, "mcp", None)
+    if manager is None:
+        return _summary(
+            ctx, "reload-mcp",
+            "no MCP servers configured; add them under mcp.servers in leo.yaml",
+            {"configured": 0, "tools": [], "problems": []},
+        )
+    descriptors, problems = await manager.reload()
+    registered = register_mcp_tools(ctx.app.registry, manager)
+    lines = [f"{len(registered)} MCP tool(s) from {len(manager.clients)} server(s)"]
+    lines.extend(f"  - {name}" for name in registered[:20])
+    if problems:
+        lines.append(f"{len(problems)} server(s) failed:")
+        lines.extend(f"  - {problem}" for problem in problems)
+    return _summary(
+        ctx, "reload-mcp", "\n".join(lines),
+        {"configured": len(manager.config.servers), "tools": registered,
+         "problems": problems},
+    )
+
+
 async def title_command(ctx: CommandContext) -> CommandResult:
     conversation_id = ctx.conversation_id
     if not conversation_id:
@@ -2774,8 +2804,6 @@ UNAVAILABLE: tuple[tuple[str, tuple[str, ...], str, str, str], ...] = (
      "LEO never uploads analytics; /insights reads local counters only."),
     ("reload", (), "", "Reload .env variables into the running session",
      "Runtime .env reload is not implemented; restart the process."),
-    ("reload-mcp", ("reload_mcp",), "", "Reload MCP servers from configuration",
-     "LEO has no MCP server registry in this composition root."),
     ("reload-skills", ("reload_skills",), "", "Rescan skills on disk at runtime",
      "LEO skills are registered declaratively at startup; no runtime rescan exists."),
     ("pause", (), "[reason|off]", "Globally pause new work",
@@ -3005,6 +3033,11 @@ def register_builtins(registry: CommandRegistry | None = None) -> CommandRegistr
     registry.register(_spec(
         "title", "Show or set this conversation's title",
         title_command, aliases=("name",), args_hint="[title]", category="session",
+        risk=RiskLevel.MEDIUM,
+    ))
+    registry.register(_spec(
+        "reload-mcp", "Reload MCP servers from mcp.servers and re-register their tools",
+        reload_mcp_command, args_hint="", category="system",
         risk=RiskLevel.MEDIUM,
     ))
     registry.register(_spec(
