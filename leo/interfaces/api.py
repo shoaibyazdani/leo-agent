@@ -1768,8 +1768,20 @@ async def events_stream(
 
 
 @api.get("/metrics")
-async def metrics() -> dict[str, Any]:
-    return await get_app().metrics()
+async def metrics(
+    after: str | None = None,
+    before: str | None = None,
+    limit: int = 500,
+) -> dict[str, Any]:
+    """Durable metrics with optional keyset windowing (``?after=``/``?before=``).
+
+    The bounds are exclusive ISO-8601 timestamps applied to each section's own
+    timestamp column; a bad one is a 400, not a silently ignored filter.
+    """
+    try:
+        return await get_app().metrics(after=after, before=before, limit=limit)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
 
 
 @api.get("/integrations")

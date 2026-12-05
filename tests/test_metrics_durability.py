@@ -1,0 +1,174 @@
+"""Metrics durability and keyset windowing.
+
+Two properties are asserted directly:
+
+* the review engine's lifetime counters survive a restart — a fresh engine
+  hydrates what a previous process wrote through, instead of reporting zeroes
+  over a lifetime of runs;
+* ``app.metrics()`` honors exclusive ``after``/``before`` bounds on each
+  section's own timestamp column, rejects a malformed bound with ValueError,
+  and the API layer turns that into a 400.
+"""
+
+from __future__ import annotations
+
+import json
+
+import pytest
+
+from leo import db
+from leo.config import Settings
+from leo.review.engine import ReviewEngine
+
+
+# -- review-engine counter durability ----------------------------------------
+
+@pytest.fixture
+async def engine_pair(tmp_path):
+    """Two engines sharing one database: the second stands in for a restart."""
+    settings = Settings()
+    settings.security.allowed_roots = [tmp_path]
+    settings.learning.review.min_transcript_chars = 10
+    settings.learning.review.write_approval = False
+    engines = []
+
+    def make():
+        engine = ReviewEngine(
+            None, settings, router=None, executor=None,
+            skills=None, learning=None,
+            artifact_dir=tmp_path / "reviews",
+        )
+        engines.append(engine)
+        return engine
+
+    yield make
+    for engine in engines:
+        pass  # nothing to stop; the fixture exists for symmetry with the suite
+
+
+async def test_counters_survive_a_restart(engine_pair) -> None:
+    first = engine_pair()
+    first._stats["runs"] = 7
+    first._stats["completed"] = 5
+    first._stats["failed"] = 1
+    first._stats["skipped"] = 1
+    first._stats["memories_proposed"] = 12
+    first._stats["last_outcome"] = "completed"
+    await first._persist_stats()
+
+    # A "restarted" process: new engine, same database.
+    second = engine_pair()
+    assert second._stats["runs"] == 0, "precondition: a fresh engine starts at zero"
+    await second.hydrate_stats()
+    assert second._stats["runs"] == 7
+    assert second._stats["completed"] == 5
+    assert second._stats["memories_proposed"] == 12
+    assert second._stats["last_outcome"] == "completed"
+    # Live process state is NOT restored.
+    assert second.status()["pending_conversations"] == 0
+
+
+async def test_hydration_is_honest_about_missing_and_broken_records(
+    engine_pair,
+) -> None:
+    second = engine_pair()
+    await second.hydrate_stats()  # no record at all: stays at zero
+    assert second._stats["runs"] == 0
+
+    await db.execute(
+        "INSERT INTO kv(key,value,updated_at) VALUES('review_engine_stats',?,datetime('now'))",
+        ("{not json",),
+    )
+    await second.hydrate_stats()  # broken record: zeroes stand, no crash
+    assert second._stats["runs"] == 0
+
+
+async def test_status_reports_hydrated_lifetime(engine_pair) -> None:
+    first = engine_pair()
+    first._stats["learn_runs"] = 3
+    await first._persist_stats()
+    second = engine_pair()
+    await second.hydrate_stats()
+    assert second.status()["learn_runs"] == 3
+
+
+# -- /metrics keyset windowing ------------------------------------------------
+
+async def _seed_metric(name: str, ts: str, value: float = 1.0) -> None:
+    await db.execute(
+        "INSERT INTO metrics(ts,name,value,labels) VALUES(?,?,?,'{}')",
+        (ts, name, value),
+    )
+
+
+async def _seed_tool_call(created_at: str, tool: str = "calculator") -> None:
+    await db.execute(
+        "INSERT INTO tool_calls(id,tool,actor,args,risk,decision,success,"
+        "duration_ms,error,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
+        (f"call-{created_at}", tool, "test", "{}", "low", "allowed", 1, 1.0, None, created_at),
+    )
+
+
+@pytest.fixture
+async def seeded_metrics():
+    await _seed_metric("a", "2026-01-01T00:00:01+00:00")
+    await _seed_metric("b", "2026-01-01T00:00:02+00:00")
+    await _seed_metric("c", "2026-01-01T00:00:03+00:00")
+    await _seed_tool_call("2026-01-01T00:00:01+00:00")
+    await _seed_tool_call("2026-01-01T00:00:03+00:00")
+
+
+async def test_metrics_after_and_before_filter_each_section(seeded_metrics) -> None:
+    from leo.config import Settings
+    from leo.core import LeoApp
+
+    app = LeoApp.__new__(LeoApp)  # metrics() touches only the db module
+    app.settings = Settings()
+    report = await app.metrics(
+        after="2026-01-01T00:00:01+00:00", before="2026-01-01T00:00:03+00:00"
+    )
+    assert [m["name"] for m in report["metrics"]] == ["b"]
+    assert [c["created_at"] for c in report["tool_calls"]] == []
+    assert report["window"]["after"] == "2026-01-01T00:00:01+00:00"
+
+
+async def test_metrics_bad_bound_is_a_value_error(seeded_metrics) -> None:
+    from leo.core import LeoApp
+
+    app = LeoApp.__new__(LeoApp)
+    with pytest.raises(ValueError, match="ISO-8601"):
+        await app.metrics(after="not-a-timestamp")
+
+@pytest.fixture
+async def offline_app(monkeypatch: pytest.MonkeyPatch):
+    """A real initialized app bound into the API module (test_api.py's pattern)."""
+    from leo.core import LeoApp
+    from leo.config import ModelConfig, ModelProviderConfig
+    from leo.interfaces import api as api_module
+
+    settings = Settings()
+    settings.models = ModelConfig(
+        default="mock", providers={"mock": ModelProviderConfig(kind="mock", model="mock-1")}
+    )
+    app = LeoApp(settings)
+    await app.initialize()
+    monkeypatch.setattr(api_module, "_app", app)
+    yield app
+    await app.shutdown()
+
+
+async def test_metrics_api_rejects_a_bad_bound_with_400(offline_app) -> None:
+    """A typo'd cursor is a 400, not a silently ignored filter."""
+    from httpx import ASGITransport, AsyncClient
+
+    from leo.interfaces import api as api_module
+    from leo.interfaces.api import api as app_api
+
+    transport = ASGITransport(app=app_api)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        response = await client.get("/metrics", params={"after": "not-a-timestamp"})
+        assert response.status_code == 400
+        assert "ISO-8601" in response.text
+        ok = await client.get("/metrics", params={"after": "2026-01-01T00:00:00+00:00"})
+        assert ok.status_code == 200
+        assert ok.json()["window"]["after"] == "2026-01-01T00:00:00+00:00"

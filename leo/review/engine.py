@@ -180,6 +180,12 @@ class ReviewEngine:
             "memories_proposed": 0, "learn_runs": 0, "learn_skills": 0,
             "last_run_at": None, "last_outcome": None,
         }
+        # These counters used to live only in this dict, so every restart
+        # reported zeroes over a lifetime of runs. They are now written
+        # through to the durable kv table on every mutation and hydrated on
+        # boot (see hydrate_stats), so /status and /review reflect the
+        # engine's actual lifetime, not this process's.
+        self._stats_key = "review_engine_stats"
 
     # -- configuration ------------------------------------------------------
 
@@ -214,6 +220,7 @@ class ReviewEngine:
                     source=str(event.source or ""),
                 ):
                     self._stats["events_suppressed"] += 1
+                    await self._persist_stats()
                     return
             except Exception as exc:  # noqa: BLE001 - a bad predicate must not stop review
                 _LOG.warning("review source predicate failed: %s", exc)
@@ -371,6 +378,7 @@ class ReviewEngine:
         self._stats["runs"] += 1
         if learn_mode:
             self._stats["learn_runs"] += 1
+        await self._persist_stats()
         # The read-before-write guard must be fresh for THIS pass. A read
         # performed by the foreground turn (whose context a spawned task
         # copies) must not authorize a background write.
@@ -709,6 +717,7 @@ class ReviewEngine:
                 unfinished_label="unfinished work",
             )
         self._count_actions(actions)
+        await self._persist_stats()
         return ReviewOutcome(
             review_id=review_id,
             conversation_id=conversation_id,
@@ -827,6 +836,7 @@ class ReviewEngine:
             self._stats["failed"] += 1
         else:
             self._stats["skipped"] += 1
+        await self._persist_stats()
         outcome.artifact_path = self._write_artifact(outcome)
         await self._audit(outcome)
         if outcome.budget_exhausted:
@@ -919,6 +929,53 @@ class ReviewEngine:
             )
         except Exception as exc:  # noqa: BLE001 - audit failure is logged, not hidden
             _LOG.warning("could not audit review run: %s", exc)
+
+    # -- durable counters ---------------------------------------------------
+
+    async def hydrate_stats(self) -> None:
+        """Load the counters persisted by a previous process, if any.
+
+        Called once from the composition root after construction. Live fields
+        that only make sense per-process (pending/running counts) are NOT
+        restored; only the lifetime counters are. A missing or unreadable
+        record leaves the zeroes in place — a fresh database starts at zero
+        honestly.
+        """
+        try:
+            rows = await db.fetchall(
+                "SELECT value FROM kv WHERE key=?", (self._stats_key,)
+            )
+        except Exception as exc:  # noqa: BLE001 - hydration is best-effort
+            _LOG.warning("could not read persisted review stats: %s", exc)
+            return
+        if not rows:
+            return
+        try:
+            persisted = json.loads(rows[0]["value"])
+        except (ValueError, TypeError) as exc:
+            _LOG.warning("persisted review stats are not JSON: %s", exc)
+            return
+        if not isinstance(persisted, dict):
+            return
+        for key, value in persisted.items():
+            if key in self._stats:
+                self._stats[key] = value
+
+    async def _persist_stats(self) -> None:
+        """Write the lifetime counters through to the durable kv table.
+
+        Best-effort, like _audit: a failed write is logged and the in-memory
+        counters stay authoritative until the next mutation.
+        """
+        try:
+            await db.execute(
+                "INSERT INTO kv(key,value,updated_at) VALUES(?,?,?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value, "
+                "updated_at=excluded.updated_at",
+                (self._stats_key, json.dumps(self._stats, default=str), utcnow()),
+            )
+        except Exception as exc:  # noqa: BLE001 - persistence is best-effort
+            _LOG.warning("could not persist review stats: %s", exc)
 
     def status(self) -> dict[str, Any]:
         cfg = self.config
