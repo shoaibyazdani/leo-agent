@@ -6624,21 +6624,27 @@ class LeoApp:
                 ) from exc
         limit = max(1, min(int(limit), 5000))
 
+        def normalize(bound: str) -> str:
+            """Canonical UTC form in the exact shape utcnow() writes, so the
+            plain indexed predicates (column > ?) compare correctly for Z
+            cursors, non-UTC offsets and same-second microseconds alike.
+            The default timespec (microseconds dropped when zero) matters:
+            forcing '.000000' would sort an exact-second stored row
+            ('...02+00:00') before an equal-instant upper bound and wrongly
+            include it."""
+            parsed = datetime.fromisoformat(bound.replace("Z", "+00:00"))
+            return parsed.astimezone(UTC).isoformat()
+
         def window(column: str) -> tuple[str, list[Any]]:
-            # Compare parsed instants (SQLite julianday), not raw text: a
-            # lexical comparison only works when the cursor uses the exact
-            # stored +00:00 form. A non-UTC offset (05:00:01+05:00 ==
-            # 00:00:01Z) sorted after every same-second row, and a Z cursor
-            # excluded later microseconds of the same second because '+' and
-            # '.' sort before 'Z'. Every writer stores utcnow() ISO text,
-            # which julianday parses, so rows keep their identity; a stored
-            # value julianday cannot parse would be excluded, and all writers
-            # go through utcnow().
+            # Plain predicates on the bare column so idx_usage_ts and
+            # idx_tool_calls_created stay usable — wrapping the column in
+            # julianday() turned every windowed /metrics request into a scan
+            # plus sort, the opposite of what keyset pagination is for.
             clauses, params = [], []
             for op, bound in ((">", after), ("<", before)):
                 if bound is not None:
-                    clauses.append(f"julianday({column}) {op} julianday(?)")
-                    params.append(bound)
+                    clauses.append(f"{column} {op} ?")
+                    params.append(normalize(bound))
             return (" AND " + " AND ".join(clauses) if clauses else ""), params
 
         m_where, m_params = window("ts")
