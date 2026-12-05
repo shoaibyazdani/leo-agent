@@ -22,7 +22,9 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import re
+from pathlib import Path
 from typing import Any
 
 from ..config import MCPConfig, MCPServerConfig
@@ -52,11 +54,20 @@ class MCPClient:
 
     async def start(self) -> None:
         """Spawn the child process and complete the initialize handshake."""
-        import os
-
-        child_env = {
+        # Always an explicit, minimal environment. `env=None` would hand the
+        # child LEO's ENTIRE service environment — every API token and DSN —
+        # which is exactly the leak the names-only env contract exists to
+        # prevent. The selected names plus the bare process essentials go in;
+        # nothing else does.
+        selected = {
             name: value for name, value in os.environ.items()
             if name in set(self.config.env)
+        }
+        child_env = {
+            "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
+            "HOME": os.environ.get("HOME", str(Path.home())),
+            "TMPDIR": os.environ.get("TMPDIR", "/tmp"),
+            **selected,
         }
         try:
             self._process = await asyncio.create_subprocess_exec(
@@ -64,7 +75,7 @@ class MCPClient:
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.DEVNULL,
-                env=child_env or None,
+                env=child_env,
             )
         except (OSError, FileNotFoundError) as exc:
             raise MCPError(f"cannot spawn MCP server {self.name!r}: {exc}") from exc
@@ -165,6 +176,11 @@ class MCPClient:
             while True:
                 raw = await self._process.stdout.readline()
                 if not raw:
+                    # EOF: the child is gone. Fail every pending request now
+                    # (not at timeout), clear the map, and mark unhealthy so
+                    # the next reload restarts the process.
+                    self._fail_pending(f"MCP server {self.name!r} exited")
+                    self.healthy = False
                     break
                 try:
                     message = json.loads(raw)
@@ -185,11 +201,20 @@ class MCPClient:
             pass
         except Exception as exc:  # noqa: BLE001 - the loop must not die silently
             _LOG.warning("MCP reader loop for %r failed: %s", self.name, exc)
-            for future in self._pending.values():
-                if not future.done():
-                    future.set_exception(MCPError(f"MCP server {self.name!r} crashed"))
-            self._pending.clear()
+            self._fail_pending(f"MCP server {self.name!r} crashed")
             self.healthy = False
+
+    def _fail_pending(self, message: str) -> None:
+        """Fail every in-flight request — used for a crashed loop AND for EOF.
+
+        A child that exits makes readline() return b""; without this, an
+        in-flight call would hang until its full timeout and later writes
+        would raise an uncaught BrokenPipeError instead of an MCPError.
+        """
+        for future in self._pending.values():
+            if not future.done():
+                future.set_exception(MCPError(message))
+        self._pending.clear()
 
 
 def sanitize_tool_name(server: str, tool: str) -> str:
@@ -221,6 +246,7 @@ class MCPManager:
         await self.stop_all()
         descriptors: list[dict[str, Any]] = []
         problems: list[str] = []
+        claimed_names: set[str] = set()
         for name, server in self.config.servers.items():
             if not server.enabled:
                 continue
@@ -240,6 +266,19 @@ class MCPManager:
                     continue
                 if tool["name"] in server.denied_tools:
                     continue
+                registry_name = sanitize_tool_name(name, tool["name"])
+                if registry_name in claimed_names:
+                    # Sanitization can collide (a-b vs a_b, create.issue vs
+                    # create/issue). replace=True would make the last handler
+                    # silently win; instead the later descriptor is dropped
+                    # with a problem naming both sides.
+                    problems.append(
+                        f"server {name!r}: tool {tool['name']!r} sanitizes to "
+                        f"{registry_name!r}, which another server's tool "
+                        "already claimed; the duplicate is dropped"
+                    )
+                    continue
+                claimed_names.add(registry_name)
                 descriptors.append(
                     {
                         "server": name,
@@ -247,7 +286,7 @@ class MCPManager:
                         "description": str(tool.get("description") or ""),
                         "input_schema": tool.get("inputSchema")
                         or {"type": "object", "properties": {}},
-                        "registry_name": sanitize_tool_name(name, tool["name"]),
+                        "registry_name": registry_name,
                         "risk": server.risk,
                     }
                 )

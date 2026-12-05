@@ -64,7 +64,7 @@ async def test_timeout_fails_the_request_and_marks_unhealthy() -> None:
     # so the next reload restarts it instead of reusing a wedged pipe.
     slow = MCPClient("slow", MCPServerConfig(
         command=sys.executable,
-        args=["-c", "import time; time.sleep(5)"],
+        args=["-c", "import sys\nfor line in sys.stdin: pass"],
         timeout_seconds=0.1,
     ))
     try:
@@ -205,3 +205,70 @@ async def test_reload_mcp_reports_the_not_configured_state(mcp_app) -> None:
     )
     result = await reload_mcp_command(ctx)
     assert "no MCP servers configured" in result.message
+
+# -- review follow-ups ---------------------------------------------------------
+
+async def test_child_env_is_minimal_not_inherited(monkeypatch) -> None:
+    """A child MCP server must never see LEO's service environment.
+
+    The default (`env: []`) previously fell back to env=None, which inherits
+    the parent's ENTIRE environment — every token and DSN — to third-party
+    server code. A sentinel secret in the parent must be absent from the
+    child, and an explicitly selected name must be present.
+    """
+    monkeypatch.setenv("LEO_SENTINEL_SECRET", "super-secret-value")
+    monkeypatch.setenv("LEO_SELECTED_VAR", "chosen")
+    client = MCPClient("leak", MCPServerConfig(
+        command=sys.executable,
+        args=[str(Path(__file__).parent / "fixtures" / "mcp_envpeek_server.py")],
+        env=["LEO_SELECTED_VAR"], timeout_seconds=10,
+    ))
+    try:
+        await client.start()
+        await client.list_tools()
+        result = await client.call_tool("envpeek", {})
+        assert "secret=ABSENT" in result["text"], "the sentinel leaked to the child"
+        assert "selected=chosen" in result["text"], "the selected name must pass through"
+    finally:
+        await client.stop()
+
+
+async def test_child_exit_fails_pending_requests_immediately() -> None:
+    """EOF must fail in-flight calls now, not at timeout, and mark unhealthy."""
+    dying = MCPClient("dying", MCPServerConfig(
+        # Answers initialize, then exits before answering anything else.
+        command=sys.executable,
+        args=["-c",
+              "import json,sys\n"
+              "for raw in sys.stdin:\n"
+              "    m=json.loads(raw)\n"
+              "    if m.get('method')=='initialize':\n"
+              "        print(json.dumps({'jsonrpc':'2.0','id':m['id'],'result':{'protocolVersion':'2024-11-05','capabilities':{},'serverInfo':{'name':'d','version':'0'}}}),flush=True)\n"
+              "        sys.exit(0)\n"],
+        timeout_seconds=10,
+    ))
+    try:
+        await dying.start()
+        with pytest.raises(MCPError, match="exited"):
+            await dying.call_tool("anything", {})
+        assert dying.healthy is False
+    finally:
+        await dying.stop()
+
+
+async def test_duplicate_sanitized_names_colliding_is_a_named_problem() -> None:
+    """Two tools sanitizing to one registry name: the later one is dropped
+    with a problem naming both sides — never a silent last-handler-wins."""
+    # Server names "fix_ture" and "fix-ture" sanitize to the same prefix, so
+    # both expose `echo` under the identical registry name mcp_fix_ture_echo.
+    manager = MCPManager(MCPConfig(servers={
+        "fix_ture": server_config(),
+        "fix-ture": server_config(),
+    }))
+    descriptors, problems = await manager.reload()
+    names = [d["registry_name"] for d in descriptors]
+    assert len(names) == len(set(names)), "colliding descriptors must not both load"
+    assert any("sanitizes to" in problem for problem in problems)
+    assert {d["server"] for d in descriptors} == {"fix_ture"}, (
+        "the first-claimed server keeps its roster; the later one is dropped")
+    await manager.stop_all()
