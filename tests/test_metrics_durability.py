@@ -172,3 +172,32 @@ async def test_metrics_api_rejects_a_bad_bound_with_400(offline_app) -> None:
         ok = await client.get("/metrics", params={"after": "2026-01-01T00:00:00+00:00"})
         assert ok.status_code == 200
         assert ok.json()["window"]["after"] == "2026-01-01T00:00:00+00:00"
+
+# -- bounds are instants, not text -------------------------------------------
+
+async def test_after_accepts_a_non_utc_offset(seeded_metrics) -> None:
+    """The reviewer's repro: 05:00:01+05:00 IS 00:00:01Z, not a later time.
+
+    Lexical comparison excluded the 00:00:02Z row because the offset text
+    sorted after it. Bounds must be compared as parsed instants.
+    """
+    from leo.core import LeoApp
+
+    app = LeoApp.__new__(LeoApp)
+    report = await app.metrics(after="2026-01-01T05:00:01+05:00")
+    assert [m["name"] for m in report["metrics"]] == ["c", "b"]  # DESC
+
+
+async def test_after_accepts_the_Z_form_including_microseconds(seeded_metrics) -> None:
+    """A Z cursor at the same second must not swallow later microseconds."""
+    from leo.core import LeoApp
+
+    app = LeoApp.__new__(LeoApp)
+    report = await app.metrics(after="2026-01-01T00:00:01Z")
+    # Exclusive bound at 00:00:01Z: rows 2 and 3 remain; a Z cursor at the
+    # same second as a microsecond row must not exclude it either.
+    assert [m["name"] for m in report["metrics"]] == ["c", "b"]  # DESC
+
+    await _seed_metric("micro", "2026-01-01T00:00:02.500000+00:00")
+    report = await app.metrics(after="2026-01-01T00:00:02Z")
+    assert "micro" in [m["name"] for m in report["metrics"]]

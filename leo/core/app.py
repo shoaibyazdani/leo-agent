@@ -6604,12 +6604,14 @@ class LeoApp:
     ) -> dict[str, Any]:
         """Durable metrics slices with optional keyset windowing.
 
-        ``after``/``before`` are exclusive ISO-8601 bounds applied to each
-        table's own timestamp column, so a client can poll for rows newer
-        than its last cursor (``after``) or walk history backwards
-        (``before``). Without them this is the unchanged newest-``limit``
-        snapshot. The bounds are validated here and ValueError propagates so
-        the API layer answers 400 instead of silently ignoring a typo.
+        ``after``/``before`` are exclusive ISO-8601 bounds — any offset or the
+        ``Z`` form is accepted; bounds are compared as parsed instants, not
+        raw text — applied to each table's own timestamp column, so a client
+        can poll for rows newer than its last cursor (``after``) or walk
+        history backwards (``before``). Without them this is the unchanged
+        newest-``limit`` snapshot. The bounds are validated here and
+        ValueError propagates so the API layer answers 400 instead of
+        silently ignoring a typo.
         """
         for name, bound in (("after", after), ("before", before)):
             if bound is None:
@@ -6623,13 +6625,20 @@ class LeoApp:
         limit = max(1, min(int(limit), 5000))
 
         def window(column: str) -> tuple[str, list[Any]]:
+            # Compare parsed instants (SQLite julianday), not raw text: a
+            # lexical comparison only works when the cursor uses the exact
+            # stored +00:00 form. A non-UTC offset (05:00:01+05:00 ==
+            # 00:00:01Z) sorted after every same-second row, and a Z cursor
+            # excluded later microseconds of the same second because '+' and
+            # '.' sort before 'Z'. Every writer stores utcnow() ISO text,
+            # which julianday parses, so rows keep their identity; a stored
+            # value julianday cannot parse would be excluded, and all writers
+            # go through utcnow().
             clauses, params = [], []
-            if after is not None:
-                clauses.append(f"{column} > ?")
-                params.append(after)
-            if before is not None:
-                clauses.append(f"{column} < ?")
-                params.append(before)
+            for op, bound in ((">", after), ("<", before)):
+                if bound is not None:
+                    clauses.append(f"julianday({column}) {op} julianday(?)")
+                    params.append(bound)
             return (" AND " + " AND ".join(clauses) if clauses else ""), params
 
         m_where, m_params = window("ts")
