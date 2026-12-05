@@ -250,6 +250,18 @@ def test_alias_bomb_is_rejected() -> None:
         parse_manifest(bomb, Path("plugin.yaml"))
 
 
+def test_oversized_file_is_rejected_before_it_is_read(tmp_path: Path) -> None:
+    """The cap must run before path.read_bytes() hands over the whole file."""
+    from leo.plugins.manifest import MAX_MANIFEST_BYTES
+
+    path = _write(tmp_path, "name: ok\nversion: 1.0.0\ntools: [calculator]\n")
+    with path.open("ab") as handle:
+        handle.seek(MAX_MANIFEST_BYTES + 10)
+        handle.write(b"x")
+    with pytest.raises(PluginManifestError, match="larger than"):
+        load_manifest_file(path)
+
+
 def test_load_and_resolve_end_to_end(tmp_path: Path, live_registry: ToolRegistry) -> None:
     _write(tmp_path, VALID)
     resolved, problems = load_and_resolve(

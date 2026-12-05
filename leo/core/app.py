@@ -737,7 +737,11 @@ class LeoApp:
                 tool_roster=self.tool_roster,
             )
             for problem in self.plugin_problems:
-                _LOG.warning("plugin rejected", extra={"detail": problem[:300]})
+                # "warning: " lines are non-fatal (inert mcp_servers
+                # declarations); labeling them "rejected" would show a plugin
+                # as both loaded and rejected.
+                kind = "plugin warning" if problem.startswith("warning: ") else "plugin rejected"
+                _LOG.warning(kind, extra={"detail": problem.removeprefix("warning: ")[:300]})
         # Human/operator approval decisions live on a *separate* privileged
         # registry. Chat and agents only ever see ``self.registry``, which has
         # no approval_resolve tool; API/CLI callers use this executor instead.

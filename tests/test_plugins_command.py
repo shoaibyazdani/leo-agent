@@ -125,3 +125,30 @@ async def test_command_dispatches_through_the_registry(app_with_plugins) -> None
     registry = register_builtins(CommandRegistry())
     spec = registry.get("plugins")
     assert spec is not None and spec.handler is plugins_command
+
+async def test_mcp_wishlist_warns_without_rejecting(app, tmp_path: Path) -> None:
+    """A loaded plugin with an inert MCP wish-list must not read as rejected."""
+    root = tmp_path / "plugins-warn"
+    entry = root / "wishful"
+    entry.mkdir(parents=True)
+    (entry / "plugin.yaml").write_text(
+        "name: wishful\nversion: 1.0.0\ndescription: x\n"
+        "tools: [calculator]\nmcp_servers: [github]\n"
+    )
+    from leo.plugins import load_and_resolve
+
+    app.settings.plugins.paths = [root]
+    app.plugins, app.plugin_problems = load_and_resolve(
+        [root], registry=app.registry, tool_roster=app.tool_roster,
+    )
+    # The plugin LOADED: its resolved tools are intact...
+    assert [r.name for r in app.plugins] == ["wishful"]
+    assert app.plugins[0].resolved_tools == ("calculator",)
+    # ...and the problem line is a warning, not a rejection.
+    assert app.plugin_problems[0].startswith("warning: ")
+
+    result = await plugins_command(_ctx(app))
+    assert "1 loaded with a warning" in result.message
+    assert "rejected" not in result.message
+    assert result.data["plugins"][0]["name"] == "wishful"
+    assert result.data["warnings"] and result.data["problems"] == []

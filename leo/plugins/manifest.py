@@ -212,8 +212,21 @@ def load_manifest_file(path: Path) -> PluginRecord:
     accidental edits, not a signature chain: it proves the file on disk is the
     file someone hashed, nothing more. Claiming cryptographic authorship here
     would be dishonest.
+
+    The size cap is enforced here, before the whole file is read: a multi-
+    gigabyte ``plugin.yaml`` would otherwise occupy that memory inside
+    ``path.read_bytes()`` before ``parse_manifest``'s check ever ran. Reading
+    at most ``MAX_MANIFEST_BYTES + 1`` bytes bounds the memory AND closes the
+    stat/read race (a file swapped between stat and read still cannot be
+    parsed past the cap).
     """
-    data = path.read_bytes()
+    with path.open("rb") as handle:
+        data = handle.read(MAX_MANIFEST_BYTES + 1)
+    if len(data) > MAX_MANIFEST_BYTES:
+        raise PluginManifestError(
+            f"{path}: manifest is larger than {MAX_MANIFEST_BYTES} bytes — "
+            "a plugin manifest is not a data file"
+        )
     record = parse_manifest(data, path)
     if record.digest:
         actual = "sha256:" + hashlib.sha256(_digest_payload(data)).hexdigest()

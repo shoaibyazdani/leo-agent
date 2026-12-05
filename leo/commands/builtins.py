@@ -1304,8 +1304,14 @@ async def plugins_command(ctx: CommandContext) -> CommandResult:
             f"channels={list(record.channels)}"
         )
     if problems:
-        lines.append(f"{len(problems)} manifest(s) rejected:")
-        lines.extend(f"  - {problem}" for problem in problems)
+        rejected = [p for p in problems if not p.startswith("warning: ")]
+        warned = [p for p in problems if p.startswith("warning: ")]
+        if rejected:
+            lines.append(f"{len(rejected)} manifest(s) rejected:")
+            lines.extend(f"  - {problem}" for problem in rejected)
+        if warned:
+            lines.append(f"{len(warned)} loaded with a warning:")
+            lines.extend(f"  - {problem.removeprefix('warning: ')}" for problem in warned)
     if not lines:
         lines.append("no plugins loaded; drop a plugin.yaml into plugins.paths")
     return _summary(
@@ -1313,7 +1319,8 @@ async def plugins_command(ctx: CommandContext) -> CommandResult:
         {
             "enabled": True,
             "plugins": [record.summary() for record in plugins],
-            "problems": problems,
+            "problems": [p for p in problems if not p.startswith("warning: ")],
+            "warnings": [p.removeprefix("warning: ") for p in problems if p.startswith("warning: ")],
         },
     )
 

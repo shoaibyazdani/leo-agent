@@ -51,6 +51,11 @@ def resolve_plugins(
     Returns (resolved records, problem lines). A record with an unresolvable
     reference is dropped with a problem that names the plugin, the field and
     the missing entry — it never half-loads.
+
+    Problem lines are of two kinds: fatal rejections ("plugin 'x' ...: reason")
+    and non-fatal warnings ("warning: plugin 'x' ...: reason"), currently only
+    inert mcp_servers declarations. A warning never blocks the plugin; the
+    prefix is the contract /plugins and the boot log rely on.
     """
     known_tools = _tool_names(registry)
     known_modules = _registrar_modules(tool_roster)
@@ -82,9 +87,12 @@ def resolve_plugins(
             # manifest can be written today. The references are recorded and
             # inert, and the plugin still loads with whatever tools and
             # channels it declares — an MCP wish-list must not veto the parts
-            # of the manifest that resolve today.
+            # of the manifest that resolve today. This is a warning, not a
+            # rejection: warning lines carry the "warning: " prefix so /plugins
+            # and the boot log can tell "loaded with a warning" from
+            # "rejected", instead of showing the same plugin as both.
             problems.append(
-                f"plugin {record.name!r} ({record.path}): mcp_servers "
+                f"warning: plugin {record.name!r} ({record.path}): mcp_servers "
                 f"{', '.join(record.mcp_servers)} are declared but LEO has no "
                 "MCP client yet; the references are recorded and inert"
             )
