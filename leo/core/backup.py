@@ -167,6 +167,16 @@ def restore_backup(
 
     src = sqlite3.connect(f"file:{source}?mode=ro", uri=True)
     try:
+        # A force-restore over a CORRUPT target must clear the file first:
+        # sqlite3's backup API reads the destination's header (page size), so
+        # a garbage live file breaks the copy exactly when an operator needs
+        # it most. force already means 'overwrite an existing database', so
+        # the stale file goes aside first — and any sidecars with it, since a
+        # stale -wal would corrupt the restored pages.
+        if target.exists():
+            target.unlink()
+        for sidecar in _sidecars(target):
+            Path(sidecar).unlink(missing_ok=True)
         dst = sqlite3.connect(target)
         try:
             src.backup(dst)
