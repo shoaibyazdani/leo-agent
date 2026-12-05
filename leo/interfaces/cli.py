@@ -116,6 +116,33 @@ def _is_loopback_host(host: str) -> bool:
     return False
 
 
+@cli.command("tools-serve")
+def tools_serve(
+    max_risk: str = typer.Option(
+        None, "--max-risk", help="highest risk tier reachable over MCP (low|medium|high)"
+    ),
+) -> None:
+    """Serve LEO's tools as an MCP stdio server (opt-in via mcp.serve.enabled)."""
+    settings = _settings()
+    serve_cfg = getattr(getattr(settings, "mcp", None), "serve", None)
+    if serve_cfg is None or not serve_cfg.enabled:
+        fail(
+            "tools serving is disabled; set mcp.serve.enabled: true in leo.yaml — "
+            "anything that can spawn this command gets tool access, so it must "
+            "be turned on deliberately",
+            code=2,
+        )
+    tier = max_risk or serve_cfg.max_risk
+    if tier not in ("low", "medium", "high"):
+        fail("--max-risk must be low, medium or high", code=2)
+    from ..contracts import RiskLevel
+    from ..tools.mcp_server import serve_stdio
+
+    app = ready()
+    served = run(serve_stdio(app, max_risk=RiskLevel(tier)))
+    typer.echo(f"served {served} request(s)")
+
+
 @cli.command()
 def doctor(
     as_json: bool = typer.Option(

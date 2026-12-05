@@ -869,8 +869,18 @@ class MCPServerConfig(BaseModel):
     risk: Literal["low", "medium", "high"] = "medium"
 
 
+class MCPServeConfig(BaseModel):
+    """The `leo tools serve` MCP endpoint. Off by default: anything that can
+    spawn the binary with this flag on gets tool access, so the operator must
+    turn it on deliberately."""
+
+    enabled: bool = False
+    max_risk: Literal["low", "medium", "high"] = "medium"
+
+
 class MCPConfig(BaseModel):
     servers: dict[str, MCPServerConfig] = Field(default_factory=dict)
+    serve: MCPServeConfig = Field(default_factory=MCPServeConfig)
 
 
 class Settings(BaseModel):
@@ -895,8 +905,9 @@ class Settings(BaseModel):
     computer: ComputerConfig = Field(default_factory=ComputerConfig)
     channels: ChannelsConfig = Field(default_factory=ChannelsConfig)
     plugins: PluginsConfig = Field(default_factory=PluginsConfig)
-    # MCP servers whose tools join the normal registry (mcp_ prefix, same
-    # permissions/audit path as native tools). stdio transport only.
+    # MCP integration: outbound client servers (mcp.servers, tools join the
+    # normal registry with an mcp_ prefix) and the opt-in stdio endpoint
+    # exposing LEO's own tools (mcp.serve).
     mcp: MCPConfig = Field(default_factory=MCPConfig)
     # Tool-executing rounds one chat turn may use before it must answer. Bounded
     # so a runaway loop cannot burn a budget, but large enough for the normal
