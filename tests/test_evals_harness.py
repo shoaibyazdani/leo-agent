@@ -8,7 +8,7 @@ a harness that cannot fail is not a harness.
 
 from __future__ import annotations
 
-from evals.runner import Case, run_all, run_case
+from evals.runner import Case, exit_code, run_all, run_case
 from evals.runner import _check_reply, _check_tool_called
 
 
@@ -51,3 +51,16 @@ def test_tool_check_reads_the_audit_not_the_reply() -> None:
     case = Case(id="x", prompt="", script=[], expect={"tool_called": "calculator"})
     assert _check_tool_called(case, {"audit_rows": [{"tool": "calculator"}]}) == []
     assert _check_tool_called(case, {"audit_rows": []}) != []
+
+
+
+async def test_filter_with_no_matches_is_a_failure_not_a_pass() -> None:
+    """`--filter` matching nothing must exit non-zero.
+
+    A typo in a CI gate — `--filter calculatr` — previously produced
+    "0/0 eval cases passed" and exit 0: the gate passed because nothing ran.
+    An empty case set is a failure of the run, not a vacuous success.
+    """
+    report = await run_all(filter_text="no-case-matches-this-string-xyzzy")
+    assert report["total"] == 0
+    assert exit_code(report) == 1

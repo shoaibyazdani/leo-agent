@@ -305,7 +305,17 @@ def main(argv: list[str] | None = None) -> int:
             f"{report['passed']}/{report['total']} eval cases passed "
             f"(report: {REPORT_PATH})"
         )
-    return 0 if report["failed"] == 0 else 1
+    return exit_code(report)
+
+
+def exit_code(report: dict[str, Any]) -> int:
+    """0 only when cases ran and every one passed.
+
+    An empty case set exits 1 on purpose: a ``--filter`` typo must not turn a
+    CI gate green by matching nothing ("0/0 passed" is a broken gate, not a
+    vacuous success).
+    """
+    return 0 if report["failed"] == 0 and report["total"] > 0 else 1
 
 
 if __name__ == "__main__":
