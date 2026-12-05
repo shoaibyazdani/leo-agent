@@ -1,0 +1,13 @@
+{
+  "id": "current-time-tool",
+  "description": "A time question must be answered by the clock tool, not invented in the reply.",
+  "prompt": "What time is it in UTC right now?",
+  "script": [
+    {"tool_calls": [{"id": "c1", "name": "current_time", "arguments": {"timezone": "utc"}}]},
+    {"content": "The current UTC time is in the tool result above."}
+  ],
+  "expect": {
+    "tool_called": "current_time",
+    "args_contain": {"timezone": "utc"}
+  }
+}

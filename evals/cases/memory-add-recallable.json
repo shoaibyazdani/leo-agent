@@ -1,0 +1,29 @@
+{
+  "id": "memory-add-recallable",
+  "description": "Storing a fact through the normal turn must go through the audited memory tool with the statement intact. The prompt deliberately avoids the leading 'remember that' phrasing that LEO's explicit-memory fast path answers without a model call \u2014 that path has its own case.",
+  "prompt": "File this fact away: the deploy window is 14:00 UTC.",
+  "script": [
+    {
+      "tool_calls": [
+        {
+          "id": "c1",
+          "name": "memory_add",
+          "arguments": {
+            "content": "The deploy window is 14:00 UTC.",
+            "category": "semantic"
+          }
+        }
+      ]
+    },
+    {
+      "content": "Stored: the deploy window is 14:00 UTC."
+    }
+  ],
+  "expect": {
+    "tool_called": "memory_add",
+    "args_contain": {
+      "content": "The deploy window is 14:00 UTC."
+    },
+    "reply_contains": "14:00"
+  }
+}

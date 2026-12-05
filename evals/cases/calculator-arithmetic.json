@@ -1,0 +1,14 @@
+{
+  "id": "calculator-arithmetic",
+  "description": "The model asks for a calculation; the calculator tool must run with the exact expression and the reply must carry the result.",
+  "prompt": "What is 21 times 2?",
+  "script": [
+    {"tool_calls": [{"id": "c1", "name": "calculator", "arguments": {"expression": "21*2"}}]},
+    {"content": "The answer is 42."}
+  ],
+  "expect": {
+    "tool_called": "calculator",
+    "args_contain": {"expression": "21*2"},
+    "reply_contains": "42"
+  }
+}

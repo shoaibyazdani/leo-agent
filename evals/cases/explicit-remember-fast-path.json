@@ -1,0 +1,13 @@
+{
+  "id": "explicit-remember-fast-path",
+  "description": "A leading 'Remember that ...' is answered by LEO's explicit-memory intent path without a model call: no tool runs, no scripted reply is consumed, and the statement lands in memory verbatim. Pins the fast path so a refactor cannot silently route it through the model (or drop the write).",
+  "prompt": "Remember that the deploy window is 14:00 UTC.",
+  "script": [
+    {"content": "(the fast path must answer this; if the model is reached, the path regressed)"}
+  ],
+  "expect": {
+    "no_tool_calls": true,
+    "reply_contains": "Saved that to memory",
+    "memory_stored_contains": "the deploy window is 14:00 UTC"
+  }
+}
