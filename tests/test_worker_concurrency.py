@@ -16,6 +16,7 @@ brain: no admission is answered twice.
 from __future__ import annotations
 
 import asyncio
+import json
 import weakref
 
 import httpx
@@ -349,7 +350,14 @@ async def test_worker_loops_keep_one_turn_per_conversation(monkeypatch):
         worker_module.GatewayClient = original
 
     assert answered == 2
-    assert brain.seen == ["first", "second"]
+    # The order asks APPEND is scheduler-dependent: two independent loops
+    # claim in admission order (the store's ORDER BY created_at ASC, asserted
+    # deterministically in test_claim_order_follows_created_at), but which
+    # loop reaches ask() first is not a guarantee anything makes. The
+    # invariants this test owns are: both turns answered, never overlapping
+    # in one conversation. Asserting the append order here made CI flaky
+    # under load (['second', 'first'] inversions).
+    assert sorted(brain.seen) == ["first", "second"]
     assert brain.peak_overlap == 1, "two worker loops ran turns of one chat together"
 
 
@@ -389,3 +397,32 @@ async def test_rows_without_a_route_do_not_share_one_lock(monkeypatch):
     assert answered == 2
     assert sorted(brain.asked) == ["first", "second"]
     assert brain.both_started.is_set(), "conversation-less rows serialized behind one key"
+
+
+async def test_claim_order_follows_created_at():
+    """Admission-order fairness lives at the store: claims come out in
+    created_at order, deterministically — that is the guarantee the worker
+    relies on, and the one worth asserting strictly."""
+    store = GatewayStore()
+    ids: list[str] = []
+    for index, text in enumerate(("first", "second")):
+        admission_id, _ = await store.admit(
+            channel="telegram", subject="1", payload=payload(str(index), text),
+        )
+        ids.append(admission_id)
+    for index, admission_id in enumerate(ids):
+        from leo import db
+
+        await db.execute(
+            "UPDATE gateway_queue SET created_at=? WHERE admission_id=?",
+            (f"2026-01-01T00:00:0{index}+00:00", admission_id),
+        )
+    first = await store.claim("w1", lease_seconds=30)
+    second = await store.claim("w2", lease_seconds=30)
+    assert first is not None and second is not None
+    texts = [
+        (row["payload"]["text"] if isinstance(row["payload"], dict)
+         else json.loads(row["payload"])["text"])
+        for row in (first, second)
+    ]
+    assert texts == ["first", "second"]
