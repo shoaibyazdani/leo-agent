@@ -107,8 +107,29 @@ def _require_list(raw: dict[str, Any], key: str, source: Path) -> tuple[str, ...
     return tuple(dict.fromkeys(stripped))
 
 
+# A manifest is a few dozen lines. These caps are not polish: PyYAML expands
+# anchors/aliases into a full object graph in memory, so a 40-byte manifest
+# can demand gigabytes before ``safe_load`` returns. The size cap bounds the
+# input; the alias cap bounds graph reuse, which is the expansion primitive.
+MAX_MANIFEST_BYTES = 256 * 1024
+MAX_ANCHORS_AND_ALIASES = 100
+
+
 def parse_manifest(data: bytes, source: Path) -> PluginRecord:
     """Parse and validate one manifest's bytes; raise on the first bad field."""
+    if len(data) > MAX_MANIFEST_BYTES:
+        raise PluginManifestError(
+            f"{source}: manifest is {len(data)} bytes; the limit is "
+            f"{MAX_MANIFEST_BYTES} — a plugin manifest is not a data file"
+        )
+    anchors = data.count(b"&")
+    aliases = data.count(b"*")
+    if anchors + aliases > MAX_ANCHORS_AND_ALIASES:
+        raise PluginManifestError(
+            f"{source}: too many YAML anchors/aliases ({anchors + aliases}; "
+            f"limit {MAX_ANCHORS_AND_ALIASES}) — alias expansion is the one "
+            "way a small file can blow up the parser, so it is bounded"
+        )
     try:
         raw = yaml.safe_load(data.decode("utf-8"))
     except (yaml.YAMLError, UnicodeDecodeError) as exc:
@@ -170,12 +191,16 @@ def _digest_payload(data: bytes) -> bytes:
     """The bytes a manifest digest covers: everything except the digest line.
 
     A digest over a file that contains the digest is self-referential and
-    therefore uncomputable, so the line carrying it is excluded. Removing one
-    known line is deterministic, which is all an integrity check needs.
+    therefore uncomputable, so the line carrying it is excluded. Only the
+    top-level ``digest:`` line is excluded — the line must start at column 0
+    — because an indented ``digest:`` inside a block scalar (say, inside a
+    multi-line description) is manifest *content* and must affect the hash.
+    Removing one known line is deterministic, which is all an integrity check
+    needs.
     """
     return b"\n".join(
         line for line in data.split(b"\n")
-        if not line.strip().lower().startswith(b"digest:")
+        if not line.lower().startswith(b"digest:")
     )
 
 

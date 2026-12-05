@@ -189,15 +189,20 @@ def test_unknown_channel_reference_is_dropped(live_registry: ToolRegistry) -> No
     assert any("carrier_pigeon" in problem for problem in problems)
 
 
-def test_mcp_declaration_is_recorded_but_honest(live_registry: ToolRegistry) -> None:
+def test_mcp_declaration_is_inert_but_does_not_veto_the_plugin(
+    live_registry: ToolRegistry,
+) -> None:
+    """An MCP wish-list must not veto the tools/channels that resolve today."""
     record = parse_manifest(
-        b"name: future\nversion: 1.0.0\nmcp_servers: [github]\n",
+        b"name: future\nversion: 1.0.0\nmcp_servers: [github]\n"
+        b"tools: [calculator]\n",
         Path("plugin.yaml"),
     )
     resolved, problems = resolve_plugins(
         [record], registry=live_registry, tool_roster={}, channel_names=[]
     )
-    assert resolved == []
+    assert [r.name for r in resolved] == ["future"]
+    assert resolved[0].mcp_servers == ("github",)
     assert any("no MCP client yet" in problem for problem in problems)
 
 
@@ -212,6 +217,37 @@ def test_registrar_module_reference_resolves(live_registry: ToolRegistry) -> Non
     )
     assert not problems
     assert resolved[0].resolved_tools == ("git_tools",)
+
+
+def test_digest_ignores_only_the_top_level_digest_line(tmp_path: Path) -> None:
+    """An indented `digest:` inside a block scalar is content, not metadata."""
+    from leo.plugins.manifest import _digest_payload
+
+    body = b"description: |\n  digest: not-metadata\n  more text\n"
+    payload = _digest_payload(body)
+    # The indented line stays in the hashed payload...
+    assert b"digest: not-metadata" in payload
+    # ...while a column-0 digest line is excluded.
+    assert _digest_payload(b"digest: sha256:abc\n" + body) == body
+
+
+def test_oversized_manifest_is_rejected() -> None:
+    from leo.plugins.manifest import MAX_MANIFEST_BYTES
+
+    with pytest.raises(PluginManifestError, match="limit"):
+        parse_manifest(
+            b"name: ok\nversion: 1.0.0\ndescription: " + b"x" * (MAX_MANIFEST_BYTES + 1),
+            Path("plugin.yaml"),
+        )
+
+
+def test_alias_bomb_is_rejected() -> None:
+    from leo.plugins.manifest import MAX_ANCHORS_AND_ALIASES
+
+    bomb = (b"name: ok\nversion: 1.0.0\ntools: [calculator]\ndescription: "
+            + b"*a " * (MAX_ANCHORS_AND_ALIASES + 1))
+    with pytest.raises(PluginManifestError, match="anchors/aliases"):
+        parse_manifest(bomb, Path("plugin.yaml"))
 
 
 def test_load_and_resolve_end_to_end(tmp_path: Path, live_registry: ToolRegistry) -> None:

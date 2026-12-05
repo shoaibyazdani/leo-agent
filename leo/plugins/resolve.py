@@ -79,11 +79,14 @@ def resolve_plugins(
             bad.append(f"channels {', '.join(unknown_channels)} are not real adapters")
         if record.mcp_servers:
             # MCP support does not exist yet; declaring servers is allowed so a
-            # manifest can be written today, but the honest answer is that
-            # nothing is served until leo.tools has an MCP client.
-            bad.append(
-                "mcp_servers are declared but LEO has no MCP client yet; the "
-                "references are recorded and inert"
+            # manifest can be written today. The references are recorded and
+            # inert, and the plugin still loads with whatever tools and
+            # channels it declares — an MCP wish-list must not veto the parts
+            # of the manifest that resolve today.
+            problems.append(
+                f"plugin {record.name!r} ({record.path}): mcp_servers "
+                f"{', '.join(record.mcp_servers)} are declared but LEO has no "
+                "MCP client yet; the references are recorded and inert"
             )
         if bad:
             problems.append(
