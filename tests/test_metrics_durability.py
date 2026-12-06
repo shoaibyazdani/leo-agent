@@ -139,6 +139,16 @@ async def test_metrics_bad_bound_is_a_value_error(seeded_metrics) -> None:
     with pytest.raises(ValueError, match="ISO-8601"):
         await app.metrics(after="not-a-timestamp")
 
+
+@pytest.mark.parametrize("bound", ["2026-01-01T00:00:00", "2026-01-01"])
+async def test_naive_bounds_are_rejected(bound: str, seeded_metrics) -> None:
+    """A value without an offset is not an instant; local time must not leak in."""
+    from leo.core import LeoApp
+
+    app = LeoApp.__new__(LeoApp)
+    with pytest.raises(ValueError, match="timezone offset"):
+        await app.metrics(after=bound)
+
 @pytest.fixture
 async def offline_app(monkeypatch: pytest.MonkeyPatch):
     """A real initialized app bound into the API module (test_api.py's pattern)."""
@@ -169,6 +179,11 @@ async def test_metrics_api_rejects_a_bad_bound_with_400(offline_app) -> None:
         response = await client.get("/metrics", params={"after": "not-a-timestamp"})
         assert response.status_code == 400
         assert "ISO-8601" in response.text
+        naive = await client.get(
+            "/metrics", params={"after": "2026-01-01T00:00:00"}
+        )
+        assert naive.status_code == 400
+        assert "timezone offset" in naive.text
         ok = await client.get("/metrics", params={"after": "2026-01-01T00:00:00+00:00"})
         assert ok.status_code == 200
         assert ok.json()["window"]["after"] == "2026-01-01T00:00:00+00:00"

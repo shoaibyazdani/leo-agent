@@ -6613,27 +6613,30 @@ class LeoApp:
         ValueError propagates so the API layer answers 400 instead of
         silently ignoring a typo.
         """
+        normalized: dict[str, str] = {}
         for name, bound in (("after", after), ("before", before)):
             if bound is None:
                 continue
             try:
-                datetime.fromisoformat(bound.replace("Z", "+00:00"))
+                parsed = datetime.fromisoformat(bound.replace("Z", "+00:00"))
             except ValueError as exc:
                 raise ValueError(
                     f"{name} must be an ISO-8601 timestamp, got {bound!r}"
                 ) from exc
+            if parsed.tzinfo is None:
+                # A naive value is not an instant: astimezone() would read it
+                # in the host's local zone and silently shift the window.
+                raise ValueError(
+                    f"{name} must include a timezone offset or Z, got {bound!r}"
+                )
+            # Canonical UTC form in the exact shape utcnow() writes, so the
+            # plain indexed predicates compare correctly for Z cursors,
+            # non-UTC offsets and same-second microseconds alike. The default
+            # timespec (microseconds dropped when zero) matters: forcing
+            # '.000000' would sort an exact-second stored row ('...02+00:00')
+            # before an equal-instant upper bound and wrongly include it.
+            normalized[name] = parsed.astimezone(UTC).isoformat()
         limit = max(1, min(int(limit), 5000))
-
-        def normalize(bound: str) -> str:
-            """Canonical UTC form in the exact shape utcnow() writes, so the
-            plain indexed predicates (column > ?) compare correctly for Z
-            cursors, non-UTC offsets and same-second microseconds alike.
-            The default timespec (microseconds dropped when zero) matters:
-            forcing '.000000' would sort an exact-second stored row
-            ('...02+00:00') before an equal-instant upper bound and wrongly
-            include it."""
-            parsed = datetime.fromisoformat(bound.replace("Z", "+00:00"))
-            return parsed.astimezone(UTC).isoformat()
 
         def window(column: str) -> tuple[str, list[Any]]:
             # Plain predicates on the bare column so idx_usage_ts and
@@ -6641,10 +6644,11 @@ class LeoApp:
             # julianday() turned every windowed /metrics request into a scan
             # plus sort, the opposite of what keyset pagination is for.
             clauses, params = [], []
-            for op, bound in ((">", after), ("<", before)):
+            for op, bound in ((">", normalized.get("after")),
+                              ("<", normalized.get("before"))):
                 if bound is not None:
                     clauses.append(f"{column} {op} ?")
-                    params.append(normalize(bound))
+                    params.append(bound)
             return (" AND " + " AND ".join(clauses) if clauses else ""), params
 
         m_where, m_params = window("ts")
