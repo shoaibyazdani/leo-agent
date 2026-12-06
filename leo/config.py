@@ -857,9 +857,21 @@ class PluginsConfig(BaseModel):
 
 
 class MCPServerConfig(BaseModel):
-    """One configured MCP server. ``env`` holds variable NAMES, never values."""
+    """One configured MCP server.
 
-    command: str
+    ``env`` and ``headers`` hold variable NAMES, never values: secrets stay in
+    the private env file and are read at request time.
+
+    Two transports: ``stdio`` (a child process; ``command``/``args``) and
+    ``http`` (streamable HTTP; ``url``). A plain-http URL is only allowed for
+    loopback hosts, and redirects are never followed — a redirect is the
+    classic SSRF escape from a URL allowlist.
+    """
+
+    transport: Literal["stdio", "http"] = "stdio"
+    url: str = ""
+    headers: list[str] = Field(default_factory=list)
+    command: str = ""
     args: list[str] = Field(default_factory=list)
     env: list[str] = Field(default_factory=list)
     enabled: bool = True
