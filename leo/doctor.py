@@ -227,6 +227,35 @@ def _channels_check(settings: Settings) -> _Check:
     return _Check("channels", run)
 
 
+def _stt_check() -> _Check:
+    """Voice-note transcription readiness, offline (no tokens spent).
+
+    A closed switch is a deliberate configuration, not a defect, so it reports
+    ok with the exact variable to set. An enabled-but-unusable setup is a
+    failure naming the missing half, because that is the case that silently
+    turns every voice note into "please send text".
+    """
+
+    def run() -> tuple[bool, str]:
+        try:
+            from .integrations.transcription import stt_status
+        except Exception as exc:  # noqa: BLE001 - report, never crash doctor
+            return False, f"transcription module unavailable: {type(exc).__name__}"
+        status = stt_status()
+        detail = (
+            f"enabled={status['enabled']} provider={status['provider'] or '-'} "
+            f"kind={status['kind'] or '-'} model={status['model']} "
+            f"audio_block={status['audio_block']}"
+        )
+        if status["ready"]:
+            return True, "voice notes will be transcribed; " + detail
+        if not status["enabled"]:
+            return True, "voice transcription disabled (deliberate); " + detail
+        return False, status["reason"] + "; " + detail
+
+    return _Check(name="voice", run=run)
+
+
 def run_diagnostics(
     settings: Settings,
     *,
@@ -256,6 +285,7 @@ def run_diagnostics(
         _db_check(settings),
         _service_check(status),
         _channels_check(settings),
+        _stt_check(),
     ]
     results: list[CheckResult] = []
     for check in checks:

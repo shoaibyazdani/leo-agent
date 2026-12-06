@@ -434,11 +434,12 @@ class Gateway:
                 ):
                     # A voice note with no words would otherwise become a blank
                     # turn: the brain is asked to answer nothing. Say what
-                    # happened so the operator gets a reply instead of silence.
-                    from .transcription import VOICE_UNAVAILABLE_NOTE
+                    # happened — with the actual reason, so a closed switch and
+                    # a provider problem are not the same unhelpful sentence.
+                    from .transcription import voice_unavailable_note
 
                     message = message.model_copy(
-                        update={"text": VOICE_UNAVAILABLE_NOTE}
+                        update={"text": voice_unavailable_note()}
                     )
             prepared.append(
                 _Prepared(

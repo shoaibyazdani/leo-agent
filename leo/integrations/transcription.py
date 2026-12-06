@@ -155,6 +155,90 @@ def _transport() -> tuple[str | None, str | None, dict[str, str]]:
     return endpoint, token, headers
 
 
+def stt_status() -> dict[str, Any]:
+    """Offline readiness of voice transcription — the operator-facing facts.
+
+    Every value comes from config and the environment; no network call is
+    made, so `/doctor` can report this without spending tokens. ``ready`` is
+    the single verdict: enabled AND a resolvable OpenAI-compatible surface AND
+    a credential.
+    """
+    enabled = voice_transcription_enabled()
+    endpoint, token, _headers = _transport()
+    model = os.getenv("LEO_STT_MODEL") or DEFAULT_MODEL
+    block_mode = (os.getenv(AUDIO_BLOCK_ENV) or "input_audio").strip().lower()
+    provider = ""
+    kind = ""
+    try:
+        from ..config import Settings
+
+        settings = Settings.load()
+        cfg = settings.models.providers.get(settings.models.default)
+        if cfg is None and settings.models.providers:
+            cfg = next(iter(settings.models.providers.values()))
+        if cfg is not None:
+            provider = settings.models.default
+            kind = str(cfg.kind or "")
+    except Exception:  # noqa: BLE001 - a broken config is reported as unresolved
+        pass
+    if not enabled:
+        reason = f"disabled: set {STT_ENABLED_ENV}=true to opt in (spends tokens)"
+    elif not endpoint:
+        reason = (
+            f"no OpenAI-compatible surface for provider {provider or '?' } "
+            f"(kind={kind or '?'}): the Anthropic surface rejects audio, so "
+            "transcription needs an openai-compatible provider or a base_url "
+            "ending in /anthropic on the same gateway"
+        )
+    elif not token:
+        reason = "no credential for the transcription request (api_key_env unset or empty)"
+    else:
+        reason = ""
+    return {
+        "enabled": enabled,
+        "ready": bool(enabled and endpoint and token),
+        "reason": reason,
+        "provider": provider,
+        "kind": kind,
+        "endpoint": endpoint or "",
+        "model": model,
+        "audio_block": block_mode,
+    }
+
+
+def voice_unavailable_note() -> str:
+    """The reply for a voice note LEO could not read — with the actual reason.
+
+    The old constant said only "disabled", so a provider problem and a closed
+    switch produced the same sentence and neither was actionable.
+    """
+    status = stt_status()
+    if status["ready"]:
+        return (
+            "[voice note received, but transcription failed — check the log for "
+            "the HTTP/download error, then send text if it repeats]"
+        )
+    return (
+        f"[voice note received; transcription is not available: "
+        f"{status['reason']}. Send text instead]"
+    )
+
+
+def transcribe_audio(
+    raw: bytes,
+    mime: str,
+    name: str = "voice.ogg",
+    *,
+    model: str | None = None,
+    base_url: str | None = None,
+    prompt: str | None = None,
+    client: httpx.AsyncClient | None = None,
+) -> str | None:
+    """Transcribe audio bytes to text. Returns ``None`` on any failure.
+
+    Voice transcription is opt-in (``LEO_STT_ENABLED=true``); when it is off
+    this returns before resolving a provider or making any network call.
+    """
 async def transcribe_audio(
     raw: bytes,
     mime: str,
