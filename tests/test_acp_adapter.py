@@ -11,6 +11,7 @@ prompt blocks are refused with the capability named.
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import io
 import json
@@ -186,3 +187,70 @@ async def test_stdio_framing_roundtrip_over_a_real_pipe(app) -> None:
 
     assert served == 1  # the cancel notification gets no response
     assert lines[0]["result"]["agentCapabilities"]["loadSession"] is False
+
+
+# -- cancellation --------------------------------------------------------------
+
+class _BlockedRouter:
+    """A provider that never yields: the turn hangs until a stop wakes it."""
+
+    last_stream_content = ""
+    last_stream_provider = "eval"
+    last_stream_usage = None
+    last_stream_finish_reason = None
+    providers: dict = {}
+
+    def __init__(self) -> None:
+        self.started = asyncio.Event()
+
+    async def stream(self, request):  # pragma: no cover - exercised via task
+        # An async GENERATOR (the router contract): blocks forever on the
+        # first __anext__, so only a stop can end the turn.
+        self.started.set()
+        await asyncio.Event().wait()
+        yield ""
+
+    async def complete(self, request):  # pragma: no cover
+        raise AssertionError("the streaming path must be used")
+
+
+async def test_cancel_stops_a_blocked_turn_and_reports_cancelled(app, monkeypatch):
+    """session/cancel must stop the REAL turn, not just note a flag.
+
+    The reviewer's repro: a provider blocked forever never yields another
+    event, so an in-loop flag check between events would never fire. The
+    adapter must call request_turn_stop, which wakes the stop event and
+    marks the durable run cancelled; the prompt then returns stopReason
+    'cancelled' without waiting for the next provider event.
+    """
+    import asyncio as _asyncio
+
+    router = _BlockedRouter()
+    monkeypatch.setattr(app, "router", router)
+
+    session = ACPSession(app)
+    notes: list[dict] = []
+
+    async def notify(payload: dict) -> None:
+        notes.append(payload)
+
+    reply = await session.handle(
+        {"jsonrpc": "2.0", "id": 1, "method": "session/new", "params": {}},
+        notify=notify,
+    )
+    session_id = reply["result"]["sessionId"]
+
+    prompt_task = _asyncio.create_task(session.handle({
+        "jsonrpc": "2.0", "id": 2, "method": "session/prompt",
+        "params": {"sessionId": session_id,
+                   "prompt": [{"type": "text", "text": "think forever"}]},
+    }, notify=notify))
+    await _asyncio.wait_for(router.started.wait(), timeout=5)
+
+    # Cancel while the provider is blocked, then the prompt must finish.
+    await session.handle({
+        "jsonrpc": "2.0", "method": "session/cancel",
+        "params": {"sessionId": session_id},
+    }, notify=notify)
+    reply = await _asyncio.wait_for(prompt_task, timeout=10)
+    assert reply["result"]["stopReason"] == "cancelled"

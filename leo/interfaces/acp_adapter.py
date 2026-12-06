@@ -54,6 +54,9 @@ class ACPSession:
         self.app = app
         self.sessions: dict[str, str] = {}  # acp session id -> leo conversation id
         self.cancelled: set[str] = set()
+        # Cancels that arrived before run.started bound a conversation; they
+        # are issued as real stops the moment the id exists.
+        self.pending_cancels: set[str] = set()
 
     async def handle(
         self, message: dict[str, Any], *, notify: Any
@@ -79,6 +82,17 @@ class ACPSession:
         if method == "session/cancel":
             session_id = str(params.get("sessionId") or "")
             self.cancelled.add(session_id)
+            # Recording the id alone does nothing to a running turn: the
+            # stream loop only checks between events, so a blocked model or
+            # tool call would run to completion. request_turn_stop is what
+            # wakes the turn's stop event and marks the durable run
+            # cancelled. If no conversation is bound yet (cancel raced the
+            # first prompt), hold it and issue the stop as soon as one is.
+            conversation_id = self.sessions.get(session_id) or ""
+            if conversation_id:
+                await self.app.request_turn_stop(conversation_id, requested_by="acp")
+            else:
+                self.pending_cancels.add(session_id)
 
     async def _dispatch(
         self, method: str, params: dict[str, Any], notify: Any
@@ -166,6 +180,13 @@ class ACPSession:
                 if new_conversation:
                     self.sessions[session_id] = new_conversation
                     conversation_id = new_conversation
+                    # A cancel that arrived before the binding now takes
+                    # effect as a real stop.
+                    if session_id in self.pending_cancels:
+                        self.pending_cancels.discard(session_id)
+                        await self.app.request_turn_stop(
+                            new_conversation, requested_by="acp"
+                        )
             elif kind == "message.delta":
                 delta = str(event.get("delta") or "")
                 if delta:
@@ -187,9 +208,11 @@ class ACPSession:
                      "status": "completed" if event.get("success") else "failed"},
                 ))
             elif kind == "message.finished":
-                # message.finished carries no conversation id; run.started
-                # above already bound the session to the durable thread.
-                pass
+                # A turn stopped through request_turn_stop ends with a
+                # message.finished whose status is 'cancelled' - that, not
+                # only the local flag, is the truth about what happened.
+                if str(event.get("status") or "") == "cancelled":
+                    stop_reason = "cancelled"
         return {"stopReason": stop_reason}
 
     def _update(self, session_id: str, kind: str, fields: dict[str, Any]) -> dict[str, Any]:
