@@ -80,6 +80,13 @@ def _fetch(url: str, method: str = "GET"):
         return exc.code, dict(exc.headers), exc.read()
     except urllib.error.URLError:
         return None, {}, b""
+    except OSError:
+        # The preview server closes a short-lived socket while the client is
+        # still reading, which surfaces as ConnectionResetError (an OSError
+        # subclass) rather than HTTPError on a loaded CI runner. "Could not
+        # fetch" is the honest answer and is what an expired URL should look
+        # like.
+        return None, {}, b""
 
 
 def _fetch_host(url: str, host: str, method: str = "GET"):

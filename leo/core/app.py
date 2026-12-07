@@ -1409,6 +1409,14 @@ class LeoApp:
                     "task_id": getattr(task, "id", None),
                     "correlation_id": context.get("correlation_id"),
                     "schedule_payload": context.get("schedule_payload"),
+                    # The worker needs to know it is unattended: the executor
+                    # refuses side effects for this turn, so the prompt states the
+                    # constraint instead of letting the model learn it by denial.
+                    "unattended": "scheduled",
+                    # The schedule chose this agent. Passing it stops a keyword
+                    # re-selection from re-delegating a one-line reminder to a
+                    # specialist that cannot satisfy the evidence gate.
+                    "owner_agent": owner,
                     **prepared.context,
                 },
                 verify=verify,

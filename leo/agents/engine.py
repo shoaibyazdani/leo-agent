@@ -522,6 +522,19 @@ class AgentEngine:
         return score
 
     async def _select_agent(self, objective: str, context: Mapping[str, Any]) -> str:
+        # A schedule already decided who runs this work (``owner_agent``). A
+        # keyword/planner re-selection is what sent a one-line reminder to the
+        # architecture agent and produced two failed child tasks for one fire.
+        pinned_agent = str(context.get("owner_agent") or "").strip()
+        if pinned_agent:
+            return pinned_agent
+        # An owner-less scheduled run must not be keyword-routed at all. Most
+        # stored schedules carry no ``owner_agent`` (7 of 8 live), so the pin
+        # above is a no-op for them; letting the matcher choose sends a reminder
+        # whose text matches "design" to a specialist that needs evidence and
+        # fails. ``general`` answers the objective with no specialisation.
+        if str(context.get("unattended") or "").strip():
+            return "general"
         if hasattr(self.router, "select_agent"):
             chosen = await self.router.select_agent(objective, context=dict(context))
             if chosen:
@@ -717,6 +730,7 @@ class AgentEngine:
         ``cannot fail terminal task``, and the state-machine error overwrote the
         real failure reason in the task's error list.
         """
+
         await self._settle_active(task_id, error=error)
 
     async def _complete_if_active(
@@ -1195,10 +1209,25 @@ class AgentEngine:
                 "source": "context",
             }
         reasoning = selection_from_context(explicit) or current_reasoning()
+        # A scheduled/background run has no operator watching it. Say so in the
+        # prompt: the executor refuses side effects for an unattended turn, and a
+        # model that discovers this by being denied twice tends to answer with
+        # the plan it could not execute. Stating the constraint up front keeps the
+        # answer on the work that IS allowed.
+        unattended = str(request.context.get("unattended") or "").strip()
+        constraint = ""
+        if unattended:
+            constraint = (
+                "\nNo operator is attached to this run. Read-only local inspection "
+                "and HTTP fetches (read_file, list_files, search_files, http_get, "
+                "http_json) are allowed; writes, shells, outbound sends, web search "
+                "and file edits are refused. Answer with the deliverable itself — "
+                "never a plan, design or proposal for work you cannot perform."
+            )
         llm_request = ModelRequest(
             messages=[ChatMessage(role="user", content=(
                 f"You are {spec.name}. {spec.purpose}\nObjective: {request.objective}\n"
-                f"Context: {context_text}"
+                f"Context: {context_text}{constraint}"
             ))],
             task_category=spec.id,
             task_id=context.get("task_id"),
