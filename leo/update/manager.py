@@ -1,0 +1,528 @@
+"""The update pipeline: refuse, lock, record, snapshot, move, verify, restart.
+
+This module is deliberately UI-free. It returns plain reports; the slash
+command renders them, tests drive them directly, and an automation could do the
+same. The order of operations is the safety property:
+
+1. preconditions and fast-forward check (read-only),
+2. exclusive lock (a second updater refuses instead of racing),
+3. durable receipt (so a dead process still leaves an explanation),
+4. database snapshot (a code rollback must not lose data),
+5. ``git merge --ff-only``,
+6. dependency install - a failure stops here, *no restart*,
+7. detached verification supervisor, then the restart.
+
+Nothing after step 5 is allowed to claim more than it knows: an update that has
+not been confirmed by the supervisor is reported unverified, and one whose
+supervisor could not be spawned says so.
+"""
+
+from __future__ import annotations
+
+import os
+import shutil
+import signal
+import subprocess
+from dataclasses import dataclass, field
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Callable
+
+from .guard import GitRunner, UpdateRefused, plan_update
+from .lock import LockHeld, UpdateLock, lock_path
+from .receipt import ReceiptStore, utcnow
+from .snapshot import snapshot_database
+from . import verify
+
+# Receipt step names, kept stable so status/history and the standalone
+# supervisor describe the same pipeline.
+STEPS = ("guard", "snapshot", "merge", "deps", "verify", "restart", "rollback")
+
+
+@dataclass
+class UpdateDeps:
+    """Everything the manager touches outside its own modules.
+
+    Tests inject fakes; the slash command injects LEO's real helpers. Defaults
+    exist so a caller only has to provide the root, the home and git.
+    """
+
+    install_root: Path
+    home: Path
+    git: GitRunner
+    restart_targets: Callable[[], tuple[list[str], str]] | None = None
+    spawn_restart: Callable[[list[str], int], bool] | None = None
+    db_path: Callable[[], Path | None] | None = None
+    now: Callable[[], datetime] = utcnow
+    popen: Callable[..., Any] | None = None
+    which: Callable[[str], str | None] | None = None
+    install_deps: Callable[[Path], tuple[bool, str]] | None = None
+    restart_delay: Callable[[], int] | None = None
+
+
+@dataclass
+class UpdateReport:
+    """Outcome of one manager call, rendered verbatim by the command layer."""
+
+    ok: bool
+    updated: bool
+    message: str
+    data: dict[str, Any] = field(default_factory=dict)
+
+
+def _venv_python(root: Path) -> Path:
+    """The install's interpreter; Windows venvs use Scripts/python.exe."""
+    if os.name == "nt":  # pragma: no cover - Windows only
+        return Path(root) / ".venv" / "Scripts" / "python.exe"
+    return Path(root) / ".venv" / "bin" / "python"
+
+
+def _install_deps_default(root: Path) -> tuple[bool, str]:
+    """Reinstall the editable package into the install's venv.
+
+    Same command the command layer used before, so an operator's existing
+    habits and service files keep working.
+    """
+    try:
+        done = subprocess.run(  # noqa: S603 - fixed argv, no shell, no user input
+            ["uv", "pip", "install", "--python", str(_venv_python(root)), "-e", "."],
+            cwd=str(root), capture_output=True, text=True, timeout=900, check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return False, f"dependency install failed: {exc}"
+    if done.returncode == 0:
+        return True, "dependencies reinstalled"
+    tail = ((done.stderr or done.stdout or "").strip().splitlines() or ["no output"])[-5:]
+    return False, " | ".join(tail)[:500]
+
+
+def _terminate(pid: int | None) -> None:
+    """Best-effort stop of a supervisor that is no longer needed."""
+    if not pid or int(pid) == os.getpid():
+        return
+    try:
+        os.kill(int(pid), signal.SIGTERM)
+    except (OSError, ValueError):
+        pass
+
+
+def _manual_deps_command(root: Path, units: list[str] | None = None) -> str:
+    command = f"cd {root} && uv pip install --python {_venv_python(root)} -e ."
+    if units:
+        command += " && systemctl restart " + " ".join(units)
+    else:
+        command += " && /restart"
+    return command
+
+
+class UpdateManager:
+    """One install's updater. Stateless apart from its injected dependencies."""
+
+    def __init__(self, deps: UpdateDeps) -> None:
+        self.deps = deps
+
+    # -- small accessors -----------------------------------------------------
+    @property
+    def root(self) -> Path:
+        return Path(self.deps.install_root)
+
+    @property
+    def home(self) -> Path:
+        return Path(self.deps.home)
+
+    def _now(self) -> datetime:
+        return self.deps.now()
+
+    def _which(self, name: str) -> str | None:
+        return (self.deps.which or shutil.which)(name)
+
+    def _lock(self) -> UpdateLock:
+        return UpdateLock(lock_path(self.root, self.home))
+
+    def _units(self) -> tuple[list[str], str]:
+        return self.deps.restart_targets() if self.deps.restart_targets else ([], "none")
+
+    def _delay(self) -> int:
+        try:
+            return max(1, int(self.deps.restart_delay() if self.deps.restart_delay else 3))
+        except (TypeError, ValueError):
+            return 3
+
+    # -- read-only check -----------------------------------------------------
+    def check(self) -> UpdateReport:
+        """Report available updates without touching the checkout or a receipt."""
+        try:
+            target = plan_update(self.root, self.deps.git)
+        except UpdateRefused as exc:
+            return UpdateReport(False, False, str(exc), {**exc.data, "updated": False})
+
+        data = {**target.as_data(), "updated": False,
+                "commits": list(target.commits)}
+        if target.behind == 0:
+            return UpdateReport(
+                True, False,
+                f"Already up to date on {target.branch} ({target.head_short}).",
+                data,
+            )
+        commits = "\n".join(f"  • {line}" for line in target.commits[:8])
+        more = "\n  …" if target.behind > len(target.commits) else ""
+        return UpdateReport(
+            True, False,
+            f"{target.behind} update(s) available on {target.branch}:\n{commits}{more}"
+            "\n\nSend /update apply to install and restart.",
+            data,
+        )
+
+    # -- apply ---------------------------------------------------------------
+    def apply(self, *, no_snapshot: bool = False) -> UpdateReport:
+        lock = self._lock()
+        try:
+            lock.acquire()
+        except LockHeld as exc:
+            return UpdateReport(
+                False, False,
+                f"Update refused: {exc}. Wait for it to finish; remove the lock "
+                "only if you are sure no updater is running.",
+                {"updated": False, "locked": True, "holder": exc.holder},
+            )
+        try:
+            return self._apply_locked(no_snapshot=no_snapshot)
+        finally:
+            lock.release()
+
+    def _apply_locked(self, *, no_snapshot: bool) -> UpdateReport:
+        root, home = self.root, self.home
+        now = self._now()
+
+        # The lock only covers the pipeline itself, not the detached verifier
+        # that keeps watching after apply returns. A second apply while the
+        # previous update is still being verified would race two supervisors
+        # (each able to reset/restart) - refuse until the first one resolves.
+        store = ReceiptStore(home)
+        previous = store.latest()
+        if previous is not None and previous.display().get("outcome") == "running":
+            return UpdateReport(
+                False, False,
+                f"Update refused: update {previous.id} is still running or waiting "
+                f"for verification ({previous.path}). Check '/update status' and "
+                "retry when it finishes.",
+                {"updated": False, "receipt_id": previous.id, "running": True},
+            )
+
+        try:
+            target = plan_update(root, self.deps.git)
+        except UpdateRefused as exc:
+            return UpdateReport(False, False, str(exc), {**exc.data, "updated": False})
+
+        if target.behind == 0:
+            return UpdateReport(
+                True, False,
+                f"Already up to date on {target.branch} ({target.head_short}).",
+                {**target.as_data(), "updated": False},
+            )
+
+        receipt = store.create(
+            branch=target.branch, from_commit=target.head,
+            to_commit=target.target, now=now,
+        )
+        receipt.step(
+            "guard", "ok",
+            f"{target.head_short} -> {target.target_short} ({target.behind} commit(s))",
+            now=now,
+        )
+        base: dict[str, Any] = {
+            "root": str(root), "branch": target.branch, "behind": target.behind,
+            "commits": list(target.commits), "head": target.target_short,
+            "receipt": str(receipt.path), "receipt_id": receipt.id, "updated": False,
+        }
+
+        # -- snapshot --------------------------------------------------------
+        snapshot_path: Path | None = None
+        if no_snapshot:
+            receipt.followup(
+                "snapshot",
+                "--no-snapshot was passed: there is no database copy for this update",
+            )
+            receipt.step("snapshot", "skipped", "explicit --no-snapshot", now=now)
+        else:
+            db_path = self.deps.db_path() if self.deps.db_path else None
+            result = snapshot_database(db_path, home, target.head, now=now)
+            if not result.ok:
+                receipt.step("snapshot", "failed", result.reason, now=now)
+                receipt.finish("failed", now=now)
+                return UpdateReport(
+                    False, False,
+                    f"Update stopped: could not snapshot the database ({result.reason}). "
+                    "Nothing was changed. Re-run as '/update apply --no-snapshot' only if "
+                    "you accept that a failed update cannot restore the database.",
+                    {**base, "snapshot": None, "snapshot_error": result.reason},
+                )
+            snapshot_path = result.path
+            receipt.step(
+                "snapshot", "ok",
+                f"{result.path.name} ({result.size} bytes, pruned {result.pruned})",
+                now=now,
+            )
+        base["snapshot"] = str(snapshot_path) if snapshot_path else None
+
+        # -- move the code ---------------------------------------------------
+        code, out = self.deps.git("merge", "--ff-only", target.remote_ref, cwd=root)
+        if code != 0:
+            first = out.splitlines()[0] if out else "history diverged"
+            receipt.step("merge", "failed", first, now=now)
+            receipt.finish("failed", now=now)
+            return UpdateReport(
+                False, False,
+                f"Update stopped: {target.branch} cannot be fast-forwarded ({first}). "
+                "Nothing was changed.",
+                base,
+            )
+        receipt.step("merge", "ok", f"fast-forwarded to {target.target_short}", now=now)
+
+        # -- dependencies: failure means NO restart --------------------------
+        deps_ok = True
+        if target.deps_moved:
+            deps_ok, deps_detail = (self.deps.install_deps or _install_deps_default)(root)
+            receipt.update(deps_ok=deps_ok)
+            receipt.step("deps", "ok" if deps_ok else "failed", deps_detail, now=now)
+            if not deps_ok:
+                receipt.finish("failed", now=now)
+                units, _ = self._units()
+                return UpdateReport(
+                    False, True,
+                    f"Code moved to {target.target_short}, but dependency install FAILED "
+                    f"({deps_detail}). LEO was NOT restarted. Fix it manually: "
+                    f"{_manual_deps_command(root, units)}",
+                    {**base, "updated": True, "deps_ok": False, "restarted": False},
+                )
+        else:
+            receipt.step("deps", "skipped", "dependencies unchanged", now=now)
+        base["deps_ok"] = deps_ok
+
+        # -- verify supervisor + restart ------------------------------------
+        units, source = self._units()
+        delay = self._delay()
+        can_restart = bool(units) and bool(self._which("systemctl"))
+        if not can_restart:
+            reason = "no systemd units to restart" if not units else "systemctl is not available"
+            receipt.step("restart", "skipped", reason, now=now)
+            receipt.finish("success", now=now, verified=False)
+            return UpdateReport(
+                True, True,
+                f"Updated {target.branch} by {target.behind} commit(s) → "
+                f"{target.target_short}. New code is on disk but LEO was not restarted "
+                f"({reason}). Send /restart to load it.",
+                {**base, "updated": True, "restarted": False, "verified": False,
+                 "units": units, "restart_source": source},
+            )
+
+        supervisor = verify.start_supervisor(
+            home=home,
+            receipt_id=receipt.id,
+            receipt_path=receipt.path,
+            latest_path=store.latest_path,
+            install_root=root,
+            pre_commit=target.head,
+            units=list(units),
+            deps_moved=target.deps_moved,
+            python=str(_venv_python(root)),
+            restart_delay=delay,
+            popen=self.deps.popen,
+        )
+        if supervisor.started:
+            receipt.update(supervisor_pid=supervisor.pid)
+            receipt.step(
+                "verify", "watching",
+                f"{supervisor.health_url} for {int(supervisor.timeout)}s "
+                f"({supervisor.script.name})",
+                now=now,
+            )
+        else:
+            receipt.followup(
+                "verify", f"verification supervisor could not be spawned ({supervisor.script})",
+            )
+            receipt.step("verify", "failed", "supervisor spawn failed", now=now)
+
+        restarted = bool((self.deps.spawn_restart or (lambda _u, _d: False))(
+            list(units), delay,
+        ))
+        receipt.update(restarted=restarted)
+        receipt.step(
+            "restart", "scheduled" if restarted else "failed",
+            f"{source} in {delay}s" if restarted else f"could not schedule restart ({source})",
+            now=now,
+        )
+        common = {
+            **base, "updated": True, "restarted": restarted,
+            "verified": False, "units": units, "restart_source": source,
+            "restart_delay": delay,
+        }
+        if restarted and supervisor.started:
+            # The receipt stays ``running`` on purpose: only the detached
+            # supervisor knows whether the new process became healthy.
+            return UpdateReport(
+                True, True,
+                f"Updated {target.branch} by {target.behind} commit(s) → "
+                f"{target.target_short}. ♻️ Restarting LEO and verifying: /health must "
+                f"recover within {int(supervisor.timeout)}s or the update rolls back to "
+                f"{target.head_short}. Receipt {receipt.id}.",
+                {**common, "supervisor_pid": supervisor.pid,
+                 "health_url": supervisor.health_url,
+                 "verify_timeout": supervisor.timeout},
+            )
+        if restarted:
+            receipt.finish("success", now=now, verified=False)
+            return UpdateReport(
+                True, True,
+                f"Updated {target.branch} by {target.behind} commit(s) → "
+                f"{target.target_short}. ♻️ Restarting LEO. The verification supervisor "
+                "was unavailable, so this update is NOT verified.",
+                common,
+            )
+
+        # Restart could not be scheduled: stop the now-pointless supervisor
+        # (it would otherwise roll back code that is not even loaded yet).
+        if supervisor.started:
+            _terminate(supervisor.pid)
+            receipt.update(supervisor_pid=None)
+            receipt.step("verify", "cancelled", "no restart was scheduled", now=now)
+        receipt.finish("success", now=now, verified=False)
+        return UpdateReport(
+            True, True,
+            f"Updated {target.branch} by {target.behind} commit(s) → "
+            f"{target.target_short}. New code is on disk but the restart could not "
+            f"be scheduled ({source}). Send /restart to load it.",
+            common,
+        )
+
+    # -- status / history ----------------------------------------------------
+    def status(self) -> UpdateReport:
+        store = ReceiptStore(self.home)
+        receipt = store.latest()
+        if receipt is None:
+            return UpdateReport(
+                True, False,
+                "No update receipts yet. /update apply creates one.",
+                {"receipt": None},
+            )
+        shown = receipt.display()
+        return UpdateReport(
+            True, bool(shown.get("verified")),
+            receipt.detail_text(),
+            {"receipt": shown, "receipt_id": receipt.id, "path": str(receipt.path)},
+        )
+
+    def history(self, limit: int = 10) -> UpdateReport:
+        receipts = ReceiptStore(self.home).recent(limit=max(1, min(int(limit), 100)))
+        if not receipts:
+            return UpdateReport(True, False, "No update receipts yet.", {"receipts": []})
+        lines = [f"Recent updates ({len(receipts)}):"]
+        lines.extend(f"  {receipt.summary_line()}" for receipt in receipts)
+        return UpdateReport(
+            True, any(r.outcome == "success" for r in receipts),
+            "\n".join(lines), {"receipts": [r.display() for r in receipts]},
+        )
+
+    # -- manual rollback -----------------------------------------------------
+    def rollback(self, *, confirmed: bool) -> UpdateReport:
+        """Reset to the pre-update commit of the latest successful receipt.
+
+        Explicit confirmation is required because this discards whatever is in
+        the working tree and moves the branch backwards - exactly the operation
+        the automatic guard refuses to perform silently.
+        """
+        if not confirmed:
+            return UpdateReport(
+                False, False,
+                "Rollback rewrites the checkout to the pre-update commit. "
+                "Re-send '/update rollback yes' to confirm.",
+                {"updated": False, "confirmed": False},
+            )
+        lock = self._lock()
+        try:
+            lock.acquire()
+        except LockHeld as exc:
+            return UpdateReport(
+                False, False, f"Rollback refused: {exc}.",
+                {"updated": False, "locked": True, "holder": exc.holder},
+            )
+        try:
+            return self._rollback_locked()
+        finally:
+            lock.release()
+
+    def _rollback_locked(self) -> UpdateReport:
+        root = self.root
+        store = ReceiptStore(self.home)
+        latest = store.latest()
+        if latest is not None and latest.display().get("outcome") == "running":
+            return UpdateReport(
+                False, False,
+                f"Rollback refused: update {latest.id} is still running "
+                f"({latest.path}). Wait for it to finish.",
+                {"updated": False, "receipt_id": latest.id},
+            )
+
+        chosen = next(
+            (r for r in store.recent(limit=100)
+             if r.outcome == "success" and r.data.get("from_commit")),
+            None,
+        )
+        if chosen is None:
+            return UpdateReport(
+                False, False,
+                "Rollback refused: no successful update receipt records a "
+                "pre-update commit.",
+                {"updated": False},
+            )
+        target_commit = str(chosen.data["from_commit"])
+
+        code, dirty = self.deps.git("status", "--porcelain", cwd=root)
+        if code != 0:
+            return UpdateReport(
+                False, False, f"Cannot read the working tree: {dirty[:160]}",
+                {"updated": False},
+            )
+        if dirty:
+            return UpdateReport(
+                False, False,
+                f"{len(dirty.splitlines())} uncommitted change(s) in {root}. Commit or "
+                "stash them before rolling back.",
+                {"updated": False, "dirty_files": len(dirty.splitlines())},
+            )
+        code, _ = self.deps.git("cat-file", "-e", f"{target_commit}^{{commit}}", cwd=root)
+        if code != 0:
+            return UpdateReport(
+                False, False,
+                f"Rollback refused: commit {target_commit[:7]} is no longer in this "
+                "repository (garbage-collected or another clone?).",
+                {"updated": False},
+            )
+        code, current = self.deps.git("rev-parse", "HEAD", cwd=root)
+        current = current.strip()
+        code, changed = self.deps.git(
+            "diff", "--name-only", f"{target_commit}..{current}", cwd=root,
+        )
+        deps_hint = ""
+        if any(name in changed.splitlines() for name in (
+            "pyproject.toml", "uv.lock", "requirements.txt", "install.sh",
+        )):
+            deps_hint = (
+                " Dependencies changed between the two commits: reinstall with "
+                f"`cd {root} && uv pip install --python .venv/bin/python -e .`."
+            )
+
+        code, out = self.deps.git("reset", "--hard", target_commit, cwd=root)
+        if code != 0:
+            first = out.splitlines()[0] if out else "git reset failed"
+            return UpdateReport(
+                False, False, f"Rollback FAILED: {first}",
+                {"updated": False, "target": target_commit[:7]},
+            )
+        return UpdateReport(
+            True, True,
+            f"Rolled back to {target_commit[:7]} (pre-update commit of receipt "
+            f"{chosen.id}).{deps_hint} Send /restart to load the old code.",
+            {"updated": True, "from": current[:7], "to": target_commit[:7],
+             "receipt_id": chosen.id},
+        )

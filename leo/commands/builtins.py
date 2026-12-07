@@ -27,6 +27,7 @@ from ..security.permissions import ApprovalRequired
 from ..skills import staging
 from ..tools import conversation_tools
 from ..tools.mcp_client import register_mcp_tools
+from ..update import UpdateDeps, UpdateManager
 from .registry import (
     ALL_SURFACES,
     ArgumentSpec,
@@ -1035,108 +1036,171 @@ def _git(*args: str, cwd: Path) -> tuple[int, str]:
     return done.returncode, (done.stdout or done.stderr or "").strip()
 
 
-async def update_command(ctx: CommandContext) -> CommandResult:
-    """Report available updates; install them only when explicitly asked.
+def _update_home() -> Path:
+    """LEO home for receipts/snapshots - same convention as the identity files."""
+    return Path(os.getenv("LEO_HOME") or (Path.home() / ".config" / "leo"))
 
-    A bare /update is read-only. Installing needs the word "apply", because an
-    update rewrites the checkout and restarts the process - never by surprise.
-    Every precondition fails closed: not a checkout, dirty tree, no remote, or a
-    diverged branch stops before anything is modified.
+
+def _update_db_path() -> Path | None:
+    """The live SQLite path, or None when this host has not chosen one."""
+    return db.get_db_path() if db.database_path_configured() else None
+
+
+def _update_manager() -> UpdateManager:
+    """Wire the update pipeline to LEO's existing install/restart helpers."""
+    return UpdateManager(UpdateDeps(
+        install_root=_install_root(),
+        home=_update_home(),
+        git=_git,
+        restart_targets=_restart_targets,
+        spawn_restart=_spawn_restart,
+        db_path=_update_db_path,
+        restart_delay=lambda: max(1, int(os.getenv("LEO_RESTART_DELAY_SECONDS") or 3)),
+    ))
+
+
+_UPDATE_USAGE = (
+    "Usage: /update [apply [--no-snapshot] | status | history [--limit N] | "
+    "rollback yes]"
+)
+
+
+def _update_history_limit(ctx: CommandContext) -> int:
+    try:
+        raw = ctx.option("--limit", "-n")
+    except ValueError:
+        return 10
+    if raw is None:
+        for token in reversed(ctx.argv):
+            if str(token).isdigit():
+                raw = str(token)
+                break
+    try:
+        return max(1, min(int(raw), 100)) if raw is not None else 10
+    except (TypeError, ValueError):
+        return 10
+
+
+def _update_action(ctx: CommandContext) -> tuple[str, bool, bool, list[str]]:
+    """Parse the subcommand surface without inventing flags.
+
+    ``yes`` keeps its historical meaning (apply) unless ``rollback`` was named,
+    where it is the explicit confirmation that command requires.
     """
-    root = _install_root()
-    apply_now = any(arg.lower() in ("apply", "install", "yes") for arg in ctx.argv)
-    if not (root / ".git").exists():
+    action = "check"
+    no_snapshot = False
+    confirmed = False
+    unknown: list[str] = []
+    for token in (str(arg).lower() for arg in ctx.argv):
+        if token in ("apply", "install"):
+            action = "apply"
+        elif token in ("check", "status", "history", "rollback"):
+            action = token
+        elif token == "--no-snapshot":
+            no_snapshot = True
+        elif token == "yes":
+            confirmed = True
+        elif token in ("--limit", "-n"):
+            continue
+        elif token.isdigit():
+            continue
+        elif token.startswith("--no-snapshot="):
+            no_snapshot = True
+        else:
+            unknown.append(token)
+    if action == "check" and confirmed:
+        action = "apply"
+    return action, no_snapshot, confirmed, unknown
+
+
+async def _update_check(ctx: CommandContext, manager: UpdateManager) -> CommandResult:
+    report = manager.check()
+    if report.ok and report.data.get("behind"):
+        await _audit(
+            ctx, "slash.update.check", str(report.data.get("root") or _install_root()),
+            f"{report.data['behind']} commit(s) available",
+        )
+    return _summary(ctx, "update", report.message, report.data)
+
+
+async def _update_apply(
+    ctx: CommandContext, manager: UpdateManager, *, no_snapshot: bool,
+) -> CommandResult:
+    report = manager.apply(no_snapshot=no_snapshot)
+    data = report.data
+    if data.get("receipt_id"):
+        deps = data.get("deps_ok")
+        deps_note = "ok" if deps else ("FAILED" if deps is False else "not needed")
+        await _audit(
+            ctx, "slash.update.apply",
+            str(data.get("root") or _install_root()),
+            f"{data.get('behind', 0)} commit(s) → {data.get('head', '?')}; "
+            f"receipt {data['receipt_id']}; deps {deps_note}; "
+            f"restarted={bool(data.get('restarted'))}",
+        )
+    if data.get("restarted"):
+        await _audit(
+            ctx, "slash.update.restart", ",".join(data.get("units") or []),
+            f"scheduled restart in {data.get('restart_delay')}s "
+            f"({data.get('restart_source')})",
+        )
+    if data.get("supervisor_pid"):
+        await _audit(
+            ctx, "slash.update.verify", str(data.get("receipt_id")),
+            f"supervisor pid {data['supervisor_pid']} watching "
+            f"{data.get('health_url')} for {int(data.get('verify_timeout') or 0)}s",
+        )
+    return _summary(ctx, "update", report.message, data)
+
+
+async def _update_rollback(
+    ctx: CommandContext, manager: UpdateManager, *, confirmed: bool,
+) -> CommandResult:
+    report = manager.rollback(confirmed=confirmed)
+    if confirmed:
+        await _audit(
+            ctx, "slash.update.rollback", str(_install_root()),
+            ("rolled back " if report.updated else "did not roll back: ")
+            + report.message[:400],
+            risk=RiskLevel.HIGH,
+            metadata={
+                "from": report.data.get("from"),
+                "to": report.data.get("to"),
+                "receipt_id": report.data.get("receipt_id"),
+            },
+        )
+    return _summary(ctx, "update", report.message, report.data)
+
+
+async def update_command(ctx: CommandContext) -> CommandResult:
+    """/update: check (read-only), apply, status, history, rollback.
+
+    A bare /update never touches the checkout. ``apply`` is the mutating
+    pipeline (lock, receipt, snapshot, fast-forward, dependency install,
+    verify-and-rollback restart); ``status``/``history`` read the durable
+    receipts; ``rollback`` needs the literal word ``yes`` because it moves the
+    checkout backwards. Every precondition fails closed and every message only
+    claims what the receipt can prove.
+    """
+    action, no_snapshot, confirmed, unknown = _update_action(ctx)
+    if unknown:
         return _summary(
             ctx, "update",
-            f"Not a git checkout ({root}) — update with your package manager.",
-            {"root": str(root), "updated": False},
+            f"Unknown /update argument(s): {', '.join(unknown)}. {_UPDATE_USAGE}",
+            {"updated": False},
         )
-
-    code, branch = _git("rev-parse", "--abbrev-ref", "HEAD", cwd=root)
-    if code != 0 or not branch or branch == "HEAD":
-        return _summary(ctx, "update", f"Cannot determine the checked-out branch in {root}.",
-                        {"root": str(root), "updated": False})
-
-    code, dirty = _git("status", "--porcelain", cwd=root)
-    if code != 0:
-        return _summary(ctx, "update", f"Cannot read the working tree: {dirty[:160]}",
-                        {"root": str(root), "branch": branch, "updated": False})
-    if dirty:
-        return _summary(
-            ctx, "update",
-            f"{len(dirty.splitlines())} uncommitted change(s) in {root}. Commit or stash them "
-            "first — an update must never overwrite local work.",
-            {"root": str(root), "branch": branch, "dirty_files": len(dirty.splitlines()),
-             "updated": False},
-        )
-
-    code, out = _git("fetch", "--quiet", "origin", branch, cwd=root)
-    if code != 0:
-        return _summary(ctx, "update", f"Cannot reach the remote: {out[:160]}",
-                        {"root": str(root), "branch": branch, "updated": False})
-
-    code, behind = _git("rev-list", "--count", f"HEAD..origin/{branch}", cwd=root)
-    if code != 0:
-        return _summary(ctx, "update", f"Cannot compare with origin/{branch}: {behind[:160]}",
-                        {"root": str(root), "branch": branch, "updated": False})
-    count = int(behind or 0)
-    code, head = _git("rev-parse", "--short", "HEAD", cwd=root)
-    if count == 0:
-        return _summary(ctx, "update", f"Already up to date on {branch} ({head}).",
-                        {"root": str(root), "branch": branch, "behind": 0, "updated": False})
-
-    code, log = _git("log", "--oneline", "-n", "8", f"HEAD..origin/{branch}", cwd=root)
-    commits = [line for line in log.splitlines() if line.strip()]
-    if not apply_now:
-        await _audit(ctx, "slash.update.check", str(root), f"{count} commit(s) available")
-        return _summary(
-            ctx, "update",
-            f"{count} update(s) available on {branch}:\n"
-            + "\n".join(f"  • {line}" for line in commits[:8])
-            + ("\n  …" if count > len(commits) else "")
-            + "\n\nSend /update apply to install and restart.",
-            {"root": str(root), "branch": branch, "behind": count,
-             "commits": commits, "updated": False},
-        )
-
-    code, changed = _git("diff", "--name-only", f"HEAD..origin/{branch}", cwd=root)
-    deps_moved = any(
-        name in ("pyproject.toml", "uv.lock", "requirements.txt", "install.sh")
-        for name in changed.splitlines()
-    )
-    code, out = _git("merge", "--ff-only", f"origin/{branch}", cwd=root)
-    if code != 0:
-        first = out.splitlines()[0] if out else "history diverged"
-        return _summary(
-            ctx, "update",
-            f"Update stopped: {branch} cannot be fast-forwarded ({first}). Nothing was changed.",
-            {"root": str(root), "branch": branch, "updated": False},
-        )
-
-    deps_note = "dependencies unchanged"
-    deps_ok = True
-    if deps_moved:
-        try:
-            done = subprocess.run(  # noqa: S603 - fixed argv
-                ["uv", "pip", "install", "--python", str(root / ".venv/bin/python"), "-e", "."],
-                cwd=str(root), capture_output=True, text=True, timeout=900, check=False,
-            )
-            deps_ok = done.returncode == 0
-            deps_note = "dependencies reinstalled" if deps_ok else "dependency install FAILED"
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            deps_ok, deps_note = False, f"dependency install failed: {exc}"
-
-    code, head = _git("rev-parse", "--short", "HEAD", cwd=root)
-    await _audit(ctx, "slash.update.apply", str(root), f"{count} commit(s) → {head}; {deps_note}")
-    restarted = await _schedule_restart(ctx, "update")
-    return _summary(
-        ctx, "update",
-        f"Updated {branch} by {count} commit(s) → {head}. {deps_note}. "
-        + ("♻️ Restarting LEO — back in a few seconds. Anything you send meanwhile "
-           "arrives once I'm up." if restarted else "Send /restart to load the new code."),
-        {"root": str(root), "branch": branch, "commits": count, "head": head,
-         "deps_ok": deps_ok, "updated": True, "restarted": restarted},
-    )
+    manager = _update_manager()
+    if action == "apply":
+        return await _update_apply(ctx, manager, no_snapshot=no_snapshot)
+    if action == "status":
+        report = manager.status()
+        return _summary(ctx, "update", report.message, report.data)
+    if action == "history":
+        report = manager.history(_update_history_limit(ctx))
+        return _summary(ctx, "update", report.message, report.data)
+    if action == "rollback":
+        return await _update_rollback(ctx, manager, confirmed=confirmed)
+    return await _update_check(ctx, manager)
 
 
 async def restart_command(ctx: CommandContext) -> CommandResult:
@@ -3232,8 +3296,11 @@ def register_builtins(registry: CommandRegistry | None = None) -> CommandRegistr
         risk=RiskLevel.MEDIUM,
     ))
     registry.register(_spec(
-        "update", "Check for updates; '/update apply' installs them and restarts",
-        update_command, args_hint="[apply]", category="session", risk=RiskLevel.HIGH,
+        "update",
+        "Check for updates; '/update apply' installs, verifies and can roll back",
+        update_command,
+        args_hint="[apply [--no-snapshot]|status|history|rollback yes]",
+        category="session", risk=RiskLevel.HIGH,
     ))
     registry.register(_spec(
         "reset", "Clear this conversation's messages in place (destructive, approval-gated)",
