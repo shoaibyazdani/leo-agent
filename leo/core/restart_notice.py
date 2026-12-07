@@ -15,7 +15,9 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any
 
 from .. import db
@@ -120,8 +122,11 @@ async def _seconds_since_previous_boot() -> float | None:
     row = await db.fetchone("SELECT value FROM kv WHERE key=?", (LAST_BOOT_KEY,))
     if row is None:
         return None
+    payload = _parse_boot_value(row["value"])
+    if payload is None:
+        return None
     try:
-        previous = datetime.fromisoformat(str(row["value"]))
+        previous = datetime.fromisoformat(str(payload["started_at"]))
     except (TypeError, ValueError):
         return None
     if previous.tzinfo is None:
@@ -134,14 +139,112 @@ async def _previous_boot_was_recent() -> bool:
     return age is not None and age <= RESTART_WINDOW.total_seconds()
 
 
-async def record_boot() -> None:
-    """Stamp this boot, so the next one can tell a restart from a cold start."""
+def build_boot_info(settings: Any = None) -> dict[str, Any]:
+    """Describe this process's boot: what it loaded, and when.
+
+    The marker is what lets the model tell a live config change from a stale
+    one without calling tools: a config change is live only when this process
+    started after the config file was written.
+    """
+    cfg_path = Path(os.getenv("LEO_CONFIG", "leo.yaml")).expanduser().resolve()
+    config_mtime: str | None = None
+    try:
+        config_mtime = datetime.fromtimestamp(
+            cfg_path.stat().st_mtime, tz=timezone.utc
+        ).isoformat()
+    except (OSError, ValueError):
+        config_mtime = None
+    models = getattr(settings, "models", None)
+    return {
+        "started_at": datetime.now(timezone.utc).isoformat(),
+        "pid": os.getpid(),
+        "config_path": str(cfg_path),
+        "config_mtime": config_mtime,
+        "default_model": str(getattr(models, "default", "") or ""),
+    }
+
+
+def _parse_boot_value(value: Any) -> dict[str, Any] | None:
+    """Read a stored boot marker, old or new.
+
+    New markers are JSON with started_at/pid/config_path/config_mtime/
+    default_model. Old ones are a bare UTC ISO timestamp; those still carry
+    the one field the age check needs. Anything else is not a boot marker.
+    """
+    if value is None:
+        return None
+    text = str(value)
+    try:
+        parsed = json.loads(text)
+    except (TypeError, ValueError):
+        parsed = None
+    if isinstance(parsed, dict):
+        return parsed if parsed.get("started_at") else None
+    try:
+        started = datetime.fromisoformat(text)
+    except (TypeError, ValueError):
+        return None
+    return {"started_at": started.isoformat()}
+
+
+async def read_boot_info() -> dict[str, Any] | None:
+    """The stored boot marker, if this database has a readable one."""
+    row = await db.fetchone("SELECT value FROM kv WHERE key=?", (LAST_BOOT_KEY,))
+    if row is None:
+        return None
+    return _parse_boot_value(row["value"])
+
+
+def boot_context_line(payload: dict[str, Any] | None) -> str | None:
+    """One system-context line so the model knows this process restarted.
+
+    States the process start time, the config file it loaded and when that
+    file was written, and the loaded default model — plus the rule for
+    deciding whether a config change is live. Returns None when there is no
+    usable boot info, so the prompt stays unchanged.
+    """
+    if not payload:
+        return None
+    started_at = str(payload.get("started_at") or "").strip()
+    if not started_at:
+        return None
+    config_path = str(payload.get("config_path") or "").strip()
+    config_mtime = str(payload.get("config_mtime") or "").strip()
+    default_model = str(payload.get("default_model") or "").strip()
+    try:
+        pid_text = f" (PID {int(payload['pid'])})" if payload.get("pid") is not None else ""
+    except (TypeError, ValueError):
+        pid_text = ""
+    config_text = config_path or "unknown config"
+    if config_mtime:
+        config_text += f", last written {config_mtime}"
+    return (
+        "BOOT: this process started "
+        f"{started_at}{pid_text}, loaded {config_text}, "
+        f"default model {default_model or 'unknown'}. "
+        "A config change is live only if this process started AFTER the config file "
+        "was written; if the config file was written after this process started, "
+        "the change has NOT taken effect and a restart is needed to pick it up."
+    )
+
+
+async def record_boot(payload: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Stamp this boot, so the next one can tell a restart from a cold start.
+
+    The stamp is the enriched boot marker: start time, PID, the config file
+    this process loaded and when it was written, and the default model. A
+    caller that already built the marker (initialize) passes it in so the
+    stored stamp and the in-memory copy agree; otherwise one is built here.
+    Returns the stored payload.
+    """
+    marker = dict(payload) if payload is not None else build_boot_info()
     now = datetime.now(timezone.utc).isoformat()
     await db.execute(
         "INSERT INTO kv(key, value, updated_at) VALUES(?,?,?) "
         "ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
-        (LAST_BOOT_KEY, now, now),
+        (LAST_BOOT_KEY, json.dumps(marker), now),
     )
+    return marker
 
 
 def _adapters(app: Any) -> dict[str, Any]:
