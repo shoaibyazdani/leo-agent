@@ -364,7 +364,14 @@ class Gateway:
     @staticmethod
     def _subject_for(message: NormalizedMessage, subject: str | None = None) -> str:
         # Group/channel context wins over the (mutable) sender display name.
-        return subject or message.session_ref
+        # A forum topic is its own conversation: sharing the group root's
+        # session mixed unrelated topics into one transcript (and one context
+        # window), so the topic id is part of the stable subject.
+        if subject:
+            return subject
+        base = message.conversation_ref or message.sender_id or message.sender
+        thread = str(message.thread or "").strip()
+        return f"{base}:topic:{thread}" if thread and base else message.session_ref
 
     @staticmethod
     def _message_dedupe_key(message: NormalizedMessage) -> str:
@@ -898,7 +905,7 @@ class Gateway:
     # handler returns; a failure is cosmetic and must never break delivery.
     TYPING_INTERVAL_SECONDS = 4.0
 
-    async def typing(self, channel: str, target: str) -> None:
+    async def typing(self, channel: str, target: str, thread_id: str | None = None) -> None:
         """Best-effort presence hint; never raises to the reply path.
 
         Typing is cosmetic: a transport failure must not fail or delay delivery.
@@ -909,7 +916,10 @@ class Gateway:
         if adapter is None:
             return
         try:
-            await adapter.send_typing(str(target))
+            if thread_id:
+                await adapter.send_typing(str(target), thread_id=str(thread_id))
+            else:
+                await adapter.send_typing(str(target))
         except Exception as exc:  # noqa: BLE001 - a failed hint is never fatal
             _LOG.warning("typing indicator failed", extra={
                 "channel": str(channel), "target": str(target),
@@ -919,11 +929,12 @@ class Gateway:
     async def _typing_heartbeat(self, payload: dict[str, Any]) -> None:
         channel = str(payload.get("channel") or "")
         target = str(payload.get("reply_target") or payload.get("subject") or "")
+        thread = payload.get("thread_id") or payload.get("thread")
         if not target or channel not in self.adapters:
             return
         while True:
             try:
-                await self.typing(channel, target)
+                await self.typing(channel, target, thread_id=thread)
             except Exception:
                 return
             await asyncio.sleep(self.TYPING_INTERVAL_SECONDS)

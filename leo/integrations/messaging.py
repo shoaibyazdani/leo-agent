@@ -571,7 +571,7 @@ class MessagingAdapter:
     def verify_webhook(self, payload: Any, headers: HeaderMap = None, *, raw_body: bytes | None = None) -> bool:
         raise NotImplementedError
 
-    async def send_typing(self, target: str) -> None:
+    async def send_typing(self, target: str, thread_id: str | None = None) -> None:
         """Best-effort 'is typing' indicator. Channels without one do nothing."""
         return None
 
@@ -814,7 +814,7 @@ class TelegramAdapter(MessagingAdapter):
     supports_threaded_text = True
     supports_threaded_media = True
 
-    async def send_typing(self, target: str) -> None:
+    async def send_typing(self, target: str, thread_id: str | None = None) -> None:
         """Best-effort sendChatAction(typing); never raises to the caller.
 
         A failed hint is cosmetic and must not reach the reply path, so the
@@ -826,8 +826,11 @@ class TelegramAdapter(MessagingAdapter):
             if not token:
                 return None
             url = f"{self.API_BASE}/bot{token}/sendChatAction"
+            payload: dict[str, Any] = {"chat_id": str(target), "action": "typing"}
+            if thread_id:
+                payload["message_thread_id"] = str(thread_id)
             response = await self._http().post(
-                url, json={"chat_id": str(target), "action": "typing"}, timeout=self.timeout
+                url, json=payload, timeout=self.timeout
             )
             if response.status_code >= 400:
                 _LOG.warning("telegram typing failed", extra={

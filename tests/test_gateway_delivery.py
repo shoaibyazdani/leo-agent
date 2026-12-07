@@ -281,11 +281,13 @@ async def test_core_adapters_populate_stable_ids_and_gateway_routes_by_them(monk
     )
     gateway = make_gateway(admission=admission)
     routed = await gateway.receive(telegram)
-    assert routed["subject"] == "-10055"             # group context, not sender
+    # The group is the context and the topic is the session: a forum topic
+    # must not share the group root's transcript.
+    assert routed["subject"] == "-10055:topic:99"
     assert routed["reply_target"] == "-10055"
     assert routed["metadata"]["sender"] == "renamed-user"
     assert routed["metadata"]["sender_id"] == "7"
-    assert (await gateway.sessions(channel="telegram"))[0]["subject"] == "-10055"
+    assert (await gateway.sessions(channel="telegram"))[0]["subject"] == "-10055:topic:99"
 
     monkeypatch.setenv("WHATSAPP_APP_SECRET", "wa-secret")
     wa_payload = {

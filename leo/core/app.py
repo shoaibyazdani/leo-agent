@@ -4637,7 +4637,8 @@ class LeoApp:
         key = f"interim:{conversation_id}:{new_id('reply')}"
         try:
             sent = await gateway.send(
-                channel, str(target), content, idempotency_key=key
+                channel, str(target), content, idempotency_key=key,
+                thread_id=getattr(turn, "thread_id", None),
             )
         except Exception as exc:  # noqa: BLE001 - fallback keeps the reply in the answer
             _LOG.warning("interim reply delivery failed", extra={"error": str(exc)})
@@ -5802,7 +5803,8 @@ class LeoApp:
     ) -> AsyncIterator[dict[str, Any]]:
         run_id = new_id("run")
         reporter = progress or self.progress
-        await reporter.begin(channel, str(subject or ""), self.round_budget)
+        await reporter.begin(channel, str(subject or ""), self.round_budget,
+                             thread_id=getattr(turn, "thread_id", None))
         # Same compatibility snapshot as ask(); authority is the ContextVar.
         self._turn_origin = self._legacy_origin_snapshot(
             turn, subject=subject, channel=channel

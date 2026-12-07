@@ -246,16 +246,25 @@ def create_api(
 
     async def _typing_until(
         adapter: Any, subject: str, channel: str = "", interval: float = 4.0,
+        thread_id: str | None = None,
     ) -> None:
         """Repeat the channel's typing action until the turn finishes.
 
         In the split the brain answers over the API, so nothing in the reply path
         ever touches an adapter - which is why the indicator disappeared when the
         processes were separated. Transport hints belong to the transport.
+
+        ``thread_id`` is the topic the turn belongs to: Telegram scopes
+        sendChatAction to a forum topic only when it carries the same
+        message_thread_id as the reply, so without it the pulse is invisible in
+        the topic the operator is reading.
         """
         while True:
             try:
-                await adapter.send_typing(subject)
+                if thread_id:
+                    await adapter.send_typing(subject, thread_id=thread_id)
+                else:
+                    await adapter.send_typing(subject)
             except Exception as exc:  # cosmetic only: never fail a turn for a hint
                 _LOG.warning("typing indicator failed", extra={
                     "channel": channel, "target": subject,
@@ -263,7 +272,9 @@ def create_api(
                 })
             await asyncio.sleep(interval)
 
-    def _start_typing(admission_id: str, channel: str, subject: str) -> None:
+    def _start_typing(
+        admission_id: str, channel: str, subject: str, thread_id: str | None = None,
+    ) -> None:
         adapter = channels.get(channel)
         if adapter is None or not hasattr(adapter, "send_typing"):
             return
@@ -271,7 +282,8 @@ def create_api(
         if previous is not None:
             previous.cancel()
         typing_tasks[admission_id] = asyncio.create_task(
-            _typing_until(adapter, subject, channel), name=f"typing-{admission_id}"
+            _typing_until(adapter, subject, channel, thread_id=thread_id),
+            name=f"typing-{admission_id}",
         )
 
     def _stop_typing(admission_id: str) -> None:
@@ -314,7 +326,9 @@ def create_api(
                     admission["channel"], admission["subject"]
                 )
                 _start_typing(admission["admission_id"], admission["channel"],
-                              admission["subject"])
+                              admission["subject"],
+                              thread_id=(str(admission["thread_id"])
+                                         if admission.get("thread_id") else None))
                 return {"admission": admission}
             if asyncio.get_running_loop().time() >= deadline:
                 return {"admission": None}

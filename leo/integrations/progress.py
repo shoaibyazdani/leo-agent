@@ -241,6 +241,7 @@ class ProgressReporter:
         self._significant_seen = False
         self._channel = ""
         self._target = ""
+        self._thread_id: str | None = None
         self._budget = 0
         self._iteration = 0
         self._started = 0.0
@@ -303,7 +304,8 @@ class ProgressReporter:
             self.enabled = True
 
     # -- lifecycle ---------------------------------------------------------
-    async def begin(self, channel: str, target: str, budget: int = 0) -> bool:
+    async def begin(self, channel: str, target: str, budget: int = 0,
+                    *, thread_id: str | None = None) -> bool:
         """Start reporting for one turn. Returns False when nothing will be sent.
 
         A previous report is closed first: two open "🛠 working" messages in one
@@ -334,6 +336,10 @@ class ProgressReporter:
             and str(channel) in self._stream_channels
         )
         self._channel, self._target = str(channel), str(target)
+        # A forum topic is part of the destination: the progress card and the
+        # streamed answer must open inside the same topic the user wrote in, or
+        # the work appears in the group root and the topic looks unanswered.
+        self._thread_id = str(thread_id) if thread_id not in (None, "") else None
         self._budget = int(budget or 0)
         self._iteration = 0
         self._started = time.monotonic()
@@ -597,7 +603,10 @@ class ProgressReporter:
                 return
             adapter = self.gateway._adapter(self._channel)  # noqa: SLF001
             if not self._answer_message_id:
-                result = await adapter.send(self._target, text, silent=True)
+                thread_kwargs = {"thread_id": self._thread_id} if self._thread_id else {}
+                result = await adapter.send(
+                    self._target, text, silent=True, **thread_kwargs
+                )
                 if isinstance(result, dict):
                     self._answer_message_id = str(result.get("message_id") or "")
                 self._answer_last_text = text
@@ -958,7 +967,10 @@ class ProgressReporter:
             if not self._message_id or not self._can_edit:
                 # No message yet, or this channel cannot edit one in place:
                 # a fresh message is the only way to show the new state.
-                result = await adapter.send(self._target, text, silent=True)
+                thread_kwargs = {"thread_id": self._thread_id} if self._thread_id else {}
+                result = await adapter.send(
+                    self._target, text, silent=True, **thread_kwargs
+                )
                 if isinstance(result, dict):
                     self._message_id = str(result.get("message_id") or "")
                 self._last_text = text
