@@ -7,6 +7,8 @@ the restart, answered by the next boot, and silent when nobody asked.
 
 from __future__ import annotations
 
+import json
+import os
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from typing import Any
@@ -18,8 +20,12 @@ from leo.core.restart_notice import (
     LAST_BOOT_KEY,
     RESTART_ANNOUNCEMENT,
     RESTART_MARKER_KEY,
+    _seconds_since_previous_boot,
     announce_restart_if_pending,
+    boot_context_line,
+    build_boot_info,
     mark_restart_pending,
+    read_boot_info,
     record_boot,
 )
 
@@ -444,5 +450,138 @@ async def test_a_failed_send_hands_the_claim_back(notice_db) -> None:
     )
     assert text == RESTART_ANNOUNCEMENT
     assert working.sent == [("923066163246", RESTART_ANNOUNCEMENT)]
+
+
+# --- Enriched boot marker: restart awareness from context, not tools ---
+
+
+def _settings(default_model: str = "subq-savant-1.4-free") -> SimpleNamespace:
+    return SimpleNamespace(models=SimpleNamespace(default=default_model))
+
+
+@pytest.mark.asyncio
+async def test_record_boot_stores_the_enriched_marker(
+    notice_db, tmp_path, monkeypatch
+) -> None:
+    """The stamp now says what this process loaded, and when."""
+    cfg = tmp_path / "leo.yaml"
+    cfg.write_text("models:\n  default: subq-savant-1.4-free\n", encoding="utf-8")
+    monkeypatch.setenv("LEO_CONFIG", str(cfg))
+
+    stored = await record_boot(build_boot_info(_settings()))
+
+    assert stored["pid"] == os.getpid()
+    assert stored["config_path"] == str(cfg.resolve())
+    assert stored["config_mtime"] is not None
+    assert stored["default_model"] == "subq-savant-1.4-free"
+    assert await read_boot_info() == stored
+
+
+@pytest.mark.asyncio
+async def test_previous_boot_age_reads_the_json_marker(notice_db) -> None:
+    """The age check that gates the restart notice understands the new stamp."""
+    two_minutes_ago = (datetime.now(timezone.utc) - timedelta(minutes=2)).isoformat()
+    marker = {
+        "started_at": two_minutes_ago,
+        "pid": 123,
+        "config_path": "/root/.config/leo/leo.yaml",
+        "config_mtime": two_minutes_ago,
+        "default_model": "subq-savant-1.4-free",
+    }
+    await db.execute(
+        "INSERT INTO kv(key, value, updated_at) VALUES(?,?,?)",
+        (LAST_BOOT_KEY, json.dumps(marker), datetime.now(timezone.utc).isoformat()),
+    )
+
+    age = await _seconds_since_previous_boot()
+
+    assert age is not None and 110 <= age <= 130
+
+
+@pytest.mark.asyncio
+async def test_previous_boot_age_still_reads_a_bare_timestamp(notice_db) -> None:
+    """Old stamps (a bare ISO timestamp) keep working after the format change."""
+    await db.execute(
+        "INSERT INTO kv(key, value, updated_at) VALUES(?,?,?)",
+        (
+            LAST_BOOT_KEY,
+            (datetime.now(timezone.utc) - timedelta(minutes=3)).isoformat(),
+            datetime.now(timezone.utc).isoformat(),
+        ),
+    )
+
+    age = await _seconds_since_previous_boot()
+
+    assert age is not None and 170 <= age <= 190
+
+
+@pytest.mark.asyncio
+async def test_a_corrupt_boot_marker_is_ignored(notice_db) -> None:
+    """Garbage in runtime:last_boot must not crash the boot or fake an age."""
+    await db.execute(
+        "INSERT INTO kv(key, value, updated_at) VALUES(?,?,?)",
+        (LAST_BOOT_KEY, "not-a-timestamp", datetime.now(timezone.utc).isoformat()),
+    )
+
+    assert await _seconds_since_previous_boot() is None
+    assert await read_boot_info() is None
+
+
+def test_build_boot_info_without_a_config_file(tmp_path, monkeypatch) -> None:
+    """A missing config file leaves config_mtime unknown instead of failing."""
+    monkeypatch.setenv("LEO_CONFIG", str(tmp_path / "missing.yaml"))
+
+    info = build_boot_info(_settings())
+
+    assert info["config_mtime"] is None
+    assert info["default_model"] == "subq-savant-1.4-free"
+
+
+def test_boot_context_line_states_the_rule() -> None:
+    """The line carries start, config, model — and how to judge liveness."""
+    line = boot_context_line(
+        {
+            "started_at": "2026-12-07T20:05:47+00:00",
+            "pid": 3292377,
+            "config_path": "/root/.config/leo/leo.yaml",
+            "config_mtime": "2026-12-07T19:57:30+00:00",
+            "default_model": "subq-savant-1.4-free",
+        }
+    )
+
+    assert line is not None
+    assert "2026-12-07T20:05:47+00:00" in line
+    assert "3292377" in line
+    assert "/root/.config/leo/leo.yaml" in line
+    assert "2026-12-07T19:57:30+00:00" in line
+    assert "subq-savant-1.4-free" in line
+    assert "AFTER the config file was written" in line
+
+
+@pytest.mark.parametrize("payload", [None, {}, {"pid": 1, "default_model": "x"}])
+def test_boot_context_line_is_none_without_boot_info(payload: Any) -> None:
+    assert boot_context_line(payload) is None
+
+
+def test_system_prompt_carries_the_boot_line_when_boot_info_exists() -> None:
+    """The turn path sees the restart context; an uninitialized app adds none."""
+    from leo.config import Settings
+    from leo.core import LeoApp
+
+    app = LeoApp(Settings())
+    assert "BOOT:" not in app._conversation_system_prompt()
+
+    app._boot_info = {
+        "started_at": "2026-12-07T20:05:47+00:00",
+        "pid": 3292377,
+        "config_path": "/root/.config/leo/leo.yaml",
+        "config_mtime": "2026-12-07T19:57:30+00:00",
+        "default_model": "subq-savant-1.4-free",
+    }
+    prompt = app._conversation_system_prompt()
+
+    assert "BOOT: this process started 2026-12-07T20:05:47+00:00 (PID 3292377)" in prompt
+    assert "subq-savant-1.4-free" in prompt
+    assert "AFTER the config file was written" in prompt
 
 

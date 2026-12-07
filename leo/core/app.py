@@ -326,6 +326,10 @@ class LeoApp:
         # when it stamped the same shared key the main agent's boot looked
         # seconds old and was muted as a suspected crash loop.
         self.announces_boot = announces_boot
+        # Boot marker for the turn path: what this process loaded, and when.
+        # Set by initialize(); None until then, so an uninitialized app adds
+        # no boot line to its system prompt.
+        self._boot_info: dict[str, Any] | None = None
         # The YAML default is remembered separately: a live global /reasoning
         # write updates settings.models.reasoning_effort, and clearing it must
         # restore this value rather than leave the last live write in place.
@@ -999,8 +1003,15 @@ class LeoApp:
         from .restart_notice import (
             _seconds_since_previous_boot,
             announce_restart_if_pending,
+            build_boot_info,
             record_boot,
         )
+
+        # The boot marker belongs to this process, whichever channel it serves:
+        # the WhatsApp serve loop builds its own LeoApp and runs its own turns,
+        # so it needs its own start time and config, not the agent's. Only the
+        # primary agent writes the shared stamp, below.
+        self._boot_info = build_boot_info(self.settings)
 
         if not getattr(self, "announces_boot", True):
             # The serve loop shares this database; only the primary agent owns
@@ -1012,7 +1023,7 @@ class LeoApp:
         # Measure the previous boot BEFORE overwriting the stamp: reading it
         # inside the notice task would always see zero and read as a crash loop.
         previous_age = await _seconds_since_previous_boot()
-        await record_boot()
+        await record_boot(self._boot_info)
         asyncio.create_task(
             announce_restart_if_pending(
                 self, wait_seconds=120, previous_boot_age=previous_age
@@ -4537,6 +4548,16 @@ class LeoApp:
                 _GRANTED_SCHEDULE_GUIDANCE if create_grant
                 else _PROACTIVE_SCHEDULE_GUIDANCE
             )
+        # Restart awareness, from context not tools: the model already knows
+        # when this process started, what config it loaded and when that file
+        # was written, so it can tell a live config change from a stale one.
+        boot = getattr(self, "_boot_info", None)
+        if boot:
+            from .restart_notice import boot_context_line
+
+            line = boot_context_line(boot)
+            if line:
+                parts.append(line)
         return "\n\n".join(parts)
 
     async def _persist_stall_interim(

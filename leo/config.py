@@ -269,7 +269,7 @@ class ModelProviderConfig(BaseModel):
     can still name the real provider instead of echoing a model id.
     """
 
-    kind: str = "anthropic-compatible"  # anthropic-compatible | openai-compatible | mock
+    kind: str = "anthropic-compatible"  # anthropic-compatible | openai-compatible | openai-responses | mock
     base_url: str | None = None
     api_key_env: str | None = None
     model: str = ""

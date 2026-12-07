@@ -580,6 +580,8 @@ class BaseHTTPProvider:
             return "effort" if uses_adaptive_effort(chosen) else "budget"
         if self.style == "openai-compatible":
             return "effort"
+        if self.style == "openai-responses":
+            return "effort"
         return None
 
     def _wire_for(self, style: str) -> tuple[str, ...]:
@@ -1662,6 +1664,380 @@ class OpenAIProvider(BaseHTTPProvider):
         )
 
 
+def _responses_output_text(item: Mapping[str, Any]) -> str:
+    """Answer text from one Responses ``message`` output item."""
+    pieces: list[str] = []
+    for part in item.get("content") or []:
+        if not isinstance(part, Mapping):
+            continue
+        if part.get("type") == "output_text":
+            pieces.append(str(part.get("text") or ""))
+        elif part.get("type") == "refusal":
+            pieces.append(str(part.get("refusal") or ""))
+    return "".join(pieces)
+
+
+def _responses_finish_reason(status: Any, details: Any) -> str | None:
+    """Map a Responses ``status`` to the chat-completions finish vocabulary.
+
+    Downstream code only knows ``stop``/``length``/``tool_calls``/
+    ``content_filter`` (see :data:`MAX_TOKENS_REASONS`): an ``incomplete``
+    response that ran out of output tokens is ``length`` so the router's
+    empty-output retry and the overflow detector see the same shape as the
+    chat-completions path.
+    """
+    status_text = str(status or "").strip().lower()
+    if status_text == "completed":
+        return "stop"
+    if status_text != "incomplete":
+        return None
+    reason = ""
+    if isinstance(details, Mapping):
+        reason = str(details.get("reason") or "").strip().lower()
+    if reason == "max_output_tokens":
+        return "length"
+    if reason == "content_filter":
+        return "content_filter"
+    return reason or "length"
+
+
+class OpenAIResponsesProvider(BaseHTTPProvider):
+    """Adapter for ``POST {base_url}/v1/responses`` (Responses API shape).
+
+    SubQ speaks the Responses wire — ``input`` items plus
+    ``function_call`` / ``function_call_output`` round-trips — not
+    chat-completions. Replaying a tool round through
+    ``/v1/chat/completions`` returns
+    ``"input/N/output: must be string or array"``, so this provider is a
+    separate adapter rather than a kind alias. The request/response surface
+    mirrors :class:`OpenAIProvider`: same canonical tool-call dicts, same
+    ``finish_reason`` vocabulary (``stop``/``length``/``content_filter``),
+    same :class:`ModelEmptyOutputError` when a turn ends on the output token
+    limit with nothing usable, and the same error text the overflow detector
+    recognizes.
+    """
+
+    style = "openai-responses"
+    path = "/v1/responses"
+
+    def _headers(self) -> dict[str, str]:
+        self._token = self._read_token()
+        headers = {"content-type": "application/json"}
+        if self._token:
+            headers["authorization"] = f"Bearer {self._token}"
+        return headers
+
+    def _error_message(self, response: httpx.Response) -> str:
+        """Like the base message, but keep the provider's error ``code``.
+
+        A context-length refusal can arrive as a bare code
+        (``context_length_exceeded``) with no message text. The overflow
+        detector matches that code only when it appears in the exception
+        text, so include it explicitly instead of dropping it.
+        """
+        code = ""
+        try:
+            payload = response.json()
+            if isinstance(payload, Mapping):
+                error = payload.get("error")
+                if isinstance(error, Mapping):
+                    code = str(error.get("code") or "")
+        except ValueError:
+            pass
+        message = super()._error_message(response)
+        if code and code not in message:
+            message = f"{message} [{code}]"
+        return message
+
+    def _input_items(self, request: ModelRequest) -> list[dict[str, Any]]:
+        """Convert LEO chat messages to Responses ``input`` items."""
+        items: list[dict[str, Any]] = []
+        declared: set[str] = set()
+        for message in request.messages:
+            if message.role == "assistant":
+                declared = _declared_tool_ids(message)
+            if message.role == "tool":
+                tool_id = str(message.tool_call_id or "")
+                if not tool_id or tool_id not in declared:
+                    items.append({
+                        "role": "user",
+                        "content": UNPAIRED_TOOL_PREFIX + str(message.content or ""),
+                    })
+                    continue
+                declared.discard(tool_id)
+                items.append({
+                    "type": "function_call_output",
+                    "call_id": tool_id,
+                    "output": str(message.content or ""),
+                })
+                continue
+            if message.role == "assistant" and message.tool_calls:
+                content = str(message.content or "")
+                if content.strip():
+                    items.append({"role": "assistant", "content": content})
+                for call in message.tool_calls:
+                    items.append({
+                        "type": "function_call",
+                        "call_id": str(call.get("id") or new_id("call")),
+                        "name": str(call.get("name") or ""),
+                        "arguments": json.dumps(_as_dict(call.get("arguments")), ensure_ascii=False),
+                    })
+                continue
+            content = str(message.content or "")
+            if (
+                message.role == "user"
+                and not message.images
+                and not content.strip()
+            ):
+                # Same placeholder as the chat path: a captionless photo's
+                # empty durable row is not a valid request on its own.
+                content = "[empty message]"
+            item: dict[str, Any] = {"role": message.role, "content": content}
+            if message.role == "user" and message.images:
+                parts: list[dict[str, Any]] = []
+                for image in message.images:
+                    if not isinstance(image, Mapping):
+                        continue
+                    part = _openai_image_part(image)
+                    if part is not None:
+                        # Responses image parts use ``input_image``.
+                        url = part.get("image_url") if isinstance(part.get("image_url"), Mapping) else {}
+                        parts.append({"type": "input_image", "image_url": str(url.get("url") or "")})
+                if parts:
+                    parts.append({"type": "input_text", "text": content})
+                    item["content"] = parts
+            items.append(item)
+        return items
+
+    def _body(self, request: ModelRequest, stream: bool) -> dict[str, Any]:
+        if request.tools and not self.supports("tools"):
+            raise ModelUnsupportedError(f"{self.name}: tools are not a configured capability")
+        body: dict[str, Any] = {
+            "model": request.model or self.model,
+            "input": self._input_items(request),
+            # Stateless: LEO replays the durable history itself, so the
+            # gateway must not retain a server-side response chain.
+            "store": False,
+        }
+        # Same ceiling rule as the chat path: a ceiling that vanishes when the
+        # caller says nothing lets a gateway pick a tiny default.
+        body["max_output_tokens"] = request.max_tokens or getattr(self, "max_tokens", None) or 32_000
+        if request.temperature is not None:
+            body["temperature"] = request.temperature
+        if request.tools:
+            body["tools"] = [normalize_tool_spec(spec, "openai") for spec in request.tools]
+        if request.response_format is not None:
+            if not self.supports("structured"):
+                raise ModelUnsupportedError(f"{self.name}: structured output is not a configured capability")
+            body["text"] = {"format": self._response_format(request.response_format)}
+        # Responses reasoning is ``reasoning: {"effort": ...}``, not the
+        # chat-completions ``reasoning_effort`` field.
+        effort = self._effort_for(request, OPENAI_WIRE_EFFORTS)
+        if effort is not None:
+            body["reasoning"] = {"effort": effort}
+        if stream:
+            body["stream"] = True
+        return body
+
+    @staticmethod
+    def _response_format(fmt: Mapping[str, Any]) -> dict[str, Any]:
+        """Translate a chat-completions ``response_format`` to Responses ``text.format``."""
+        fmt_type = str(fmt.get("type") or "").strip().lower()
+        if fmt_type == "json_schema":
+            schema = fmt.get("json_schema") if isinstance(fmt.get("json_schema"), Mapping) else {}
+            return {
+                "type": "json_schema",
+                "name": str(schema.get("name") or "response"),
+                "schema": dict(schema.get("schema") or {}),
+                "strict": bool(schema.get("strict", False)),
+            }
+        if fmt_type == "json_object":
+            return {"type": "json_object"}
+        raise ModelUnsupportedError(f"unsupported response_format type {fmt_type!r} for Responses API")
+
+    def _parse(self, payload: Mapping[str, Any], request: ModelRequest, latency_ms: float) -> ModelResponse:
+        status = str(payload.get("status") or "")
+        if status == "failed":
+            error = payload.get("error") if isinstance(payload.get("error"), Mapping) else {}
+            detail = str(error.get("message") or error.get("code") or "response failed")
+            raise ModelError(self._redact(f"{self.name}: response failed: {detail}"))
+        content_parts: list[str] = []
+        reasoning_parts: list[str] = []
+        raw_calls: list[dict[str, Any]] = []
+        for item in payload.get("output") or []:
+            if not isinstance(item, Mapping):
+                continue
+            item_type = item.get("type")
+            if item_type == "message":
+                content_parts.append(_responses_output_text(item))
+            elif item_type == "function_call":
+                raw_calls.append({
+                    "id": item.get("call_id") or item.get("id") or new_id("call"),
+                    "name": item.get("name") or "",
+                    "arguments": item.get("arguments") or "",
+                })
+            elif item_type == "reasoning":
+                for summary in item.get("summary") or []:
+                    if isinstance(summary, Mapping) and summary.get("type") == "summary_text":
+                        reasoning_parts.append(str(summary.get("text") or ""))
+        reasoning = ""
+        summary = ""
+        if self._show_reasoning_summary(request):
+            summary = "".join(reasoning_parts)
+        usage = payload.get("usage") if isinstance(payload.get("usage"), Mapping) else {}
+        result_usage = usage_from_counts(
+            usage.get("input_tokens"), usage.get("output_tokens"), self.config, request,
+            "".join(content_parts), latency_ms,
+        )
+        finish_reason = _responses_finish_reason(status, payload.get("incomplete_details"))
+        if finish_reason == "stop" and raw_calls:
+            # The chat path reports "tool_calls" when the model stopped to call
+            # tools; Responses has no finish field, so derive the same signal.
+            finish_reason = "tool_calls"
+        return ModelResponse(
+            content="".join(content_parts),
+            model=str(payload.get("model") or request.model or self.model),
+            provider=self.name,
+            reasoning=reasoning,
+            reasoning_summary=summary,
+            tool_calls=normalize_tool_calls(raw_calls, "openai"),
+            usage=result_usage,
+            finish_reason=finish_reason,
+            raw=self._redact_value(dict(payload)),
+        )
+
+    def _new_state(self, request: ModelRequest) -> dict[str, Any]:
+        return {
+            "request": request,
+            "text": [],
+            "reasoning": [],
+            "tools": {},
+            "input_tokens": None,
+            "output_tokens": None,
+            "finish_reason": None,
+        }
+
+    def _event_chunks(self, event: Mapping[str, Any], state: dict[str, Any]) -> list[str]:
+        if event.get("error"):
+            error = event["error"]
+            detail = error.get("message") if isinstance(error, Mapping) else str(error)
+            raise ModelError(self._redact(f"{self.name}: stream error: {detail}"))
+        event_type = str(event.get("type") or "")
+        if event_type == "response.failed":
+            response = event.get("response") if isinstance(event.get("response"), Mapping) else {}
+            error = response.get("error") if isinstance(response.get("error"), Mapping) else {}
+            detail = str(error.get("message") or error.get("code") or "response failed")
+            raise ModelError(self._redact(f"{self.name}: response failed: {detail}"))
+        if event_type == "response.completed":
+            response = event.get("response") if isinstance(event.get("response"), Mapping) else {}
+            self._record_completed_response(response, state)
+            return []
+        if event_type == "response.incomplete":
+            response = event.get("response") if isinstance(event.get("response"), Mapping) else {}
+            state["finish_reason"] = _responses_finish_reason(
+                response.get("status") or "incomplete", response.get("incomplete_details")
+            )
+            return []
+        if event_type == "response.output_text.delta":
+            delta = str(event.get("delta") or "")
+            if delta:
+                state["text"].append(delta)
+                return [delta]
+            return []
+        if event_type == "response.output_item.added":
+            item = event.get("item") if isinstance(event.get("item"), Mapping) else {}
+            if item.get("type") == "function_call":
+                item_id = str(event.get("item_id") or item.get("id") or f"auto-{len(state['tools'])}")
+                state["tools"][item_id] = {
+                    "id": str(item.get("call_id") or item_id),
+                    "name": str(item.get("name") or ""),
+                    "arguments": str(item.get("arguments") or ""),
+                }
+            return []
+        if event_type == "response.function_call_arguments.delta":
+            item_id = str(event.get("item_id") or "")
+            tool = state["tools"].get(item_id)
+            if tool is None and state["tools"]:
+                tool = next(iter(state["tools"].values()))
+            if tool is not None:
+                tool["arguments"] += str(event.get("delta") or "")
+            return []
+        if event_type == "response.function_call_arguments.done":
+            item_id = str(event.get("item_id") or "")
+            tool = state["tools"].get(item_id)
+            if tool is None and state["tools"]:
+                tool = next(iter(state["tools"].values()))
+            if tool is not None:
+                tool["arguments"] = str(event.get("arguments") or tool["arguments"])
+            return []
+        if event_type == "response.output_item.done":
+            item = event.get("item") if isinstance(event.get("item"), Mapping) else {}
+            if item.get("type") == "function_call":
+                item_id = str(event.get("item_id") or item.get("id") or "")
+                tool = state["tools"].get(item_id)
+                if tool is None and state["tools"]:
+                    tool = next(iter(state["tools"].values()))
+                if tool is not None:
+                    if item.get("call_id"):
+                        tool["id"] = str(item["call_id"])
+                    if item.get("name"):
+                        tool["name"] = str(item["name"])
+                    if item.get("arguments"):
+                        tool["arguments"] = str(item["arguments"])
+            return []
+        return []
+
+    @staticmethod
+    def _record_completed_response(response: Mapping[str, Any], state: dict[str, Any]) -> None:
+        """Absorb a ``response.completed`` event: usage, finish reason, calls."""
+        usage = response.get("usage") if isinstance(response.get("usage"), Mapping) else {}
+        if "input_tokens" in usage:
+            state["input_tokens"] = usage["input_tokens"]
+        if "output_tokens" in usage:
+            state["output_tokens"] = usage["output_tokens"]
+        state["finish_reason"] = _responses_finish_reason(
+            response.get("status"), response.get("incomplete_details")
+        )
+        # A completed response carries the authoritative output items. Any
+        # function call the delta stream missed is added here, not dropped.
+        saw_call = False
+        for item in response.get("output") or []:
+            if not isinstance(item, Mapping) or item.get("type") != "function_call":
+                continue
+            saw_call = True
+            call_id = str(item.get("call_id") or item.get("id") or "")
+            if any(str(tool.get("id") or "") == call_id for tool in state["tools"].values()):
+                continue
+            key = call_id or f"auto-{len(state['tools'])}"
+            state["tools"][key] = {
+                "id": call_id,
+                "name": str(item.get("name") or ""),
+                "arguments": str(item.get("arguments") or ""),
+            }
+        if state["finish_reason"] == "stop" and saw_call:
+            state["finish_reason"] = "tool_calls"
+
+    def _event_reasoning(self, event: Mapping[str, Any], state: dict[str, Any]) -> list[str]:
+        request = state.get("request")
+        if request is None or not self._show_reasoning_summary(request):
+            return []
+        # Only explicit summary payloads are exposed, as on the chat path.
+        if str(event.get("type") or "") == "response.reasoning_summary_text.delta":
+            delta = str(event.get("delta") or "")
+            if delta:
+                state.setdefault("reasoning", []).append(delta)
+                return [delta]
+        return []
+
+    def _stream_usage(self, state: dict[str, Any], request: ModelRequest, latency_ms: float) -> Usage:
+        text = "".join(state.get("text") or [])
+        state["tool_calls"] = normalize_tool_calls(list((state.get("tools") or {}).values()), "openai")
+        self.last_finish_reason = state.get("finish_reason")
+        return usage_from_counts(
+            state.get("input_tokens"), state.get("output_tokens"), self.config, request, text, latency_ms
+        )
+
+
 def build_provider(name: str, config: ModelProviderConfig, **kwargs: Any) -> BaseHTTPProvider:
     """Create a configured provider adapter by ``config.kind``."""
     kind = (config.kind or "anthropic-compatible").lower()
@@ -1671,6 +2047,10 @@ def build_provider(name: str, config: ModelProviderConfig, **kwargs: Any) -> Bas
         return provider
     if kind == "openai-compatible":
         provider = OpenAIProvider(config, name=name, **kwargs)
+        provider.max_tokens = int(getattr(config, "max_tokens", 32_000) or 32_000)
+        return provider
+    if kind == "openai-responses":
+        provider = OpenAIResponsesProvider(config, name=name, **kwargs)
         provider.max_tokens = int(getattr(config, "max_tokens", 32_000) or 32_000)
         return provider
     raise ModelError(f"provider {name!r}: unsupported kind {config.kind!r}")
@@ -1689,6 +2069,7 @@ __all__ = [
     "ModelUnsupportedError",
     "ModelValidationError",
     "OpenAIProvider",
+    "OpenAIResponsesProvider",
     "StreamChunk",
     "build_provider",
     "empty_output_reason",
