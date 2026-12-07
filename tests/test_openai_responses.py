@@ -109,7 +109,14 @@ async def test_responses_complete_text_and_tool_call(monkeypatch) -> None:
         {"role": "system", "content": "Be brief"},
         {"role": "user", "content": "Weather in Paris?"},
     ]
-    assert body["tools"][0]["function"]["name"] == "get_weather"
+    assert body["tools"] == [
+        {
+            "type": "function",
+            "name": "get_weather",
+            "description": "Get weather",
+            "parameters": {"type": "object", "properties": {"city": {"type": "string"}}},
+        }
+    ]
     assert response.content == "Checking Paris."
     assert response.tool_calls == [
         {"id": "call_9", "name": "get_weather", "arguments": {"city": "Paris"}, "actor": "assistant"}
@@ -118,6 +125,30 @@ async def test_responses_complete_text_and_tool_call(monkeypatch) -> None:
     assert response.usage.input_tokens == 120
     assert response.usage.output_tokens == 40
     assert response.usage.estimated is False
+
+
+def test_responses_tool_spec_is_flat() -> None:
+    """The gateway rejects tools without a top-level name (live 400, 7 Dec 2026)."""
+    from leo.models.provider import normalize_tool_spec
+
+    flat = normalize_tool_spec(_tool_spec(), "responses")
+    assert flat == {
+        "type": "function",
+        "name": "get_weather",
+        "description": "Get weather",
+        "parameters": {"type": "object", "properties": {"city": {"type": "string"}}},
+    }
+    # A flat input spec normalizes to the same shape.
+    assert normalize_tool_spec(
+        {
+            "name": "get_weather",
+            "description": "Get weather",
+            "parameters": {"type": "object", "properties": {"city": {"type": "string"}}},
+        },
+        "responses",
+    ) == flat
+    # The chat path is untouched: it still sends the nested shape.
+    assert normalize_tool_spec(_tool_spec(), "openai") == _tool_spec()
 
 
 @pytest.mark.asyncio
