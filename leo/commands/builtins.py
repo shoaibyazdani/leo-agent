@@ -2467,6 +2467,105 @@ async def tasks_command(ctx: CommandContext) -> CommandResult:
     raise ValueError(f"unknown /tasks subcommand {sub!r}; try list, create, status, cancel, run")
 
 
+async def goal_command(ctx: CommandContext) -> CommandResult:
+    """Create or control this conversation's durable standing goal.
+
+    The service owns state and events; the command only parses the familiar
+    ``<text|status|pause|resume|clear>`` form and renders the durable result.
+    """
+    goals = _require_service(ctx, "goals")
+    conversation = str(ctx.conversation_id or "")
+    if not conversation:
+        raise ValueError("goal commands require a conversation context")
+    sub = ctx.argv[0].lower() if ctx.argv else "status"
+    if sub in ("status", "show", "get"):
+        goal = await goals.status(conversation)
+        if goal is None:
+            latest = await goals.latest(conversation)
+            if latest is None:
+                return _summary(ctx, "goal", "No standing goal in this conversation.",
+                                {"goal": None})
+            return _summary(
+                ctx, "goal",
+                f"No active goal; latest is {latest.status.value}: {latest.text}",
+                {"goal": _dump(latest), "live": False},
+            )
+        return _summary(ctx, "goal", _goal_line(goal), {"goal": _dump(goal), "live": True})
+    if sub == "pause":
+        goal = await goals.pause(conversation)
+        await _audit(ctx, "slash.goal.pause", goal.id, "goal paused via slash")
+        return _summary(ctx, "goal", f"Paused: {goal.text}", {"goal": _dump(goal)})
+    if sub == "resume":
+        goal = await goals.resume(conversation)
+        await _audit(ctx, "slash.goal.resume", goal.id, "goal resumed via slash")
+        return _summary(ctx, "goal", f"Resumed: {goal.text}", {"goal": _dump(goal)})
+    if sub in ("clear", "cancel"):
+        goal = await goals.clear(conversation)
+        await _audit(ctx, "slash.goal.clear", goal.id, "goal cleared via slash")
+        return _summary(ctx, "goal", f"Cleared: {goal.text}", {"goal": _dump(goal)})
+    text = ctx.rest(0).strip()
+    if not text:
+        raise ValueError("usage: /goal <text> | /goal status | pause | resume | clear")
+    goal = await goals.create(
+        conversation, text,
+        metadata={"channel": ctx.channel, "surface": ctx.surface, "created_by": "slash"},
+    )
+    await _audit(ctx, "slash.goal.create", goal.id, "standing goal created via slash")
+    return _summary(ctx, "goal", _goal_line(goal), {"goal": _dump(goal)})
+
+
+async def subgoal_command(ctx: CommandContext) -> CommandResult:
+    """Manage the acceptance criteria the goal judge reasons over."""
+    goals = _require_service(ctx, "goals")
+    conversation = str(ctx.conversation_id or "")
+    if not conversation:
+        raise ValueError("subgoal commands require a conversation context")
+    sub = ctx.argv[0].lower() if ctx.argv else ""
+    if not sub:
+        goal = await goals.status(conversation)
+        if goal is None:
+            return _summary(ctx, "subgoal", "No active goal in this conversation.",
+                            {"criteria": []})
+        return _summary(ctx, "subgoal", _criteria_text(goal.criteria),
+                        {"criteria": list(goal.criteria)})
+    if sub == "clear":
+        goal = await goals.clear_criteria(conversation)
+        await _audit(ctx, "slash.subgoal.clear", goal.id, "goal criteria cleared via slash")
+        return _summary(ctx, "subgoal", "Criteria cleared.", {"goal": _dump(goal)})
+    if sub == "remove":
+        index = ctx.require(1, "criterion number")
+        goal = await goals.remove_criteria(conversation, int(index))
+        await _audit(ctx, "slash.subgoal.remove", goal.id,
+                     f"goal criterion {index} removed via slash")
+        return _summary(ctx, "subgoal", _criteria_text(goal.criteria),
+                        {"goal": _dump(goal)})
+    text = ctx.rest(0).strip()
+    if not text:
+        raise ValueError("usage: /subgoal <text> | remove N | clear")
+    goal = await goals.add_criteria(conversation, [text])
+    await _audit(ctx, "slash.subgoal.add", goal.id, "goal criterion added via slash")
+    return _summary(ctx, "subgoal", _criteria_text(goal.criteria),
+                    {"goal": _dump(goal)})
+
+
+def _goal_line(goal: Any) -> str:
+    """One-line status shared by /goal create and /goal status."""
+    status = getattr(goal.status, "value", goal.status)
+    return (
+        f"[{status}] {goal.text} "
+        f"(turn {goal.continuation_count}/{goal.max_continuations}, "
+        f"tokens {goal.tokens_used}/{goal.token_budget}"
+        + (f", {len(goal.criteria)} criteria" if goal.criteria else "")
+        + ")"
+    )
+
+
+def _criteria_text(criteria: list[str]) -> str:
+    if not criteria:
+        return "No acceptance criteria."
+    return "\n".join(f"{index}. {item}" for index, item in enumerate(criteria, start=1))
+
+
 async def agents_command(ctx: CommandContext) -> CommandResult:
     registry = _require_service(ctx, "agent_registry")
     sub = ctx.argv[0].lower() if ctx.argv else "list"
@@ -2865,10 +2964,6 @@ UNAVAILABLE: tuple[tuple[str, tuple[str, ...], str, str, str], ...] = (
      "LEO has no background chat-session primitive; /tasks create schedules durable work."),
     ("btw", ("side",), "<question>", "Ask a side question without changing context",
      "No side-question/snapshot model path exists in LEO."),
-    ("goal", (), "[text|status|pause|resume|clear]", "Durable standing goal with judge loop",
-     "LEO has no standing-goal judge; /tasks create stores a durable objective instead."),
-    ("subgoal", (), "[text|remove N|clear]", "Add criteria to an active goal",
-     "No standing-goal subsystem exists in LEO."),
     ("personality", (), "[name]", "Set a session personality overlay",
      "LEO has no personality overlay service."),
     ("fast", (), "[status|auto|on|off]", "Set provider fast/priority mode",
@@ -3203,6 +3298,16 @@ def register_builtins(registry: CommandRegistry | None = None) -> CommandRegistr
         "tools", "List registered tools; enable/disable is not supported",
         tools_command, args_hint="[list|search <q>]", category="tools",
     ))
+    registry.register(_spec(
+        "goal", "Create, inspect, pause, resume or clear this conversation's standing goal",
+        goal_command, args_hint="[text|status|pause|resume|clear]", category="goals",
+        risk=RiskLevel.MEDIUM,
+    ))
+    registry.register(_spec(
+        "subgoal", "Add, list, remove or clear acceptance criteria on the active goal",
+        subgoal_command, args_hint="[text|remove N|clear]", category="goals",
+        risk=RiskLevel.MEDIUM,
+    ))
 
     # -- approvals (trusted operator only) ----------------------------------
     registry.register(_spec(
@@ -3271,7 +3376,7 @@ def register_builtins(registry: CommandRegistry | None = None) -> CommandRegistr
     categories = {
         "session": {"resume", "import", "retry", "undo", "rewind", "branch",
                     "steer", "queue", "bg", "btw", "quit"},
-        "goals": {"goal", "subgoal", "personality", "reasoning", "fast", "verbose", "yolo",
+        "goals": {"personality", "reasoning", "fast", "verbose", "yolo",
                   "approvals_mode", "memory_review", "plan", "review"},
         "maintenance": {"init", "insights_upload", "reload", "reload-mcp", "reload-skills",
                         "update", "restart", "pause", "start", "discard", "answer", "topic",

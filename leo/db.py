@@ -109,6 +109,26 @@ CREATE TABLE IF NOT EXISTS tasks (
 );
 CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status, created_at);
 
+-- Standing goals: durable, conversation-scoped objectives driven by a bounded
+-- post-turn judge loop. Criteria/metadata are JSON like the task columns and
+-- the counters are persisted so a restart cannot reset the continuation or
+-- token budget. At most one non-terminal goal per conversation is kept by the
+-- service, hence the partial unique index.
+CREATE TABLE IF NOT EXISTS goals (
+  id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL, text TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'active', criteria TEXT NOT NULL DEFAULT '[]',
+  continuation_count INTEGER NOT NULL DEFAULT 0,
+  max_continuations INTEGER NOT NULL DEFAULT 0,
+  token_budget INTEGER NOT NULL DEFAULT 0,
+  tokens_used INTEGER NOT NULL DEFAULT 0,
+  last_reason TEXT NOT NULL DEFAULT '', last_confidence REAL NOT NULL DEFAULT 0,
+  metadata TEXT NOT NULL DEFAULT '{}',
+  created_at TEXT NOT NULL, updated_at TEXT NOT NULL, completed_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_goals_conversation ON goals(conversation_id, status, created_at);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_goals_one_live_per_conversation
+  ON goals(conversation_id) WHERE status IN ('active','paused');
+
 CREATE TABLE IF NOT EXISTS attachments (
   id TEXT PRIMARY KEY, conversation_id TEXT, name TEXT NOT NULL, mime TEXT NOT NULL,
   size INTEGER NOT NULL, sha256 TEXT NOT NULL, path TEXT NOT NULL,
