@@ -336,7 +336,7 @@ class ModelRouter:
             if cfg.kind == "mock":
                 # Explicitly configured mocks stay legal without the opt-in.
                 providers[name] = MockProvider(cfg, name=name)
-            elif cfg.kind in {"anthropic-compatible", "openai-compatible"}:
+            elif cfg.kind in {"anthropic-compatible", "openai-compatible", "openai-responses"}:
                 if not cfg.base_url:
                     reason = "missing base_url"
                     self._build_errors.append({"provider": name, "error": reason})
