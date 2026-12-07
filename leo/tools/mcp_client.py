@@ -375,6 +375,14 @@ class MCPHttpClient:
         url: str | None = None,
         timeout: float | None = None,
     ) -> Any:
+        """POST one JSON-RPC request and return its reply.
+
+        The stream is read incrementally, not buffered. The MCP streamable-HTTP
+        spec lets a server keep the SSE stream open after the reply (to deliver
+        server-initiated messages), so a plain ``post()`` — which waits for the
+        body to end — timed out even though the matching frame had already
+        arrived.
+        """
         if self._client is None:
             raise MCPError(f"MCP server {self.name!r} is not started")
         request_id = self._next_id
@@ -385,8 +393,8 @@ class MCPHttpClient:
         target = url or self._validate_url()
         budget = timeout if timeout is not None else self.config.timeout_seconds
         try:
-            response = await asyncio.wait_for(
-                self._client.post(target, json=payload, headers=self._headers()),
+            return await asyncio.wait_for(
+                self._post_and_read(target, payload, request_id, method),
                 timeout=budget,
             )
         except asyncio.TimeoutError as exc:
@@ -394,9 +402,35 @@ class MCPHttpClient:
             raise MCPError(
                 f"MCP server {self.name!r} timed out after {budget:.0f}s on {method}"
             ) from exc
-        except Exception as exc:  # noqa: BLE001 - httpx network errors
-            self.healthy = False
+
+    async def _post_and_read(
+        self, target: str, payload: dict[str, Any], request_id: int, method: str
+    ) -> Any:
+        """Send the request and stop reading as soon as our reply arrives."""
+        import httpx
+
+        try:
+            async with self._client.stream(
+                "POST", target, json=payload, headers=self._headers()
+            ) as response:
+                self._check_status(response, method)
+                self._capture_session(response)
+                if "text/event-stream" in self._content_type(response):
+                    return await self._result_from_stream(response, request_id)
+                body = await response.aread()
+        except MCPError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - httpx error -> MCPError
             raise MCPError(f"MCP server {self.name!r}: {exc}") from exc
+        try:
+            message = httpx.Response(200, content=body).json()
+        except ValueError as exc:
+            raise MCPError(
+                f"MCP server {self.name!r} returned a non-JSON reply for {method}"
+            ) from exc
+        return self._result_from_message(message, request_id)
+
+    def _check_status(self, response: Any, method: str) -> None:
         if response.status_code in (301, 302, 303, 307, 308):
             raise MCPError(
                 f"MCP server {self.name!r} answered {response.status_code} (redirect); "
@@ -407,81 +441,90 @@ class MCPHttpClient:
                 f"MCP server {self.name!r} answered HTTP {response.status_code} "
                 f"for {method}"
             )
+
+    def _capture_session(self, response: Any) -> None:
         session_id = response.headers.get("Mcp-Session-Id")
         if session_id:
             self._session_id = session_id
-        content_type = response.headers.get("Content-Type", "")
-        if "text/event-stream" in content_type:
-            return self._result_from_sse(response.text, request_id)
-        try:
-            message = response.json()
-        except ValueError as exc:
-            raise MCPError(
-                f"MCP server {self.name!r} returned a non-JSON reply for {method}"
-            ) from exc
-        return self._result_from_message(message, request_id)
+
+    @staticmethod
+    def _content_type(response: Any) -> str:
+        # Header values are case-insensitive: a server sending
+        # ``Text/Event-Stream`` must not fall through to the JSON parser.
+        return str(response.headers.get("Content-Type", "")).lower()
 
     def _result_from_message(self, message: Any, request_id: int) -> Any:
+        """Accept only the reply whose id matches this request.
+
+        A server may answer a batch or send a notification alongside the reply;
+        accepting whichever dict arrives first meant an error for *another*
+        request could fail this call, and an unrelated ``result`` could be
+        returned as ours.
+        """
         if not isinstance(message, dict):
             raise MCPError(f"MCP server {self.name!r} returned a bad JSON-RPC reply")
+        reply_id = message.get("id")
+        if reply_id is not None and reply_id != request_id:
+            raise MCPError(
+                f"MCP server {self.name!r} replied to request {reply_id}, "
+                f"expected {request_id}"
+            )
         if "error" in message:
             raise MCPError(f"MCP server {self.name!r}: {message['error']}")
         return message.get("result")
 
-    def _result_from_sse(self, body: str, request_id: int) -> Any:
-        """Parse an SSE stream and return the reply for ``request_id`` only.
+    async def _result_from_stream(self, response: Any, request_id: int) -> Any:
+        """Read an SSE response until the frame for ``request_id`` arrives.
 
-        Two things this must get right:
-
-        * an SSE event's payload is every ``data:`` line in the block joined by
-          newlines, not one line — a JSON-RPC frame split across lines is
-          otherwise unparseable;
-        * a notification (no ``id``) or a reply to another request is *not* our
-          answer. Returning ``None`` for it made ``start()``/``list_tools()``
-          fail with "bad result" even though the real reply followed later in
-          the same stream.
+        Incremental on purpose: a server may keep the stream open after the
+        reply, and waiting for the body to end would time out even though the
+        answer is already here. Frames are assembled per SSE event (every
+        ``data:`` line in a block, joined by newlines), and a notification or
+        another request's reply is skipped rather than mistaken for the answer.
         """
         import json
 
-        events: list[str] = []
-        buffer: list[str] = []
+        data_lines: list[str] = []
 
-        def flush() -> None:
-            if buffer:
-                events.append("\n".join(buffer))
-                buffer.clear()
+        async def handle_frame() -> tuple[bool, Any]:
+            """Parse one assembled event. Returns (finished, result)."""
+            if not data_lines:
+                return False, None
+            payload = "\n".join(data_lines)
+            data_lines.clear()
+            text_payload = payload.strip()
+            if not text_payload or text_payload == "[DONE]":
+                return False, None
+            try:
+                message = json.loads(text_payload)
+            except ValueError:
+                return False, None
+            if not isinstance(message, dict):
+                return False, None
+            if message.get("id") != request_id:
+                # A notification (no id) or another request's reply: keep going.
+                return False, None
+            return True, self._result_from_message(message, request_id)
 
-        for raw in body.splitlines():
+        async for raw in response.aiter_lines():
             line = raw.rstrip("\r")
             if not line.strip():
-                flush()  # a blank line terminates one event
+                finished, result = await handle_frame()
+                if finished:
+                    return result
                 continue
             if line.startswith(":"):
-                continue  # SSE comment/keep-alive
+                continue  # SSE comment / keep-alive
             if line.startswith("data:"):
                 chunk = line[len("data:"):]
                 if chunk.startswith(" "):
                     chunk = chunk[1:]
-                buffer.append(chunk)
-            # ``event:``, ``id:`` and ``retry:`` lines are framing, not payload.
-        flush()
+                data_lines.append(chunk)
+            # ``event:``, ``id:`` and ``retry:`` are framing, not payload.
 
-        for event in events:
-            text = event.strip()
-            if not text or text == "[DONE]":
-                continue
-            try:
-                message = json.loads(text)
-            except ValueError:
-                continue
-            if not isinstance(message, dict):
-                continue
-            # Only the matching reply answers this request. A notification has no
-            # id, and another request's reply has a different one; both are
-            # skipped so the loop can keep reading the stream.
-            if message.get("id") != request_id:
-                continue
-            return self._result_from_message(message, request_id)
+        finished, result = await handle_frame()
+        if finished:
+            return result
         raise MCPError(
             f"MCP server {self.name!r} sent an SSE stream with no reply for "
             f"request {request_id}"
