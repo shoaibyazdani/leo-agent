@@ -147,4 +147,7 @@ def test_doctor_passes_a_ready_setup(monkeypatch) -> None:
     monkeypatch.setenv("LEO_STT_ENABLED", "true")
     ok, detail = _stt_check(_doctor_settings()).run()
     assert ok is True
-    assert "will be transcribed" in detail
+    # The doctor must not claim more than it checked: the configuration is
+    # complete, but whether the selected model accepts audio was not verified.
+    assert "audio route not verified" in detail
+    assert "will be transcribed" not in detail

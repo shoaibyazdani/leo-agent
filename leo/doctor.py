@@ -252,7 +252,11 @@ def _stt_check(settings: Settings) -> _Check:
             f"audio_block={status['audio_block']}"
         )
         if status["ready"]:
-            return True, "voice notes will be transcribed; " + detail
+            # "Ready" means the switch is on, the surface is OpenAI-compatible
+            # and a key exists. It does NOT prove the model accepts audio: the
+            # gateway forwards audio only to specific models, so a fresh install
+            # could PASS here and fail every voice note. Say what is proven.
+            return True, "configuration looks complete; audio route not verified; " + detail
         if not status["enabled"]:
             return True, "voice transcription disabled (deliberate); " + detail
         return False, status["reason"] + "; " + detail

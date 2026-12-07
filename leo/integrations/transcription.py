@@ -128,6 +128,7 @@ def _transport() -> tuple[str | None, str | None, dict[str, str]]:
     router uses; a re-keyed or renamed provider therefore needs no change here.
     """
     endpoint: str | None = None
+    kind: str = ""
     token: str | None = None
     headers: dict[str, str] = {}
     try:
@@ -138,6 +139,7 @@ def _transport() -> tuple[str | None, str | None, dict[str, str]]:
         if cfg is None and settings.models.providers:
             cfg = next(iter(settings.models.providers.values()))
         if cfg is not None:
+            kind = str(cfg.kind or "").lower()
             endpoint = _openai_root(str(cfg.base_url or ""), str(cfg.kind or ""))
             if cfg.api_key_env:
                 token = os.getenv(cfg.api_key_env)
@@ -148,7 +150,11 @@ def _transport() -> tuple[str | None, str | None, dict[str, str]]:
                     headers[header] = value
     except Exception as exc:  # config must never break a channel turn
         _LOG.warning("voice transcription config unavailable: %s", type(exc).__name__)
-    if token is None:
+    # The Anthropic token is a fallback only for a provider whose surface is
+    # Anthropic-compatible. Using it for an openai-compatible provider sent the
+    # wrong credential to the OpenAI endpoint and reported ready:True for a
+    # setup that could not work.
+    if token is None and kind.startswith("anthropic"):
         token = os.getenv("ANTHROPIC_AUTH_TOKEN")
     if token:
         headers.setdefault("Authorization", f"Bearer {token}")
@@ -236,21 +242,6 @@ def voice_unavailable_note() -> str:
     )
 
 
-def transcribe_audio(
-    raw: bytes,
-    mime: str,
-    name: str = "voice.ogg",
-    *,
-    model: str | None = None,
-    base_url: str | None = None,
-    prompt: str | None = None,
-    client: httpx.AsyncClient | None = None,
-) -> str | None:
-    """Transcribe audio bytes to text. Returns ``None`` on any failure.
-
-    Voice transcription is opt-in (``LEO_STT_ENABLED=true``); when it is off
-    this returns before resolving a provider or making any network call.
-    """
 async def transcribe_audio(
     raw: bytes,
     mime: str,
