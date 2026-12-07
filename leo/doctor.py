@@ -227,13 +227,17 @@ def _channels_check(settings: Settings) -> _Check:
     return _Check("channels", run)
 
 
-def _stt_check() -> _Check:
+def _stt_check(settings: Settings) -> _Check:
     """Voice-note transcription readiness, offline (no tokens spent).
 
     A closed switch is a deliberate configuration, not a defect, so it reports
     ok with the exact variable to set. An enabled-but-unusable setup is a
     failure naming the missing half, because that is the case that silently
     turns every voice note into "please send text".
+
+    ``settings`` is passed through so this row describes the same config as the
+    other checks — ``leo doctor --config X`` used to report voice readiness
+    against ``LEO_CONFIG``/``./leo.yaml`` instead.
     """
 
     def run() -> tuple[bool, str]:
@@ -241,7 +245,7 @@ def _stt_check() -> _Check:
             from .integrations.transcription import stt_status
         except Exception as exc:  # noqa: BLE001 - report, never crash doctor
             return False, f"transcription module unavailable: {type(exc).__name__}"
-        status = stt_status()
+        status = stt_status(settings)
         detail = (
             f"enabled={status['enabled']} provider={status['provider'] or '-'} "
             f"kind={status['kind'] or '-'} model={status['model']} "
@@ -285,7 +289,7 @@ def run_diagnostics(
         _db_check(settings),
         _service_check(status),
         _channels_check(settings),
-        _stt_check(),
+        _stt_check(settings),
     ]
     results: list[CheckResult] = []
     for check in checks:

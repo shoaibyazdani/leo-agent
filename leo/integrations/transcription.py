@@ -155,13 +155,18 @@ def _transport() -> tuple[str | None, str | None, dict[str, str]]:
     return endpoint, token, headers
 
 
-def stt_status() -> dict[str, Any]:
+def stt_status(settings: Any | None = None) -> dict[str, Any]:
     """Offline readiness of voice transcription — the operator-facing facts.
 
     Every value comes from config and the environment; no network call is
     made, so `/doctor` can report this without spending tokens. ``ready`` is
     the single verdict: enabled AND a resolvable OpenAI-compatible surface AND
     a credential.
+
+    ``settings`` should be the already-loaded config the caller is describing.
+    Loading it here again read ``LEO_CONFIG``/``./leo.yaml`` instead, so
+    ``leo doctor --config /elsewhere/leo.yaml`` reported voice readiness against
+    a different file than the other seven rows — a broken setup could PASS.
     """
     enabled = voice_transcription_enabled()
     endpoint, token, _headers = _transport()
@@ -172,12 +177,19 @@ def stt_status() -> dict[str, Any]:
     try:
         from ..config import Settings
 
-        settings = Settings.load()
-        cfg = settings.models.providers.get(settings.models.default)
-        if cfg is None and settings.models.providers:
-            cfg = next(iter(settings.models.providers.values()))
+        # Use the caller's already-loaded config when given, so `doctor
+        # --config X` reports voice readiness against X like every other row.
+        resolved = settings if settings is not None else Settings.load()
+        cfg = resolved.models.providers.get(resolved.models.default)
+        if cfg is None and resolved.models.providers:
+            # The default names an unconfigured provider; the first configured
+            # one is what `_transport()` actually resolves, so name that instead
+            # of reporting a provider whose endpoint was never used.
+            name, cfg = next(iter(resolved.models.providers.items()))
+            provider = str(name)
+        elif cfg is not None:
+            provider = resolved.models.default
         if cfg is not None:
-            provider = settings.models.default
             kind = str(cfg.kind or "")
     except Exception:  # noqa: BLE001 - a broken config is reported as unresolved
         pass

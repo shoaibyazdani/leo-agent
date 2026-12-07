@@ -36,6 +36,7 @@ def _provider(monkeypatch, *, kind: str, base_url: str, key_env: str = "LEO_TEST
                                     api_key_env=key_env),
     }
     monkeypatch.setattr(Settings, "load", classmethod(lambda cls, path=None: settings))
+    monkeypatch.setattr(Settings, "current", settings, raising=False)
     if key:
         monkeypatch.setenv(key_env, key)
     else:
@@ -44,6 +45,14 @@ def _provider(monkeypatch, *, kind: str, base_url: str, key_env: str = "LEO_TEST
 
 
 # -- the four states -----------------------------------------------------------
+
+
+def _doctor_settings():
+    """The settings object the current test configured via Settings.load()."""
+    from leo.config import Settings
+
+    return Settings.load()
+
 
 def test_disabled_names_the_exact_switch(monkeypatch) -> None:
     _provider(monkeypatch, kind="openai-compatible", base_url="https://gw.test/v1")
@@ -115,7 +124,7 @@ def test_doctor_reports_a_closed_switch_as_deliberate(monkeypatch) -> None:
     from leo.doctor import _stt_check
 
     _provider(monkeypatch, kind="openai-compatible", base_url="https://gw.test/v1")
-    ok, detail = _stt_check().run()
+    ok, detail = _stt_check(_doctor_settings()).run()
     assert ok is True, "a disabled switch is a choice, not a defect"
     assert "disabled (deliberate)" in detail
     assert "enabled=False" in detail
@@ -126,7 +135,7 @@ def test_doctor_fails_a_broken_enabled_setup(monkeypatch) -> None:
 
     _provider(monkeypatch, kind="custom-weird", base_url="https://gw.test/api")
     monkeypatch.setenv("LEO_STT_ENABLED", "true")
-    ok, detail = _stt_check().run()
+    ok, detail = _stt_check(_doctor_settings()).run()
     assert ok is False
     assert "no OpenAI-compatible surface" in detail
 
@@ -136,6 +145,6 @@ def test_doctor_passes_a_ready_setup(monkeypatch) -> None:
 
     _provider(monkeypatch, kind="openai-compatible", base_url="https://gw.test/v1")
     monkeypatch.setenv("LEO_STT_ENABLED", "true")
-    ok, detail = _stt_check().run()
+    ok, detail = _stt_check(_doctor_settings()).run()
     assert ok is True
     assert "will be transcribed" in detail
