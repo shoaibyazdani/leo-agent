@@ -15,7 +15,13 @@ from leo.contracts import RiskLevel, ToolCall
 from leo.events import EventBus
 from leo.security.permissions import ApprovalRequired, PermissionManagerImpl
 from leo.tools import ToolExecutorImpl, ToolRegistry, register_builtins
-from leo.tools.shell_policy import assess_command, preflight, risk
+from leo.tools.shell_policy import (
+    _heredoc_parts,
+    _python_body_is_read_only,
+    assess_command,
+    preflight,
+    risk,
+)
 
 
 def _settings(mode: str = "smart", *, enabled: bool = True, deny: list[str] | None = None) -> Settings:
@@ -772,3 +778,122 @@ def test_shell_loop_keywords_are_structure_not_unknown_programs() -> None:
     assert tier is RiskLevel.LOW, (tier, reason)
     tier, reason = assess_command("tar -xf $ARCHIVE -C /opt", settings)
     assert tier is RiskLevel.HIGH, (tier, reason)
+
+
+_READONLY_HEREDOC = (
+    ".venv/bin/python - <<'PY'\n"
+    "import sqlite3, json\n"
+    "conn = sqlite3.connect('leo.db')\n"
+    "rows = conn.execute('SELECT id FROM messages LIMIT 5').fetchall()\n"
+    "print(json.dumps(rows))\n"
+    "PY\n"
+)
+
+
+def test_read_only_python_heredoc_does_not_ask() -> None:
+    """A read-only ``python <<'PY'`` query is not an opaque target.
+
+    The classifier only ever saw ``<<PY`` where the script would be, so every
+    heredoc was tiered HIGH as an "opaque target" — including the read-only
+    queries LEO runs to inspect its own database. The body is in the command
+    text, so it is judged on what it does: this one only reads and prints.
+    A heredoc is still a redirection, so the verdict is MEDIUM (bounded
+    redirection, audited), not LOW — but it does not ask.
+    """
+    settings = _settings()
+    for command in (
+        _READONLY_HEREDOC,
+        "python <<'PY'\nprint('hi')\nPY\n",
+        "python -u - <<'PY'\nimport json\nprint(json.dumps({'a': 1}))\nPY\n",
+        # An unquoted delimiter is literal enough when the body has no
+        # expansion in it.
+        "python <<PY\nprint('hi')\nPY\n",
+    ):
+        tier, reason = assess_command(command, settings)
+        assert tier is RiskLevel.MEDIUM, (command, tier, reason)
+
+
+def test_heredoc_body_is_judged_by_what_it_does() -> None:
+    """A heredoc that writes, deletes, phones home, or executes code asks."""
+    settings = _settings()
+    for command in (
+        "python - <<'PY'\nopen('out.txt', 'w').write('x')\nPY\n",
+        "python - <<'PY'\nimport os\nos.system('ls')\nPY\n",
+        "python - <<'PY'\nimport subprocess\nsubprocess.run(['ls'])\nPY\n",
+        "python - <<'PY'\neval('1 + 1')\nPY\n",
+        "python - <<'PY'\nfrom os import system\nsystem('ls')\nPY\n",
+        "python - <<'PY'\nimport sqlite3\nc = sqlite3.connect('leo.db')\n"
+        "c.execute('DELETE FROM messages')\nc.commit()\nPY\n",
+        "python - <<'PY'\nimport urllib.request\n"
+        "urllib.request.urlopen('https://example.invalid')\nPY\n",
+        # Unterminated: the body never ends, so it stays opaque.
+        "python - <<'PY'\nprint('hi')\n",
+        # Unquoted delimiter with expansion: the shell rewrites the body
+        # before python sees it, so the text cannot be judged.
+        "python <<PY\nprint('$HOME')\nPY\n",
+        # Only python heredocs are analysed; a bash one stays opaque.
+        "bash <<'EOF'\necho hi\nEOF\n",
+    ):
+        tier, reason = assess_command(command, settings)
+        assert tier is RiskLevel.HIGH, (command, tier, reason)
+
+
+def test_heredoc_feeding_a_script_file_stays_on_the_script_tier() -> None:
+    """``python script.py <<'PY'`` feeds the heredoc as data, not program."""
+    settings = _settings()
+    tier, reason = assess_command(
+        "python scripts/check.py <<'PY'\nprint('hi')\nPY\n", settings
+    )
+    assert tier is RiskLevel.MEDIUM, reason
+    assert "workspace script" in reason, reason
+
+
+def test_python_heredoc_body_read_only() -> None:
+    """Unit checks for the body analyser (the classifier tests use it)."""
+    assert _python_body_is_read_only("print('hi')\n")
+    assert _python_body_is_read_only("")
+    assert _python_body_is_read_only(
+        "import os\nprint(os.path.join('a', 'b'))\nprint(os.environ.get('HOME'))\n"
+    )
+    assert _python_body_is_read_only(
+        "from pathlib import Path\nprint(Path('x').read_text())\n"
+    )
+    assert _python_body_is_read_only("import sys\n")
+    assert _python_body_is_read_only("open('x')\n")
+    assert _python_body_is_read_only("open('x', 'r')\n")
+    assert _python_body_is_read_only("c.execute('SELECT * FROM t')\n")
+    assert not _python_body_is_read_only("open('x', 'w')\n")
+    assert not _python_body_is_read_only("open('x', mode='a')\n")
+    assert not _python_body_is_read_only("import os\nos.remove('x')\n")
+    assert not _python_body_is_read_only("path.unlink()\n")
+    assert not _python_body_is_read_only("import shutil\nshutil.rmtree('x')\n")
+    # A syntax error is unreadable, so it stays opaque.
+    assert not _python_body_is_read_only("def broken(:\n")
+    # A SQL write hides in a string literal.
+    assert not _python_body_is_read_only("c.execute('DELETE FROM t')\n")
+
+
+def test_heredoc_parts() -> None:
+    """Extraction finds the body and leaves the operator line in place."""
+    head, body, quoted = _heredoc_parts(_READONLY_HEREDOC)
+    assert quoted is True
+    assert "sqlite3" in body
+    assert "PY" not in body.splitlines()
+    assert head == ".venv/bin/python - <<'PY'\n"
+    assert _heredoc_parts("python - <<'PY'\nprint(1)\n") is None
+    assert _heredoc_parts("echo hi") is None
+
+
+def test_heredoc_with_a_trailing_command_still_asks() -> None:
+    """A second command after the delimiter must not ride on the verdict.
+
+    The segment splitter never separates commands joined by a bare newline,
+    so ``python - <<'PY' ... PY`` followed by another command on the next
+    line arrives as one segment. The read-only verdict covers the heredoc
+    only; anything after the delimiter line keeps the opaque tier.
+    """
+    settings = _settings()
+    tier, reason = assess_command(
+        "python - <<'PY'\nprint('hi')\nPY\ngh pr merge 7\n", settings
+    )
+    assert tier is RiskLevel.HIGH, reason

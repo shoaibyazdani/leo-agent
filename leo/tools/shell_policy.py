@@ -16,6 +16,7 @@ privileges, exactly as a local terminal does.
 
 from __future__ import annotations
 
+import ast
 import fnmatch
 import os
 import re
@@ -1233,6 +1234,189 @@ def _boundary_reason(
     return RiskLevel.LOW, None
 
 
+_HEREDOC_OPEN = re.compile(r"<<-?")
+
+# A heredoc body is judged by what it does, not by being a heredoc. These are
+# the operations that make a script more than a read-only query: code
+# execution, process spawning, network access, deletion, and writes through
+# any handle. Everything else — imports, reads, prints, sqlite SELECTs — is
+# ordinary read-only work.
+_HEREDOC_DENY_IMPORTS = frozenset(
+    {
+        "subprocess", "socket", "shutil", "urllib", "http", "requests",
+        "pty", "ctypes", "multiprocessing", "importlib",
+    }
+)
+# Names that are dangerous when imported from an otherwise allowed module
+# (``from os import system`` runs the same code as ``os.system``).
+_HEREDOC_DENY_FROM_NAMES = frozenset(
+    {
+        "system", "popen", "remove", "unlink", "mkdir", "makedirs",
+        "rmdir", "removedirs", "rename", "replace", "chmod", "link",
+        "symlink", "truncate", "write", "open",
+        "execv", "execl", "execve", "execlp", "execvp",
+        "spawnl", "spawnlp", "spawnv", "spawnve", "fork", "kill", "killpg",
+    }
+)
+# Write/delete/execute methods on any object: ``f.write``, ``path.unlink``,
+# ``conn.commit`` (which is what makes a dynamically built SQL write stick).
+_HEREDOC_DENY_ATTRS = frozenset(
+    {
+        "write", "writelines", "write_text", "write_bytes",
+        "unlink", "rmtree", "mkdir", "rmdir", "rename", "replace", "touch",
+        "chmod", "symlink_to", "hardlink_to", "commit",
+        "system", "popen",
+        "execv", "execl", "execve", "execlp", "execvp",
+        "spawnl", "spawnlp", "spawnv", "spawnve", "fork", "kill",
+        "urlopen",
+    }
+)
+# The same operations reached as ``os.<name>`` (``os.remove`` deletes a file;
+# ``list.remove`` only drops an element, so it is not in the bare set above).
+_HEREDOC_DENY_OS_ATTRS = frozenset(
+    {
+        "system", "popen", "remove", "unlink", "mkdir", "makedirs",
+        "rmdir", "removedirs", "rename", "replace", "chmod", "link",
+        "symlink", "truncate", "write", "open",
+        "execv", "execl", "execve", "execlp", "execvp",
+        "spawnl", "spawnlp", "spawnv", "spawnve", "fork", "kill", "killpg",
+    }
+)
+_HEREDOC_DENY_CALL_NAMES = frozenset({"eval", "exec", "compile", "__import__"})
+_SQL_WRITE = re.compile(
+    r"\b(?:INSERT|UPDATE|DELETE|DROP|ALTER|CREATE|TRUNCATE)\b", re.IGNORECASE
+)
+
+
+def _heredoc_parts(text: str) -> tuple[str, str, bool] | None:
+    """(command without the heredoc body, body, quoted) for the first heredoc.
+
+    A heredoc feeds the script through stdin, so the classifier only ever saw
+    ``<<DELIM`` where the script would be — every heredoc was tiered HIGH as
+    an "opaque target", even a read-only query. The body is right there in the
+    command text, so take it instead of guessing. Returns None when there is
+    no heredoc or it is unterminated (an unreadable body stays opaque).
+
+    The operator is found in masked text so a ``<<`` inside quotes is not
+    syntax; the delimiter itself is read from the original text at that
+    position. The delimiter line must match exactly (leading tabs only for
+    ``<<-``), which is the same rule the shell uses to end the heredoc.
+    """
+    masked = _mask_quoted(text)
+    op = _HEREDOC_OPEN.search(masked)
+    if op is None:
+        return None
+    rest = text[op.end():]
+    delim_match = re.match(r"\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\1", rest)
+    if delim_match is None:
+        return None
+    delim = delim_match.group(2)
+    quoted = bool(delim_match.group(1))
+    strip_tabs = op.group(0).startswith("<<-")
+    newline = rest.find("\n")
+    if newline == -1:
+        return None
+    body_start = op.end() + newline + 1
+    lines = text[body_start:].splitlines()
+    for index, line in enumerate(lines):
+        candidate = line.lstrip("\t") if strip_tabs else line
+        if candidate == delim:
+            body = "\n".join(lines[:index])
+            end = body_start
+            for _ in range(index + 1):
+                nl = text.find("\n", end)
+                end = len(text) if nl == -1 else nl + 1
+            return text[:body_start] + text[end:], body, quoted
+    return None
+
+
+def _python_body_is_read_only(body: str) -> bool:
+    """True when a Python script body only reads and prints.
+
+    The body is parsed, not pattern-matched: a read-only query (imports,
+    reads, prints, sqlite SELECTs) passes, while a write, a delete, a network
+    call, a subprocess, or code execution fails. Anything unparseable fails
+    too — an unreadable body stays opaque and keeps asking.
+    """
+    try:
+        tree = ast.parse(body)
+    except SyntaxError:
+        return False
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            if any(
+                alias.name.split(".")[0] in _HEREDOC_DENY_IMPORTS
+                for alias in node.names
+            ):
+                return False
+        elif isinstance(node, ast.ImportFrom):
+            module = (node.module or "").split(".")[0]
+            if module in _HEREDOC_DENY_IMPORTS:
+                return False
+            if any(
+                alias.name in _HEREDOC_DENY_FROM_NAMES for alias in node.names
+            ):
+                return False
+        elif isinstance(node, ast.Call):
+            func = node.func
+            if isinstance(func, ast.Name):
+                if func.id in _HEREDOC_DENY_CALL_NAMES:
+                    return False
+                if func.id == "open" and _open_is_write(node):
+                    return False
+            elif isinstance(func, ast.Attribute):
+                if func.attr in _HEREDOC_DENY_ATTRS:
+                    return False
+                if func.attr == "open" and _open_is_write(node):
+                    return False
+                if (
+                    isinstance(func.value, ast.Name)
+                    and func.value.id == "os"
+                    and func.attr in _HEREDOC_DENY_OS_ATTRS
+                ):
+                    return False
+        elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+            # A SQL write hides in a string (``cursor.execute("DELETE ...")``);
+            # the statement text is data to the parser, so check it as text.
+            if _SQL_WRITE.search(node.value):
+                return False
+    return True
+
+
+def _open_is_write(node: ast.Call) -> bool:
+    """True when an ``open(...)`` call can write.
+
+    No mode (or a read mode) is a read. A mode containing ``w``/``a``/``x``/
+    ``+``, or a mode that is not a literal string, cannot be proven read-only,
+    so it counts as a write.
+    """
+    mode: object = None
+    if len(node.args) >= 2:
+        mode = node.args[1]
+    for keyword in node.keywords:
+        if keyword.arg == "mode":
+            mode = keyword.value
+    if mode is None:
+        return False
+    if not isinstance(mode, ast.Constant) or not isinstance(mode.value, str):
+        return True
+    return any(ch in mode.value for ch in "wax+")
+
+
+def _python_heredoc_is_read_only(heredoc: tuple[str, str, bool]) -> bool:
+    """True when a python heredoc's script only reads and prints.
+
+    The delimiter decides whether the body is literal: a quoted delimiter
+    (``<<'PY'``) runs the body as written, while an unquoted one lets the
+    shell expand ``$vars`` and backticks first, so a body containing either
+    is not judged on its text at all.
+    """
+    _delim, body, quoted = heredoc
+    if not quoted and ("$" in body or "`" in body):
+        return False
+    return _python_body_is_read_only(body)
+
+
 def _script_tier(
     name: str, args: list[str], settings: Settings
 ) -> tuple[RiskLevel, str]:
@@ -1447,8 +1631,14 @@ def _loop_keyword_tier(tokens: list[str], settings: Settings) -> tuple[RiskLevel
 
 
 def _segment_tier(segment: str, settings: Settings) -> tuple[RiskLevel, str]:
+    # A heredoc body is code, not shell words: an apostrophe in a comment
+    # would make shlex fail, and the body words would be tiered as paths.
+    # Strip the body for tokenising and judge it on its own below; the
+    # operator line stays, so the tier functions still see ``<<DELIM``.
+    heredoc = _heredoc_parts(segment)
+    segment_text = heredoc[0] if heredoc is not None else segment
     try:
-        tokens = shlex.split(segment)
+        tokens = shlex.split(segment_text)
     except ValueError:
         return RiskLevel.HIGH, "unparseable command"
     if not tokens:
@@ -1527,6 +1717,22 @@ def _segment_tier(segment: str, settings: Settings) -> tuple[RiskLevel, str]:
     if name in {"python", "python3", "node", "bash", "sh", "zsh", "perl", "ruby", "php"}:
         if _reinterpreted_safe(name, args):
             return RiskLevel.LOW, f"{name} read-only form"
+        if name in {"python", "python3"} and heredoc is not None:
+            # The program comes from stdin only when the first script token
+            # is the heredoc marker itself; a ``script.py <<'PY'`` feeds the
+            # heredoc to the file as data, so it stays on the script tier.
+            # And the stripped segment must be just the operator line: the
+            # splitter never separates commands joined by a bare newline, so
+            # a second command after the delimiter line would otherwise ride
+            # along on the heredoc's read-only verdict.
+            script = next((arg for arg in args if not arg.startswith("-")), None)
+            if (
+                script is not None
+                and script.startswith("<<")
+                and "\n" not in segment_text.strip()
+                and _python_heredoc_is_read_only(heredoc)
+            ):
+                return RiskLevel.LOW, f"{name} heredoc read-only query"
         return _script_tier(name, args, settings)
     dev_tier = _dev_tool_tier(name, args, settings)
     if dev_tier is not None and not (
