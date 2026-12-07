@@ -1748,6 +1748,82 @@ async def _approve_consolidation(
     )
 
 
+def _skill_audit(
+    rows: list[dict[str, Any]], *, top: int = 5, dead_limit: int = 10,
+) -> dict[str, Any]:
+    """Usage health for the skill library: totals, spread, dead weight, churn.
+
+    ``views`` counts every time the model read a skill; ``invocations`` only
+    counts executable native handlers, so authored (documentation-only) skills
+    legitimately show zero. A skill is *dead* when it was never viewed, and
+    *churn* when it is patched far more often than it is read - the learning
+    loop keeps rewriting something it never uses. Both are curator candidates,
+    not deletions: the audit only reports.
+    """
+    def num(row: dict[str, Any], key: str) -> int:
+        return int(row.get(key) or 0)
+
+    buckets = {"never": 0, "1-4": 0, "5-14": 0, "15-29": 0, "30+": 0}
+    for row in rows:
+        views = num(row, "views")
+        if views == 0:
+            buckets["never"] += 1
+        elif views < 5:
+            buckets["1-4"] += 1
+        elif views < 15:
+            buckets["5-14"] += 1
+        elif views < 30:
+            buckets["15-29"] += 1
+        else:
+            buckets["30+"] += 1
+
+    def by_creator(name: str) -> str:
+        return name if name in {"agent", "native"} else "other"
+
+    creators = {"agent": 0, "native": 0, "other": 0}
+    states = {"active": 0, "stale": 0, "archived": 0}
+    for row in rows:
+        creators[by_creator(str(row.get("created_by") or "native"))] += 1
+        state = str(row.get("state") or "active")
+        states[state if state in states else "active"] += 1
+
+    ranked = sorted(
+        rows,
+        key=lambda item: (-num(item, "views"), -num(item, "patches"), str(item.get("skill_name"))),
+    )
+    churn = [
+        {"skill": str(row.get("skill_name")), "views": num(row, "views"), "patches": num(row, "patches")}
+        for row in ranked
+        if num(row, "patches") >= 5 and num(row, "patches") > 4 * max(1, num(row, "views"))
+    ][:dead_limit]
+    stamps = [
+        str(row.get(key) or "")
+        for row in rows
+        for key in ("last_viewed_at", "last_used_at", "last_patched_at")
+    ]
+    return {
+        "skills": len(rows),
+        "by_creator": creators,
+        "by_state": states,
+        "totals": {
+            "views": sum(num(row, "views") for row in rows),
+            "patches": sum(num(row, "patches") for row in rows),
+            "invocations": sum(num(row, "invocations") for row in rows),
+            "failures": sum(num(row, "failures") for row in rows),
+        },
+        "spread": buckets,
+        "top": [
+            {"skill": str(row.get("skill_name")), "views": num(row, "views"), "patches": num(row, "patches")}
+            for row in ranked[:top]
+        ],
+        "never_viewed": [
+            str(row.get("skill_name")) for row in ranked if num(row, "views") == 0
+        ][:dead_limit],
+        "churn": churn,
+        "last_activity": max(stamps) if stamps else "",
+    }
+
+
 async def skills_command(ctx: CommandContext) -> CommandResult:
     skills = _require_service(ctx, "skills")
     sub = ctx.argv[0].lower() if ctx.argv else "list"
@@ -1842,6 +1918,17 @@ async def skills_command(ctx: CommandContext) -> CommandResult:
         )
         items = rows[:_token_limit(ctx)]
         return _summary(ctx, "skills", f"{len(items)} skill usage rows", {"usage": items})
+    if sub == "audit":
+        # Report-only: totals, how usage is spread, never-viewed skills and
+        # patch churn. Cleanup stays with the curator (archive/consolidate).
+        report = _skill_audit(await skills.usage_list())
+        totals = report["totals"]
+        return _summary(
+            ctx, "skills",
+            f"{report['skills']} skills: {totals['views']} views, "
+            f"{totals['patches']} patches, {report['spread']['never']} never viewed",
+            report,
+        )
     if sub in ("pin", "unpin", "lock", "unlock"):
         if not _operator(ctx):
             return CommandResult.denied("skills", f"only an operator may {sub} a skill")
@@ -3058,7 +3145,7 @@ def register_builtins(registry: CommandRegistry | None = None) -> CommandRegistr
         skills_command,
         args_hint=(
             "[list|search <q>|inspect <name>|run <name> [k=v]|enable|disable|correct <name>|history|"
-            "snapshots <name>|rollback <id>|usage|pin|unpin|lock|unlock|archive|restore|"
+            "snapshots <name>|rollback <id>|usage|audit|pin|unpin|lock|unlock|archive|restore|"
             "pending|diff <id>|approve <id>|reject <id>|"
             "curator [status|run|candidates|consolidate [--dry-run]]]"
         ),
