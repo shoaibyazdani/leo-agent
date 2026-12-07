@@ -49,6 +49,7 @@ HELP = """\
   /deny <id> [reason]                  deny a pending gate
   Both work while a turn is still waiting for a schedule card.
   /stop              stop the turn that is running now
+  /voice [on|off|tts|status]           toggle spoken replies (text-to-speech)
   /quit or /exit     leave the chat
 """
 
@@ -94,6 +95,9 @@ class ChatTUI:
         self._turning = False
         self._eof = False
         self._terminal_printed: set[str] = set()
+        # Fire-and-forget spoken replies; kept referenced until they finish so
+        # the garbage collector cannot cancel audio mid-sentence.
+        self._speech_tasks: set[asyncio.Task[Any]] = set()
 
     # ------------------------------------------------------------------ run
     async def run(self) -> int:
@@ -321,6 +325,7 @@ class ChatTUI:
                     self._thinking_open = False
                 if not self._streamed_text and str(event.get("content") or "").strip():
                     self.console.print(event.get("content"))
+                self._speak_in_background(str(event.get("content") or ""))
             elif kind == "error":
                 error = event
                 self.console.print(Text(
@@ -338,6 +343,31 @@ class ChatTUI:
             final.setdefault("status", status)
             return final
         return error or {"status": status}
+
+    def _speak_in_background(self, text: str) -> None:
+        """Queue a best-effort spoken reply; never block or fail the turn."""
+        settings = getattr(self.app, "settings", None)
+        config = getattr(settings, "speech", None)
+        if config is None or not bool(getattr(config, "enabled", False)):
+            return
+        if not str(text or "").strip():
+            return
+        try:
+            task = asyncio.create_task(self._speak(text))
+        except RuntimeError:  # no running loop (e.g. a unit-test stub)
+            return
+        self._speech_tasks.add(task)
+        task.add_done_callback(self._speech_tasks.discard)
+
+    async def _speak(self, text: str) -> None:
+        try:
+            from ..integrations.speech import SpeechService
+
+            await SpeechService(self.app.settings).speak_if_enabled(
+                text, conversation_id=self.conversation_id
+            )
+        except Exception:  # noqa: BLE001 - audio is best effort
+            return
 
     # ------------------------------------------------------------- approvals
     async def _card_event_stream(self, stream: Any) -> Any:
@@ -562,6 +592,22 @@ class ChatTUI:
                 self.console.print(Text(f"usage: /{name}", style="yellow"))
                 return True
             await self._request_stop()
+        elif name == "voice":
+            # One implementation lives in the backend command catalog; the TUI
+            # only forwards so /voice behaves the same on every surface.
+            commands = getattr(self.app, "commands", None)
+            dispatch = getattr(commands, "dispatch", None)
+            if not callable(dispatch):
+                self.console.print(Text("voice commands are not available here", style="yellow"))
+                return True
+            result = await dispatch(
+                "/voice" + (f" {' '.join(args)}" if args else ""),
+                app=self.app, principal="local", surface="cli", channel="cli",
+                conversation_id=self.conversation_id,
+            )
+            self.console.print(Text(
+                str(getattr(result, "message", result) or ""), style="dim"
+            ))
         elif name in {"approve", "deny"}:
             if not args:
                 self.console.print(Text(f"usage: /{name} <approval_id> [choice]", style="yellow"))

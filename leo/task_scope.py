@@ -28,7 +28,7 @@ GENERAL = "general"
 
 _UTILITY_TOOLS = frozenset({
     "calculator", "current_time", "json_parse", "token_estimate",
-    "text_transform", "base64_codec", "csv_parse",
+    "text_transform", "base64_codec", "csv_parse", "text_to_speech",
 })
 
 _READ_TOOLS = _UTILITY_TOOLS | frozenset({
