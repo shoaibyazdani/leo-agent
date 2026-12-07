@@ -173,23 +173,31 @@ def _mask_quoted(text: str, *, mask_double: bool = True) -> str:
 
 
 def _split_segments(text: str) -> list[str]:
-    """Split on unquoted ``&&``, ``||``, ``;`` and ``|`` only."""
+    """Split on unquoted ``&&``, ``||``, ``;`` and ``|`` only.
+
+    Splitters inside a heredoc body are code, not shell: a ``;`` in a python
+    one-liner (``import sys; sys.path.insert(0, '.')``) must not cut the
+    command in half — the body is protected as a span, so the heredoc
+    arrives whole and can still be judged on what it does.
+    """
     masked = _mask_quoted(text)
+    spans = _heredoc_spans(text)
     segments: list[str] = []
     start = 0
     index = 0
     length = len(text)
     while index < length:
-        if masked[index : index + 2] in {"&&", "||"}:
-            segments.append(text[start:index].strip())
-            index += 2
-            start = index
-            continue
-        if masked[index] in {"|", ";"}:
-            segments.append(text[start:index].strip())
-            index += 1
-            start = index
-            continue
+        if not any(span_start <= index < span_end for span_start, span_end in spans):
+            if masked[index : index + 2] in {"&&", "||"}:
+                segments.append(text[start:index].strip())
+                index += 2
+                start = index
+                continue
+            if masked[index] in {"|", ";"}:
+                segments.append(text[start:index].strip())
+                index += 1
+                start = index
+                continue
         index += 1
     segments.append(text[start:].strip())
     return [segment for segment in segments if segment]
@@ -1288,6 +1296,54 @@ _SQL_WRITE = re.compile(
 )
 
 
+def _find_heredoc(
+    text: str, start: int = 0
+) -> tuple[int, int, int, str, bool] | None:
+    """(operator start, body start, position after the delimiter line, body, quoted).
+
+    Finds the first complete heredoc at or after ``start``. An operator
+    whose delimiter cannot be parsed is skipped, not fatal — ``<<`` also
+    shows up in arithmetic (``$((1 << 2))``) and herestrings (``<<<``),
+    which are not heredocs. An operator whose closing line never appears
+    ends the search: the shell would swallow the rest as the body, so no
+    later heredoc can start inside it.
+
+    The operator is found in masked text so a ``<<`` inside quotes is not
+    syntax; the delimiter itself is read from the original text at that
+    position. The delimiter line must match exactly (leading tabs only for
+    ``<<-``), which is the same rule the shell uses to end the heredoc.
+    """
+    masked = _mask_quoted(text)
+    pos = start
+    while True:
+        op = _HEREDOC_OPEN.search(masked, pos)
+        if op is None:
+            return None
+        rest = text[op.end():]
+        delim_match = re.match(r"\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\1", rest)
+        if delim_match is None:
+            pos = op.end()
+            continue
+        delim = delim_match.group(2)
+        quoted = bool(delim_match.group(1))
+        strip_tabs = op.group(0).startswith("<<-")
+        newline = rest.find("\n")
+        if newline == -1:
+            return None
+        body_start = op.end() + newline + 1
+        lines = text[body_start:].splitlines()
+        for index, line in enumerate(lines):
+            candidate = line.lstrip("\t") if strip_tabs else line
+            if candidate == delim:
+                body = "\n".join(lines[:index])
+                end = body_start
+                for _ in range(index + 1):
+                    nl = text.find("\n", end)
+                    end = len(text) if nl == -1 else nl + 1
+                return op.start(), body_start, end, body, quoted
+        return None
+
+
 def _heredoc_parts(text: str) -> tuple[str, str, bool] | None:
     """(command without the heredoc body, body, quoted) for the first heredoc.
 
@@ -1296,38 +1352,31 @@ def _heredoc_parts(text: str) -> tuple[str, str, bool] | None:
     an "opaque target", even a read-only query. The body is right there in the
     command text, so take it instead of guessing. Returns None when there is
     no heredoc or it is unterminated (an unreadable body stays opaque).
-
-    The operator is found in masked text so a ``<<`` inside quotes is not
-    syntax; the delimiter itself is read from the original text at that
-    position. The delimiter line must match exactly (leading tabs only for
-    ``<<-``), which is the same rule the shell uses to end the heredoc.
     """
-    masked = _mask_quoted(text)
-    op = _HEREDOC_OPEN.search(masked)
-    if op is None:
+    found = _find_heredoc(text)
+    if found is None:
         return None
-    rest = text[op.end():]
-    delim_match = re.match(r"\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\1", rest)
-    if delim_match is None:
-        return None
-    delim = delim_match.group(2)
-    quoted = bool(delim_match.group(1))
-    strip_tabs = op.group(0).startswith("<<-")
-    newline = rest.find("\n")
-    if newline == -1:
-        return None
-    body_start = op.end() + newline + 1
-    lines = text[body_start:].splitlines()
-    for index, line in enumerate(lines):
-        candidate = line.lstrip("\t") if strip_tabs else line
-        if candidate == delim:
-            body = "\n".join(lines[:index])
-            end = body_start
-            for _ in range(index + 1):
-                nl = text.find("\n", end)
-                end = len(text) if nl == -1 else nl + 1
-            return text[:body_start] + text[end:], body, quoted
-    return None
+    _op_start, body_start, end, body, quoted = found
+    return text[:body_start] + text[end:], body, quoted
+
+
+def _heredoc_spans(text: str) -> list[tuple[int, int]]:
+    """Character ranges of complete heredocs, operator to delimiter line.
+
+    The segment splitter must not cut inside a body: a ``;`` in a python
+    one-liner is code, not a command separator, and cutting there leaves the
+    operator line without its closing delimiter, so the heredoc reads as an
+    opaque target and asks again.
+    """
+    spans: list[tuple[int, int]] = []
+    pos = 0
+    while True:
+        found = _find_heredoc(text, pos)
+        if found is None:
+            return spans
+        op_start, _body_start, end, _body, _quoted = found
+        spans.append((op_start, end))
+        pos = end
 
 
 def _python_body_is_read_only(body: str) -> bool:

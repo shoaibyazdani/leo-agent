@@ -18,6 +18,7 @@ from leo.tools import ToolExecutorImpl, ToolRegistry, register_builtins
 from leo.tools.shell_policy import (
     _heredoc_parts,
     _python_body_is_read_only,
+    _split_segments,
     assess_command,
     preflight,
     risk,
@@ -895,5 +896,51 @@ def test_heredoc_with_a_trailing_command_still_asks() -> None:
     settings = _settings()
     tier, reason = assess_command(
         "python - <<'PY'\nprint('hi')\nPY\ngh pr merge 7\n", settings
+    )
+    assert tier is RiskLevel.HIGH, reason
+
+
+def test_heredoc_body_with_shell_operators_stays_whole() -> None:
+    """A ``;`` or ``|`` inside a heredoc body is code, not a separator.
+
+    LEO writes one-liners inside heredocs (``import sys; sys.path.insert``),
+    and the splitter used to cut there — the operator line then had no
+    closing delimiter, so the heredoc read as an opaque target and asked
+    again even after the read-only fix. The body is protected as a span, so
+    the AST judges the whole script: a read-only body stays MEDIUM, a
+    destructive one still asks.
+    """
+    settings = _settings()
+    for command in (
+        "python - <<'PY'\nimport sys; sys.path.insert(0, '.')\nprint(sys.version)\nPY\n",
+        "python - <<'PY'\nimport sys; sys.path.insert(0, '.')\n"
+        "from leo.config import Settings\nprint('ok')\nPY\n",
+        "python - <<'PY'\nx = 1 | 2\nprint(x)\nPY\n",
+    ):
+        tier, reason = assess_command(command, settings)
+        assert tier is RiskLevel.MEDIUM, (command, tier, reason)
+    # The fix must not blind the judge: a destructive body with a ``;``
+    # is still read whole and still asks.
+    tier, reason = assess_command(
+        "python - <<'PY'\nimport os; os.remove('x')\nPY\n", settings
+    )
+    assert tier is RiskLevel.HIGH, reason
+
+
+def test_split_segments_does_not_cut_inside_a_heredoc() -> None:
+    """The splitter protects the body but still splits after the delimiter."""
+    segments = _split_segments(
+        "python - <<'PY'\nimport sys; sys.path.insert(0, '.')\nPY\n; echo done\n"
+    )
+    assert len(segments) == 2, segments
+    assert segments[0].startswith("python - <<'PY'")
+    assert "sys.path.insert" in segments[0]
+    assert segments[1] == "echo done"
+    # A separator after the delimiter still ends the heredoc's verdict.
+    settings = _settings()
+    tier, reason = assess_command(
+        "python - <<'PY'\nimport sys; sys.path.insert(0, '.')\nprint('ok')\nPY\n"
+        "; gh pr merge 7\n",
+        settings,
     )
     assert tier is RiskLevel.HIGH, reason
