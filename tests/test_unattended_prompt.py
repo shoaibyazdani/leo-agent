@@ -77,6 +77,11 @@ async def test_a_scheduled_run_is_told_it_is_unattended() -> None:
     # The failure mode was answering with a design instead of the deliverable.
     assert "never a plan, design or proposal" in prompt
     assert "writes, shells, outbound sends" in prompt
+    # The prompt must agree with the gate. ``web_search`` is MEDIUM and is NOT
+    # in _UNATTENDED_ALLOWED_TOOLS, so promising "web" would send the model into
+    # a denial loop — the exact failure this constraint exists to prevent.
+    assert "web search and file edits are refused" in prompt
+    assert "(read/web/HTTP fetch) are allowed" not in prompt
 
 
 @pytest.mark.asyncio
@@ -118,4 +123,23 @@ async def test_without_a_pinned_owner_the_matcher_still_runs() -> None:
     )
 
     chosen = await engine._select_agent("investigate this", {})
+    assert chosen == "general"
+
+
+@pytest.mark.asyncio
+async def test_an_owner_less_scheduled_run_is_not_keyword_routed() -> None:
+    """7 of 8 live schedules carry no owner_agent, so the pin alone is a no-op.
+
+    Without this guard, next Monday's weigh-in prompt ("note your weight and
+    design a tracker") still matches the ``design`` keyword and lands on the
+    architecture agent, which needs evidence and fails.
+    """
+    engine = AgentEngine.__new__(AgentEngine)
+    engine.tools = None
+    engine.router = SimpleNamespace(providers={})
+    engine._shared = {}
+
+    chosen = await engine._select_agent(
+        "note your weight and design a tracker", {"unattended": "scheduled"}
+    )
     assert chosen == "general"

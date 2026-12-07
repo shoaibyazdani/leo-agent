@@ -528,6 +528,13 @@ class AgentEngine:
         pinned_agent = str(context.get("owner_agent") or "").strip()
         if pinned_agent:
             return pinned_agent
+        # An owner-less scheduled run must not be keyword-routed at all. Most
+        # stored schedules carry no ``owner_agent`` (7 of 8 live), so the pin
+        # above is a no-op for them; letting the matcher choose sends a reminder
+        # whose text matches "design" to a specialist that needs evidence and
+        # fails. ``general`` answers the objective with no specialisation.
+        if str(context.get("unattended") or "").strip():
+            return "general"
         if hasattr(self.router, "select_agent"):
             chosen = await self.router.select_agent(objective, context=dict(context))
             if chosen:
@@ -1211,8 +1218,9 @@ class AgentEngine:
         constraint = ""
         if unattended:
             constraint = (
-                "\nNo operator is attached to this run. Read-only research tools "
-                "(read/web/HTTP fetch) are allowed; writes, shells, outbound sends "
+                "\nNo operator is attached to this run. Read-only local inspection "
+                "and HTTP fetches (read_file, list_files, search_files, http_get, "
+                "http_json) are allowed; writes, shells, outbound sends, web search "
                 "and file edits are refused. Answer with the deliverable itself — "
                 "never a plan, design or proposal for work you cannot perform."
             )
