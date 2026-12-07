@@ -34,6 +34,7 @@ from ..models.dsml import (
     extract_dsml_tool_calls,
 )
 from ..models.provider import CHARS_PER_TOKEN, ModelEmptyOutputError, ModelError, estimate_tokens
+from ..models.overflow import is_context_overflow
 from ..models.router import FINAL_ANSWER_ONLY_INSTRUCTION
 from ..security import ApprovalRequired, PermissionManagerImpl
 from ..security.permissions import arguments_digest, reason_is_trustable
@@ -4915,9 +4916,64 @@ class LeoApp:
                 persist_user=persist_user,
                 persisted_user_row_id=persisted_user_row_id,
             )
+        except Exception as exc:
+            # A prompt that overflows the provider's window would fail every
+            # retry with the same text. Compact the durable history once and let
+            # the turn run again against a smaller replay window, instead of
+            # handing the operator an error for work that now fits.
+            if not await self._retry_after_overflow(exc, conversation_id):
+                raise
+            return await self._ask_turn(
+                text,
+                channel=channel,
+                subject=subject,
+                conversation_id=conversation_id,
+                attachments=attachments,
+                turn=turn,
+                reply_to=reply_to,
+                # The inbound row was written by the failed attempt; a second
+                # insert would duplicate the operator's own message.
+                persist_user=False,
+                persisted_user_row_id=persisted_user_row_id,
+            )
         finally:
             reset_schedule_outcomes(outcome_token)
             reset_turn_context(token)
+
+    async def _retry_after_overflow(self, exc: BaseException, conversation_id: str) -> bool:
+        """Compact once when the provider refused the prompt for size.
+
+        Returns True only when a compaction actually happened, so the caller
+        retries the turn exactly when there is a smaller window to retry with.
+        Any other failure, or a compaction that did nothing, leaves the original
+        error to reach the operator unchanged.
+        """
+        if not is_context_overflow(exc):
+            return False
+        trigger = str(
+            getattr(
+                getattr(self.settings, "compaction", None),
+                "overflow_retry", "on",
+            )
+            or "on"
+        ).strip().lower()
+        if trigger in {"off", "false", "never", "disabled"}:
+            return False
+        _LOG.info("provider refused the prompt for size; compacting and retrying", extra={
+            "conversation_id": conversation_id,
+            "error_type": type(exc).__name__,
+        })
+        try:
+            result = await self.compact_conversation(conversation_id, focus="context overflow")
+        except Exception as compact_exc:  # noqa: BLE001 - the original error wins
+            _LOG.warning("overflow compaction failed; surfacing the provider error", extra={
+                "conversation_id": conversation_id,
+                "error": type(compact_exc).__name__,
+            })
+            return False
+        # A no-op compaction (nothing behind the boundary) cannot change the
+        # request, so retrying would burn a model call for the same failure.
+        return bool(getattr(result, "get", lambda _k, _d=None: None)("summarized"))
 
     async def _ask_turn(
         self,
