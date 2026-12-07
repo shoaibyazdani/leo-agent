@@ -34,6 +34,7 @@ from ..models.dsml import (
     extract_dsml_tool_calls,
 )
 from ..models.provider import CHARS_PER_TOKEN, ModelEmptyOutputError, ModelError, estimate_tokens
+from ..models.overflow import is_context_overflow
 from ..models.router import FINAL_ANSWER_ONLY_INSTRUCTION
 from ..security import ApprovalRequired, PermissionManagerImpl
 from ..security.permissions import arguments_digest, reason_is_trustable
@@ -4915,9 +4916,85 @@ class LeoApp:
                 persist_user=persist_user,
                 persisted_user_row_id=persisted_user_row_id,
             )
+        except Exception as exc:
+            # A prompt that overflows the provider's window would fail every
+            # retry with the same text. Compact the durable history once and let
+            # the turn run again against a smaller replay window, instead of
+            # handing the operator an error for work that now fits.
+            if not await self._retry_after_overflow(exc, conversation_id):
+                raise
+            try:
+                return await self._ask_turn(
+                    text,
+                    channel=channel,
+                    subject=subject,
+                    conversation_id=conversation_id,
+                    attachments=attachments,
+                    turn=turn,
+                    reply_to=reply_to,
+                    # The inbound row was written by the failed attempt; a second
+                    # insert would duplicate the operator's own message.
+                    persist_user=False,
+                    persisted_user_row_id=persisted_user_row_id,
+                )
+            except Exception as retry_exc:
+                # The retry is the last attempt. Letting it escape would leave a
+                # channel with no message and no transcript row — a silent turn.
+                # Persist the failure the same way a first-try failure is
+                # persisted, so every transport sees an explicit error answer.
+                return await self._terminal_model_error(
+                    conversation_id, channel, retry_exc,
+                    [], self._context_budget(),
+                )
         finally:
             reset_schedule_outcomes(outcome_token)
             reset_turn_context(token)
+
+    async def _retry_after_overflow(self, exc: BaseException, conversation_id: str) -> bool:
+        """Compact once when the provider refused the prompt for size.
+
+        Returns True only when a compaction actually happened, so the caller
+        retries the turn exactly when there is a smaller window to retry with.
+        Any other failure, or a compaction that did nothing, leaves the original
+        error to reach the operator unchanged.
+        """
+        if not is_context_overflow(exc):
+            return False
+        trigger = str(
+            getattr(
+                getattr(self.settings, "compaction", None),
+                "overflow_retry", "on",
+            )
+            or "on"
+        ).strip().lower()
+        if trigger in {"off", "false", "never", "disabled"}:
+            return False
+        _LOG.info("provider refused the prompt for size; compacting and retrying", extra={
+            "conversation_id": conversation_id,
+            "error_type": type(exc).__name__,
+        })
+        try:
+            result = await self.compact_conversation(conversation_id, focus="context overflow")
+        except Exception as compact_exc:  # noqa: BLE001 - the original error wins
+            _LOG.warning("overflow compaction failed; surfacing the provider error", extra={
+                "conversation_id": conversation_id,
+                "error": type(compact_exc).__name__,
+            })
+            return False
+        # A no-op compaction (nothing behind the boundary) cannot change the
+        # request, so retrying would burn a model call for the same failure.
+        # ``compact_conversation`` reports ``messages_summarized``; there is no
+        # ``summarized`` key, and the old lookup silently made this always False.
+        try:
+            summarized = int(result.get("messages_summarized") or 0)
+        except (AttributeError, TypeError, ValueError):
+            summarized = 0
+        if summarized <= 0:
+            _LOG.info("overflow compaction summarized nothing; not retrying", extra={
+                "conversation_id": conversation_id,
+            })
+            return False
+        return True
 
     async def _ask_turn(
         self,
@@ -5461,6 +5538,13 @@ class LeoApp:
                 "model_status": self._model_provenance()[1],
             }
         except Exception as exc:  # noqa: BLE001 - never surface an opaque 500
+            # A context overflow is recoverable: the caller compacts and reruns
+            # the turn. Swallowing it here (returning a ChatResponse) meant the
+            # retry in ``ask()`` could never fire, so an overflow always ended
+            # as a failed turn. Re-raise only that class; everything else is
+            # terminal exactly as before.
+            if is_context_overflow(exc):
+                raise
             # A failed model turn is terminal, not an opaque FastAPI 500: the
             # transcript gets one error row and the API gets a ChatResponse.
             return await self._terminal_model_error(

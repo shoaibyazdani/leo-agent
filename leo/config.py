@@ -428,6 +428,10 @@ class CompactionConfig(BaseModel):
     # Wall-clock ceiling on one summarizer/audit model call, so a hung provider
     # degrades to the deterministic boundary instead of hanging the turn.
     summarizer_timeout_seconds: float = Field(default=120.0, ge=5, le=3600)
+    # A provider that refuses the prompt for size gets one compaction and one
+    # retry of the same turn, instead of an error for work that now fits.
+    # "off" surfaces the provider error unchanged.
+    overflow_retry: str = "on"
     # Optional summarizer override; empty means the active session model.
     model: str = ""
     # Tell the operator on the asking chat when auto-compaction commits.
