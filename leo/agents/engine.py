@@ -522,6 +522,12 @@ class AgentEngine:
         return score
 
     async def _select_agent(self, objective: str, context: Mapping[str, Any]) -> str:
+        # A schedule already decided who runs this work (``owner_agent``). A
+        # keyword/planner re-selection is what sent a one-line reminder to the
+        # architecture agent and produced two failed child tasks for one fire.
+        pinned_agent = str(context.get("owner_agent") or "").strip()
+        if pinned_agent:
+            return pinned_agent
         if hasattr(self.router, "select_agent"):
             chosen = await self.router.select_agent(objective, context=dict(context))
             if chosen:
@@ -717,6 +723,7 @@ class AgentEngine:
         ``cannot fail terminal task``, and the state-machine error overwrote the
         real failure reason in the task's error list.
         """
+
         await self._settle_active(task_id, error=error)
 
     async def _complete_if_active(

@@ -37,6 +37,14 @@ def _spec() -> AgentSpec:
     )
 
 
+async def _async_none(*args: Any, **kwargs: Any) -> Any:
+    return None
+
+
+async def _async_empty(*args: Any, **kwargs: Any) -> list[Any]:
+    return []
+
+
 def _engine(router: Any) -> AgentEngine:
     engine = AgentEngine.__new__(AgentEngine)
     engine.router = router
@@ -78,3 +86,36 @@ async def test_an_attended_run_is_not_warned() -> None:
 
     prompt = _prompt(router)
     assert "No operator is attached" not in prompt
+
+
+@pytest.mark.asyncio
+async def test_a_scheduled_run_uses_the_agent_the_schedule_chose() -> None:
+    """A planner re-selection created two failed children for one reminder.
+
+    The schedule's owner must win, even when the objective reads like a task
+    the keyword matcher would hand to a specialist.
+    """
+    engine = AgentEngine.__new__(AgentEngine)
+    engine.tools = None
+    engine.router = SimpleNamespace(providers={})
+    engine._shared = {}
+
+    chosen = await engine._select_agent(
+        "note your weight and design a tracker", {"owner_agent": "research"}
+    )
+    assert chosen == "research"
+
+
+@pytest.mark.asyncio
+async def test_without_a_pinned_owner_the_matcher_still_runs() -> None:
+    """No owner_agent: existing selection behaviour is unchanged."""
+    engine = AgentEngine.__new__(AgentEngine)
+    engine.tools = None
+    engine.router = SimpleNamespace(providers={})
+    engine._shared = {}
+    engine.registry = SimpleNamespace(
+        get=_async_none, list=_async_empty, loaded_specialist_ids=set()
+    )
+
+    chosen = await engine._select_agent("investigate this", {})
+    assert chosen == "general"

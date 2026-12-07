@@ -327,6 +327,7 @@ REVIEWED_ALLOWLIST: dict[str, dict[str, str]] = {
     "tests/test_tools_preview.py": {
         "815": "test fixture",
         "778": "only=bearer token: synthetic header fixture in an earlier revision",
+        "821": "test fixture: the Authorization header carrying the fake local token set on line 815, never a credential",
     },
     "tests/test_whatsapp_bridge.py": {
         "1519": "test fixture: an intentionally wrong bearer header, never a real credential",
