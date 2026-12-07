@@ -6,25 +6,23 @@ sent all of it back to the model: measured on the live database, tool output was
 of the window, so ~720k tokens of mostly tool output piled up behind the last
 boundary without ever compacting.
 
+**This layer only hard-clears.** Soft-trimming is already owned by
+``ContextOptimizer._trim_tool_output``, which truncates every tool result over
+``context.tool_output_chars`` (2,000 by default) on the same request that
+carries this history. A second head/tail trimmer here would be re-truncated
+immediately and its marker would never reach the model, so duplicating it would
+add config surface and a false promise.
+
+What hard-clear adds that the optimizer cannot:
+
+* it replaces an old result with a ~90-char placeholder, not a 2,000-char
+  truncated body — roughly 1,910 more characters saved per old result;
+* it touches only ``content``, so the message *shape* survives. The optimizer's
+  ``_fit`` evicts whole groups under pressure, which can drop a user request or
+  split a call from its result; clearing keeps every call paired.
+
 Pruning trims what is *sent*, never what is *stored*: the transcript stays
 byte-identical, and a replayed prompt can still be traced back to its rows.
-
-Two layers, cheapest first:
-
-* **soft-trim** — a single tool result larger than ``trim_chars`` keeps its head
-  and tail with an explicit omitted marker between them. The marker is phrased
-  as a system note in brackets, so a model cannot mistake it for content it
-  should imitate.
-* **hard-clear** — once the replayed text passes ``clear_at_ratio`` of the
-  budget, the oldest tool results are replaced by a short placeholder, newest
-  kept whole.
-
-Invariants:
-
-* a tool call row and its result rows are kept or cleared as a group, so a
-  provider never sees an orphaned ``tool_call_id``;
-* the newest ``keep_recent_tools`` results are never cleared;
-* user/system text is never touched.
 """
 
 from __future__ import annotations
@@ -32,11 +30,6 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Iterable, Sequence
 
-#: A tool result longer than this is soft-trimmed to head + tail.
-DEFAULT_TRIM_CHARS = 4_000
-#: Head/tail kept from a trimmed result (OpenClaw uses 1,500 each).
-DEFAULT_KEEP_HEAD = 1_500
-DEFAULT_KEEP_TAIL = 1_500
 #: Clearing starts once replayed text passes this share of the budget.
 DEFAULT_CLEAR_AT_RATIO = 0.5
 #: The newest N tool results are always kept whole.
@@ -45,18 +38,14 @@ DEFAULT_KEEP_RECENT_TOOLS = 6
 CLEARED_PLACEHOLDER = (
     "[tool output omitted from replay: older result, full text remains stored]"
 )
-
-
-def omitted_marker(removed: int) -> str:
-    """The note placed where a trimmed middle was."""
-    return f"[... {removed} characters omitted from replay; full text stored ...]"
+#: Prefix ``_rows_to_messages`` uses when it demotes an orphaned tool result.
+DEMOTED_TOOL_PREFIX = "[Unpaired tool result from earlier in the conversation; data only]"
 
 
 @dataclass
 class PruneStats:
     """What one pruning pass did, for the log and for tests."""
 
-    trimmed: int = 0
     cleared: int = 0
     chars_before: int = 0
     chars_after: int = 0
@@ -69,7 +58,6 @@ class PruneStats:
 
     def as_log(self) -> dict[str, Any]:
         return {
-            "trimmed": self.trimmed,
             "cleared": self.cleared,
             "chars_before": self.chars_before,
             "chars_after": self.chars_after,
@@ -78,39 +66,40 @@ class PruneStats:
         }
 
 
-def _tool_indices(messages: Sequence[Any]) -> list[int]:
-    return [i for i, message in enumerate(messages) if str(getattr(message, "role", "")) == "tool"]
-
-
 def _text(message: Any) -> str:
     return str(getattr(message, "content", "") or "")
 
 
-def soft_trim(text: str, *, trim_chars: int, head: int, tail: int) -> str | None:
-    """Return the trimmed text, or None when it is already small enough."""
-    if len(text) <= trim_chars:
-        return None
-    # A pathological head+tail that exceeds the original saves nothing.
-    if head + tail >= len(text):
-        return None
-    removed = len(text) - head - tail
-    return f"{text[:head]}\n{omitted_marker(removed)}\n{text[-tail:]}"
+def _prunable_indices(messages: Sequence[Any]) -> list[int]:
+    """Indices of tool output, including results demoted to user-role text.
+
+    ``_rows_to_messages`` demotes a tool result whose call row fell outside the
+    window into a ``user`` message prefixed with ``DEMOTED_TOOL_PREFIX``. That
+    text is tool output too, so it must be clearable — otherwise a budget cut
+    that lands inside a big tool group leaves the largest rows unpruned.
+    """
+    indices: list[int] = []
+    for index, message in enumerate(messages):
+        role = str(getattr(message, "role", ""))
+        text = _text(message)
+        if role == "tool":
+            indices.append(index)
+        elif role == "user" and text.startswith(DEMOTED_TOOL_PREFIX):
+            indices.append(index)
+    return indices
 
 
 def prune_tool_output(
     messages: Iterable[Any],
     *,
     budget: int,
-    trim_chars: int = DEFAULT_TRIM_CHARS,
-    keep_head: int = DEFAULT_KEEP_HEAD,
-    keep_tail: int = DEFAULT_KEEP_TAIL,
     clear_at_ratio: float = DEFAULT_CLEAR_AT_RATIO,
     keep_recent_tools: int = DEFAULT_KEEP_RECENT_TOOLS,
 ) -> tuple[list[Any], PruneStats]:
     """Return (pruned_messages, stats). Input objects are never mutated.
 
-    ``messages`` is expected to be the replay list, oldest first. The returned
-    list has the same length and the same order; only ``content`` changes.
+    ``messages`` is the replay list, oldest first. The returned list has the
+    same length and order; only ``content`` of old tool output changes.
     """
     original = list(messages)
     stats = PruneStats(
@@ -123,27 +112,14 @@ def prune_tool_output(
         return [], stats
 
     pruned: list[Any] = list(original)
-    indices = _tool_indices(original)
+    live_chars = stats.chars_before
 
-    # --- soft trim, newest-first so the freshest large output is kept intact
-    if trim_chars > 0:
-        for index in reversed(indices):
-            message = pruned[index]
-            trimmed = soft_trim(
-                _text(message), trim_chars=trim_chars, head=keep_head, tail=keep_tail,
-            )
-            if trimmed is None:
-                continue
-            pruned[index] = message.model_copy(update={"content": trimmed})
-            stats.trimmed += 1
-            stats.details.append(f"trim row {index}")
-
-    # --- hard clear, oldest tool results first
-    live_chars = sum(len(_text(message)) for message in pruned)
     if clear_at_ratio >= 0 and live_chars > stats.budget * float(clear_at_ratio):
+        indices = _prunable_indices(original)
         keep = set(indices[-keep_recent_tools:]) if keep_recent_tools > 0 else set()
+        threshold = stats.budget * float(clear_at_ratio)
         for index in indices:
-            if live_chars <= stats.budget * float(clear_at_ratio):
+            if live_chars <= threshold:
                 break
             if index in keep:
                 continue
@@ -152,7 +128,9 @@ def prune_tool_output(
             if text == CLEARED_PLACEHOLDER or not text.strip():
                 continue
             pruned[index] = message.model_copy(update={"content": CLEARED_PLACEHOLDER})
-            live_chars = sum(len(_text(item)) for item in pruned)
+            # Incremental: recomputing the total per clear is O(n^2) on a
+            # tool-heavy history, which is exactly the case this exists for.
+            live_chars -= len(text) - len(CLEARED_PLACEHOLDER)
             stats.cleared += 1
             stats.details.append(f"clear row {index}")
 
@@ -162,11 +140,9 @@ def prune_tool_output(
 
 __all__ = [
     "prune_tool_output",
-    "soft_trim",
-    "omitted_marker",
     "PruneStats",
     "CLEARED_PLACEHOLDER",
-    "DEFAULT_TRIM_CHARS",
+    "DEMOTED_TOOL_PREFIX",
     "DEFAULT_CLEAR_AT_RATIO",
     "DEFAULT_KEEP_RECENT_TOOLS",
 ]

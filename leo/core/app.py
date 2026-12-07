@@ -72,10 +72,7 @@ from ..task_scope import (
 from .stall import is_direct_reply, looks_like_stall
 from .replay_pruning import (
     DEFAULT_CLEAR_AT_RATIO,
-    DEFAULT_KEEP_HEAD,
     DEFAULT_KEEP_RECENT_TOOLS,
-    DEFAULT_KEEP_TAIL,
-    DEFAULT_TRIM_CHARS,
     prune_tool_output,
 )
 from .turn_intent import (
@@ -4012,24 +4009,26 @@ class LeoApp:
         return history
 
     def _prune_for_replay(self, history: list[ChatMessage]) -> list[ChatMessage]:
-        """Trim tool output in the replayed prompt, never in the transcript.
+        """Replace old tool output in the replayed prompt, never in the transcript.
 
-        Tool results are ~97% of stored conversation, and replay used to send
-        every byte of them back on each turn. This shrinks what the model sees
-        while leaving every stored row untouched, so evidence stays durable and
-        the prompt is still traceable to its rows (issue 193, Phase 1).
+        Tool results are ~97% of stored conversation. Soft-trimming already
+        happens in ``ContextOptimizer`` on the same request, so this layer only
+        hard-clears: a ~90-char placeholder in place of a 2,000-char truncated
+        body, and it preserves message shape where the optimizer would evict a
+        whole group. Every stored row stays untouched, so a prompt is still
+        traceable to its rows (issue 193, Phase 1).
+
+        ``LeoApp`` instances exist without ``settings`` in a few test and
+        embedded paths, so the lookup is defensive: an app that never set
+        ``settings`` must not lose a turn to a missing attribute.
         """
-        cfg = getattr(self.settings, "replay_pruning", None)
-        if cfg is None or not bool(getattr(cfg, "enabled", True)):
-            return history
-        budget = self._history_char_budget()
         try:
+            cfg = getattr(getattr(self, "settings", None), "replay_pruning", None)
+            if cfg is None or not bool(getattr(cfg, "enabled", True)):
+                return history
             pruned, stats = prune_tool_output(
                 history,
-                budget=budget,
-                trim_chars=int(getattr(cfg, "trim_chars", DEFAULT_TRIM_CHARS)),
-                keep_head=int(getattr(cfg, "keep_head_chars", DEFAULT_KEEP_HEAD)),
-                keep_tail=int(getattr(cfg, "keep_tail_chars", DEFAULT_KEEP_TAIL)),
+                budget=self._history_char_budget(),
                 clear_at_ratio=float(
                     getattr(cfg, "clear_at_ratio", DEFAULT_CLEAR_AT_RATIO)
                 ),
@@ -4042,7 +4041,7 @@ class LeoApp:
                 "error": type(exc).__name__,
             })
             return history
-        if stats.trimmed or stats.cleared:
+        if stats.cleared:
             _LOG.info("replayed tool output pruned", extra=stats.as_log())
         return pruned
 
