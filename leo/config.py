@@ -961,6 +961,30 @@ class UpdatesConfig(BaseModel):
         return value
 
 
+class GoalsConfig(BaseModel):
+    """Bounds for the standing-goal judge loop.
+
+    Enabled by default with tight caps: a goal is only useful if the loop
+    actually continues, but an unbounded judge would burn model budget. Every
+    value is a ceiling, never a target; exhausting one pauses the goal and
+    emits ``goal.exhausted`` instead of silently stopping.
+    """
+
+    enabled: bool = True
+    # Extra model turns one goal may trigger after its creating turn.
+    max_continuations: int = Field(default=3, ge=1, le=20)
+    # Total tokens (turn + judge usage) one goal may spend across its life.
+    token_budget: int = Field(default=40_000, ge=1_000, le=1_000_000)
+    # Optional provider/model pin for the judge; empty routes like a chat turn.
+    judge_model: str | None = None
+    judge_timeout_seconds: float = Field(default=30.0, ge=1.0, le=300.0)
+    # A "done" verdict below this confidence is treated as not done.
+    min_confidence: float = Field(default=0.7, ge=0.0, le=1.0)
+    # How much transcript the judge may read; bounded so a long chat cannot
+    # blow the judge's context or cost.
+    transcript_chars: int = Field(default=6_000, ge=500, le=50_000)
+
+
 class Settings(BaseModel):
     app_name: str = "LEO"
     environment: str = "local"
@@ -973,6 +997,7 @@ class Settings(BaseModel):
     progress: ProgressConfig = Field(default_factory=ProgressConfig)
     streaming: StreamingConfig = Field(default_factory=StreamingConfig)
     web_search: WebSearchConfig = Field(default_factory=WebSearchConfig)
+    goals: GoalsConfig = Field(default_factory=GoalsConfig)
     learning: LearningConfig = Field(default_factory=LearningConfig)
     memory: MemoryConfig = Field(default_factory=MemoryConfig)
     replay_pruning: ReplayPruningConfig = Field(default_factory=ReplayPruningConfig)

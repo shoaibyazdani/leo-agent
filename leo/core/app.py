@@ -203,6 +203,11 @@ _GRANTED_SCHEDULE_GUIDANCE = (
 _UNATTENDED_TURN_SOURCES = frozenset({
     "scheduled", "schedule", "unattended", "agent",
 })
+# Sources a standing-goal judge may run for. Scheduled, agent and unattended
+# turns are excluded: no human is there to steer the goal, and an automated
+# turn must not silently spend a conversation's goal budget. Harness channels
+# are excluded separately by the same rule the learning loop uses.
+_GOAL_JUDGE_SOURCES = frozenset({"chat", "api", "gateway", "desktop"})
 _STALL_NUDGE = (
     "You announced a next action but did not perform it. Continue now: either "
     "call the needed tool(s) or deliver the complete final answer. Do not "
@@ -352,6 +357,9 @@ class LeoApp:
         self._outbox_sweep_task: asyncio.Task[Any] | None = None
         self._inbound_task: asyncio.Task[Any] | None = None
         self._heartbeat_tasks: set[asyncio.Task[Any]] = set()
+        # Goal continuations are ordinary turns started in the background; they
+        # are tracked so shutdown cancels them instead of leaving orphan turns.
+        self._goal_tasks: set[asyncio.Task[Any]] = set()
         # Engines are attached by initialize(); declared here for discoverability.
         self.router: Any = None
         self.context: Any = None
@@ -364,6 +372,7 @@ class LeoApp:
         self.search: Any = None
         self.tasks: Any = None
         self.scheduler: Any = None
+        self.goals: Any = None
         self.agent_registry: Any = None
         self.agent_engine: Any = None
         self.skills: Any = None
@@ -750,6 +759,16 @@ class LeoApp:
             "model_status": self._model_provenance()[1],
         }
         self.services = services
+        # Standing goals: the service owns durable state and the bounded judge
+        # loop; continuations re-enter ask() like any other turn. It is created
+        # before tool registration so goal_tools resolves this live instance.
+        from ..goals import GoalService
+
+        self.goals = GoalService(
+            self.settings, self.events, provider=self.router,
+            enqueue_continuation=self._enqueue_goal_continuation,
+        )
+        services["goals"] = self.goals
         self.executor = ToolExecutorImpl(
             self.registry, self.permissions, self.events, self.settings, services=services
         )
@@ -1234,13 +1253,16 @@ class LeoApp:
             await asyncio.sleep(0.5)
 
     async def shutdown(self) -> None:
-        for task in (self._gateway_task, self._outbox_sweep_task, self._inbound_task,
-                     self._scheduler_task, *tuple(self._heartbeat_tasks)):
+        background = (
+            self._gateway_task, self._outbox_sweep_task, self._inbound_task,
+            self._scheduler_task, *tuple(self._heartbeat_tasks),
+            *tuple(self._goal_tasks),
+        )
+        for task in background:
             if task is None:
                 continue
             task.cancel()
-        for task in (self._gateway_task, self._outbox_sweep_task, self._inbound_task,
-                     self._scheduler_task, *tuple(self._heartbeat_tasks)):
+        for task in background:
             if task is None:
                 continue
             try:
@@ -1254,6 +1276,7 @@ class LeoApp:
         self._inbound_task = None
         self._scheduler_task = None
         self._heartbeat_tasks.clear()
+        self._goal_tasks.clear()
         self._detach_self_evolution()
         if self.review is not None:
             try:
@@ -4939,6 +4962,92 @@ class LeoApp:
             "conversation_id": str(turn.conversation_id or ""),
         }
 
+    @staticmethod
+    def _is_harness_identity(*, channel: Any = None, conversation_id: Any = None) -> bool:
+        """True for synthetic/test channels or conversation ids.
+
+        Deliberately independent of the learning harness opt-in: a standing
+        goal must never be judged for harness traffic, whatever the learning
+        configuration says. It reuses the same channel/prefix vocabulary so
+        "harness" has one definition across the app.
+        """
+        if channel and str(channel).strip().lower() in _EVOLUTION_HARNESS_CHANNELS:
+            return True
+        if conversation_id:
+            ref = str(conversation_id).strip().lower()
+            if any(ref.startswith(prefix) for prefix in _EVOLUTION_HARNESS_ID_PREFIXES):
+                return True
+        return False
+
+    def _goal_judge_eligible(self, turn: TurnContext, conversation_id: str | None) -> bool:
+        """Whether this turn may trigger the standing-goal judge.
+
+        Only attended conversation sources qualify. Scheduled/agent turns are
+        refused because nobody asked for that work and no human is steering it;
+        harness identities are refused unconditionally.
+        """
+        config = getattr(self.settings, "goals", None)
+        if config is None or not bool(getattr(config, "enabled", False)):
+            return False
+        if str(getattr(turn, "source", "") or "") not in _GOAL_JUDGE_SOURCES:
+            return False
+        return not self._is_harness_identity(
+            channel=getattr(turn, "channel", None),
+            conversation_id=conversation_id,
+        )
+
+    async def _judge_goal_after_turn(
+        self, *, conversation_id: str, turn: TurnContext,
+        transcript: str, tokens_used: int,
+    ) -> None:
+        """Run the bounded judge pass; a judge failure never fails the turn."""
+        if self.goals is None or not self._goal_judge_eligible(turn, conversation_id):
+            return
+        try:
+            await self.goals.after_turn(
+                conversation_id, transcript=transcript, tokens_used=tokens_used
+            )
+        except Exception as exc:  # noqa: BLE001 - chat already succeeded
+            _LOG.warning(
+                "standing-goal judge failed",
+                extra={"conversation_id": conversation_id, "error": str(exc)[:200]},
+            )
+
+    async def _enqueue_goal_continuation(self, goal: Any, prompt: str) -> None:
+        """Start the next goal turn through the ordinary chat machinery.
+
+        This is the whole "auto-continue" mechanism: one durable turn per
+        continuation, tracked and cancellable, never a loop inside the judge.
+        """
+        metadata = dict(getattr(goal, "metadata", None) or {})
+        channel = str(metadata.get("channel") or "cli")
+        target = metadata.get("target")
+        subject = str(target) if target else None
+        surface = str(metadata.get("surface") or self._default_surface(channel))
+        conversation_id = str(goal.conversation_id)
+
+        async def _run_continuation() -> None:
+            turn = TurnContext(
+                principal="goal",
+                channel=channel,
+                conversation_id=conversation_id,
+                target=subject,
+                surface=surface,
+                capabilities=surface_capabilities(surface),
+                origin="goal",
+                source="chat",
+            )
+            await self.ask(
+                prompt, channel=channel, subject=subject,
+                conversation_id=conversation_id, turn=turn,
+            )
+
+        task = asyncio.create_task(
+            _run_continuation(), name=f"leo-goal-{getattr(goal, 'id', 'unknown')}"
+        )
+        self._goal_tasks.add(task)
+        task.add_done_callback(self._goal_tasks.discard)
+
     async def ask(
         self,
         text: str,
@@ -5557,6 +5666,15 @@ class LeoApp:
             await db.execute("UPDATE conversations SET updated_at=? WHERE id=?", (utcnow(), conversation_id))
             await self.progress.end("done")
             await self.events.emit("chat.completed", conversation_id=conversation_id, channel=channel, provider=response.provider)
+            # A standing goal is judged only after the turn is durably complete
+            # and its answer emitted; a judge or continuation failure cannot
+            # change this turn's result.
+            await self._judge_goal_after_turn(
+                conversation_id=conversation_id,
+                turn=turn,
+                transcript=f"user: {text}\nassistant: {final_content}",
+                tokens_used=int(getattr(response.usage, "total_tokens", 0) or 0),
+            )
             return {
                 "conversation_id": conversation_id,
                 "content": final_content,
@@ -6407,6 +6525,16 @@ class LeoApp:
             await self.events.emit(
                 "chat.completed", conversation_id=conversation_id, channel=channel, provider=provider_name
             )
+            # Judge only a turn that actually completed: a cancellation that
+            # landed while the final row was being written must not enqueue a
+            # continuation for work the operator just stopped.
+            if run_id not in self._cancelled_runs and run_id not in self._stop_runs:
+                await self._judge_goal_after_turn(
+                    conversation_id=conversation_id,
+                    turn=turn,
+                    transcript=f"user: {text}\nassistant: {content}",
+                    tokens_used=int(getattr(usage, "total_tokens", 0) or 0),
+                )
             cancellation_guard()  # last checkpoint before the terminal event
             # Terminal status is authoritative BEFORE the client can observe
             # message.finished. Closing the run here means a cancellation

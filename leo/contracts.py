@@ -73,6 +73,24 @@ class TaskStatus(str, Enum):
         return self in {TaskStatus.COMPLETED, TaskStatus.FAILED, TaskStatus.CANCELLED}
 
 
+class GoalStatus(str, Enum):
+    """Lifecycle of one durable standing goal.
+
+    ``completed`` and ``cleared`` are terminal: the row is kept for the record
+    but the judge loop never continues it again. ``paused`` is resumable and is
+    the state a goal lands in when a hard cap or budget is exhausted.
+    """
+
+    ACTIVE = "active"
+    PAUSED = "paused"
+    COMPLETED = "completed"
+    CLEARED = "cleared"
+
+    @property
+    def terminal(self) -> bool:
+        return self in {GoalStatus.COMPLETED, GoalStatus.CLEARED}
+
+
 class MemoryCategory(str, Enum):
     WORKING = "working"
     EPISODIC = "episodic"
@@ -471,6 +489,52 @@ class TaskRecord(BaseRecord):
     metadata: dict[str, Any] = Field(default_factory=dict)
     # Row revision used by the durable engine for compare-and-swap saves.
     version: int = 0
+
+
+class GoalRecord(BaseRecord):
+    """One durable standing goal, scoped to a single conversation.
+
+    The goal is the *objective*, not a task plan: subgoals/criteria are the
+    acceptance checks the judge reasons over. Budgets are persisted with the
+    record so a restart resumes the same bounded loop instead of resetting it.
+    """
+
+    id: str = Field(default_factory=lambda: new_id("goal"))
+    conversation_id: str
+    text: str
+    status: GoalStatus = GoalStatus.ACTIVE
+    criteria: list[str] = Field(default_factory=list)
+    continuation_count: int = 0
+    max_continuations: int = 3
+    token_budget: int = 40_000
+    tokens_used: int = 0
+    # Why the last judge pass did or did not continue; shown by /goal status and
+    # fed back into the next continuation prompt.
+    last_reason: str = ""
+    last_confidence: float = 0.0
+    metadata: dict[str, Any] = Field(default_factory=dict)
+    created_at: str = Field(default_factory=utcnow)
+    updated_at: str = Field(default_factory=utcnow)
+    completed_at: str | None = None
+
+
+class GoalDecision(BaseRecord):
+    """Outcome of one post-turn judge pass.
+
+    ``judge_failed`` is distinct from a valid negative verdict: a malformed,
+    timed-out or errored judge response must never be read as evidence that the
+    goal is (or is not) done, and it never completes the goal.
+    """
+
+    goal_id: str
+    done: bool = False
+    reason: str = ""
+    confidence: float = 0.0
+    judge_failed: bool = False
+    continued: bool = False
+    exhausted: bool = False
+    continuation: int = 0
+    tokens: int = 0
 
 
 class AgentSpec(BaseRecord):
