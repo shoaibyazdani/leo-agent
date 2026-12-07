@@ -309,7 +309,10 @@ learning:
     # an assistant is normally expected to remember. Remove them to keep those
     # approval-bound.
     allowed_categories: [working, episodic, semantic, procedural, personal, project, organizational]
-    max_confidence: 0.8
+    # Confidence never blocks an auto note: a high-confidence note is a
+    # certain one, and the category/source gates above decide what may be
+    # written. At 0.8 a 0.9-confidence personal note still asked for approval.
+    max_confidence: 1.0
     allow_high_risk_categories: true
     allow_unattended_writes: true
     # Never promote unattended chat text to a FACT; notes stay UNVERIFIED.
