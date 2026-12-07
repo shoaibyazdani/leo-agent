@@ -45,6 +45,7 @@ from ..tools.conversation_tools import (
     redact_preview_content,
     redact_preview_text,
 )
+from .openai_api import openai_error, router as openai_router
 
 _app: LeoApp | None = None
 
@@ -273,6 +274,10 @@ api.add_middleware(
     allow_headers=["Authorization", "Content-Type", "X-Leo-Token"],
     expose_headers=["Content-Type"],
 )
+
+# OpenAI-compatible clients (Open WebUI, LibreChat, the openai SDK) speak this
+# surface; it reuses the same agent loop and the same bearer-token middleware.
+api.include_router(openai_router)
 
 
 # Export writes a file, so it is a POST (GET only lists existing files) with
@@ -626,6 +631,14 @@ async def api_auth(request: Request, call_next):
         header = request.headers.get("authorization", "")
         supplied = header[7:] if header.lower().startswith("bearer ") else request.headers.get("x-leo-token", "")
         if not supplied or not hmac.compare_digest(str(supplied), token):
+            if path == "/v1" or path.startswith("/v1/"):
+                # OpenAI clients parse this envelope, not FastAPI's {"detail"}.
+                return openai_error(
+                    401,
+                    "Missing or invalid API key.",
+                    error_type="authentication_error",
+                    code="invalid_api_key",
+                )
             return JSONResponse({"detail": "unauthorized"}, status_code=401)
         request.state.principal = "api-token"
     else:
