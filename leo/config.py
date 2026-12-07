@@ -580,6 +580,31 @@ class MemoryNoticeConfig(BaseModel):
     min_interval_seconds: float = Field(default=5.0, ge=0.0, le=3600.0)
 
 
+class ReplayPruningConfig(BaseModel):
+    """Replay-time trimming of old tool output (issue 193, Phase 1).
+
+    Tool results are ~97% of stored conversation and replay sent all of them
+    back to the model every turn. Pruning trims what is *replayed*, never what
+    is stored: the transcript stays byte-identical and every prompt row is still
+    traceable to its stored row.
+
+    Soft-trim keeps the head and tail of a large result with an explicit
+    omitted-count note; hard-clear replaces the oldest results once replayed
+    text passes ``clear_at_ratio`` of the budget. The newest
+    ``keep_recent_tools`` results are never cleared, because the model is
+    usually still working from them.
+    """
+
+    enabled: bool = True
+    #: A single tool result longer than this is soft-trimmed.
+    trim_chars: int = Field(default=4_000, ge=500, le=200_000)
+    keep_head_chars: int = Field(default=1_500, ge=100, le=100_000)
+    keep_tail_chars: int = Field(default=1_500, ge=100, le=100_000)
+    #: Clearing starts once replayed text passes this share of the budget.
+    clear_at_ratio: float = Field(default=0.5, ge=0.0, le=1.0)
+    keep_recent_tools: int = Field(default=6, ge=0, le=200)
+
+
 class MemoryConfig(BaseModel):
     """Durable-memory upkeep (#81). Recall itself always runs; this only
     controls the background dedupe/merge/expiry pass on LEO's scheduler."""
@@ -897,6 +922,7 @@ class Settings(BaseModel):
     web_search: WebSearchConfig = Field(default_factory=WebSearchConfig)
     learning: LearningConfig = Field(default_factory=LearningConfig)
     memory: MemoryConfig = Field(default_factory=MemoryConfig)
+    replay_pruning: ReplayPruningConfig = Field(default_factory=ReplayPruningConfig)
     agents: AgentRuntimeConfig = Field(default_factory=AgentRuntimeConfig)
     storage: StorageConfig = Field(default_factory=StorageConfig)
     skills: SkillsConfig = Field(default_factory=SkillsConfig)
