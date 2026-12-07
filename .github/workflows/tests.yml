@@ -32,3 +32,44 @@ jobs:
 
       - name: Run tests
         run: .venv/bin/python -m pytest -q
+
+  # Issue 195: `import fcntl` at module scope made `leo` unrunnable on Windows,
+  # and ubuntu-only CI could not see it. This job is deliberately not the full
+  # suite — it proves the package imports and the CLI answers on Windows, which
+  # is the class of failure that shipped.
+  windows-import:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v4
+
+      - name: Create virtualenv and install LEO with dev dependencies
+        shell: pwsh
+        run: |
+          uv venv --python 3.12
+          uv pip install --python .venv\Scripts\python.exe -e ".[dev]"
+
+      - name: Import the whole package tree
+        shell: pwsh
+        run: |
+          # Importing every module is what caught this bug: the failing import
+          # was reached through commands -> builtins -> tools at startup.
+          .venv\Scripts\python.exe -c "import leo, leo.core.app, leo.commands, leo.tools.conversation_tools; print('imports ok')"
+
+      - name: The CLI must answer
+        shell: pwsh
+        run: .venv\Scripts\python.exe -m leo.interfaces.cli --help
+
+      - name: Windows import-safety tests
+        shell: pwsh
+        run: |
+          # pytest-timeout's default signal method needs SIGALRM, which does not
+          # exist on Windows: the timer is armed per test (timeout = 180 in
+          # pyproject.toml) and pytest dies with INTERNALERROR before a single
+          # test runs. These tests are fast and the job is deliberately narrow,
+          # so the timeout plugin buys nothing here.
+          .venv\Scripts\python.exe -m pytest tests/test_windows_import_safety.py -q -p no:timeout
