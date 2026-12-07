@@ -23,6 +23,7 @@ import re
 import shlex
 import subprocess
 from pathlib import Path, PurePath
+from urllib.parse import urlparse
 
 from ..config import Settings
 from ..contracts import RiskLevel, RiskReason
@@ -1246,12 +1247,15 @@ _HEREDOC_OPEN = re.compile(r"<<-?")
 
 # A heredoc body is judged by what it does, not by being a heredoc. These are
 # the operations that make a script more than a read-only query: code
-# execution, process spawning, network access, deletion, and writes through
-# any handle. Everything else — imports, reads, prints, sqlite SELECTs — is
-# ordinary read-only work.
+# execution, process spawning, deletion, and writes through any handle.
+# Network access is not in this list: a call is judged on its destination
+# instead (see ``_network_call_destination``) — a probe of the configured
+# model provider is ordinary diagnostic work, a POST to anywhere else asks.
+# Everything else — imports, reads, prints, sqlite SELECTs — is ordinary
+# read-only work.
 _HEREDOC_DENY_IMPORTS = frozenset(
     {
-        "subprocess", "socket", "shutil", "urllib", "http", "requests",
+        "subprocess", "socket", "shutil", "http",
         "pty", "ctypes", "multiprocessing", "importlib",
     }
 )
@@ -1268,6 +1272,8 @@ _HEREDOC_DENY_FROM_NAMES = frozenset(
 )
 # Write/delete/execute methods on any object: ``f.write``, ``path.unlink``,
 # ``conn.commit`` (which is what makes a dynamically built SQL write stick).
+# ``urlopen`` is not here: a network call is judged on its destination
+# (see ``_network_call_destination``), not on the method name.
 _HEREDOC_DENY_ATTRS = frozenset(
     {
         "write", "writelines", "write_text", "write_bytes",
@@ -1276,7 +1282,6 @@ _HEREDOC_DENY_ATTRS = frozenset(
         "system", "popen",
         "execv", "execl", "execve", "execlp", "execvp",
         "spawnl", "spawnlp", "spawnv", "spawnve", "fork", "kill",
-        "urlopen",
     }
 )
 # The same operations reached as ``os.<name>`` (``os.remove`` deletes a file;
@@ -1379,18 +1384,257 @@ def _heredoc_spans(text: str) -> list[tuple[int, int]]:
         pos = end
 
 
-def _python_body_is_read_only(body: str) -> bool:
+def _provider_base_urls(settings: Settings | None) -> list[str]:
+    """Base URLs of the configured model providers, normalised, or [].
+
+    These are the only network destinations a heredoc may call without
+    asking: LEO's own diagnostic probes go to the provider it is already
+    configured (and paying) for. Anything else is an arbitrary destination
+    and stays HIGH.
+    """
+    if settings is None:
+        return []
+    try:
+        providers = settings.models.providers
+    except Exception:  # noqa: BLE001 - a half-built settings object has no providers
+        return []
+    urls: list[str] = []
+    for config in providers.values():
+        base_url = getattr(config, "base_url", None)
+        if base_url is None and isinstance(config, dict):
+            base_url = config.get("base_url")
+        if isinstance(base_url, str) and base_url.strip():
+            urls.append(base_url.strip().rstrip("/"))
+    return urls
+
+
+def _provider_url_allowed(url: str, allowed: list[str]) -> bool:
+    """True when the URL is exactly an allowed base URL or under its path.
+
+    The match is anchored at a path boundary, so an allowed
+    ``https://api.example.test/v1`` never matches the lookalike host
+    ``https://api.example.test.evil/v1``.
+    """
+    return any(url == prefix or url.startswith(prefix + "/") for prefix in allowed)
+
+
+def _assignment_root_name(expr: ast.expr) -> str | None:
+    """Root name of an attribute/subscript chain, or None."""
+    while isinstance(expr, (ast.Attribute, ast.Subscript)):
+        expr = expr.value
+    return expr.id if isinstance(expr, ast.Name) else None
+
+
+def _url_expr_is_provider_bound(
+    expr: ast.expr, bound: set[str], allowed: list[str]
+) -> bool:
+    """True when a URL expression can only be a configured provider URL.
+
+    A literal must match an allowed base URL; anything built from the
+    loaded config (``cfg.base_url``) is bound by construction; a name is
+    bound when its assignment was. For a concatenation or f-string the
+    leftmost part must be bound — a literal evil prefix in front would
+    otherwise redirect the call.
+    """
+    if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
+        return _provider_url_allowed(expr.value, allowed)
+    if isinstance(expr, ast.Name):
+        return expr.id in bound
+    if isinstance(expr, ast.Attribute):
+        if expr.attr == "base_url":
+            root = _assignment_root_name(expr)
+            return root is not None and root in bound
+        return False
+    if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Add):
+        if not _url_expr_is_provider_bound(expr.left, bound, allowed):
+            return False
+        right = expr.right
+        if isinstance(right, ast.Constant) and isinstance(right.value, str):
+            return True
+        return _url_expr_is_provider_bound(right, bound, allowed)
+    if isinstance(expr, ast.JoinedStr):
+        if not expr.values:
+            return False
+        first = expr.values[0]
+        if isinstance(first, ast.FormattedValue):
+            return _url_expr_is_provider_bound(first.value, bound, allowed)
+        if isinstance(first, ast.Constant) and isinstance(first.value, str):
+            return _provider_url_allowed(first.value, allowed)
+        return False
+    if isinstance(expr, ast.Call) and isinstance(expr.func, ast.Attribute):
+        return _url_expr_is_provider_bound(expr.func.value, bound, allowed)
+    return False
+
+
+def _dotted_name(expr: ast.expr) -> str | None:
+    """Dotted path of an attribute chain (``urllib.request.urlopen``)."""
+    parts: list[str] = []
+    while isinstance(expr, ast.Attribute):
+        parts.append(expr.attr)
+        expr = expr.value
+    if isinstance(expr, ast.Name):
+        parts.append(expr.id)
+        return ".".join(reversed(parts))
+    return None
+
+
+def _first_url_arg(node: ast.Call) -> ast.expr | None:
+    """First positional argument, or the ``url=`` keyword, if either exists."""
+    if node.args:
+        return node.args[0]
+    for keyword in node.keywords:
+        if keyword.arg == "url":
+            return keyword.value
+    return None
+
+
+def _provider_bindings(
+    tree: ast.Module, allowed: list[str]
+) -> tuple[set[str], dict[str, ast.expr]]:
+    """Names bound to the loaded config / a provider URL, and request objects.
+
+    Assignments are read in source order so a rebinding to something
+    unbound unbinds the name. ``Settings.load(...)`` (or ``Settings(...)``)
+    binds a config root; an attribute/subscript chain rooted at a bound
+    name stays bound; a ``Request(...)`` built on a provider-bound URL
+    records its URL for the ``urlopen`` that follows it.
+    """
+    bound: set[str] = set()
+    reqs: dict[str, ast.expr] = {}
+
+    def is_config_root(value: ast.expr) -> bool:
+        if not isinstance(value, ast.Call):
+            return False
+        func = value.func
+        if isinstance(func, ast.Name):
+            return func.id == "Settings"
+        return (
+            isinstance(func, ast.Attribute)
+            and func.attr == "load"
+            and isinstance(func.value, ast.Name)
+            and func.value.id == "Settings"
+        )
+
+    assigns = [
+        node for node in ast.walk(tree) if isinstance(node, ast.Assign)
+    ]
+    assigns.sort(key=lambda node: (node.lineno, node.col_offset))
+    for node in assigns:
+        if len(node.targets) != 1 or not isinstance(node.targets[0], ast.Name):
+            continue
+        target = node.targets[0].id
+        value = node.value
+        if is_config_root(value):
+            bound.add(target)
+            reqs.pop(target, None)
+            continue
+        if isinstance(value, ast.Call):
+            func = value.func
+            name = func.id if isinstance(func, ast.Name) else (
+                func.attr if isinstance(func, ast.Attribute) else None
+            )
+            if name == "Request":
+                url_arg = _first_url_arg(value)
+                if url_arg is not None and _url_expr_is_provider_bound(
+                    url_arg, bound, allowed
+                ):
+                    reqs[target] = url_arg
+                else:
+                    reqs.pop(target, None)
+                bound.discard(target)
+                continue
+        root = _assignment_root_name(value)
+        if root is not None and root in bound:
+            bound.add(target)
+            continue
+        if _url_expr_is_provider_bound(value, bound, allowed):
+            bound.add(target)
+            continue
+        bound.discard(target)
+        reqs.pop(target, None)
+    return bound, reqs
+
+
+def _network_call_destination(
+    node: ast.Call,
+    bound: set[str],
+    reqs: dict[str, ast.expr],
+    allowed: list[str],
+    hosts: set[str],
+) -> bool | None:
+    """Destination verdict for a network call, or None if not a network call.
+
+    True means the call goes to a configured provider (or a request object
+    built for one); False means it goes anywhere else and must ask. Only
+    the shapes LEO's diagnostics use are recognised — ``urlopen``,
+    ``Request``, ``requests``/``httpx`` verbs, ``http.client`` connections
+    and ``socket.create_connection``. A raw ``socket`` import is denied
+    outright, so lower-level exfiltration never reaches this check.
+    """
+    func = node.func
+    if isinstance(func, ast.Name):
+        name = func.id
+        dotted = name
+    elif isinstance(func, ast.Attribute):
+        name = func.attr
+        dotted = _dotted_name(func)
+    else:
+        return None
+    if name == "urlopen":
+        arg = _first_url_arg(node)
+        if arg is None:
+            return False
+        if isinstance(arg, ast.Name) and arg.id in reqs:
+            return True
+        if isinstance(arg, ast.Call):
+            return _network_call_destination(arg, bound, reqs, allowed, hosts) is True
+        return _url_expr_is_provider_bound(arg, bound, allowed)
+    if name == "Request":
+        arg = _first_url_arg(node)
+        if arg is None:
+            return False
+        return _url_expr_is_provider_bound(arg, bound, allowed)
+    if name in {"get", "post", "put", "patch", "delete", "head", "options", "request"}:
+        root = (dotted or "").split(".")[0]
+        if root in {"requests", "httpx"} or isinstance(func, ast.Name):
+            arg = _first_url_arg(node)
+            if arg is None:
+                return False
+            return _url_expr_is_provider_bound(arg, bound, allowed)
+        return None
+    if name in {"HTTPConnection", "HTTPSConnection"}:
+        arg = _first_url_arg(node)
+        if arg is None:
+            return False
+        if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
+            return arg.value in hosts
+        if isinstance(arg, ast.Name) and arg.id in bound:
+            return True
+        return False
+    if name == "create_connection":
+        return False
+    return None
+
+
+def _python_body_is_read_only(body: str, settings: Settings | None = None) -> bool:
     """True when a Python script body only reads and prints.
 
     The body is parsed, not pattern-matched: a read-only query (imports,
-    reads, prints, sqlite SELECTs) passes, while a write, a delete, a network
-    call, a subprocess, or code execution fails. Anything unparseable fails
-    too — an unreadable body stays opaque and keeps asking.
+    reads, prints, sqlite SELECTs) passes, while a write, a delete, a
+    subprocess, or code execution fails. A network call passes only when
+    its destination is a configured model provider — a probe of the
+    provider LEO already talks to is diagnostic work; a call to any other
+    host stays opaque and keeps asking. Anything unparseable fails too —
+    an unreadable body stays opaque and keeps asking.
     """
     try:
         tree = ast.parse(body)
     except SyntaxError:
         return False
+    allowed = _provider_base_urls(settings)
+    hosts = {urlparse(url).hostname for url in allowed}
+    hosts.discard(None)
+    bound, reqs = _provider_bindings(tree, allowed)
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             if any(
@@ -1407,6 +1651,9 @@ def _python_body_is_read_only(body: str) -> bool:
             ):
                 return False
         elif isinstance(node, ast.Call):
+            destination = _network_call_destination(node, bound, reqs, allowed, hosts)
+            if destination is False:
+                return False
             func = node.func
             if isinstance(func, ast.Name):
                 if func.id in _HEREDOC_DENY_CALL_NAMES:
@@ -1452,7 +1699,9 @@ def _open_is_write(node: ast.Call) -> bool:
     return any(ch in mode.value for ch in "wax+")
 
 
-def _python_heredoc_is_read_only(heredoc: tuple[str, str, bool]) -> bool:
+def _python_heredoc_is_read_only(
+    heredoc: tuple[str, str, bool], settings: Settings | None = None
+) -> bool:
     """True when a python heredoc's script only reads and prints.
 
     The delimiter decides whether the body is literal: a quoted delimiter
@@ -1463,7 +1712,7 @@ def _python_heredoc_is_read_only(heredoc: tuple[str, str, bool]) -> bool:
     _delim, body, quoted = heredoc
     if not quoted and ("$" in body or "`" in body):
         return False
-    return _python_body_is_read_only(body)
+    return _python_body_is_read_only(body, settings)
 
 
 def _script_tier(
@@ -1779,7 +2028,7 @@ def _segment_tier(segment: str, settings: Settings) -> tuple[RiskLevel, str]:
                 script is not None
                 and script.startswith("<<")
                 and "\n" not in segment_text.strip()
-                and _python_heredoc_is_read_only(heredoc)
+                and _python_heredoc_is_read_only(heredoc, settings)
             ):
                 return RiskLevel.LOW, f"{name} heredoc read-only query"
         return _script_tier(name, args, settings)
