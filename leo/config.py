@@ -832,6 +832,37 @@ class ProgressConfig(BaseModel):
     task_max_steps: int = Field(default=6, ge=1, le=20)
 
 
+class SpeechConfig(BaseModel):
+    """Text-to-speech for spoken replies and the ``text_to_speech`` tool.
+
+    The outbound half of the voice pipeline, off by default so no deployment
+    starts audio processes or writes audio files unasked. ``provider`` selects
+    the stock macOS ``say`` command, an operator-supplied CLI, or the
+    deterministic fake used by tests. ``command`` is argv, never a shell
+    string: ``{output}`` is replaced with a temporary output path and the text
+    arrives on stdin, so spoken text never appears in the process list.
+    """
+
+    enabled: bool = False
+    provider: Literal["macos_say", "command", "fake"] = "macos_say"
+    # A voice name understood by the selected provider (e.g. a macOS say voice).
+    voice: str = ""
+    max_chars: int = Field(default=2_000, ge=1, le=20_000)
+    # Argv for the ``command`` provider, e.g.
+    # ["piper", "--model", "/path/voice.onnx", "--output_file", "{output}"].
+    command: list[str] = Field(default_factory=list)
+    output_suffix: str = ".wav"
+    timeout_seconds: float = Field(default=30.0, ge=1.0, le=300.0)
+
+    @field_validator("output_suffix")
+    @classmethod
+    def _check_output_suffix(cls, value: str) -> str:
+        value = str(value or "").strip()
+        if not re.fullmatch(r"\.[A-Za-z0-9]{1,8}", value):
+            raise ValueError("output_suffix must look like '.wav'")
+        return value
+
+
 class StreamingConfig(BaseModel):
     """Live assistant text on a chat channel that can edit one message.
 
@@ -995,6 +1026,7 @@ class Settings(BaseModel):
     context: ContextConfig = Field(default_factory=ContextConfig)
     stall_guard: StallGuardConfig = Field(default_factory=StallGuardConfig)
     progress: ProgressConfig = Field(default_factory=ProgressConfig)
+    speech: SpeechConfig = Field(default_factory=SpeechConfig)
     streaming: StreamingConfig = Field(default_factory=StreamingConfig)
     web_search: WebSearchConfig = Field(default_factory=WebSearchConfig)
     goals: GoalsConfig = Field(default_factory=GoalsConfig)
@@ -1183,6 +1215,9 @@ class Settings(BaseModel):
             ],
             "stall_guard": ["enabled", "max_nudges", "max_reply_chars", "tail_chars"],
             "updates": ["channel", "auto_check", "check_interval_hours"],
+            "speech": [
+                "enabled", "provider", "voice", "max_chars", "timeout_seconds",
+            ],
             "models": [
                 "escalation_limit", "failover_on_transient",
                 "rate_limit_cooldown_seconds", "rate_limit_cooldown_max_seconds",
@@ -1218,6 +1253,13 @@ class Settings(BaseModel):
                         if value not in {"smart", "manual", "off"}:
                             raise ValueError(
                                 f"{env_name} must be smart, manual or off; got {value!r}"
+                            )
+                    if group == "speech" and field == "provider":
+                        value = str(value).strip().lower()
+                        if value not in {"macos_say", "command", "fake"}:
+                            raise ValueError(
+                                f"{env_name} must be macos_say, command or fake; "
+                                f"got {value!r}"
                             )
                     setattr(target, field, value)
         # Watcher overrides are nested, so they need their own strict parsing.

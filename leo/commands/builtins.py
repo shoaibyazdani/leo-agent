@@ -2913,6 +2913,64 @@ async def channels_command(ctx: CommandContext) -> CommandResult:
     return _summary(ctx, "channels", f"{len(records)} channel adapters; outbox={outbox}", data)
 
 
+async def voice_command(ctx: CommandContext) -> CommandResult:
+    """Toggle spoken replies (text-to-speech) for this conversation.
+
+    The preference is per conversation and layered on top of the deployment
+    switch ``speech.enabled``. Turning it on never pretends audio is available:
+    the reply names the provider or says why LEO cannot speak.
+    """
+    from ..integrations.speech import SpeechService
+
+    speech = SpeechService(ctx.app.settings)
+    arg = ctx.argv[0].lower() if ctx.argv else "status"
+    conversation_id = ctx.conversation_id or ""
+
+    async def report(message: str) -> CommandResult:
+        resolved = await speech.state.resolve(conversation_id or None)
+        config = speech.config
+        data = {
+            "spoken": resolved["spoken"],
+            "source": resolved["source"],
+            "config_enabled": bool(getattr(config, "enabled", False)),
+            "provider": speech.provider_name(),
+            "available": speech.available(),
+            "max_chars": int(getattr(config, "max_chars", 0) or 0),
+        }
+        lines = [
+            message,
+            f"spoken replies: {'on' if data['spoken'] else 'off'} ({data['source']})",
+            (
+                f"provider: {data['provider'] or 'none'} "
+                f"({'available' if data['available'] else 'unavailable'})"
+            ),
+        ]
+        if not data["config_enabled"]:
+            lines.append("speech is disabled in configuration (speech.enabled=false)")
+        return _summary(ctx, "voice", "\n".join(lines), data)
+
+    if arg in ("", "status", "menu"):
+        return await report("Voice status")
+    if arg in ("on", "tts", "say", "speak"):
+        if not conversation_id:
+            return CommandResult.unsupported(
+                "voice",
+                "Spoken replies are per conversation and this surface has no "
+                "conversation id yet; send one message first.",
+            )
+        await speech.state.set(conversation_id, True)
+        await _audit(ctx, "slash.voice.tts", conversation_id, "spoken replies enabled")
+        return await report("Spoken replies enabled for this conversation")
+    if arg in ("off", "mute"):
+        if conversation_id:
+            await speech.state.set(conversation_id, False)
+            await _audit(ctx, "slash.voice.off", conversation_id, "spoken replies disabled")
+        return await report("Spoken replies disabled")
+    return CommandResult.unsupported(
+        "voice", f"unknown /voice subcommand {arg!r}; use on, off, tts or status"
+    )
+
+
 # ---------------------------------------------------------------------------
 # unavailable catalog: visible in help, explicit at dispatch time
 
@@ -3010,8 +3068,6 @@ UNAVAILABLE: tuple[tuple[str, tuple[str, ...], str, str, str], ...] = (
      "LEO is self-hosted; hosted billing surfaces do not apply."),
     ("topup", (), "", "Manage hosted balance",
      "LEO is self-hosted; hosted billing surfaces do not apply."),
-    ("voice", (), "[on|off|tts|status]", "Toggle voice mode or spoken replies",
-     "LEO has no speech/voice pipeline in this composition root."),
     ("wake", (), "[on|off|status]", "Toggle a wake-word listener",
      "No wake-word listener exists in LEO."),
     ("pet", ("pets",), "[toggle|list|scale n]", "Manage a desktop mascot",
@@ -3371,6 +3427,10 @@ def register_builtins(registry: CommandRegistry | None = None) -> CommandRegistr
         args_hint="[list|<channel>]", category="integrations",
         admin_only=True,
     ))
+    registry.register(_spec(
+        "voice", "Toggle spoken replies (text-to-speech) for this conversation",
+        voice_command, args_hint="[on|off|tts|status]", category="integrations",
+    ))
 
     # -- explicitly unavailable, but discoverable ---------------------------
     categories = {
@@ -3382,7 +3442,7 @@ def register_builtins(registry: CommandRegistry | None = None) -> CommandRegistr
                         "update", "restart", "pause", "start", "discard", "answer", "topic",
                         "sethome", "platform", "handoff", "autoprune", "codex-runtime", "egress",
                         "profile", "snapshot"},
-        "integrations": {"login", "subscription", "topup", "voice", "wake", "pet", "hatch",
+        "integrations": {"login", "subscription", "topup", "wake", "pet", "hatch",
                          "skin", "theme", "plugins", "bundles", "curator", "moa", "blueprint",
                          "kanban", "browser", "image", "paste", "copy", "prompt",
                          "palette", "connectors"},
