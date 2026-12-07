@@ -79,6 +79,22 @@ def is_stable_tag(tag: str) -> bool:
     return bool(STABLE_TAG_RE.match(tag.strip()))
 
 
+def remote_branch(ref: str) -> str | None:
+    """The origin branch a remote-tracking ref follows, if it is one.
+
+    Only ``origin`` is fetched: it is the remote the update path has always
+    trusted, and following an arbitrary remote would widen what a channel name
+    can reach. Tags and local branches are never fetched.
+    """
+    for prefix in ("origin/", "refs/remotes/origin/"):
+        if ref.startswith(prefix):
+            branch = ref[len(prefix):]
+            # A branch name is never an option, and ``HEAD`` is symbolic.
+            if branch and branch != "HEAD" and not branch.startswith("-"):
+                return branch
+    return None
+
+
 def _ref_candidate(name: str) -> str | None:
     """Conservatively reject strings that are not ref-shaped before git sees them.
 

@@ -174,7 +174,20 @@ class UpdateManager:
         )
 
     # -- apply ---------------------------------------------------------------
-    def apply(self, *, no_snapshot: bool = False) -> UpdateReport:
+    def apply(
+        self,
+        *,
+        no_snapshot: bool = False,
+        target_ref: str | None = None,
+        channel: str | None = None,
+        offline: bool = False,
+    ) -> UpdateReport:
+        """Run the guarded pipeline, optionally against a resolved channel ref.
+
+        ``target_ref`` is the ref the channel layer verified; ``channel`` is
+        only its name, recorded in the receipt so a later reader knows which
+        promise was followed. ``offline`` keeps the guard from fetching.
+        """
         lock = self._lock()
         try:
             lock.acquire()
@@ -186,11 +199,21 @@ class UpdateManager:
                 {"updated": False, "locked": True, "holder": exc.holder},
             )
         try:
-            return self._apply_locked(no_snapshot=no_snapshot)
+            return self._apply_locked(
+                no_snapshot=no_snapshot, target_ref=target_ref,
+                channel=channel, offline=offline,
+            )
         finally:
             lock.release()
 
-    def _apply_locked(self, *, no_snapshot: bool) -> UpdateReport:
+    def _apply_locked(
+        self,
+        *,
+        no_snapshot: bool,
+        target_ref: str | None = None,
+        channel: str | None = None,
+        offline: bool = False,
+    ) -> UpdateReport:
         root, home = self.root, self.home
         now = self._now()
 
@@ -210,14 +233,17 @@ class UpdateManager:
             )
 
         try:
-            target = plan_update(root, self.deps.git)
+            target = plan_update(
+                root, self.deps.git, target_ref=target_ref,
+                channel=channel, offline=offline,
+            )
         except UpdateRefused as exc:
             return UpdateReport(False, False, str(exc), {**exc.data, "updated": False})
 
         if target.behind == 0:
             return UpdateReport(
                 True, False,
-                f"Already up to date on {target.branch} ({target.head_short}).",
+                f"Already up to date on {target.label} ({target.head_short}).",
                 {**target.as_data(), "updated": False},
             )
 
@@ -225,13 +251,17 @@ class UpdateManager:
             branch=target.branch, from_commit=target.head,
             to_commit=target.target, now=now,
         )
+        if target.channel:
+            receipt.update(channel=target.channel, target_ref=target.remote_ref)
         receipt.step(
             "guard", "ok",
-            f"{target.head_short} -> {target.target_short} ({target.behind} commit(s))",
+            f"{target.head_short} -> {target.target_short} "
+            f"({target.behind} commit(s) from {target.remote_ref})",
             now=now,
         )
         base: dict[str, Any] = {
-            "root": str(root), "branch": target.branch, "behind": target.behind,
+            "root": str(root), "branch": target.branch, "channel": target.channel,
+            "ref": target.remote_ref, "behind": target.behind,
             "commits": list(target.commits), "head": target.target_short,
             "receipt": str(receipt.path), "receipt_id": receipt.id, "updated": False,
         }
@@ -273,7 +303,7 @@ class UpdateManager:
             receipt.finish("failed", now=now)
             return UpdateReport(
                 False, False,
-                f"Update stopped: {target.branch} cannot be fast-forwarded ({first}). "
+                f"Update stopped: {target.label} cannot be fast-forwarded ({first}). "
                 "Nothing was changed.",
                 base,
             )
@@ -309,7 +339,7 @@ class UpdateManager:
             receipt.finish("success", now=now, verified=False)
             return UpdateReport(
                 True, True,
-                f"Updated {target.branch} by {target.behind} commit(s) → "
+                f"Updated {target.label} by {target.behind} commit(s) → "
                 f"{target.target_short}. New code is on disk but LEO was not restarted "
                 f"({reason}). Send /restart to load it.",
                 {**base, "updated": True, "restarted": False, "verified": False,
@@ -362,7 +392,7 @@ class UpdateManager:
             # supervisor knows whether the new process became healthy.
             return UpdateReport(
                 True, True,
-                f"Updated {target.branch} by {target.behind} commit(s) → "
+                f"Updated {target.label} by {target.behind} commit(s) → "
                 f"{target.target_short}. ♻️ Restarting LEO and verifying: /health must "
                 f"recover within {int(supervisor.timeout)}s or the update rolls back to "
                 f"{target.head_short}. Receipt {receipt.id}.",
@@ -374,7 +404,7 @@ class UpdateManager:
             receipt.finish("success", now=now, verified=False)
             return UpdateReport(
                 True, True,
-                f"Updated {target.branch} by {target.behind} commit(s) → "
+                f"Updated {target.label} by {target.behind} commit(s) → "
                 f"{target.target_short}. ♻️ Restarting LEO. The verification supervisor "
                 "was unavailable, so this update is NOT verified.",
                 common,
@@ -389,7 +419,7 @@ class UpdateManager:
         receipt.finish("success", now=now, verified=False)
         return UpdateReport(
             True, True,
-            f"Updated {target.branch} by {target.behind} commit(s) → "
+            f"Updated {target.label} by {target.behind} commit(s) → "
             f"{target.target_short}. New code is on disk but the restart could not "
             f"be scheduled ({source}). Send /restart to load it.",
             common,

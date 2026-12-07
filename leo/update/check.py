@@ -16,7 +16,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Callable
 
-from leo.update.channels import GitRunner, default_runner, resolve_channel
+from leo.update.channels import GitRunner, default_runner, remote_branch, resolve_channel
 
 if TYPE_CHECKING:  # config imports no update code; keep this import type-only.
     from leo.config import Settings
@@ -77,22 +77,6 @@ def _count(out: str) -> int | None:
     return int(text) if text.isdigit() else None
 
 
-def _remote_branch(ref: str) -> str | None:
-    """The origin branch a remote-tracking ref follows, if it is one.
-
-    Only ``origin`` is fetched: it is the remote the update path has always
-    trusted, and following an arbitrary remote would widen what a channel name
-    can reach. Tags and local branches are never fetched.
-    """
-    for prefix in ("origin/", "refs/remotes/origin/"):
-        if ref.startswith(prefix):
-            branch = ref[len(prefix):]
-            # A branch name is never an option, and ``HEAD`` is symbolic.
-            if branch and branch != "HEAD" and not branch.startswith("-"):
-                return branch
-    return None
-
-
 def compare_ref(
     ref: str,
     *,
@@ -125,7 +109,7 @@ def compare_ref(
     if code != 0 or not head:
         return failure("cannot determine the running HEAD")
 
-    branch = _remote_branch(ref)
+    branch = remote_branch(ref)
     if branch and not offline:
         code, out = _run(git, "fetch", "--quiet", "origin", branch)
         if code != 0:

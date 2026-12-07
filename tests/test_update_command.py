@@ -12,17 +12,23 @@ a per-test ``LEO_HOME``, never the operator's real one.
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import pytest
 
 from leo.commands import builtins
 from leo.commands.registry import CommandContext, CommandRegistry
+from leo.config import Settings
 from leo.update import ReceiptStore
 from leo.update import manager as update_manager
+from leo.update.install_source import UPDATE_HINTS, InstallSource
 
 
-def _context(registry: CommandRegistry, argv: list[str] | None = None) -> CommandContext:
+def _context(
+    registry: CommandRegistry, argv: list[str] | None = None, app=None,
+) -> CommandContext:
     return CommandContext(
-        app=None,
+        app=app,
         principal="owner",
         surface="telegram",
         channel="telegram",
@@ -47,12 +53,18 @@ def _git_map(overrides=None, calls=None):
     mapping = {
         ("rev-parse", "--abbrev-ref", "HEAD"): (0, "main"),
         ("status", "--porcelain"): (0, ""),
+        # Channel resolution (stable -> origin/main) verifies the ref first.
+        ("rev-parse", "--verify", "origin/main"): (0, "b" * 40),
+        ("rev-parse", "--verify", "origin/main^{commit}"): (0, "b" * 40),
         ("fetch", "--quiet", "origin", "main"): (0, ""),
         ("rev-parse", "origin/main"): (0, "b" * 40),
         ("rev-parse", "HEAD"): (0, "a" * 40),
         ("rev-list", "--count", "HEAD..origin/main"): (0, "0"),
+        ("rev-list", "--count", "origin/main..HEAD"): (0, "0"),
         ("merge-base", "--is-ancestor", "HEAD", "origin/main"): (0, ""),
+        ("merge-base", "--is-ancestor", "origin/main", "HEAD"): (1, ""),
         ("rev-parse", "--short", "HEAD"): (0, "abc1234"),
+        ("log", "--oneline", "-n", "20", "HEAD..origin/main"): (0, ""),
         ("log", "--oneline", "-n", "8", "HEAD..origin/main"): (0, ""),
         ("diff", "--name-only", "HEAD..origin/main"): (0, ""),
         ("merge", "--ff-only", "origin/main"): (0, "Fast-forward"),
@@ -93,7 +105,7 @@ async def test_bare_update_reports_without_installing(repo, monkeypatch):
     calls: list[tuple[str, ...]] = []
     monkeypatch.setattr(builtins, "_git", _git_map({
         ("rev-list", "--count", "HEAD..origin/main"): (0, "2"),
-        ("log", "--oneline", "-n", "8", "HEAD..origin/main"): (0, "aaa one fix\nbbb two fix"),
+        ("log", "--oneline", "-n", "20", "HEAD..origin/main"): (0, "aaa one fix\nbbb two fix"),
     }, calls))
     registry = CommandRegistry()
 
@@ -286,3 +298,200 @@ async def test_rollback_refuses_dirty_tree(repo, monkeypatch):
     assert result.data["updated"] is False
     assert "uncommitted change" in result.message
     assert not any(args[0] == "reset" for args in git_calls)
+
+
+# ---------------------------------------------------------------------------
+# channel-routed check/apply
+
+
+def _app_with_channel(channel: str = "stable"):
+    """A minimal app whose live settings hold one update channel."""
+    return SimpleNamespace(settings=Settings(updates={"channel": channel}))
+
+
+async def test_check_uses_settings_channel_and_explicit_override(repo, monkeypatch):
+    calls: list[tuple[str, ...]] = []
+    monkeypatch.setattr(builtins, "_git", _git_map({
+        # ``dev`` resolves to the checked-out branch, a local ref: no fetch.
+        ("rev-parse", "--verify", "main"): (0, "d" * 40),
+        ("rev-parse", "--verify", "main^{commit}"): (0, "d" * 40),
+        ("rev-list", "--count", "HEAD..main"): (0, "1"),
+        ("rev-list", "--count", "main..HEAD"): (0, "0"),
+        ("merge-base", "--is-ancestor", "main", "HEAD"): (1, ""),
+        ("log", "--oneline", "-n", "20", "HEAD..main"): (0, "ddd channel work"),
+    }, calls))
+    registry = CommandRegistry()
+
+    configured = await builtins.update_command(
+        _context(registry, app=_app_with_channel("dev"))
+    )
+    overridden = await builtins.update_command(
+        _context(registry, ["check", "dev"], app=_app_with_channel("stable"))
+    )
+
+    for result in (configured, overridden):
+        assert result.data["channel"] == "dev"
+        assert result.data["ref"] == "main"
+        assert result.data["behind"] == 1
+    assert "ddd channel work" in overridden.message
+    assert not any(args[0] == "fetch" for args in calls)
+
+
+async def test_check_warns_when_channel_target_is_a_downgrade(repo, monkeypatch):
+    monkeypatch.setattr(builtins, "_git", _git_map({
+        ("rev-list", "--count", "origin/main..HEAD"): (0, "3"),
+        ("merge-base", "--is-ancestor", "origin/main", "HEAD"): (0, ""),
+    }))
+    registry = CommandRegistry()
+
+    result = await builtins.update_command(_context(registry))
+
+    assert result.data["is_downgrade"] is True
+    assert "downgrade" in result.message
+    assert "/update apply refuses" in result.message
+
+
+async def test_offline_check_never_fetches(repo, monkeypatch):
+    calls: list[tuple[str, ...]] = []
+    monkeypatch.setattr(builtins, "_git", _git_map({}, calls))
+    registry = CommandRegistry()
+
+    result = await builtins.update_command(_context(registry, ["check", "--offline"]))
+
+    assert result.data["updated"] is False
+    assert not any(args[0] == "fetch" for args in calls)
+    # The comparison still ran against the last fetched state.
+    assert ("rev-parse", "--verify", "origin/main^{commit}") in calls
+
+
+async def test_apply_offline_skips_fetch_but_still_fast_forwards(repo, monkeypatch):
+    git_calls: list[tuple[str, ...]] = []
+    monkeypatch.setattr(builtins, "_git", _git_map({
+        ("rev-list", "--count", "HEAD..origin/main"): (0, "1"),
+        ("log", "--oneline", "-n", "8", "HEAD..origin/main"): (0, "ccc new feature"),
+        ("diff", "--name-only", "HEAD..origin/main"): (0, "leo/core/app.py"),
+    }, git_calls))
+    registry = CommandRegistry()
+
+    result = await builtins.update_command(_context(registry, ["apply", "--offline"]))
+
+    assert result.data["updated"] is True
+    assert ("merge", "--ff-only", "origin/main") in git_calls
+    assert not any(args[0] == "fetch" for args in git_calls)
+
+
+async def test_apply_against_explicit_channel_ref_records_it(repo, monkeypatch):
+    git_calls: list[tuple[str, ...]] = []
+    monkeypatch.setattr(builtins, "_git", _git_map({
+        ("rev-parse", "--verify", "origin/release"): (0, "c" * 40),
+        ("fetch", "--quiet", "origin", "release"): (0, ""),
+        ("rev-parse", "origin/release"): (0, "c" * 40),
+        ("rev-list", "--count", "HEAD..origin/release"): (0, "1"),
+        ("merge-base", "--is-ancestor", "HEAD", "origin/release"): (0, ""),
+        ("log", "--oneline", "-n", "8", "HEAD..origin/release"): (0, "eee release fix"),
+        ("diff", "--name-only", "HEAD..origin/release"): (0, "leo/core/app.py"),
+        ("merge", "--ff-only", "origin/release"): (0, "Fast-forward"),
+    }, git_calls))
+    registry = CommandRegistry()
+
+    result = await builtins.update_command(
+        _context(registry, ["apply", "--no-snapshot", "origin/release"])
+    )
+
+    assert result.data["updated"] is True
+    assert result.data["channel"] == "origin/release"
+    assert result.data["ref"] == "origin/release"
+    assert ("merge", "--ff-only", "origin/release") in git_calls
+    receipt = ReceiptStore(repo / "home").latest()
+    assert receipt.data["channel"] == "origin/release"
+    assert receipt.data["target_ref"] == "origin/release"
+
+
+async def test_apply_refuses_channel_downgrade_before_merging(repo, monkeypatch):
+    git_calls: list[tuple[str, ...]] = []
+    monkeypatch.setattr(builtins, "_git", _git_map({
+        ("rev-list", "--count", "HEAD..origin/main"): (0, "0"),
+        ("merge-base", "--is-ancestor", "HEAD", "origin/main"): (1, ""),
+    }, git_calls))
+    registry = CommandRegistry()
+
+    result = await builtins.update_command(_context(registry, ["apply", "stable"]))
+
+    assert result.data["updated"] is False
+    assert "downgrade" in result.message
+    assert not any(args[0] == "merge" for args in git_calls)
+
+
+# ---------------------------------------------------------------------------
+# non-git installs get their manager's exact hint
+
+
+@pytest.mark.parametrize("kind", ["pip", "uv-tool", "brew", "standalone", "unknown"])
+async def test_non_git_check_and_apply_return_the_install_hint(
+    tmp_path, monkeypatch, kind,
+):
+    monkeypatch.setenv("LEO_INSTALL_ROOT", str(tmp_path))  # no .git
+    monkeypatch.setenv("LEO_HOME", str(tmp_path / "home"))
+    source = InstallSource(
+        kind=kind, root=tmp_path, can_self_update=False,
+        update_hint=UPDATE_HINTS[kind], detail="test layout",
+    )
+    monkeypatch.setattr(builtins, "detect_install_source", lambda **_kw: source)
+    monkeypatch.setattr(
+        builtins, "_git",
+        lambda *args, cwd: pytest.fail("no git command may run for a non-git install"),
+    )
+    registry = CommandRegistry()
+
+    checked = await builtins.update_command(_context(registry))
+    applied = await builtins.update_command(_context(registry, ["apply"]))
+
+    for result in (checked, applied):
+        assert result.data["updated"] is False
+        assert result.data["install_kind"] == kind
+        assert result.data["update_hint"] == UPDATE_HINTS[kind]
+        assert UPDATE_HINTS[kind] in result.message
+        assert "Not a git checkout" in result.message
+    assert "refused" in applied.message.lower()
+
+
+# ---------------------------------------------------------------------------
+# /update channel
+
+
+async def test_channel_set_validates_and_updates_live_settings(repo, monkeypatch):
+    monkeypatch.setattr(builtins, "_git", _git_map({
+        ("rev-parse", "--verify", "main"): (0, "d" * 40),
+    }))
+    app = _app_with_channel("stable")
+    registry = CommandRegistry()
+
+    result = await builtins.update_command(_context(registry, ["channel", "dev"], app=app))
+
+    assert result.data["channel"] == "dev"
+    assert result.data["ref"] == "main"
+    assert app.settings.updates.channel == "dev"
+    assert "leo.yaml is unchanged" in result.message
+
+
+async def test_channel_set_rejects_an_unresolvable_name(repo, monkeypatch):
+    monkeypatch.setattr(builtins, "_git", _git_map({
+        ("rev-parse", "--verify", "nope"): (1, "unknown revision"),
+    }))
+    app = _app_with_channel("stable")
+    registry = CommandRegistry()
+
+    result = await builtins.update_command(_context(registry, ["channel", "nope"], app=app))
+
+    assert "not accepted" in result.message
+    assert app.settings.updates.channel == "stable"
+
+
+async def test_channel_without_name_reports_current(repo):
+    app = _app_with_channel("extended")
+    registry = CommandRegistry()
+
+    result = await builtins.update_command(_context(registry, ["channel"], app=app))
+
+    assert result.data["channel"] == "extended"
+    assert "Current channel: extended" in result.message
