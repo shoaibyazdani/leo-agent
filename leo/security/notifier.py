@@ -476,11 +476,17 @@ class ApprovalNotifier:
     async def _send_notice(
         self, adapter: Any, target: str, text: str,
         keyboard: dict[str, Any] | None, *, plain: bool,
+        thread_id: str | None = None,
     ) -> None:
         """Send once, with literal text on adapters that support it."""
         extra: dict[str, Any] = {}
         if keyboard is not None:
             extra["reply_markup"] = keyboard
+        if thread_id not in (None, ""):
+            # A forum topic is part of the destination: a card sent without
+            # its thread lands in the group root, away from the conversation
+            # that asked for the decision.
+            extra["thread_id"] = str(thread_id)
         if plain and self._accepts_plain(adapter.send):
             extra["plain_text"] = True
         try:
@@ -643,6 +649,8 @@ class ApprovalNotifier:
                 # Markdown interpretation of a classifier reason, and the
                 # lossless splitter for a long one.
                 plain=(channel == "telegram"),
+                # Ask in the topic the work came from, not the group root.
+                thread_id=str(payload.get("origin_thread_id") or "") or None,
             )
         except Exception as exc:  # noqa: BLE001 - never break the requesting call
             self._failed += 1

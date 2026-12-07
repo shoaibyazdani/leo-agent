@@ -511,6 +511,10 @@ class PermissionManagerImpl:
                     origin["origin_channel"] = str(turn.channel)
                 if turn.target:
                     origin["origin_target"] = str(turn.target)
+                if getattr(turn, "thread_id", None):
+                    # A Telegram forum topic: the approval card belongs in the
+                    # same topic, not the group root.
+                    origin["origin_thread_id"] = str(turn.thread_id)
                 if turn.conversation_id:
                     origin["origin_conversation_id"] = str(turn.conversation_id)
             metadata.update(origin)

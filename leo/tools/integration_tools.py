@@ -252,9 +252,17 @@ async def _channel_send(args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, 
             )
 
     try:
+        # Same chat, same topic: when the request came from a forum topic the
+        # outbound message must carry its thread, or it lands in the group root
+        # instead of the conversation that asked for it.
+        turn_thread = (
+            str(turn.get("thread_id") or "").strip()
+            if isinstance(turn, Mapping) else ""
+        )
         result = await gateway.send(
             channel, target, text, subject=args.get("subject"),
             media=args.get("media"), caption=args.get("caption"),
+            thread_id=turn_thread or None,
         )
     except GatewayError as exc:
         return await _blocked(ctx, channel, target, f"gateway refused send: {exc}")
