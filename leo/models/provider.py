@@ -809,6 +809,28 @@ class BaseHTTPProvider:
                 text = text.replace(value, "[REDACTED]")
         return text
 
+    def _describe_transport_error(self, exc: BaseException) -> str:
+        """A scrubbed message that is never empty.
+
+        ``httpx`` raises transport failures whose ``str()`` is legitimately
+        empty — ``ReadError('')``, ``RemoteProtocolError('')``, ``ReadTimeout('')``
+        — when a connection dies between chunks. Wrapping that in
+        ``ModelError(str(exc))`` produced an exception with no text at all, so
+        the operator saw the same canned sentence whether the stream dropped, the
+        provider timed out, or it returned nothing usable.
+        """
+        text = self._redact(str(exc)).strip()
+        if text:
+            return text
+        name = type(exc).__name__
+        if name in {"ReadError", "RemoteProtocolError", "WriteError", "WriteTimeout"}:
+            return f"{self.name}: connection dropped mid-response ({name})"
+        if name in {"ReadTimeout", "ConnectTimeout", "PoolTimeout", "TimeoutException"}:
+            return f"{self.name}: provider stopped responding ({name})"
+        if name in {"ConnectError", "NetworkError", "ProxyError"}:
+            return f"{self.name}: could not reach the provider ({name})"
+        return f"{self.name}: {name} with no message"
+
     def _redact_value(self, value: Any) -> Any:
         if isinstance(value, str):
             return self._redact(value)
@@ -978,7 +1000,9 @@ class BaseHTTPProvider:
                 error: ModelError = ModelTimeoutError(f"{self.name}: request to {self.path} timed out")
                 error.__cause__ = exc
             except (httpx.HTTPError, ModelHTTPError, ModelTimeoutError) as exc:
-                error = exc if isinstance(exc, ModelError) else ModelError(self._redact(str(exc)))
+                error = exc if isinstance(exc, ModelError) else ModelError(
+                    self._describe_transport_error(exc)
+                )
             if self._is_reasoning_rejection(error, request):
                 # A provider that does not understand the reasoning parameter
                 # must still answer. Retry once without it, and remember the
@@ -1050,7 +1074,9 @@ class BaseHTTPProvider:
                 # ModelError includes SSE error events raised by _event_chunks;
                 # catching it lets the bookkeeping below record partial output
                 # before the error is re-raised.
-                error = exc if isinstance(exc, ModelError) else ModelError(self._redact(str(exc)))
+                error = exc if isinstance(exc, ModelError) else ModelError(
+                    self._describe_transport_error(exc)
+                )
             else:
                 self._record_stream_state(state, request, (time.perf_counter() - started) * 1000)
                 blank_reason = empty_output_reason(
