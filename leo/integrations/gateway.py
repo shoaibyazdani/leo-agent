@@ -1022,8 +1022,14 @@ class Gateway:
             if not inflight:
                 continue
             done, _pending = await asyncio.wait(
-                inflight, return_when=asyncio.FIRST_COMPLETED
+                inflight, return_when=asyncio.FIRST_COMPLETED,
+                # Wake even while every turn is still running: a new message
+                # must be able to take the next free slot, not wait for the
+                # whole in-flight set to finish.
+                timeout=1.0,
             )
+            if not done:
+                done = {task for task in inflight if task.done()}
             for task in done:
                 inflight.pop(task, None)
                 if task.cancelled():
