@@ -580,6 +580,28 @@ class MemoryNoticeConfig(BaseModel):
     min_interval_seconds: float = Field(default=5.0, ge=0.0, le=3600.0)
 
 
+class ReplayPruningConfig(BaseModel):
+    """Replay-time clearing of old tool output (issue 193, Phase 1).
+
+    Tool results are ~97% of stored conversation. ``ContextOptimizer`` already
+    truncates every tool result over ``context.tool_output_chars`` on the same
+    request, so this layer only *clears*: an old result becomes a short
+    placeholder, which saves ~1,910 more characters than a 2,000-char truncated
+    body and keeps the message shape intact where the optimizer would evict a
+    whole group.
+
+    Pruning changes what is replayed, never what is stored: the transcript stays
+    byte-identical and every prompt row is still traceable to its stored row.
+    """
+
+    enabled: bool = True
+    #: Clearing starts once replayed text passes this share of the budget.
+    #: Set 1.0 to disable clearing while keeping the layer wired.
+    clear_at_ratio: float = Field(default=0.5, ge=0.0, le=1.0)
+    #: The newest N tool results are never cleared: the model is still using them.
+    keep_recent_tools: int = Field(default=6, ge=0, le=200)
+
+
 class MemoryConfig(BaseModel):
     """Durable-memory upkeep (#81). Recall itself always runs; this only
     controls the background dedupe/merge/expiry pass on LEO's scheduler."""
@@ -897,6 +919,7 @@ class Settings(BaseModel):
     web_search: WebSearchConfig = Field(default_factory=WebSearchConfig)
     learning: LearningConfig = Field(default_factory=LearningConfig)
     memory: MemoryConfig = Field(default_factory=MemoryConfig)
+    replay_pruning: ReplayPruningConfig = Field(default_factory=ReplayPruningConfig)
     agents: AgentRuntimeConfig = Field(default_factory=AgentRuntimeConfig)
     storage: StorageConfig = Field(default_factory=StorageConfig)
     skills: SkillsConfig = Field(default_factory=SkillsConfig)

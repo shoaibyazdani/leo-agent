@@ -70,6 +70,11 @@ from ..task_scope import (
     match_skill,
 )
 from .stall import is_direct_reply, looks_like_stall
+from .replay_pruning import (
+    DEFAULT_CLEAR_AT_RATIO,
+    DEFAULT_KEEP_RECENT_TOOLS,
+    prune_tool_output,
+)
 from .turn_intent import (
     build_resume_instruction,
     is_ack,
@@ -3997,10 +4002,48 @@ class LeoApp:
         """
         rows = await self._conversation_rows(conversation_id, exclude_id=exclude_id)
         history = self._rows_to_messages(rows)
+        history = self._prune_for_replay(history)
         boundary = await compaction.latest(conversation_id)
         if boundary is not None:
             return [compaction.CompactionEngine.summary_message(boundary), *history]
         return history
+
+    def _prune_for_replay(self, history: list[ChatMessage]) -> list[ChatMessage]:
+        """Replace old tool output in the replayed prompt, never in the transcript.
+
+        Tool results are ~97% of stored conversation. Soft-trimming already
+        happens in ``ContextOptimizer`` on the same request, so this layer only
+        hard-clears: a ~90-char placeholder in place of a 2,000-char truncated
+        body, and it preserves message shape where the optimizer would evict a
+        whole group. Every stored row stays untouched, so a prompt is still
+        traceable to its rows (issue 193, Phase 1).
+
+        ``LeoApp`` instances exist without ``settings`` in a few test and
+        embedded paths, so the lookup is defensive: an app that never set
+        ``settings`` must not lose a turn to a missing attribute.
+        """
+        try:
+            cfg = getattr(getattr(self, "settings", None), "replay_pruning", None)
+            if cfg is None or not bool(getattr(cfg, "enabled", True)):
+                return history
+            pruned, stats = prune_tool_output(
+                history,
+                budget=self._history_char_budget(),
+                clear_at_ratio=float(
+                    getattr(cfg, "clear_at_ratio", DEFAULT_CLEAR_AT_RATIO)
+                ),
+                keep_recent_tools=int(
+                    getattr(cfg, "keep_recent_tools", DEFAULT_KEEP_RECENT_TOOLS)
+                ),
+            )
+        except Exception as exc:  # noqa: BLE001 - pruning must never fail a turn
+            _LOG.warning("replay pruning failed; sending unpruned history", extra={
+                "error": type(exc).__name__,
+            })
+            return history
+        if stats.cleared:
+            _LOG.info("replayed tool output pruned", extra=stats.as_log())
+        return pruned
 
     def _history_char_budget(self) -> int:
         """Character ceiling for replay, scaled to the model's real window.
