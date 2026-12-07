@@ -4973,7 +4973,18 @@ class LeoApp:
             return False
         # A no-op compaction (nothing behind the boundary) cannot change the
         # request, so retrying would burn a model call for the same failure.
-        return bool(getattr(result, "get", lambda _k, _d=None: None)("summarized"))
+        # ``compact_conversation`` reports ``messages_summarized``; there is no
+        # ``summarized`` key, and the old lookup silently made this always False.
+        try:
+            summarized = int(result.get("messages_summarized") or 0)
+        except (AttributeError, TypeError, ValueError):
+            summarized = 0
+        if summarized <= 0:
+            _LOG.info("overflow compaction summarized nothing; not retrying", extra={
+                "conversation_id": conversation_id,
+            })
+            return False
+        return True
 
     async def _ask_turn(
         self,
@@ -5517,6 +5528,13 @@ class LeoApp:
                 "model_status": self._model_provenance()[1],
             }
         except Exception as exc:  # noqa: BLE001 - never surface an opaque 500
+            # A context overflow is recoverable: the caller compacts and reruns
+            # the turn. Swallowing it here (returning a ChatResponse) meant the
+            # retry in ``ask()`` could never fire, so an overflow always ended
+            # as a failed turn. Re-raise only that class; everything else is
+            # terminal exactly as before.
+            if is_context_overflow(exc):
+                raise
             # A failed model turn is terminal, not an opaque FastAPI 500: the
             # transcript gets one error row and the API gets a ChatResponse.
             return await self._terminal_model_error(
