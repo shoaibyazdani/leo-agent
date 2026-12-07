@@ -662,7 +662,10 @@ class ModelRouter:
         if reasoning_note:
             metadata["reasoning_note"] = reasoning_note[:200]
         if error is not None:
-            metadata["error"] = self._scrub(str(error))[:200]
+            # An empty str(error) is real (httpx ReadError('') when a stream dies
+            # between chunks); store the type so the row still says what failed.
+            described = self._scrub(str(error))[:200]
+            metadata["error"] = described or f"{type(error).__name__}: no message"
         try:
             await db.execute(
                 "INSERT INTO model_usage(ts,provider,model,task_id,agent_id,input_tokens,output_tokens,"

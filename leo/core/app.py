@@ -119,6 +119,33 @@ _MODEL_ERROR_TEXT_BY_CODE = {
     "model_transient": "The model service had a transient error; try again shortly.",
     "model_upstream_error": "The model service returned an upstream error; try again shortly.",
 }
+
+
+def _exception_label(exc: BaseException) -> str:
+    """A human phrase for an exception whose own message is empty.
+
+    Some failures carry no text at all: httpx raises ``ReadError('')`` when a
+    stream dies between chunks, and ``RemoteProtocolError('')`` reads the same
+    way. Reporting only the canned sentence hid what happened, and the same
+    "the model did not return an answer" line appeared whether the provider
+    dropped the connection, timed out, or returned nothing usable.
+    """
+    name = type(exc).__name__
+    cause = exc.__cause__ or exc.__context__
+    if cause is not None:
+        cause_text = " ".join(str(cause).split())[:120]
+        cause_name = type(cause).__name__
+        if cause_text:
+            return f"{name} ({cause_name}: {cause_text})"
+        return f"{name} (cause: {cause_name})"
+    # Name well-known transport failures with what they mean, not just the class.
+    if name in {"ReadError", "RemoteProtocolError", "WriteError", "WriteTimeout"}:
+        return f"{name}: the connection dropped mid-response"
+    if name in {"ReadTimeout", "ConnectTimeout", "PoolTimeout", "TimeoutException"}:
+        return f"{name}: the provider stopped responding"
+    if name in {"ConnectError", "NetworkError", "ProxyError"}:
+        return f"{name}: could not reach the provider"
+    return f"{name}: no message from the provider"
 # A repeated call is identified by what it asks for, not by the provider's
 # per-call id: models invent a fresh id for every repeat of the same operation.
 _NO_MORE_TOOLS_INSTRUCTION = FINAL_ANSWER_ONLY_INSTRUCTION
@@ -4687,6 +4714,14 @@ class LeoApp:
         if "HTTP " in detail:
             detail = detail.split(": ", 1)[-1]
         detail = " ".join(detail.split())[:200]
+        if not detail:
+            # str(exc) can legitimately be empty: httpx raises ReadError(''),
+            # RemoteProtocolError('') and friends when a stream dies between
+            # chunks. An empty detail used to leave the operator with only the
+            # canned sentence, which says nothing about what happened.
+            detail = " ".join(str(exc).split())[:200]
+        if not detail:
+            detail = _exception_label(exc)
         if detail:
             text = f"{text.rstrip('.')} - {detail}"
         suffix = f" (code: {code})"
