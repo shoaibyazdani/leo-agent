@@ -1195,10 +1195,24 @@ class AgentEngine:
                 "source": "context",
             }
         reasoning = selection_from_context(explicit) or current_reasoning()
+        # A scheduled/background run has no operator watching it. Say so in the
+        # prompt: the executor refuses side effects for an unattended turn, and a
+        # model that discovers this by being denied twice tends to answer with
+        # the plan it could not execute. Stating the constraint up front keeps the
+        # answer on the work that IS allowed.
+        unattended = str(request.context.get("unattended") or "").strip()
+        constraint = ""
+        if unattended:
+            constraint = (
+                "\nNo operator is attached to this run. Read-only research tools "
+                "(read/web/HTTP fetch) are allowed; writes, shells, outbound sends "
+                "and file edits are refused. Answer with the deliverable itself — "
+                "never a plan, design or proposal for work you cannot perform."
+            )
         llm_request = ModelRequest(
             messages=[ChatMessage(role="user", content=(
                 f"You are {spec.name}. {spec.purpose}\nObjective: {request.objective}\n"
-                f"Context: {context_text}"
+                f"Context: {context_text}{constraint}"
             ))],
             task_category=spec.id,
             task_id=context.get("task_id"),

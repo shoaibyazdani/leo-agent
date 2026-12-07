@@ -1403,6 +1403,10 @@ class LeoApp:
                     "task_id": getattr(task, "id", None),
                     "correlation_id": context.get("correlation_id"),
                     "schedule_payload": context.get("schedule_payload"),
+                    # The worker needs to know it is unattended: the executor
+                    # refuses side effects for this turn, so the prompt states the
+                    # constraint instead of letting the model learn it by denial.
+                    "unattended": "scheduled",
                     **prepared.context,
                 },
                 verify=verify,
