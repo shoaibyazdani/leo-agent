@@ -37,7 +37,7 @@ from ..integrations.messaging import (
     implements_polling,
 )
 from ..integrations.secrets import credential
-from ..integrations.transcription import VOICE_UNAVAILABLE_NOTE
+from ..integrations.transcription import voice_unavailable_note
 from ..integrations.transport_state import TransportState
 from ..security.approval_buttons import build_schedule_keyboard
 from ..security.approval_cards import (
@@ -718,7 +718,12 @@ async def poll_loop(store: GatewayStore, adapters: dict[str, Any],
                 ):
                     # A voice note that could not be transcribed must still be a
                     # real turn: silence here reads to the user as a dead bot.
-                    note = VOICE_UNAVAILABLE_NOTE
+                    # Ask the diagnoser rather than importing the old constant:
+                    # the constant is the generic "transcription is disabled on
+                    # this deployment" sentence, which is wrong when STT is
+                    # enabled but the call failed, and it is what the live
+                    # (polled) Telegram path used to emit for every voice note.
+                    note = voice_unavailable_note()
                     turn_text = f"{turn_text}\n\n{note}".strip() if turn_text else note
                 non_voice = [
                     d for d in (message.attachments or []) if d.get("kind") != "voice"

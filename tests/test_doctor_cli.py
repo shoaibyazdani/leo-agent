@@ -77,7 +77,7 @@ def test_doctor_reports_one_pass_row_per_check(tmp_path: Any, monkeypatch: Any) 
     assert result.exit_code == 0, result.output
     for name in ("config", "keys", "provider", "models", "database", "service", "channels"):
         assert f"PASS {name}:" in result.output
-    assert "7/7 checks passed" in result.output
+    assert "8/8 checks passed" in result.output
     assert "unit-doctor-key" not in result.output
 
 
@@ -101,7 +101,7 @@ def test_doctor_names_failures_and_exits_nonzero(tmp_path: Any, monkeypatch: Any
     for name in ("keys", "provider", "database", "service", "channels"):
         assert f"FAIL {name}:" in result.output
     assert "authentication rejected" in result.output
-    assert re.search(r"\d+/7 checks passed", result.output)
+    assert re.search(r"\d+/8 checks passed", result.output)
 
 
 def test_doctor_fix_repairs_directories_and_restarts_service(tmp_path: Any, monkeypatch: Any) -> None:
@@ -205,7 +205,7 @@ def test_doctor_env_file_option_reads_that_file(tmp_path: Any, monkeypatch: Any)
     )
     assert result.exit_code == 0, result.output
     assert "PASS keys:" in result.output
-    assert "7/7 checks passed" in result.output
+    assert "8/8 checks passed" in result.output
 
 
 def test_doctor_keys_pass_from_process_env_without_an_env_file(
@@ -228,7 +228,7 @@ def test_doctor_keys_pass_from_process_env_without_an_env_file(
     result = CliRunner().invoke(cli_mod.cli, ["doctor", "--config", str(config)])
     assert result.exit_code == 0, result.output
     assert "PASS keys:" in result.output
-    assert "7/7 checks passed" in result.output
+    assert "8/8 checks passed" in result.output
 
 
 def test_doctor_json_rejects_report_only_options(tmp_path: Any) -> None:

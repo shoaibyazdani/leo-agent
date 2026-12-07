@@ -192,7 +192,7 @@ def doctor(
         )
         return
     if as_json:
-        # --json is the unchanged health snapshot, not the seven-row report; it
+        # --json is the unchanged health snapshot, not the eight-row report; it
         # reads neither --config nor --env-file, so reject the combination
         # instead of silently ignoring it.
         if config or env_file:

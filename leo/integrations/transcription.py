@@ -128,6 +128,7 @@ def _transport() -> tuple[str | None, str | None, dict[str, str]]:
     router uses; a re-keyed or renamed provider therefore needs no change here.
     """
     endpoint: str | None = None
+    kind: str = ""
     token: str | None = None
     headers: dict[str, str] = {}
     try:
@@ -138,6 +139,7 @@ def _transport() -> tuple[str | None, str | None, dict[str, str]]:
         if cfg is None and settings.models.providers:
             cfg = next(iter(settings.models.providers.values()))
         if cfg is not None:
+            kind = str(cfg.kind or "").lower()
             endpoint = _openai_root(str(cfg.base_url or ""), str(cfg.kind or ""))
             if cfg.api_key_env:
                 token = os.getenv(cfg.api_key_env)
@@ -148,11 +150,96 @@ def _transport() -> tuple[str | None, str | None, dict[str, str]]:
                     headers[header] = value
     except Exception as exc:  # config must never break a channel turn
         _LOG.warning("voice transcription config unavailable: %s", type(exc).__name__)
-    if token is None:
+    # The Anthropic token is a fallback only for a provider whose surface is
+    # Anthropic-compatible. Using it for an openai-compatible provider sent the
+    # wrong credential to the OpenAI endpoint and reported ready:True for a
+    # setup that could not work.
+    if token is None and kind.startswith("anthropic"):
         token = os.getenv("ANTHROPIC_AUTH_TOKEN")
     if token:
         headers.setdefault("Authorization", f"Bearer {token}")
     return endpoint, token, headers
+
+
+def stt_status(settings: Any | None = None) -> dict[str, Any]:
+    """Offline readiness of voice transcription — the operator-facing facts.
+
+    Every value comes from config and the environment; no network call is
+    made, so `/doctor` can report this without spending tokens. ``ready`` is
+    the single verdict: enabled AND a resolvable OpenAI-compatible surface AND
+    a credential.
+
+    ``settings`` should be the already-loaded config the caller is describing.
+    Loading it here again read ``LEO_CONFIG``/``./leo.yaml`` instead, so
+    ``leo doctor --config /elsewhere/leo.yaml`` reported voice readiness against
+    a different file than the other seven rows — a broken setup could PASS.
+    """
+    enabled = voice_transcription_enabled()
+    endpoint, token, _headers = _transport()
+    model = os.getenv("LEO_STT_MODEL") or DEFAULT_MODEL
+    block_mode = (os.getenv(AUDIO_BLOCK_ENV) or "input_audio").strip().lower()
+    provider = ""
+    kind = ""
+    try:
+        from ..config import Settings
+
+        # Use the caller's already-loaded config when given, so `doctor
+        # --config X` reports voice readiness against X like every other row.
+        resolved = settings if settings is not None else Settings.load()
+        cfg = resolved.models.providers.get(resolved.models.default)
+        if cfg is None and resolved.models.providers:
+            # The default names an unconfigured provider; the first configured
+            # one is what `_transport()` actually resolves, so name that instead
+            # of reporting a provider whose endpoint was never used.
+            name, cfg = next(iter(resolved.models.providers.items()))
+            provider = str(name)
+        elif cfg is not None:
+            provider = resolved.models.default
+        if cfg is not None:
+            kind = str(cfg.kind or "")
+    except Exception:  # noqa: BLE001 - a broken config is reported as unresolved
+        pass
+    if not enabled:
+        reason = f"disabled: set {STT_ENABLED_ENV}=true to opt in (spends tokens)"
+    elif not endpoint:
+        reason = (
+            f"no OpenAI-compatible surface for provider {provider or '?' } "
+            f"(kind={kind or '?'}): the Anthropic surface rejects audio, so "
+            "transcription needs an openai-compatible provider or a base_url "
+            "ending in /anthropic on the same gateway"
+        )
+    elif not token:
+        reason = "no credential for the transcription request (api_key_env unset or empty)"
+    else:
+        reason = ""
+    return {
+        "enabled": enabled,
+        "ready": bool(enabled and endpoint and token),
+        "reason": reason,
+        "provider": provider,
+        "kind": kind,
+        "endpoint": endpoint or "",
+        "model": model,
+        "audio_block": block_mode,
+    }
+
+
+def voice_unavailable_note() -> str:
+    """The reply for a voice note LEO could not read — with the actual reason.
+
+    The old constant said only "disabled", so a provider problem and a closed
+    switch produced the same sentence and neither was actionable.
+    """
+    status = stt_status()
+    if status["ready"]:
+        return (
+            "[voice note received, but transcription failed — check the log for "
+            "the HTTP/download error, then send text if it repeats]"
+        )
+    return (
+        f"[voice note received; transcription is not available: "
+        f"{status['reason']}. Send text instead]"
+    )
 
 
 async def transcribe_audio(
