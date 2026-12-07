@@ -791,7 +791,8 @@ class Gateway:
             )
 
     async def _claim_outbox(
-        self, limit: int, channel: str | None, max_attempts: int = 3
+        self, limit: int, channel: str | None, max_attempts: int = 3,
+        *, exclude: set[str] | None = None,
     ) -> list[Any]:
         """Atomically move retryable rows to ``processing`` for one drainer.
 
@@ -805,6 +806,13 @@ class Gateway:
             + " WHERE status IN ('pending','failed') AND attempts < ?"
         )
         params: list[Any] = [max(1, int(max_attempts))]
+        if exclude:
+            # Rows this drain already attempted stay out: a row that went back
+            # to pending after a timeout must wait for the next drain instead
+            # of being retried in a hot loop inside this one.
+            placeholders = ",".join("?" for _ in exclude)
+            sql += f" AND id NOT IN ({placeholders})"
+            params.extend(sorted(exclude))
         if channel is not None:
             sql += " AND channel=?"
             params.append(channel)
@@ -983,29 +991,68 @@ class Gateway:
                 self.concurrency if concurrency is None else concurrency
             )
         )
-        # _claim_outbox returns rows in admission order. Tasks are created in
-        # that order and each row waits on its conversation lock first, so a
-        # second row of the same chat cannot overtake the first.
-        tasks = [
-            asyncio.create_task(
-                self._drain_outbox_row(
-                    row, consumer, max_attempts=max_attempts, slots=slots,
-                    per_row_timeout=per_row_timeout,
+        slot_count = bounded_turn_concurrency(
+            self.concurrency if concurrency is None else concurrency
+        )
+        # A batch that is claimed and then awaited together serializes the
+        # whole outbox behind its slowest turn: a new message cannot start
+        # until every row already claimed has finished, so a configured
+        # fan-out never gets to matter. Instead keep claiming while slots
+        # are free and retire each row as it completes.
+        inflight: dict[asyncio.Task[dict[str, int]], Any] = {}
+        # One attempt per row per drain call, as before: a timed-out turn goes
+        # back to pending for the NEXT drain instead of being retried in a hot
+        # loop inside this one.
+        attempted: set[str] = set()
+        while True:
+            while claimed and len(inflight) < slot_count:
+                row = claimed.pop(0)
+                attempted.add(str(row["id"]))
+                task = asyncio.create_task(
+                    self._drain_outbox_row(
+                        row, consumer, max_attempts=max_attempts, slots=slots,
+                        per_row_timeout=per_row_timeout,
+                    )
                 )
+                inflight[task] = row
+            # Rows still claimed (waiting for a slot) or rows in flight both
+            # mean this drain is not finished.
+            if not inflight and not claimed:
+                break
+            if not inflight:
+                continue
+            done, _pending = await asyncio.wait(
+                inflight, return_when=asyncio.FIRST_COMPLETED
             )
-            for row in claimed
-        ]
-        if tasks:
-            results = await asyncio.gather(*tasks, return_exceptions=True)
-            for result in results:
+            for task in done:
+                inflight.pop(task, None)
+                if task.cancelled():
+                    summary["failed"] += 1
+                    continue
+                result = task.result()
                 if isinstance(result, dict):
                     for key in ("processed", "suppressed", "failed"):
                         summary[key] += int(result.get(key, 0) or 0)
                 else:
-                    # A row that escaped its own error boundary must not stop
-                    # the rest of the batch; its row stays retryable.
+                    # A row that escaped its own error boundary must not
+                    # stop the rest of the outbox; its row stays retryable.
                     summary["failed"] += 1
-                    _LOG.warning("outbox row task failed", extra={"error": repr(result)})
+                    _LOG.warning(
+                        "outbox row task failed",
+                        extra={"error": repr(task.exception())},
+                    )
+            if not claimed:
+                # Refill only when the local queue is empty: overwriting it
+                # would drop rows that were claimed but never started.
+                claimed = await self._claim_outbox(
+                    max(1, min(int(limit), 100)), channel, max_attempts,
+                    exclude=attempted,
+                )
+            # Nothing left to claim and every row retired: the outbox is done.
+            # Retiring first and only then re-claiming is what keeps this loop
+            # from spinning on its own in-flight rows.
+            if not claimed and not inflight:
+                break
         stats = await self.outbox_stats()
         summary["remaining"] = stats["pending"] + stats["failed"]
         return summary
@@ -1081,12 +1128,20 @@ class Gateway:
                 current = asyncio.current_task()
                 if current is not None and getattr(current, "cancelling", lambda: 0)() > 0:
                     raise
+                # A CancelledError from inside the turn must not escape with the
+                # task still "cancelled": asyncio.wait() would then report the
+                # row as cancelled and drain_outbox would count it failed while
+                # the row stayed "processing" forever. Record it, then uncancel.
                 await self._write_delivery_marker(outbox_id, "claimed")
                 status = "pending" if (int(row["attempts"]) + 1) < max(1, int(max_attempts)) else "failed"
                 await self._finish_outbox(
                     outbox_id, status, error=f"CancelledError: {cancel or 'turn cancelled'}"
                 )
                 counts["failed"] += 1
+                if current is not None and hasattr(current, "uncancel"):
+                    # Swallow the cancellation so the task retires normally and
+                    # asyncio.wait() never leaves the row half-recorded.
+                    current.uncancel()
             except Exception as exc:  # noqa: BLE001 - one bad turn must not stall the queue
                 marker = await self._delivery_state(outbox_id)
                 error = f"{type(exc).__name__}: {exc}"
