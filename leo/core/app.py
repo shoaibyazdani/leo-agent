@@ -4923,19 +4923,29 @@ class LeoApp:
             # handing the operator an error for work that now fits.
             if not await self._retry_after_overflow(exc, conversation_id):
                 raise
-            return await self._ask_turn(
-                text,
-                channel=channel,
-                subject=subject,
-                conversation_id=conversation_id,
-                attachments=attachments,
-                turn=turn,
-                reply_to=reply_to,
-                # The inbound row was written by the failed attempt; a second
-                # insert would duplicate the operator's own message.
-                persist_user=False,
-                persisted_user_row_id=persisted_user_row_id,
-            )
+            try:
+                return await self._ask_turn(
+                    text,
+                    channel=channel,
+                    subject=subject,
+                    conversation_id=conversation_id,
+                    attachments=attachments,
+                    turn=turn,
+                    reply_to=reply_to,
+                    # The inbound row was written by the failed attempt; a second
+                    # insert would duplicate the operator's own message.
+                    persist_user=False,
+                    persisted_user_row_id=persisted_user_row_id,
+                )
+            except Exception as retry_exc:
+                # The retry is the last attempt. Letting it escape would leave a
+                # channel with no message and no transcript row — a silent turn.
+                # Persist the failure the same way a first-try failure is
+                # persisted, so every transport sees an explicit error answer.
+                return await self._terminal_model_error(
+                    conversation_id, channel, retry_exc,
+                    [], self._context_budget(),
+                )
         finally:
             reset_schedule_outcomes(outcome_token)
             reset_turn_context(token)
