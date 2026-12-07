@@ -416,6 +416,18 @@ def normalize_tool_spec(spec: Mapping[str, Any], style: str) -> dict[str, Any]:
         function = spec["function"]
         if style == "openai":
             return dict(spec)
+        if style == "responses":
+            # The Responses wire wants the name flat at the top level:
+            # ``{"type": "function", "name": ..., "parameters": ...}``.
+            # Sending the chat shape (name nested under ``function``) is
+            # rejected by the gateway with
+            # ``tools/0: must have required property 'name'``.
+            return {
+                "type": "function",
+                "name": function.get("name", ""),
+                "description": function.get("description", ""),
+                "parameters": function.get("parameters") or {"type": "object", "properties": {}},
+            }
         return {
             "name": function.get("name", ""),
             "description": function.get("description", ""),
@@ -426,6 +438,13 @@ def normalize_tool_spec(spec: Mapping[str, Any], style: str) -> dict[str, Any]:
     schema = spec.get("input_schema") or spec.get("parameters") or {"type": "object", "properties": {}}
     if style == "anthropic":
         return {"name": name, "description": description, "input_schema": dict(schema)}
+    if style == "responses":
+        return {
+            "type": "function",
+            "name": name,
+            "description": description,
+            "parameters": dict(schema),
+        }
     return {
         "type": "function",
         "function": {"name": name, "description": description, "parameters": dict(schema)},
@@ -1825,7 +1844,7 @@ class OpenAIResponsesProvider(BaseHTTPProvider):
         if request.temperature is not None:
             body["temperature"] = request.temperature
         if request.tools:
-            body["tools"] = [normalize_tool_spec(spec, "openai") for spec in request.tools]
+            body["tools"] = [normalize_tool_spec(spec, "responses") for spec in request.tools]
         if request.response_format is not None:
             if not self.supports("structured"):
                 raise ModelUnsupportedError(f"{self.name}: structured output is not a configured capability")
