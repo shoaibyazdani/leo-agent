@@ -924,6 +924,43 @@ class MCPConfig(BaseModel):
     serve: MCPServeConfig = Field(default_factory=MCPServeConfig)
 
 
+class UpdatesConfig(BaseModel):
+    """Release channel and update-check cadence.
+
+    ``channel`` is resolved by ``leo.update.channels``: ``stable`` tracks
+    ``origin/main``, ``dev`` the checked-out branch, ``extended`` the newest
+    stable release tag, and anything else an explicit git ref that must
+    resolve. No value here can invent a ref; an unknown one fails closed at
+    resolution time.
+
+    ``auto_check`` is off by default because a background fetch is network
+    activity the operator did not ask for. When a scheduler is wired it must
+    honor ``check_interval_hours``, bounded so a typo cannot hammer the remote.
+    """
+
+    # Env overrides assign after construction, so assignment has to re-run the
+    # same validation or a bad LEO_UPDATES_* value would bypass these bounds.
+    model_config = {"validate_assignment": True}
+
+    channel: str = "stable"
+    auto_check: bool = False
+    check_interval_hours: int = Field(default=24, ge=1, le=168)
+
+    @field_validator("channel")
+    @classmethod
+    def _check_channel(cls, value: str) -> str:
+        value = str(value).strip()
+        if not value:
+            raise ValueError("channel must name a release channel or git ref")
+        # Mirror git's own ref rules early: these characters can never appear
+        # in a ref, so a value containing one is a typo, not a future channel.
+        if value.startswith("-") or any(
+            ch.isspace() or ch in "~^:?*[\\" for ch in value
+        ):
+            raise ValueError(f"channel is not a valid channel or git ref: {value!r}")
+        return value
+
+
 class Settings(BaseModel):
     app_name: str = "LEO"
     environment: str = "local"
@@ -951,6 +988,7 @@ class Settings(BaseModel):
     # normal registry with an mcp_ prefix) and the opt-in stdio endpoint
     # exposing LEO's own tools (mcp.serve).
     mcp: MCPConfig = Field(default_factory=MCPConfig)
+    updates: UpdatesConfig = Field(default_factory=UpdatesConfig)
     # Tool-executing rounds one chat turn may use before it must answer. Bounded
     # so a runaway loop cannot burn a budget, but large enough for the normal
     # read -> edit -> test -> retry cycle to finish inside one turn.
@@ -1119,6 +1157,7 @@ class Settings(BaseModel):
                 "protect_tail_messages", "protect_tail_tokens",
             ],
             "stall_guard": ["enabled", "max_nudges", "max_reply_chars", "tail_chars"],
+            "updates": ["channel", "auto_check", "check_interval_hours"],
             "models": [
                 "escalation_limit", "failover_on_transient",
                 "rate_limit_cooldown_seconds", "rate_limit_cooldown_max_seconds",
