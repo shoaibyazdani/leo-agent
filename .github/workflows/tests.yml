@@ -66,4 +66,10 @@ jobs:
 
       - name: Windows import-safety tests
         shell: pwsh
-        run: .venv\Scripts\python.exe -m pytest tests/test_windows_import_safety.py -q
+        run: |
+          # pytest-timeout's default signal method needs SIGALRM, which does not
+          # exist on Windows: the timer is armed per test (timeout = 180 in
+          # pyproject.toml) and pytest dies with INTERNALERROR before a single
+          # test runs. These tests are fast and the job is deliberately narrow,
+          # so the timeout plugin buys nothing here.
+          .venv\Scripts\python.exe -m pytest tests/test_windows_import_safety.py -q -p no:timeout

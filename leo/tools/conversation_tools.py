@@ -1204,7 +1204,11 @@ def _unlock(fd: int) -> None:
 
 @contextmanager
 def _export_lock(root: Path) -> Iterator[None]:
-    """Serialize exports through an flock on a private file in the root."""
+    """Serialize exports through an OS file lock on a private file in the root.
+
+    That is ``flock`` on POSIX and ``msvcrt.locking`` on Windows; see
+    ``_lock_exclusive``.
+    """
     lock_path = root / _EXPORT_LOCK_NAME
     flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
     try:
