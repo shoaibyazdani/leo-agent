@@ -40,6 +40,20 @@ class MCPError(RuntimeError):
     """Any MCP transport or protocol failure worth surfacing to the caller."""
 
 
+def _content_result(server: str, tool: str, result: dict[str, Any]) -> dict[str, Any]:
+    """The canonical tool-result shape both transports return."""
+    text_parts: list[str] = []
+    for block in result.get("content", []) or []:
+        if isinstance(block, dict) and isinstance(block.get("text"), str):
+            text_parts.append(block["text"])
+    return {
+        "server": server,
+        "tool": tool,
+        "text": "\n".join(text_parts),
+        "is_error": bool(result.get("isError", False)),
+    }
+
+
 class MCPClient:
     """One MCP server over stdio: newline-delimited JSON-RPC 2.0."""
 
@@ -127,16 +141,7 @@ class MCPClient:
         )
         if not isinstance(result, dict):
             raise MCPError(f"MCP server {self.name!r} returned a bad tools/call result")
-        text_parts: list[str] = []
-        for block in result.get("content", []) or []:
-            if isinstance(block, dict) and isinstance(block.get("text"), str):
-                text_parts.append(block["text"])
-        return {
-            "server": self.name,
-            "tool": tool,
-            "text": "\n".join(text_parts),
-            "is_error": bool(result.get("isError", False)),
-        }
+        return _content_result(self.name, tool, result)
 
     async def _request(
         self, method: str, params: dict[str, Any], *, timeout: float | None = None
@@ -224,6 +229,323 @@ def sanitize_tool_name(server: str, tool: str) -> str:
     )
 
 
+class MCPHttpClient:
+    """One MCP server over streamable HTTP (JSON-RPC 2.0, JSON or SSE replies).
+
+    Security decisions live here, in one place:
+
+    * a plain-http URL is refused unless the host is loopback — a remote
+      server without TLS is a credential leak waiting to happen;
+    * redirects are never followed (``follow_redirects=False``): a 3xx turns
+      into a clean MCPError instead of an SSRF hop past the configured URL;
+    * header values are read from the environment by NAME at request time, so
+      the config never carries a secret.
+
+    Protocol shape: ``initialize`` returns the ``Mcp-Session-Id`` header that
+    later requests and the final ``DELETE`` must carry; responses come back as
+    ``application/json`` or as an SSE stream whose ``data:`` frames carry the
+    JSON-RPC reply.
+    """
+
+    def __init__(
+        self,
+        name: str,
+        config: MCPServerConfig,
+        *,
+        client: Any = None,
+    ) -> None:
+        self.name = name
+        self.config = config
+        self._client = client  # injected in tests (an httpx.AsyncClient)
+        self._session_id: str | None = None
+        self._next_id = 1
+        self.healthy = False
+
+    def _validate_url(self) -> str:
+        import os
+        from urllib.parse import urlparse
+
+        raw = str(self.config.url or "").strip()
+        if not raw:
+            raise MCPError(f"MCP server {self.name!r} is transport=http but has no url")
+        parsed = urlparse(raw)
+        if parsed.scheme not in ("http", "https"):
+            raise MCPError(
+                f"MCP server {self.name!r}: url must be http(s), got "
+                f"{parsed.scheme or 'no scheme'!r}"
+            )
+        # A URL carrying userinfo (``https://token@host/``) would send a
+        # credential as Basic auth from leo.yaml, which the "config never holds a
+        # secret" contract forbids. Secrets belong in an env-var-named header.
+        if parsed.username or parsed.password:
+            raise MCPError(
+                f"MCP server {self.name!r}: url must not embed credentials; "
+                "put the secret in an env var and name it under headers"
+            )
+        host = (parsed.hostname or "").strip("[]").lower()
+        if parsed.scheme == "http" and host not in ("localhost", "127.0.0.1", "::1"):
+            raise MCPError(
+                f"MCP server {self.name!r}: plain http is refused for non-loopback "
+                f"host {host!r}; use https (a remote server without TLS leaks "
+                "credentials to anyone on the path)"
+            )
+        _ = os  # header values are resolved per request, not here
+        return raw
+
+    def _headers(self) -> dict[str, str]:
+        import os
+
+        headers = {
+            "Accept": "application/json, text/event-stream",
+            "Content-Type": "application/json",
+        }
+        for header, env_name in self.config.headers.items():
+            header = str(header or "").strip()
+            env_name = str(env_name or "").strip()
+            if not header or not env_name:
+                continue
+            value = os.environ.get(env_name)
+            if value:
+                # The config names header -> env var; the value comes from env.
+                headers[header] = value
+        if self._session_id:
+            headers["Mcp-Session-Id"] = self._session_id
+        return headers
+
+    async def start(self) -> None:
+        import httpx
+
+        url = self._validate_url()
+        if self._client is None:
+            self._client = httpx.AsyncClient(
+                follow_redirects=False, timeout=self.config.timeout_seconds
+            )
+        result = await self._request(
+            "initialize",
+            {
+                "protocolVersion": MCP_PROTOCOL_VERSION,
+                "capabilities": {},
+                "clientInfo": {"name": "leo-agent", "version": "1.0.0"},
+            },
+            url=url,
+            timeout=INITIALIZE_TIMEOUT_SECONDS,
+        )
+        if not isinstance(result, dict):
+            raise MCPError(f"MCP server {self.name!r} returned a bad initialize result")
+        await self._notify("notifications/initialized", url=url)
+        self.healthy = True
+
+    async def stop(self) -> None:
+        self.healthy = False
+        client, self._client = self._client, None
+        if client is None:
+            return
+        if self._session_id:
+            try:
+                await client.delete(self._validate_url(), headers=self._headers())
+            except Exception:  # noqa: BLE001 - a failed session delete is not fatal
+                pass
+        closer = getattr(client, "aclose", None)
+        if closer is not None:
+            try:
+                await closer()
+            except Exception:  # noqa: BLE001
+                pass
+
+    async def list_tools(self) -> list[dict[str, Any]]:
+        result = await self._request("tools/list", {})
+        tools = result.get("tools") if isinstance(result, dict) else None
+        if not isinstance(tools, list):
+            raise MCPError(f"MCP server {self.name!r} returned a bad tools/list result")
+        return tools
+
+    async def call_tool(self, tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        result = await self._request(
+            "tools/call", {"name": tool, "arguments": arguments}
+        )
+        if not isinstance(result, dict):
+            raise MCPError(f"MCP server {self.name!r} returned a bad tools/call result")
+        return _content_result(self.name, tool, result)
+
+    async def _request(
+        self,
+        method: str,
+        params: dict[str, Any],
+        *,
+        url: str | None = None,
+        timeout: float | None = None,
+    ) -> Any:
+        """POST one JSON-RPC request and return its reply.
+
+        The stream is read incrementally, not buffered. The MCP streamable-HTTP
+        spec lets a server keep the SSE stream open after the reply (to deliver
+        server-initiated messages), so a plain ``post()`` — which waits for the
+        body to end — timed out even though the matching frame had already
+        arrived.
+        """
+        if self._client is None:
+            raise MCPError(f"MCP server {self.name!r} is not started")
+        request_id = self._next_id
+        self._next_id += 1
+        payload = {
+            "jsonrpc": "2.0", "id": request_id, "method": method, "params": params,
+        }
+        target = url or self._validate_url()
+        budget = timeout if timeout is not None else self.config.timeout_seconds
+        try:
+            return await asyncio.wait_for(
+                self._post_and_read(target, payload, request_id, method),
+                timeout=budget,
+            )
+        except asyncio.TimeoutError as exc:
+            self.healthy = False
+            raise MCPError(
+                f"MCP server {self.name!r} timed out after {budget:.0f}s on {method}"
+            ) from exc
+
+    async def _post_and_read(
+        self, target: str, payload: dict[str, Any], request_id: int, method: str
+    ) -> Any:
+        """Send the request and stop reading as soon as our reply arrives."""
+        import httpx
+
+        try:
+            async with self._client.stream(
+                "POST", target, json=payload, headers=self._headers()
+            ) as response:
+                self._check_status(response, method)
+                self._capture_session(response)
+                if "text/event-stream" in self._content_type(response):
+                    return await self._result_from_stream(response, request_id)
+                body = await response.aread()
+        except MCPError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - httpx error -> MCPError
+            raise MCPError(f"MCP server {self.name!r}: {exc}") from exc
+        try:
+            message = httpx.Response(200, content=body).json()
+        except ValueError as exc:
+            raise MCPError(
+                f"MCP server {self.name!r} returned a non-JSON reply for {method}"
+            ) from exc
+        return self._result_from_message(message, request_id)
+
+    def _check_status(self, response: Any, method: str) -> None:
+        if response.status_code in (301, 302, 303, 307, 308):
+            raise MCPError(
+                f"MCP server {self.name!r} answered {response.status_code} (redirect); "
+                "redirects are not followed — point the url at the final endpoint"
+            )
+        if response.status_code >= 400:
+            raise MCPError(
+                f"MCP server {self.name!r} answered HTTP {response.status_code} "
+                f"for {method}"
+            )
+
+    def _capture_session(self, response: Any) -> None:
+        session_id = response.headers.get("Mcp-Session-Id")
+        if session_id:
+            self._session_id = session_id
+
+    @staticmethod
+    def _content_type(response: Any) -> str:
+        # Header values are case-insensitive: a server sending
+        # ``Text/Event-Stream`` must not fall through to the JSON parser.
+        return str(response.headers.get("Content-Type", "")).lower()
+
+    def _result_from_message(self, message: Any, request_id: int) -> Any:
+        """Accept only the reply whose id matches this request.
+
+        A server may answer a batch or send a notification alongside the reply;
+        accepting whichever dict arrives first meant an error for *another*
+        request could fail this call, and an unrelated ``result`` could be
+        returned as ours.
+        """
+        if not isinstance(message, dict):
+            raise MCPError(f"MCP server {self.name!r} returned a bad JSON-RPC reply")
+        reply_id = message.get("id")
+        if reply_id is not None and reply_id != request_id:
+            raise MCPError(
+                f"MCP server {self.name!r} replied to request {reply_id}, "
+                f"expected {request_id}"
+            )
+        if "error" in message:
+            raise MCPError(f"MCP server {self.name!r}: {message['error']}")
+        return message.get("result")
+
+    async def _result_from_stream(self, response: Any, request_id: int) -> Any:
+        """Read an SSE response until the frame for ``request_id`` arrives.
+
+        Incremental on purpose: a server may keep the stream open after the
+        reply, and waiting for the body to end would time out even though the
+        answer is already here. Frames are assembled per SSE event (every
+        ``data:`` line in a block, joined by newlines), and a notification or
+        another request's reply is skipped rather than mistaken for the answer.
+        """
+        import json
+
+        data_lines: list[str] = []
+
+        async def handle_frame() -> tuple[bool, Any]:
+            """Parse one assembled event. Returns (finished, result)."""
+            if not data_lines:
+                return False, None
+            payload = "\n".join(data_lines)
+            data_lines.clear()
+            text_payload = payload.strip()
+            if not text_payload or text_payload == "[DONE]":
+                return False, None
+            try:
+                message = json.loads(text_payload)
+            except ValueError:
+                return False, None
+            if not isinstance(message, dict):
+                return False, None
+            if message.get("id") != request_id:
+                # A notification (no id) or another request's reply: keep going.
+                return False, None
+            return True, self._result_from_message(message, request_id)
+
+        async for raw in response.aiter_lines():
+            line = raw.rstrip("\r")
+            if not line.strip():
+                finished, result = await handle_frame()
+                if finished:
+                    return result
+                continue
+            if line.startswith(":"):
+                continue  # SSE comment / keep-alive
+            if line.startswith("data:"):
+                chunk = line[len("data:"):]
+                if chunk.startswith(" "):
+                    chunk = chunk[1:]
+                data_lines.append(chunk)
+            # ``event:``, ``id:`` and ``retry:`` are framing, not payload.
+
+        finished, result = await handle_frame()
+        if finished:
+            return result
+        raise MCPError(
+            f"MCP server {self.name!r} sent an SSE stream with no reply for "
+            f"request {request_id}"
+        )
+
+    async def _notify(self, method: str, *, url: str | None = None) -> None:
+        if self._client is None:
+            raise MCPError(f"MCP server {self.name!r} is not started")
+        target = url or self._validate_url()
+        try:
+            response = await self._client.post(
+                target, json={"jsonrpc": "2.0", "method": method},
+                headers=self._headers(), timeout=self.config.timeout_seconds,
+            )
+        except Exception as exc:  # noqa: BLE001
+            raise MCPError(f"MCP server {self.name!r}: {exc}") from exc
+        session_id = response.headers.get("Mcp-Session-Id")
+        if session_id:
+            self._session_id = session_id
+
+
 class MCPManager:
     """Owns the configured clients and the registry registrations."""
 
@@ -250,7 +572,11 @@ class MCPManager:
         for name, server in self.config.servers.items():
             if not server.enabled:
                 continue
-            client = MCPClient(name, server)
+            client: Any
+            if getattr(server, "transport", "stdio") == "http":
+                client = MCPHttpClient(name, server)
+            else:
+                client = MCPClient(name, server)
             try:
                 await client.start()
                 tools = await client.list_tools()
@@ -350,6 +676,7 @@ def register_mcp_tools(registry: Any, manager: MCPManager) -> list[str]:
 __all__ = [
     "INITIALIZE_TIMEOUT_SECONDS",
     "MCPClient",
+    "MCPHttpClient",
     "MCPConfig",
     "MCPError",
     "MCPManager",
