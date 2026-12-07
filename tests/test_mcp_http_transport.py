@@ -135,14 +135,44 @@ async def test_initialize_and_call_over_sse() -> None:
 
 
 async def test_header_value_comes_from_the_environment(monkeypatch) -> None:
-    monkeypatch.setenv("LEO_MCP_TOKEN", "secret-token-value")
+    """Header name and env var are separate, so a real header can be populated.
+
+    The old contract listed env NAMES as headers, which meant ``Authorization``
+    could not be filled from ``MCP_TOKEN`` and ``X-API-Key`` could not be
+    expressed at all (an env var cannot be called ``X-API-Key``). This asserts
+    the mapping: ``{Authorization: MCP_TOKEN}``.
+    """
+    monkeypatch.setenv("MCP_TOKEN", "secret-token-value")
     app = make_app()
-    client = client_for(app, headers=["LEO_MCP_TOKEN"])
+    client = client_for(app, headers={"Authorization": "MCP_TOKEN"})
     try:
         await client.start()
         assert any(
-            h.get("leo_mcp_token") == "secret-token-value" for h in app.seen_headers
-        ), "the named header must be sent with the value from the environment"
+            h.get("authorization") == "secret-token-value" for h in app.seen_headers
+        ), "Authorization must carry the value of MCP_TOKEN"
+    finally:
+        await client.stop()
+
+
+async def test_a_hyphenated_header_name_is_expressible(monkeypatch) -> None:
+    """``X-API-Key`` is a legal header and an illegal env var; the map allows it."""
+    monkeypatch.setenv("MCP_API_KEY", "key-value")
+    app = make_app()
+    client = client_for(app, headers={"X-API-Key": "MCP_API_KEY"})
+    try:
+        await client.start()
+        assert any(h.get("x-api-key") == "key-value" for h in app.seen_headers)
+    finally:
+        await client.stop()
+
+
+async def test_a_missing_env_value_sends_no_header(monkeypatch) -> None:
+    monkeypatch.delenv("MCP_TOKEN", raising=False)
+    app = make_app()
+    client = client_for(app, headers={"Authorization": "MCP_TOKEN"})
+    try:
+        await client.start()
+        assert not any("authorization" in h for h in app.seen_headers)
     finally:
         await client.stop()
 

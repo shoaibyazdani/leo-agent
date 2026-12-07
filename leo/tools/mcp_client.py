@@ -274,6 +274,14 @@ class MCPHttpClient:
                 f"MCP server {self.name!r}: url must be http(s), got "
                 f"{parsed.scheme or 'no scheme'!r}"
             )
+        # A URL carrying userinfo (``https://token@host/``) would send a
+        # credential as Basic auth from leo.yaml, which the "config never holds a
+        # secret" contract forbids. Secrets belong in an env-var-named header.
+        if parsed.username or parsed.password:
+            raise MCPError(
+                f"MCP server {self.name!r}: url must not embed credentials; "
+                "put the secret in an env var and name it under headers"
+            )
         host = (parsed.hostname or "").strip("[]").lower()
         if parsed.scheme == "http" and host not in ("localhost", "127.0.0.1", "::1"):
             raise MCPError(
@@ -291,11 +299,15 @@ class MCPHttpClient:
             "Accept": "application/json, text/event-stream",
             "Content-Type": "application/json",
         }
-        for name in self.config.headers:
-            value = os.environ.get(name)
+        for header, env_name in self.config.headers.items():
+            header = str(header or "").strip()
+            env_name = str(env_name or "").strip()
+            if not header or not env_name:
+                continue
+            value = os.environ.get(env_name)
             if value:
-                # The config names the header; the value comes from the env.
-                headers[name] = value
+                # The config names header -> env var; the value comes from env.
+                headers[header] = value
         if self._session_id:
             headers["Mcp-Session-Id"] = self._session_id
         return headers
@@ -417,19 +429,57 @@ class MCPHttpClient:
         return message.get("result")
 
     def _result_from_sse(self, body: str, request_id: int) -> Any:
+        """Parse an SSE stream and return the reply for ``request_id`` only.
+
+        Two things this must get right:
+
+        * an SSE event's payload is every ``data:`` line in the block joined by
+          newlines, not one line — a JSON-RPC frame split across lines is
+          otherwise unparseable;
+        * a notification (no ``id``) or a reply to another request is *not* our
+          answer. Returning ``None`` for it made ``start()``/``list_tools()``
+          fail with "bad result" even though the real reply followed later in
+          the same stream.
+        """
         import json
 
-        for line in body.splitlines():
-            line = line.strip()
-            if not line.startswith("data:"):
+        events: list[str] = []
+        buffer: list[str] = []
+
+        def flush() -> None:
+            if buffer:
+                events.append("\n".join(buffer))
+                buffer.clear()
+
+        for raw in body.splitlines():
+            line = raw.rstrip("\r")
+            if not line.strip():
+                flush()  # a blank line terminates one event
+                continue
+            if line.startswith(":"):
+                continue  # SSE comment/keep-alive
+            if line.startswith("data:"):
+                chunk = line[len("data:"):]
+                if chunk.startswith(" "):
+                    chunk = chunk[1:]
+                buffer.append(chunk)
+            # ``event:``, ``id:`` and ``retry:`` lines are framing, not payload.
+        flush()
+
+        for event in events:
+            text = event.strip()
+            if not text or text == "[DONE]":
                 continue
             try:
-                message = json.loads(line[len("data:"):].strip())
+                message = json.loads(text)
             except ValueError:
                 continue
             if not isinstance(message, dict):
                 continue
-            if message.get("id") not in (None, request_id):
+            # Only the matching reply answers this request. A notification has no
+            # id, and another request's reply has a different one; both are
+            # skipped so the loop can keep reading the stream.
+            if message.get("id") != request_id:
                 continue
             return self._result_from_message(message, request_id)
         raise MCPError(
