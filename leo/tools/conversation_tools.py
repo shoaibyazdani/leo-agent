@@ -22,7 +22,6 @@ the command share identical redaction, bounds and path-confinement logic.
 from __future__ import annotations
 
 import errno
-import fcntl
 import functools
 import html
 import json
@@ -1165,6 +1164,44 @@ _EXPORT_WRITE_LOCK = threading.RLock()
 _EXPORT_LOCK_NAME = ".export.lock"
 
 
+try:  # POSIX
+    import fcntl as _fcntl
+except ImportError:  # pragma: no cover - Windows
+    _fcntl = None  # type: ignore[assignment]
+
+try:  # Windows
+    import msvcrt as _msvcrt
+except ImportError:  # pragma: no cover - POSIX
+    _msvcrt = None  # type: ignore[assignment]
+
+
+def _lock_exclusive(fd: int) -> None:
+    """Take an exclusive lock on ``fd`` with whatever the platform offers.
+
+    POSIX uses ``flock``. Windows has no ``fcntl``; ``msvcrt.locking`` locks a
+    byte range from the current file position, so the descriptor is rewound to
+    the start first and one byte is locked — the same serialization point the
+    exports accounting depends on. A platform with neither still gets the
+    in-process ``threading.RLock`` held by the caller, so this degrades to
+    single-process safety rather than failing.
+    """
+    if _fcntl is not None:
+        _fcntl.flock(fd, _fcntl.LOCK_EX)
+        return
+    if _msvcrt is not None:
+        os.lseek(fd, 0, os.SEEK_SET)
+        _msvcrt.locking(fd, _msvcrt.LK_LOCK, 1)
+
+
+def _unlock(fd: int) -> None:
+    if _fcntl is not None:
+        _fcntl.flock(fd, _fcntl.LOCK_UN)
+        return
+    if _msvcrt is not None:
+        os.lseek(fd, 0, os.SEEK_SET)
+        _msvcrt.locking(fd, _msvcrt.LK_UNLCK, 1)
+
+
 @contextmanager
 def _export_lock(root: Path) -> Iterator[None]:
     """Serialize exports through an flock on a private file in the root."""
@@ -1186,11 +1223,11 @@ def _export_lock(root: Path) -> Iterator[None]:
             or (opened.st_dev, opened.st_ino) != (named.st_dev, named.st_ino)
         ):
             raise PermissionError("exports lock is not a trusted private file")
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        _lock_exclusive(fd)
         try:
             yield
         finally:
-            fcntl.flock(fd, fcntl.LOCK_UN)
+            _unlock(fd)
     finally:
         os.close(fd)
 
