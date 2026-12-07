@@ -318,7 +318,9 @@ async def test_app_enqueues_a_continuation_turn(mock_settings):
     app = LeoApp(mock_settings)
     await app.initialize()
     try:
-        await app.goals.create("conv-cont", "keep working", max_continuations=1)
+        await app.goals.create(
+            "conv-cont", "keep working", max_continuations=1, token_budget=200_000
+        )
         app.goals.judge.provider = ScriptedProvider(
             [verdict(False), verdict(True, 0.99)]
         )
