@@ -18,16 +18,21 @@ import os
 import re
 import shutil
 import subprocess
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable, Mapping
 
 from .. import db
+from ..config import Settings
 from ..contracts import MemoryCategory, MemoryKind, RiskLevel, ToolCall, new_id, utcnow
 from ..security.permissions import ApprovalRequired
 from ..skills import staging
 from ..tools import conversation_tools
 from ..tools.mcp_client import register_mcp_tools
 from ..update import UpdateDeps, UpdateManager
+from ..update.channels import DEFAULT_CHANNEL, GitRunner, resolve_channel
+from ..update.check import UpdateCheck, check_for_update
+from ..update.install_source import detect_install_source
 from .registry import (
     ALL_SURFACES,
     ArgumentSpec,
@@ -1060,9 +1065,53 @@ def _update_manager() -> UpdateManager:
 
 
 _UPDATE_USAGE = (
-    "Usage: /update [apply [--no-snapshot] | status | history [--limit N] | "
-    "rollback yes]"
+    "Usage: /update [check [channel] [--offline] | "
+    "apply [--no-snapshot] [--offline] [channel] | channel [name] | "
+    "status | history [--limit N] | rollback yes]"
 )
+
+
+def _update_settings(ctx: CommandContext) -> Settings | None:
+    """Live settings for this invocation, or None in a bare test context."""
+    app = getattr(ctx, "app", None)
+    return getattr(app, "settings", None) if app is not None else None
+
+
+def _update_git(root: Path) -> GitRunner:
+    """Adapt LEO's cwd-bound git helper to the update layer's runner shape."""
+    def git(*args: str) -> tuple[int, str]:
+        return _git(*args, cwd=root)
+    return git
+
+
+def _update_channel_name(ctx: CommandContext, override: str | None) -> str:
+    """The channel a check will use: explicit argument, else live config."""
+    if override:
+        return override
+    settings = _update_settings(ctx)
+    return settings.updates.channel if settings is not None else DEFAULT_CHANNEL
+
+
+def _update_install_hint(root: Path, *, applying: bool) -> tuple[str, dict[str, Any]]:
+    """Explain how a non-git install updates, from the detected source.
+
+    Rewriting a checkout is only honest for a git install. pip/uv-tool/brew/
+    standalone installs belong to their manager, so the operator gets that
+    manager's exact command instead of a vague "use your package manager".
+    """
+    source = detect_install_source(install_root=root)
+    verdict = "Apply is refused" if applying else "No update check is possible"
+    message = (
+        f"Not a git checkout ({root}) - this LEO install is {source.kind}. "
+        f"{verdict}: {source.update_hint}"
+    )
+    return message, {
+        "updated": False,
+        "install_kind": source.kind,
+        "install_root": str(source.root),
+        "update_hint": source.update_hint,
+        "can_self_update": source.can_self_update,
+    }
 
 
 def _update_history_limit(ctx: CommandContext) -> int:
@@ -1081,23 +1130,44 @@ def _update_history_limit(ctx: CommandContext) -> int:
         return 10
 
 
-def _update_action(ctx: CommandContext) -> tuple[str, bool, bool, list[str]]:
+@dataclass(frozen=True)
+class _UpdateArgs:
+    """Parsed /update arguments; one field per documented surface token."""
+
+    action: str = "check"
+    no_snapshot: bool = False
+    confirmed: bool = False
+    offline: bool = False
+    channel: str | None = None
+    unknown: tuple[str, ...] = ()
+
+
+def _update_action(ctx: CommandContext) -> _UpdateArgs:
     """Parse the subcommand surface without inventing flags.
 
     ``yes`` keeps its historical meaning (apply) unless ``rollback`` was named,
-    where it is the explicit confirmation that command requires.
+    where it is the explicit confirmation that command requires. A positional
+    token is the channel override for check/apply (or the name for
+    ``channel``); anything that fits no documented slot is reported, not
+    guessed. Channel tokens keep their original case because git refs are
+    case-sensitive.
     """
     action = "check"
     no_snapshot = False
     confirmed = False
+    offline = False
+    channel: str | None = None
     unknown: list[str] = []
-    for token in (str(arg).lower() for arg in ctx.argv):
+    for raw in (str(arg) for arg in ctx.argv):
+        token = raw.lower()
         if token in ("apply", "install"):
             action = "apply"
-        elif token in ("check", "status", "history", "rollback"):
+        elif token in ("check", "status", "history", "rollback", "channel"):
             action = token
         elif token == "--no-snapshot":
             no_snapshot = True
+        elif token == "--offline":
+            offline = True
         elif token == "yes":
             confirmed = True
         elif token in ("--limit", "-n"):
@@ -1106,34 +1176,120 @@ def _update_action(ctx: CommandContext) -> tuple[str, bool, bool, list[str]]:
             continue
         elif token.startswith("--no-snapshot="):
             no_snapshot = True
+        elif token.startswith("--offline="):
+            offline = True
+        elif token.startswith("-"):
+            unknown.append(raw)
+        elif channel is None and action in ("check", "apply", "channel"):
+            channel = raw
         else:
-            unknown.append(token)
+            unknown.append(raw)
     if action == "check" and confirmed:
         action = "apply"
-    return action, no_snapshot, confirmed, unknown
+    return _UpdateArgs(
+        action=action, no_snapshot=no_snapshot, confirmed=confirmed,
+        offline=offline, channel=channel, unknown=tuple(unknown),
+    )
 
 
-async def _update_check(ctx: CommandContext, manager: UpdateManager) -> CommandResult:
-    report = manager.check()
-    if report.ok and report.data.get("behind"):
-        await _audit(
-            ctx, "slash.update.check", str(report.data.get("root") or _install_root()),
-            f"{report.data['behind']} commit(s) available",
+def _update_check_report(
+    name: str, result: UpdateCheck,
+) -> tuple[str, dict[str, Any]]:
+    """Render one channel check: what was compared, which way, and what's next.
+
+    The downgrade warning is separate from "behind" because a target older
+    than HEAD has zero incoming commits yet is exactly the case apply must
+    refuse - reporting it as "up to date" would hide the direction.
+    """
+    target = (result.target or "")[:7] or "?"
+    data: dict[str, Any] = {
+        "updated": False, "channel": name, "ref": result.ref,
+        "head": result.head, "target": result.target,
+        "behind": result.behind, "ahead": result.ahead,
+        "is_downgrade": result.is_downgrade,
+        "commits": list(result.commits), "checked_at": result.checked_at,
+    }
+    if result.error:
+        data["error"] = result.error
+        return f"Update check failed (channel {name}): {result.error}", data
+
+    ref = result.ref or "?"
+    lines = [f"Channel {name} → {ref} (target {target})"]
+    if result.is_downgrade:
+        lines.append(
+            f"⚠️ {ref} is behind HEAD by {result.ahead} commit(s): applying would "
+            "downgrade. /update apply refuses this."
         )
-    return _summary(ctx, "update", report.message, report.data)
+    elif result.behind == 0:
+        lines.append(
+            f"Already up to date at {target} "
+            f"({result.behind} behind, {result.ahead} ahead)."
+        )
+    else:
+        lines.append(
+            f"{result.behind} update(s) available "
+            f"({result.behind} behind, {result.ahead} ahead)."
+        )
+        if result.ahead:
+            lines.append("History has diverged: /update apply refuses; rebase manually.")
+        if result.commits:
+            lines.append("Incoming commits (newest first):")
+            lines.extend(f"  • {line}" for line in result.commits)
+        if result.behind > len(result.commits):
+            lines.append(f"  … and {result.behind - len(result.commits)} more")
+        lines.append("Send /update apply to install and restart.")
+    return "\n".join(lines), data
+
+
+async def _update_check(
+    ctx: CommandContext, *, channel: str | None, offline: bool,
+) -> CommandResult:
+    root = _install_root()
+    if not (root / ".git").exists():
+        message, data = _update_install_hint(root, applying=False)
+        return _summary(ctx, "update", message, data)
+    name = _update_channel_name(ctx, channel)
+    result = check_for_update(
+        channel, settings=_update_settings(ctx), git=_update_git(root),
+        offline=offline,
+    )
+    message, data = _update_check_report(name, result)
+    if result.error is None and result.behind:
+        await _audit(
+            ctx, "slash.update.check", str(root),
+            f"channel {name} ({result.ref}): {result.behind} commit(s) available",
+        )
+    return _summary(ctx, "update", message, data)
 
 
 async def _update_apply(
-    ctx: CommandContext, manager: UpdateManager, *, no_snapshot: bool,
+    ctx: CommandContext, *, no_snapshot: bool, offline: bool, channel: str | None,
 ) -> CommandResult:
-    report = manager.apply(no_snapshot=no_snapshot)
+    root = _install_root()
+    if not (root / ".git").exists():
+        message, data = _update_install_hint(root, applying=True)
+        return _summary(ctx, "update", message, data)
+    resolved = resolve_channel(
+        channel, settings=_update_settings(ctx), git=_update_git(root),
+    )
+    if not resolved.ok or resolved.ref is None:
+        return _summary(
+            ctx, "update",
+            f"Update refused: channel {resolved.channel!r} did not resolve: "
+            f"{resolved.reason or 'unknown reason'}. Nothing was changed.",
+            {"updated": False, "channel": resolved.channel, "ref": None},
+        )
+    report = _update_manager().apply(
+        no_snapshot=no_snapshot, target_ref=resolved.ref,
+        channel=resolved.channel, offline=offline,
+    )
     data = report.data
     if data.get("receipt_id"):
         deps = data.get("deps_ok")
         deps_note = "ok" if deps else ("FAILED" if deps is False else "not needed")
         await _audit(
-            ctx, "slash.update.apply",
-            str(data.get("root") or _install_root()),
+            ctx, "slash.update.apply", str(data.get("root") or root),
+            f"channel {resolved.channel} ({resolved.ref}); "
             f"{data.get('behind', 0)} commit(s) → {data.get('head', '?')}; "
             f"receipt {data['receipt_id']}; deps {deps_note}; "
             f"restarted={bool(data.get('restarted'))}",
@@ -1151,6 +1307,55 @@ async def _update_apply(
             f"{data.get('health_url')} for {int(data.get('verify_timeout') or 0)}s",
         )
     return _summary(ctx, "update", report.message, data)
+
+
+async def _update_channel(ctx: CommandContext, *, name: str | None) -> CommandResult:
+    """Validate and select a release channel for this process.
+
+    LEO has no runtime config writer (``/config set`` refuses by design), so a
+    choice can only live in the live settings object: mutating it is honest
+    for this process, and the reply says plainly that leo.yaml is unchanged.
+    """
+    settings = _update_settings(ctx)
+    current = settings.updates.channel if settings is not None else DEFAULT_CHANNEL
+    if not name:
+        return _summary(
+            ctx, "update", f"Current channel: {current}. {_UPDATE_USAGE}",
+            {"channel": current},
+        )
+    root = _install_root()
+    if not (root / ".git").exists():
+        message, data = _update_install_hint(root, applying=False)
+        return _summary(ctx, "update", message, data)
+    resolved = resolve_channel(name, settings=settings, git=_update_git(root))
+    if not resolved.ok or resolved.ref is None:
+        return _summary(
+            ctx, "update",
+            f"Channel {name!r} not accepted: {resolved.reason}. Nothing changed.",
+            {"channel": current, "requested": name},
+        )
+    if settings is None:
+        return _summary(
+            ctx, "update",
+            f"Channel {name} resolves to {resolved.ref}, but this invocation has no "
+            "live settings to hold it. Nothing was changed.",
+            {"channel": current, "requested": name, "ref": resolved.ref},
+        )
+    previous = settings.updates.channel
+    settings.updates.channel = resolved.channel
+    await _audit(
+        ctx, "slash.update.channel", str(root),
+        f"{previous} -> {resolved.channel} ({resolved.ref}); "
+        "in-memory only, leo.yaml unchanged",
+        metadata={"from": previous, "to": resolved.channel, "ref": resolved.ref},
+    )
+    return _summary(
+        ctx, "update",
+        f"Channel set to {resolved.channel} → {resolved.ref} for this process. "
+        "LEO has no runtime config writer, so leo.yaml is unchanged: edit "
+        "updates.channel and restart to persist it.",
+        {"channel": resolved.channel, "ref": resolved.ref, "persisted": False},
+    )
 
 
 async def _update_rollback(
@@ -1173,34 +1378,42 @@ async def _update_rollback(
 
 
 async def update_command(ctx: CommandContext) -> CommandResult:
-    """/update: check (read-only), apply, status, history, rollback.
+    """/update: check (read-only), apply, channel, status, history, rollback.
 
-    A bare /update never touches the checkout. ``apply`` is the mutating
-    pipeline (lock, receipt, snapshot, fast-forward, dependency install,
-    verify-and-rollback restart); ``status``/``history`` read the durable
-    receipts; ``rollback`` needs the literal word ``yes`` because it moves the
-    checkout backwards. Every precondition fails closed and every message only
-    claims what the receipt can prove.
+    A bare /update never touches the checkout: it resolves the configured
+    release channel and reports direction and incoming commits. ``apply`` is
+    the mutating pipeline (lock, receipt, snapshot, fast-forward, dependency
+    install, verify-and-rollback restart) against that same verified ref;
+    ``channel`` selects one for this process; ``status``/``history`` read the
+    durable receipts; ``rollback`` needs the literal word ``yes`` because it
+    moves the checkout backwards. Every precondition fails closed and every
+    message only claims what the receipt can prove.
     """
-    action, no_snapshot, confirmed, unknown = _update_action(ctx)
-    if unknown:
+    args = _update_action(ctx)
+    if args.unknown:
         return _summary(
             ctx, "update",
-            f"Unknown /update argument(s): {', '.join(unknown)}. {_UPDATE_USAGE}",
+            f"Unknown /update argument(s): {', '.join(args.unknown)}. {_UPDATE_USAGE}",
             {"updated": False},
         )
-    manager = _update_manager()
-    if action == "apply":
-        return await _update_apply(ctx, manager, no_snapshot=no_snapshot)
-    if action == "status":
-        report = manager.status()
+    if args.action == "apply":
+        return await _update_apply(
+            ctx, no_snapshot=args.no_snapshot,
+            offline=args.offline, channel=args.channel,
+        )
+    if args.action == "channel":
+        return await _update_channel(ctx, name=args.channel)
+    if args.action == "status":
+        report = _update_manager().status()
         return _summary(ctx, "update", report.message, report.data)
-    if action == "history":
-        report = manager.history(_update_history_limit(ctx))
+    if args.action == "history":
+        report = _update_manager().history(_update_history_limit(ctx))
         return _summary(ctx, "update", report.message, report.data)
-    if action == "rollback":
-        return await _update_rollback(ctx, manager, confirmed=confirmed)
-    return await _update_check(ctx, manager)
+    if args.action == "rollback":
+        return await _update_rollback(
+            ctx, _update_manager(), confirmed=args.confirmed,
+        )
+    return await _update_check(ctx, channel=args.channel, offline=args.offline)
 
 
 async def restart_command(ctx: CommandContext) -> CommandResult:
@@ -3299,7 +3512,7 @@ def register_builtins(registry: CommandRegistry | None = None) -> CommandRegistr
         "update",
         "Check for updates; '/update apply' installs, verifies and can roll back",
         update_command,
-        args_hint="[apply [--no-snapshot]|status|history|rollback yes]",
+        args_hint="[check [channel] [--offline]|apply [--no-snapshot] [--offline] [channel]|channel [name]|status|history|rollback yes]",
         category="session", risk=RiskLevel.HIGH,
     ))
     registry.register(_spec(

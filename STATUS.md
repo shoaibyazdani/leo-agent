@@ -65,6 +65,12 @@ narrative changelog.
   reasoning parameter, clamped downward when unsupported, and inherited by
   subagents. Raw chain-of-thought is never shown. See
   [docs/REASONING.md](docs/REASONING.md).
+- `/update` follows a release channel (`stable` = `origin/main`, `dev` = the
+  checked-out branch, `extended` = newest stable tag, or an explicit verified
+  ref): the bare command reports channel/ref, behind/ahead and incoming
+  commits; `apply` runs the guarded lock/receipt/snapshot/verify pipeline
+  against that ref; non-git installs get their pip/uv/brew/standalone upgrade
+  hint instead of a self-update claim.
 - Local-first security model: loopback bind by default, `LEO_API_TOKEN`
   required for any non-loopback bind, HIGH-risk actions gated by approvals.
 - Proactive schedules: nine model tools, durable consent cards, native
