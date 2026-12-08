@@ -356,6 +356,7 @@ class LeoApp:
         self._gateway_task: asyncio.Task[Any] | None = None
         self._outbox_sweep_task: asyncio.Task[Any] | None = None
         self._inbound_task: asyncio.Task[Any] | None = None
+        self._resource_guard_task: asyncio.Task[Any] | None = None
         self._heartbeat_tasks: set[asyncio.Task[Any]] = set()
         # Goal continuations are ordinary turns started in the background; they
         # are tracked so shutdown cancels them instead of leaving orphan turns.
@@ -1153,6 +1154,20 @@ class LeoApp:
             )
         if inbound and (self._inbound_task is None or self._inbound_task.done()):
             self._inbound_task = asyncio.create_task(self._inbound_loop(), name="leo-gateway-inbound")
+        guard_config = getattr(self.settings, "resource_guard", None)
+        if (
+            guard_config is not None
+            and guard_config.enabled
+            and (self._resource_guard_task is None or self._resource_guard_task.done())
+        ):
+            # Local import: the guard is optional monitoring, not part of the
+            # core app import cycle.
+            from ..selfheal.watchdog import ResourceWatchdog
+
+            self._resource_guard_task = asyncio.create_task(
+                ResourceWatchdog(guard_config, emit=self.events.emit).run(),
+                name="leo-resource-guard",
+            )
 
     async def _outbox_sweeper(self) -> None:
         """Requeue rows a dead consumer left in ``processing``.
@@ -1280,8 +1295,8 @@ class LeoApp:
     async def shutdown(self) -> None:
         background = (
             self._gateway_task, self._outbox_sweep_task, self._inbound_task,
-            self._scheduler_task, *tuple(self._heartbeat_tasks),
-            *tuple(self._goal_tasks),
+            self._scheduler_task, self._resource_guard_task,
+            *tuple(self._heartbeat_tasks), *tuple(self._goal_tasks),
         )
         for task in background:
             if task is None:
@@ -1300,6 +1315,7 @@ class LeoApp:
         self._outbox_sweep_task = None
         self._inbound_task = None
         self._scheduler_task = None
+        self._resource_guard_task = None
         self._heartbeat_tasks.clear()
         self._goal_tasks.clear()
         self._detach_self_evolution()

@@ -704,6 +704,21 @@ class WatcherConfig(BaseModel):
         return parsed.strftime("%H:%M")
 
 
+class ResourceGuardConfig(BaseModel):
+    """Read-only self-monitoring of LEO's own process (CPU, thread growth).
+
+    It warns and emits an event with thread stacks; it never kills a task.
+    Thresholds are per-process, so they are deliberately conservative.
+    """
+
+    enabled: bool = True
+    interval_seconds: float = Field(default=60.0, ge=5.0, le=3600.0)
+    cpu_percent: float = Field(default=85.0, ge=10.0, le=100.0)
+    consecutive_samples: int = Field(default=3, ge=1, le=60)
+    threads: int = Field(default=200, ge=20, le=10000)
+    cooldown_seconds: float = Field(default=1800.0, ge=0.0)
+
+
 class AutomationConfig(BaseModel):
     tick_seconds: float = 1.0
     recovery_on_startup: bool = True
@@ -1046,6 +1061,7 @@ class Settings(BaseModel):
     # exposing LEO's own tools (mcp.serve).
     mcp: MCPConfig = Field(default_factory=MCPConfig)
     updates: UpdatesConfig = Field(default_factory=UpdatesConfig)
+    resource_guard: ResourceGuardConfig = Field(default_factory=ResourceGuardConfig)
     # Tool-executing rounds one chat turn may use before it must answer. Bounded
     # so a runaway loop cannot burn a budget, but large enough for the normal
     # read -> edit -> test -> retry cycle to finish inside one turn.
