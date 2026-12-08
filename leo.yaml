@@ -403,6 +403,17 @@ security:
     # portable; add absolute roots only in a local, uncommitted override.
     - ~/Downloads
 
+resource_guard:
+  # Read-only self-monitoring of LEO's own process. On sustained CPU or thread
+  # growth it logs a warning and emits selfheal.resource_pressure with the
+  # busiest thread stacks. It never kills a task or restarts anything.
+  enabled: true
+  interval_seconds: 60
+  cpu_percent: 85        # percent of one core, averaged over the interval
+  consecutive_samples: 3 # breach this many samples in a row before alerting
+  threads: 200           # or this many live threads
+  cooldown_seconds: 1800  # at most one alert per half hour
+
 automation:
   # Scheduler cadence and the durable background-task concurrency gate.
   tick_seconds: 1.0
