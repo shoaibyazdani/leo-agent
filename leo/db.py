@@ -571,22 +571,29 @@ def database_path_configured() -> bool:
 async def connection() -> AsyncIterator[aiosqlite.Connection]:
     path = str(get_db_path())
     conn = _take_connection(_MODE_AUTO)
-    if conn is None:
+    fresh = conn is None
+    if fresh:
         conn = await aiosqlite.connect(get_db_path(), timeout=10.0)
-        conn.row_factory = sqlite3.Row
-        await conn.execute("PRAGMA foreign_keys=ON")
-        await conn.execute("PRAGMA busy_timeout=5000")
     reusable = False
+    ready = not fresh
     try:
+        if fresh:
+            # Inside the try: a PRAGMA failure must close the new connection
+            # (and its worker thread) instead of leaking it.
+            conn.row_factory = sqlite3.Row
+            await conn.execute("PRAGMA foreign_keys=ON")
+            await conn.execute("PRAGMA busy_timeout=5000")
+        ready = True
         yield conn
         await conn.commit()
         reusable = True
     except BaseException:
-        try:
-            await conn.rollback()
-            reusable = True
-        except BaseException:  # noqa: BLE001 - a broken connection is discarded
-            _log.debug("rollback failed; discarding pooled connection", exc_info=True)
+        if ready:
+            try:
+                await conn.rollback()
+                reusable = True
+            except BaseException:  # noqa: BLE001 - a broken connection is discarded
+                _log.debug("rollback failed; discarding pooled connection", exc_info=True)
         raise
     finally:
         if not (reusable and _return_connection(conn, _MODE_AUTO, path)):
@@ -641,20 +648,25 @@ async def transaction() -> AsyncIterator[aiosqlite.Connection]:
 
     path = str(get_db_path())
     conn = _take_connection(_MODE_IMMEDIATE)
-    if conn is None:
+    fresh = conn is None
+    if fresh:
         conn = await aiosqlite.connect(
             # isolation_level=None must be set at connect time: it is applied on
             # aiosqlite's worker thread, so explicit BEGIN/COMMIT control is safe.
             get_db_path(), timeout=10.0, isolation_level=None
         )
-        conn.row_factory = sqlite3.Row
-        await conn.execute("PRAGMA foreign_keys=ON")
-        await conn.execute("PRAGMA busy_timeout=5000")
     state = _TransactionState(conn=conn, owner=asyncio.current_task())
     token = _active_transaction.set(state)
     callbacks: list[Callable[[], Any]] = []
     reusable = False
+    ready = not fresh
     try:
+        if fresh:
+            # Inside the try: setup failure must close the connection.
+            conn.row_factory = sqlite3.Row
+            await conn.execute("PRAGMA foreign_keys=ON")
+            await conn.execute("PRAGMA busy_timeout=5000")
+        ready = True
         try:
             await conn.execute("BEGIN IMMEDIATE")
             yield conn
