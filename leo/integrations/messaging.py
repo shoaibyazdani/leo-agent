@@ -782,7 +782,17 @@ class TelegramAdapter(MessagingAdapter):
             except httpx.HTTPError as exc:
                 raise MessagingError(f"telegram media failed: {type(exc).__name__}") from None
         if response.status_code >= 400:
-            raise MessagingError(f"telegram media failed: HTTP {response.status_code}")
+            # Telegram's description names the real cause (bad file, caption
+            # entities, wrong chat, ...). "HTTP 400" alone leaves the operator
+            # guessing, and this line never contains the token.
+            try:
+                description = str((response.json() or {}).get("description") or "")
+            except ValueError:
+                description = ""
+            detail = f": {description[:200]}" if description else ""
+            raise MessagingError(
+                f"telegram media failed: HTTP {response.status_code}{detail}"
+            )
         try:
             body = response.json()
         except ValueError as exc:
