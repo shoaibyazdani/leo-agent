@@ -533,6 +533,9 @@ class ApprovalRequest(BaseModel):
     choice: str | None = None
     confirm_proposal_digest: str | None = None
     deny_reason: str | None = None
+    # On a batched schedule card this names the 1-based jobs to keep. It is
+    # required for an allow and is never defaulted to "all".
+    include: list[int] | None = None
 
 
 class ApprovalAckRequest(BaseModel):
@@ -1332,6 +1335,7 @@ async def resolve_approval(approval_id: str, req: ApprovalRequest, request: Requ
                 resolver=f"operator:{principal}",
                 confirm_proposal_digest=req.confirm_proposal_digest,
                 deny_reason=req.deny_reason,
+                include=req.include,
             )
         except KeyError:
             raise HTTPException(404, "approval not found")

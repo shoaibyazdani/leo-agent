@@ -354,9 +354,9 @@
 
   // Approval cards are rendered by the one shared renderer. Every literal body
   // goes in through textContent; this view never parses card text as HTML.
-  async function decideScheduleCard(view, choice, host) {
+  async function decideScheduleCard(view, choice, host, include) {
     try {
-      const result = await window.LEO_APPROVALS.acknowledgeThenResolve(view, choice);
+      const result = await window.LEO_APPROVALS.acknowledgeThenResolve(view, choice, include);
       if (result?.card && host) {
         window.LEO_APPROVALS.renderTerminal(host, result.card, result.status || 'approved');
       }
@@ -370,7 +370,7 @@
     host.className = 'approval approval--card';
     host.dataset.approvalId = card.approval_id;
     window.LEO_APPROVALS.renderCard(host, card, {
-      onChoice: (view, choice) => decideScheduleCard(view, choice, host),
+      onChoice: (view, choice, include) => decideScheduleCard(view, choice, host, include),
     });
     return host;
   }

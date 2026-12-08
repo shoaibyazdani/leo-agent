@@ -105,6 +105,13 @@ can be resolved, and expires at the earlier of the approval timeout and the
 first run it displayed. Grants never cover edits, lifecycle actions, future
 tools or workspace trust; chat actors cannot resolve their own cards.
 
+A model turn that proposes several jobs in one tool round shows one batched
+card instead of one card per job: `jobs[]` lists each job with a 1-based index,
+and an allow must name the kept jobs (`include`). An absent or empty selection
+is refused — it never means "all". Batching is presentation only: every job
+keeps its own proposal digest and commits through its own single-use proposal.
+A job already resolved is not shown again on a later card.
+
 Telegram inline buttons carry a choice and a card locator only, so a deny tap
 records the explicit sentinel `no reason supplied` in the approval row (shown
 to the model as `no reason given` with a placeholder marker). That gap is

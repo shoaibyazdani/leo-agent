@@ -480,3 +480,40 @@ async def test_missing_services_never_fake_success(env):
     ))
     assert fallback.success, fallback.error
     assert await db.fetchone("SELECT id FROM schedules WHERE name='via-register'") is not None
+
+
+async def test_a_round_of_creates_reaches_the_service_as_one_card(env):
+    """The round scope travels ToolCall -> executor ctx -> ScheduleService.
+
+    Two schedule_create calls in one model round share one card; each keeps
+    its own proposal and the answer must still name the jobs it keeps.
+    """
+    from leo.schedules.batch import schedule_round_tags
+
+    calls = [
+        {
+            "id": "call-round-1", "name": "schedule_create",
+            "arguments": {"name": "round-a", "schedule": "in 2h", "prompt": "A"},
+        },
+        {
+            "id": "call-round-2", "name": "schedule_create",
+            "arguments": {"name": "round-b", "schedule": "in 3h", "prompt": "B"},
+        },
+    ]
+    tags = schedule_round_tags(calls, [str(call["id"]) for call in calls])
+    assert tags
+    results = []
+    with turn_context(_chat_turn("tui")):
+        for call in calls:
+            results.append(await env.executor.execute(ToolCall(
+                id=call["id"], name=call["name"], arguments=call["arguments"],
+                actor="chat:web", schedule_round=tags[call["id"]],
+            )))
+    assert all(item.success for item in results), [item.error for item in results]
+    cards = [
+        item.output["card"] for item in results if isinstance(item.output, dict)
+    ]
+    assert len({card["approval_id"] for card in cards}) == 1
+    assert len(cards[0]["jobs"]) == 2
+    assert len(await db.fetchall("SELECT id FROM approvals")) == 1
+    assert len(await db.fetchall("SELECT id FROM schedule_proposals")) == 2

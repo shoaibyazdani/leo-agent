@@ -31,6 +31,7 @@ from .approval_cards import (
     KIND_SCHEDULE_EDIT,
     ScheduleResolution,
     at_or_after,
+    batch_digest,
     card_fits_surface,
     card_from_row,
     choice_labels_for,
@@ -39,6 +40,7 @@ from .approval_cards import (
     is_schedule_kind,
     kind_config,
     normalize_choice,
+    parse_include,
     parse_instant,
     proposal_digest_matches,
 )
@@ -1168,14 +1170,17 @@ class PermissionManagerImpl:
         expires_at: str | None = None,
         shown_first_run: str | None = None,
         timeout_seconds: float | None = None,
+        jobs: Iterable[Any] | None = None,
     ) -> Any:
         """Persist one pending schedule consent card.
 
-        No schedule row is written here. The only write is the durable
-        approval row (plus its audit entry); Phase 5 commits the proposal after
-        a human chooses, inside :meth:`resolve_schedule_card`'s transaction.
+        ``jobs`` turns it into a batched card: every job keeps its own proposal
+        id and digest, and the card digest binds the ordered list. No schedule
+        row is written here. The only write is the durable approval row (plus
+        its audit entry); Phase 5 commits each kept proposal after a human
+        chooses, inside :meth:`resolve_schedule_card`'s transaction.
         """
-        from .approval_cards import ApprovalCard  # local import: keep module load light
+        from .approval_cards import ApprovalCard, ScheduleJob  # local import: keep module load light
 
         if not is_schedule_kind(kind):
             raise ValueError(f"not a schedule card kind: {kind!r}")
@@ -1212,6 +1217,10 @@ class PermissionManagerImpl:
             expiry = min(expiry, explicit_expiry)
         approval_id = new_id("apr")
         requester = str(requested_by or actor or "schedule").strip() or "schedule"
+        job_rows = [
+            item if isinstance(item, ScheduleJob) else ScheduleJob.model_validate(item)
+            for item in (jobs or ())
+        ]
         card = ApprovalCard(
             protocol_version=APPROVAL_CARD_PROTOCOL_VERSION,
             approval_id=approval_id,
@@ -1224,6 +1233,7 @@ class PermissionManagerImpl:
             choice_labels=labels,
             deny_only=bool(deny_only),
             card_revision=max(1, int(card_revision)),
+            jobs=job_rows,
             proposal_digest=digest,
             schedule_id=schedule_id,
             config_revision=config_revision,
@@ -1247,6 +1257,7 @@ class PermissionManagerImpl:
             "conversation_id": conversation_id,
             "run_id": run_id,
             "tool_call_id": tool_call_id,
+            "jobs": [job.model_dump(mode="json") for job in job_rows],
         }
         await db.execute(
             "INSERT INTO approvals(id,created_at,status,actor,action,resource,risk,"
@@ -1528,6 +1539,7 @@ class PermissionManagerImpl:
         confirm_proposal_digest: str | None,
         deny_reason: str | None = None,
         commit: Callable[..., Awaitable[Any]] | None = None,
+        include: Sequence[int] | None = None,
     ) -> ScheduleResolution:
         """Atomically decide one schedule card.
 
@@ -1535,6 +1547,10 @@ class PermissionManagerImpl:
         optional schedule commit share one write transaction. Any failure —
         wrong choice, stale digest, expired/stale/shown state, commit error —
         leaves the approval pending and writes no grant or schedule.
+
+        On a batched card, ``include`` names the 1-based jobs to keep. An
+        allow without it is refused: an absent or empty selection is never
+        read as "all". Each kept job commits through its own proposal digest.
         """
         committer = commit if commit is not None else self._schedule_committer
         async with db.transaction() as conn:
@@ -1604,8 +1620,15 @@ class PermissionManagerImpl:
                 raise ValueError(f"choice {canonical!r} is not offered on this card")
             config = kind_config(card.kind)
             now_text = now.isoformat()
+            kept: list[int] | None = None
+            if card.jobs and canonical != "deny":
+                kept = await self._validate_batch_include(approval_id, card, include)
             if canonical == "deny":
                 reason = _bounded_deny_reason(deny_reason) or "denied by operator"
+                deny_outcome = (
+                    f"denied \u2014 {len(card.jobs)} jobs were not created"
+                    if card.jobs else config.deny_outcome
+                )
                 await conn.execute(
                     "UPDATE approvals SET status='denied', answered_at=?, "
                     "deny_reason=?, metadata=json_set(COALESCE(metadata,'{}'),"
@@ -1613,7 +1636,7 @@ class PermissionManagerImpl:
                     "'$.decline_message',?) WHERE id=? AND status='pending'",
                     (
                         now_text, reason, str(resolver), canonical,
-                        config.deny_outcome, DECLINE_MESSAGES["denied"], approval_id,
+                        deny_outcome, DECLINE_MESSAGES["denied"], approval_id,
                     ),
                 )
                 await self._audit(
@@ -1648,7 +1671,7 @@ class PermissionManagerImpl:
                 return ScheduleResolution(
                     approval_id=approval_id, kind=card.kind, status="denied",
                     allowed=False, reason=f"schedule consent denied: {reason}",
-                    choice=canonical, outcome=config.deny_outcome,
+                    choice=canonical, outcome=deny_outcome,
                     decline_message=DECLINE_MESSAGES["denied"],
                 )
 
@@ -1662,9 +1685,14 @@ class PermissionManagerImpl:
                 # Must run inside this transaction; a failure rolls the
                 # approval update, grant and audit back together.
                 try:
-                    commit_result = await committer(
-                        card=card, choice=canonical, resolver=str(resolver)
-                    )
+                    commit_kwargs: dict[str, Any] = {
+                        "card": card, "choice": canonical, "resolver": str(resolver),
+                    }
+                    if kept is not None:
+                        # Only a batched card names a selection; a single-job
+                        # card keeps the exact committer call older callers use.
+                        commit_kwargs["include"] = kept
+                    commit_result = await committer(**commit_kwargs)
                 except ValueError as exc:
                     # A CAS loss/removal discovered at commit time is an expired
                     # edit, never an exception with a pending card. A row that
@@ -1696,16 +1724,23 @@ class PermissionManagerImpl:
                 if isinstance(commit_result, Mapping)
                 else None
             ) or card.schedule_id
+            allow_outcome = config.allow_outcome
+            if card.jobs:
+                allow_outcome = f"created {len(kept or [])} of {len(card.jobs)} jobs"
             await conn.execute(
                 "UPDATE approvals SET status='approved', answered_at=?, "
                 "metadata=json_set(COALESCE(metadata,'{}'),'$.resolved_by',?,"
                 "'$.choice',?,'$.outcome',?,'$.grant_id',?,"
                 "'$.schedule_id',?) WHERE id=? AND status='pending'",
                 (
-                    now_text, str(resolver), canonical, config.allow_outcome,
+                    now_text, str(resolver), canonical, allow_outcome,
                     grant_id, committed_schedule, approval_id,
                 ),
             )
+            if card.jobs:
+                await self._close_batch_card_jobs(
+                    conn, card, kept=list(kept or [])
+                )
             await self._audit(
                 str(resolver), str(row["action"]), row["resource"],
                 RiskLevel(str(row["risk"])),
@@ -1738,10 +1773,94 @@ class PermissionManagerImpl:
             return ScheduleResolution(
                 approval_id=approval_id, kind=card.kind, status="approved",
                 allowed=True, reason=f"schedule consent approved: {canonical}",
-                choice=canonical, outcome=config.allow_outcome,
+                choice=canonical, outcome=allow_outcome,
                 grant_id=grant_id, schedule_id=committed_schedule,
                 commit_result=commit_result,
             )
+
+    async def _validate_batch_include(
+        self, approval_id: str, card: Any, include: Sequence[int] | None
+    ) -> list[int]:
+        """Validate an allow's ``include`` against this card's own job rows.
+
+        The card digest binds the ordered job list, and every kept job's own
+        digest is checked against its durable proposal. A list from another
+        card can address neither: indices are card-local and a job already
+        bound to another pending card is refused.
+        """
+        kept = parse_include(include, card.jobs)
+        if not kept:
+            raise ValueError("no jobs were selected; deny the card instead")
+        if batch_digest(card.jobs) != str(card.proposal_digest or ""):
+            raise ValueError("the card's job list does not match its digest")
+        for job in card.jobs:
+            if int(job.index) not in kept:
+                continue
+            proposal_id = str(job.proposal_id or "")
+            if not proposal_id:
+                raise ValueError(f"job {job.index} has no durable proposal")
+            proposal = await db.fetchone(
+                "SELECT digest,status FROM schedule_proposals WHERE id=?",
+                (proposal_id,),
+            )
+            if proposal is None:
+                raise ValueError(f"job {job.index} has no durable proposal")
+            if str(proposal["status"]) != "pending":
+                raise ValueError(f"job {job.index} is already resolved")
+            if not hmac.compare_digest(
+                str(proposal["digest"] or ""), str(job.proposal_digest or "")
+            ):
+                raise ValueError(f"job {job.index} does not match its reserved proposal")
+            other = await db.fetchone(
+                "SELECT a.id FROM approvals a, json_each(a.card, '$.jobs') j "
+                "WHERE a.id<>? AND a.status='pending' AND json_valid(a.card) "
+                "AND json_extract(j.value, '$.proposal_id')=? LIMIT 1",
+                (approval_id, proposal_id),
+            )
+            if other is not None:
+                raise ValueError(f"job {job.index} is bound to another pending card")
+        return kept
+
+    async def _close_batch_card_jobs(
+        self, conn: Any, card: Any, *, kept: Sequence[int]
+    ) -> None:
+        """Record each job's terminal state on the frozen card after an allow."""
+        kept_set = {int(item) for item in kept}
+        rows = []
+        for job in card.jobs:
+            status = job.status
+            if int(job.index) in kept_set:
+                proposal = await conn.execute(
+                    "SELECT status FROM schedule_proposals WHERE id=?",
+                    (str(job.proposal_id or ""),),
+                )
+                stored = await proposal.fetchone()
+                status = (
+                    "approved"
+                    if stored is not None and str(stored["status"]) == "committed"
+                    else "left_out"
+                )
+            elif status == "pending":
+                # A job may have been answered elsewhere while this card
+                # waited; never relabel it as left out when it was resolved.
+                proposal = await conn.execute(
+                    "SELECT status FROM schedule_proposals WHERE id=?",
+                    (str(job.proposal_id or ""),),
+                )
+                stored = await proposal.fetchone()
+                resolved = str(stored["status"]) if stored is not None else ""
+                status = (
+                    "approved" if resolved == "committed"
+                    else "expired" if resolved == "expired"
+                    # Denied here means unchecked: "left out" is the honest word.
+                    else "left_out"
+                )
+            rows.append(job.model_copy(update={"status": status}))
+        updated = card.model_copy(update={"jobs": rows})
+        await conn.execute(
+            "UPDATE approvals SET card=? WHERE id=?",
+            (json.dumps(updated.model_dump(mode="json"), ensure_ascii=False), card.approval_id),
+        )
 
     async def _insert_schedule_create_grant(
         self, card: Any, *, canonical: str, granted_by: str
@@ -2131,19 +2250,49 @@ class PermissionManagerImpl:
         await self._audit(actor, action, resource, risk, decision, metadata)
 
     async def _settle_schedule_proposal(self, row: Any, status: str) -> None:
-        """Release a proposal reservation after a deny/timeout.
+        """Release every proposal reservation after a deny/timeout.
 
         A pending proposal holds an active schedule name through a partial
         unique index. When a human denies or lets the card expire, the proposal
         must leave ``pending`` in the same durable step or that name stays
-        blocked forever.
+        blocked forever. A batched card settles each of its own job proposals,
+        and the frozen card records each job's terminal state.
         """
         keys = row.keys() if hasattr(row, "keys") else ()
         proposal_id = row["proposal_id"] if "proposal_id" in keys else None
-        if not proposal_id:
-            return
-        await db.execute(
-            "UPDATE schedule_proposals SET status=?, updated_at=? "
-            "WHERE id=? AND status='pending'",
-            (str(status), self._now_iso(), str(proposal_id)),
-        )
+        ids: list[str] = [str(proposal_id)] if proposal_id else []
+        stored: Any = None
+        if "card" in keys:
+            raw_card = row["card"]
+            if isinstance(raw_card, dict):
+                stored = raw_card
+            elif isinstance(raw_card, str) and raw_card.strip():
+                try:
+                    stored = json.loads(raw_card)
+                except (TypeError, ValueError):
+                    stored = None
+        jobs = stored.get("jobs") if isinstance(stored, dict) else None
+        if isinstance(jobs, list):
+            for item in jobs:
+                if not isinstance(item, dict):
+                    continue
+                job_proposal = str(item.get("proposal_id") or "")
+                if job_proposal:
+                    ids.append(job_proposal)
+        for candidate in dict.fromkeys(ids):
+            await db.execute(
+                "UPDATE schedule_proposals SET status=?, updated_at=? "
+                "WHERE id=? AND status='pending'",
+                (str(status), self._now_iso(), str(candidate)),
+            )
+        if isinstance(jobs, list) and isinstance(stored, dict):
+            changed = False
+            for item in jobs:
+                if isinstance(item, dict) and str(item.get("status") or "pending") == "pending":
+                    item["status"] = str(status)
+                    changed = True
+            if changed:
+                await db.execute(
+                    "UPDATE approvals SET card=? WHERE id=?",
+                    (json.dumps(stored, ensure_ascii=False), row["id"]),
+                )

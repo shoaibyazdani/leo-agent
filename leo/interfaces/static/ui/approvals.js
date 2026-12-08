@@ -56,6 +56,16 @@
         label: esc(index < labels.length ? labels[index] : item),
       };
     });
+    // A batched schedule card: each row keeps its own digest-bound proposal;
+    // an allow answer names the kept rows by their 1-based index.
+    const jobs = (Array.isArray(source.jobs) ? source.jobs : [])
+      .filter((job) => job && typeof job === 'object')
+      .map((job) => ({
+        index: Number(job.index),
+        name: esc(job.name),
+        summary: esc(job.summary || ''),
+        status: esc(job.status || 'pending'),
+      }));
     return {
       protocol_version: Number(source.protocol_version || 1),
       capability_version: Number(source.capability_version || 1),
@@ -66,6 +76,7 @@
       title: esc(source.title || 'Approval needed'),
       body: esc(source.body || ''),
       choices,
+      jobs,
       deny_only: source.deny_only === true,
       deadline: esc(source.deadline || ''),
       proposal_digest: esc(source.proposal_digest || ''),
@@ -121,6 +132,34 @@
       container.appendChild(deadline);
     }
 
+    // Batched schedule jobs: one checkbox per job row. Every box starts
+    // checked for a pending job; an already-resolved row is not selectable.
+    const selected = new Set(
+      view.jobs.filter((job) => job.status === 'pending').map((job) => job.index),
+    );
+    if (view.jobs.length) {
+      const list = document.createElement('div');
+      list.className = 'approval-card__jobs';
+      view.jobs.forEach((job) => {
+        const label = document.createElement('label');
+        label.className = 'approval-card__job';
+        const box = document.createElement('input');
+        box.type = 'checkbox';
+        box.checked = job.status === 'pending';
+        box.disabled = job.status !== 'pending';
+        box.dataset.jobIndex = String(job.index);
+        box.addEventListener('change', () => {
+          if (box.checked) selected.add(job.index);
+          else selected.delete(job.index);
+        });
+        const text = document.createElement('span');
+        text.textContent = ` ${job.index}. ${job.name}${job.summary ? ` — ${job.summary}` : ''} (${job.status})`;
+        label.append(box, text);
+        list.appendChild(label);
+      });
+      container.appendChild(list);
+    }
+
     const actions = document.createElement('div');
     actions.className = 'approval-card__actions';
     view.choices.forEach((choice) => {
@@ -130,7 +169,13 @@
       button.dataset.choice = choice.value;
       button.dataset.approvalId = view.approval_id;
       button.textContent = choice.label;
-      if (onChoice) button.addEventListener('click', () => onChoice(view, choice.value));
+      if (onChoice) {
+        button.addEventListener('click', () => onChoice(
+          view,
+          choice.value,
+          view.jobs.length ? Array.from(selected).sort((a, b) => a - b) : undefined,
+        ));
+      }
       actions.appendChild(button);
     });
     container.appendChild(actions);
@@ -172,15 +217,30 @@
     return requestJson(ACK_ROUTE(view.approval_id), {});
   }
 
-  function resolve(card, choice) {
+  function resolve(card, choice, include) {
     const view = scheduleCardView(card);
     if (!view.approval_id) return Promise.reject(new Error('card has no approval id'));
     const offered = view.choices.some((item) => item.value === choice);
     if (!offered) return Promise.reject(new Error('that choice is not offered on this card'));
+    // A batched allow must name its jobs. An empty selection is "keep none",
+    // never "all": answer the card's explicit Deny instead (the server refuses
+    // an empty allow either way).
+    let answer = choice;
+    let kept = null;
+    if (view.jobs.length && choice !== 'deny') {
+      kept = (Array.isArray(include) ? include : [])
+        .map((value) => Number(value))
+        .filter((value, index, all) => Number.isInteger(value) && all.indexOf(value) === index)
+        .sort((a, b) => a - b);
+      if (!kept.length) {
+        answer = 'deny';
+        kept = null;
+      }
+    }
     // A web button carries no free text. Ask for a bounded reason when the
     // human denies, and record the gap explicitly if the prompt is dismissed.
     let denyReason = null;
-    if (choice === 'deny' && typeof window !== 'undefined' && typeof window.prompt === 'function') {
+    if (answer === 'deny' && typeof window !== 'undefined' && typeof window.prompt === 'function') {
       try {
         const supplied = window.prompt('Reason for denying this schedule (optional, max 500 characters):');
         const trimmed = supplied == null ? '' : String(supplied).trim().slice(0, 500);
@@ -192,17 +252,18 @@
     // Only the digest displayed by this renderer is sent back. The server
     // compares it to the durable row and refuses a stale card.
     return requestJson(RESOLVE_ROUTE(view.approval_id), {
-      choice,
+      choice: answer,
       confirm_proposal_digest: view.proposal_digest,
+      ...(kept ? { include: kept } : {}),
       ...(denyReason ? { deny_reason: denyReason } : {}),
     });
   }
 
   // Presentation receipt first, decision second. The server still owns every
   // check: this only orders the two calls a human-facing client must make.
-  async function acknowledgeThenResolve(card, choice) {
+  async function acknowledgeThenResolve(card, choice, include) {
     await acknowledge(card);
-    return resolve(card, choice);
+    return resolve(card, choice, include);
   }
 
   // A decided card keeps its kind and full literal text. This replaces the

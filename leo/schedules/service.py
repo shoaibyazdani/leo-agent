@@ -46,8 +46,11 @@ from ..security.approval_cards import (
     KIND_SCHEDULE_EDIT,
     ApprovalService,
     ScheduleBodySpec,
+    ScheduleJob,
+    batch_digest,
     card_from_row,
     delivery_description,
+    parse_include,
     render_edit_body,
     render_schedule_body,
 )
@@ -453,11 +456,29 @@ class ScheduleService:
         tool_call_id: str | None = None,
         run_id: str | None = None,
         operator: bool = False,
+        round_scope: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         turn = turn or current_turn_context()
         actor = self._actor(actor, turn)
         principal = self._principal(turn, actor)
         is_operator = operator or self._is_operator(turn, actor)
+
+        if round_scope:
+            # A round of several creates shares one card. Each call keeps its
+            # own proposal and digest; only the presentation is grouped.
+            batched = await self._create_in_round(
+                round_scope,
+                arguments,
+                actor=actor,
+                principal=principal,
+                is_operator=is_operator,
+                turn=turn,
+                request_key=request_key,
+                tool_call_id=tool_call_id,
+                run_id=run_id,
+            )
+            if batched is not None:
+                return batched
 
         replay = await self._replay_request(principal, _CREATE, request_key, turn)
         if replay is not None:
@@ -540,6 +561,308 @@ class ScheduleService:
         # Recording happens only after the transaction committed, so a failed
         # write can never be remembered as a successful schedule outcome.
         return self._finish(outcome, **extra)
+
+    # ------------------------------------------------------------------
+    # Batched create rounds (one card for several model-proposed jobs)
+    # ------------------------------------------------------------------
+    async def _create_in_round(
+        self,
+        round_scope: Mapping[str, Any],
+        arguments: Mapping[str, Any],
+        *,
+        actor: str,
+        principal: str,
+        is_operator: bool,
+        turn: TurnContext | None,
+        request_key: str | None,
+        tool_call_id: str | None,
+        run_id: str | None,
+    ) -> dict[str, Any] | None:
+        """Handle one call of a multi-create tool round, or None to run normally.
+
+        The first create of the round reserves the whole round's proposals and
+        shows one card. Later calls find their already-reserved proposal and
+        report its state instead of creating a second card -- including after
+        the card was answered, so a resolved job is never re-shown.
+        """
+        entries = round_scope.get("entries")
+        if not isinstance(entries, list) or not entries:
+            return None
+        key = str(request_key or tool_call_id or "")
+        if not key:
+            return None
+        existing = await self.store.find_proposal_by_request(principal, _CREATE, key)
+        if existing is not None:
+            return await self._round_proposal_outcome(existing)
+        if is_operator or not self._can_answer(turn):
+            return None
+        if await self._has_create_grant(principal, turn, actor=actor):
+            return None
+        return await self._create_round_batch(
+            entries,
+            arguments=arguments,
+            actor=actor,
+            principal=principal,
+            turn=turn,
+            request_key=key,
+            tool_call_id=tool_call_id,
+            run_id=run_id,
+        )
+
+    async def _round_proposal_outcome(self, proposal: ScheduleProposal) -> dict[str, Any]:
+        """The truthful outcome for a round sibling that was already reserved."""
+        name = proposal.spec.name
+        if proposal.status == "pending":
+            card_id = await self._batch_card_id(proposal.id)
+            extra: dict[str, Any] = {}
+            if card_id:
+                card = await self.permissions.get_schedule_card(card_id)
+                if card is not None:
+                    extra["card"] = card.model_dump(mode="json")
+            return self._finish(
+                ScheduleOutcome(
+                    operation=_CREATE,
+                    status="approval_required",
+                    name=name,
+                    schedule_id=proposal.schedule_id,
+                    proposal_id=proposal.id,
+                    approval_id=card_id,
+                    message="already on this round's schedule card",
+                ),
+                replayed=True,
+                **extra,
+            )
+        if proposal.status == "committed":
+            return self._finish(
+                ScheduleOutcome(
+                    operation=_CREATE,
+                    status="created",
+                    name=name,
+                    schedule_id=proposal.schedule_id,
+                    proposal_id=proposal.id,
+                    message="replayed an already-committed request",
+                ),
+                replayed=True,
+            )
+        status = {"denied": "denied", "expired": "timed_out"}.get(
+            proposal.status, "failed"
+        )
+        deny_reason = None
+        if status == "denied":
+            deny_reason = str(proposal.error or "").strip() or "left out on the schedule card"
+        return self._finish(
+            ScheduleOutcome(
+                operation=_CREATE,
+                status=status,
+                name=name,
+                proposal_id=proposal.id,
+                message=str(proposal.error or f"proposal is {proposal.status}"),
+                deny_reason=deny_reason,
+            ),
+            replayed=True,
+        )
+
+    async def _batch_card_id(self, proposal_id: str) -> str | None:
+        """The pending card holding *proposal_id*, whether single or batched."""
+        row = await db.fetchone(
+            "SELECT id FROM approvals WHERE proposal_id=? AND status='pending' "
+            "ORDER BY created_at DESC LIMIT 1",
+            (proposal_id,),
+        )
+        if row is None:
+            row = await db.fetchone(
+                "SELECT a.id FROM approvals a, json_each(a.card, '$.jobs') j "
+                "WHERE a.status='pending' AND json_valid(a.card) "
+                "AND json_extract(j.value, '$.proposal_id')=? "
+                "ORDER BY a.created_at DESC LIMIT 1",
+                (proposal_id,),
+            )
+        return str(row["id"]) if row is not None else None
+
+    async def _create_round_batch(
+        self,
+        entries: Sequence[Mapping[str, Any]],
+        *,
+        arguments: Mapping[str, Any],
+        actor: str,
+        principal: str,
+        turn: TurnContext | None,
+        request_key: str,
+        tool_call_id: str | None,
+        run_id: str | None,
+    ) -> dict[str, Any] | None:
+        """Reserve every fresh create in the round and present one card."""
+        compiler = await self._compiler()
+        delivery_context = self._delivery_context(turn)
+        primary: Mapping[str, Any] | None = None
+        compiled: list[tuple[Mapping[str, Any], CompileResult]] = []
+        seen_keys: set[str] = set()
+        for entry in entries:
+            entry_key = str(entry.get("request_key") or entry.get("call_id") or "")
+            if not entry_key or entry_key in seen_keys:
+                continue
+            seen_keys.add(entry_key)
+            if entry_key == request_key:
+                primary = entry
+            # A sibling that already reserved (or replayed) keeps its own path.
+            if await self.store.find_proposal_by_request(principal, _CREATE, entry_key):
+                continue
+            try:
+                result = compiler.compile_create(
+                    # The running call's own payload is authoritative for it
+                    # (the handler already stripped control fields).
+                    dict(arguments) if entry_key == request_key
+                    else dict(entry.get("arguments") or {}),
+                    operator=False,
+                    delivery_context=delivery_context,
+                )
+                if await self.store.name_is_active(result.spec.name):
+                    raise _fail(
+                        "duplicate_name",
+                        f"An active schedule named {result.spec.name!r} already exists.",
+                        field="name",
+                    )
+            except (ScheduleCompileError, ScheduleServiceError, ValueError):
+                # The call itself will report this failure when its turn comes;
+                # one bad sibling must not sink the rest of the round.
+                continue
+            compiled.append((entry, result))
+        if primary is None or not any(entry is primary for entry, _ in compiled):
+            # The primary could not be reserved: run the ordinary path so its
+            # real error is raised and recorded exactly as before.
+            return None
+
+        card = None
+        outcome: ScheduleOutcome
+        reserved: list[tuple[Mapping[str, Any], ScheduleProposal, CompileResult]] = []
+        async with db.transaction():
+            for entry, result in compiled:
+                entry_key = str(entry.get("request_key") or entry.get("call_id"))
+                if any(item[1].request_key == entry_key for item in reserved):
+                    continue
+                proposal = build_create_proposal(
+                    spec=with_commit_meta(result.spec, result, actor=actor),
+                    principal=principal,
+                    origin=self._origin(turn, actor),
+                    conversation_id=self._conversation(turn),
+                    run_id=run_id,
+                    tool_call_id=str(entry.get("call_id") or tool_call_id or ""),
+                    request_key=entry_key,
+                    digest=result.proposal_digest,
+                    schedule_id=new_schedule_id("sch"),
+                )
+                try:
+                    stored = await self._create_proposal(proposal)
+                except ScheduleServiceError:
+                    if entry is primary:
+                        raise
+                    continue
+                reserved.append((entry, stored, result))
+            primary_row = next(item for item in reserved if item[0] is primary)
+            if len(reserved) == 1:
+                card = await self._create_create_card(
+                    primary_row[1], primary_row[2], actor
+                )
+            else:
+                card = await self._create_batch_card(
+                    reserved, primary=primary_row, actor=actor
+                )
+            outcome = self._outcome(
+                primary_row[1], "approval_required", primary_row[2].spec.name,
+                primary_row[2],
+            )
+        extra = {
+            "card": (await self._present_card(card, turn)).model_dump(mode="json")
+        }
+        return self._finish(outcome, **extra)
+
+    async def _create_batch_card(
+        self,
+        reserved: Sequence[tuple[Mapping[str, Any], ScheduleProposal, CompileResult]],
+        *,
+        primary: tuple[Mapping[str, Any], ScheduleProposal, CompileResult],
+        actor: str,
+    ) -> Any:
+        """Persist one card listing every reserved job of the round."""
+        _entry, primary_proposal, _result = primary
+        jobs: list[ScheduleJob] = []
+        sections: list[str] = []
+        first_runs: list[datetime] = []
+        for index, (_entry, proposal, result) in enumerate(reserved, 1):
+            spec = proposal.spec
+            jobs.append(
+                ScheduleJob(
+                    index=index,
+                    name=spec.name,
+                    proposal_id=proposal.id,
+                    proposal_digest=proposal.digest,
+                    schedule_id=proposal.schedule_id,
+                    summary=f"{display_name(spec.name)} \u2014 {result.display}",
+                )
+            )
+            sections.append(
+                f"{index}. {self._job_card_body(spec, result)}"
+            )
+            if result.first_run_at is not None and spec.expression.kind == "once":
+                first_runs.append(result.first_run_at)
+        digest = batch_digest(jobs)
+        body = "\n\n".join(
+            [
+                f"{len(jobs)} jobs are waiting for one decision.",
+                *sections,
+                "Uncheck any job you don't want, then allow. "
+                "Nothing is created until you allow it.",
+            ]
+        )
+        shown = min(first_runs) if first_runs else None
+        return await self.permissions.create_schedule_card(
+            kind=KIND_SCHEDULE_CREATE,
+            body=body,
+            title=f"\u23f0 New jobs \u2014 {len(jobs)} waiting",
+            proposal_digest=digest,
+            proposal_id=primary_proposal.id,
+            schedule_id=primary_proposal.schedule_id,
+            requested_by=actor,
+            conversation_id=primary_proposal.conversation_id,
+            run_id=primary_proposal.run_id,
+            tool_call_id=primary_proposal.tool_call_id,
+            origin=primary_proposal.origin,
+            jobs=jobs,
+            shown_first_run=shown.isoformat() if shown is not None else None,
+        )
+
+    def _job_card_body(self, spec: ScheduleSpec, result: CompileResult) -> str:
+        """One job's literal card section, without the per-card closing line."""
+        return render_schedule_body(
+            self._body_spec(spec, result), closing=False
+        )
+
+    def _body_spec(self, spec: ScheduleSpec, result: CompileResult) -> ScheduleBodySpec:
+        return ScheduleBodySpec(
+            name=spec.name,
+            display=result.display,
+            first_run_at=result.first_run_at,
+            repeat_limit=spec.repeat_limit,
+            paused=spec.paused,
+            prompt=spec.prompt,
+            skills=spec.execution.skills,
+            script=spec.execution.script,
+            no_agent=spec.execution.no_agent,
+            monitor=spec.execution.monitor,
+            workdir=spec.execution.workdir,
+            context_from=spec.execution.context_from,
+            enabled_toolsets=spec.execution.enabled_toolsets,
+            attach_to_session=spec.execution.attach_to_session,
+            catch_up=spec.catch_up,
+            pinned=spec.execution.pinned,
+            pinned_provider=spec.execution.provider,
+            pinned_model=spec.execution.model,
+            timezone=spec.expression.timezone,
+            delivery=delivery_description(result.delivery_plan.describe()),
+            failure_delivery=delivery_description(
+                result.failure_delivery_plan.describe()
+            ),
+        )
 
     # ------------------------------------------------------------------
     # Update
@@ -1078,7 +1401,58 @@ class ScheduleService:
     # ------------------------------------------------------------------
     # Approval commit callback (runs inside the decision transaction)
     # ------------------------------------------------------------------
-    async def commit(self, *, card: Any, choice: str, resolver: str) -> dict[str, Any]:
+    async def commit(
+        self, *, card: Any, choice: str, resolver: str,
+        include: Sequence[int] | None = None,
+    ) -> dict[str, Any]:
+        jobs = list(getattr(card, "jobs", []) or [])
+        if jobs:
+            # One card, many capabilities: each kept job commits through its
+            # own reserved proposal and digest; unchecked jobs are left out.
+            kept = {int(item) for item in (include or [])}
+            if not kept:
+                raise _fail(
+                    "invalid_include",
+                    "A batched schedule card must keep at least one job.",
+                )
+            schedule_ids: list[str] = []
+            for job in jobs:
+                proposal_id = str(job.proposal_id or "")
+                proposal = (
+                    await self.store.get_proposal(proposal_id)
+                    if proposal_id else None
+                )
+                if proposal is None:
+                    raise _fail(
+                        "unknown_proposal",
+                        f"Job {job.index} has no durable proposal.",
+                    )
+                if proposal.status == "committed":
+                    schedule_ids.append(str(proposal.schedule_id or ""))
+                    continue
+                if proposal.status != "pending":
+                    # Answered elsewhere already: never re-open or re-save it.
+                    continue
+                if int(job.index) not in kept:
+                    await self.store.update_proposal(
+                        proposal.id,
+                        status="denied",
+                        error="left out on the schedule card",
+                    )
+                    continue
+                if str(proposal.digest) != str(job.proposal_digest or ""):
+                    raise _fail(
+                        "digest_mismatch",
+                        f"Job {job.index} does not match its reserved proposal.",
+                    )
+                committed = await self._commit_proposal(proposal, resolver)
+                schedule_ids.append(str(committed.get("schedule_id") or ""))
+            return {
+                "schedule_id": schedule_ids[0] if schedule_ids else None,
+                "schedule_ids": schedule_ids,
+                "operation": _CREATE,
+                "jobs": len(jobs),
+            }
         proposal_id = str(getattr(card, "proposal_id", "") or "")
         if not proposal_id:
             # Legacy/Phase 4 card proxies carry no proposal. The card decision
@@ -1090,6 +1464,18 @@ class ScheduleService:
             # A legacy card created before proposals existed (or a test proxy)
             # remains resolvable, but it writes no schedule.
             return {"schedule_id": getattr(card, "schedule_id", None), "legacy": True}
+        card_digest = str(getattr(card, "proposal_digest", "") or "")
+        if card_digest and card_digest != proposal.digest:
+            raise _fail(
+                "digest_mismatch",
+                "The card digest does not match the reserved proposal.",
+            )
+        return await self._commit_proposal(proposal, resolver)
+
+    async def _commit_proposal(
+        self, proposal: ScheduleProposal, resolver: str
+    ) -> dict[str, Any]:
+        """Commit one reserved proposal exactly once."""
         if proposal.status == "committed":
             return {
                 "schedule_id": proposal.schedule_id,
@@ -1099,13 +1485,7 @@ class ScheduleService:
         if proposal.status != "pending":
             raise _fail(
                 "proposal_not_pending",
-                f"Proposal {proposal_id!r} is {proposal.status}.",
-            )
-        card_digest = str(getattr(card, "proposal_digest", "") or "")
-        if card_digest and card_digest != proposal.digest:
-            raise _fail(
-                "digest_mismatch",
-                "The card digest does not match the reserved proposal.",
+                f"Proposal {proposal.id!r} is {proposal.status}.",
             )
         if proposal.operation == _CREATE:
             schedule_id = await self._commit_create(proposal, actor=resolver)
@@ -1329,33 +1709,7 @@ class ScheduleService:
     ) -> Any:
         """Persist the create card inside the caller's proposal transaction."""
         spec = result.spec
-        body = render_schedule_body(
-            ScheduleBodySpec(
-                name=spec.name,
-                display=result.display,
-                first_run_at=result.first_run_at,
-                repeat_limit=spec.repeat_limit,
-                paused=spec.paused,
-                prompt=spec.prompt,
-                skills=spec.execution.skills,
-                script=spec.execution.script,
-                no_agent=spec.execution.no_agent,
-                monitor=spec.execution.monitor,
-                workdir=spec.execution.workdir,
-                context_from=spec.execution.context_from,
-                enabled_toolsets=spec.execution.enabled_toolsets,
-                attach_to_session=spec.execution.attach_to_session,
-                catch_up=spec.catch_up,
-                pinned=spec.execution.pinned,
-                pinned_provider=spec.execution.provider,
-                pinned_model=spec.execution.model,
-                timezone=spec.expression.timezone,
-                delivery=delivery_description(result.delivery_plan.describe()),
-                failure_delivery=delivery_description(
-                    result.failure_delivery_plan.describe()
-                ),
-            )
-        )
+        body = render_schedule_body(self._body_spec(spec, result))
         card = await self.permissions.create_schedule_card(
             kind=KIND_SCHEDULE_CREATE,
             body=body,

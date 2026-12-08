@@ -46,11 +46,14 @@ def test_web_renderer_shows_literal_text_and_every_frozen_choice() -> None:
 
 
 def test_web_renderer_sends_only_the_displayed_digest_and_choice() -> None:
-    resolve = block(APPROVALS_JS, "function resolve(card, choice)", "window.LEO_APPROVALS")
+    resolve = block(APPROVALS_JS, "function resolve(card, choice, include)", "window.LEO_APPROVALS")
     assert "view.choices.some((item) => item.value === choice)" in resolve
-    assert "choice," in resolve
+    assert "choice: answer," in resolve
     assert "confirm_proposal_digest: view.proposal_digest" in resolve
     assert "RESOLVE_ROUTE(view.approval_id)" in resolve
+    # A batched allow must name its jobs; an empty selection becomes a deny.
+    assert "include: kept" in resolve
+    assert "answer = 'deny'" in resolve
     assert "acknowledge(card)" in APPROVALS_JS
     assert "ACK_ROUTE(view.approval_id)" in APPROVALS_JS
     # A web denial has a bounded reason step; an empty prompt is recorded
