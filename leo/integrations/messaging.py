@@ -1253,6 +1253,9 @@ class TelegramAdapter(MessagingAdapter):
     # fetches and normalizes. Duplicating the check would give two sources of
     # truth for who may talk to LEO.
     _cursor: int | None = None
+    # Count of updates the platform dropped since the last confirmed offset.
+    # Read and cleared by the inbound loop, which tells the operator.
+    _gap_notice: int = 0
 
     async def poll(self, state: TransportState | None = None) -> list[NormalizedMessage]:
         token = credential("TELEGRAM_BOT_TOKEN")
@@ -1288,13 +1291,18 @@ class TelegramAdapter(MessagingAdapter):
                     # A confirmed offset followed by a higher id means the
                     # platform dropped the updates between them. Say so rather
                     # than presenting a silent hole as a clean poll.
+                    missing = update_id - offset
                     _LOG.warning(
                         "poll gap: %s update(s) missing between %s and %s",
-                        update_id - offset,
+                        missing,
                         offset,
                         update_id,
                         extra={"channel": self.channel, "kind": "transport_gap"},
                     )
+                    # Tell the operator in the chat too: those messages are
+                    # gone (Telegram never re-sends them) and silence made a
+                    # lost message look like a message LEO ignored.
+                    self._gap_notice = missing
                 latest = update_id + 1 if latest is None else max(latest, update_id + 1)
                 self._cursor = update_id + 1
         if state is not None and latest is not None:

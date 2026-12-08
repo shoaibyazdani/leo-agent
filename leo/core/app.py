@@ -1196,6 +1196,7 @@ class LeoApp:
                         continue
                     try:
                         await self.gateway.poll(channel)
+                        await self._announce_poll_gap(channel, adapter)
                     except asyncio.CancelledError:
                         raise
                     except Exception as exc:  # one broken channel must not stop the rest
@@ -1209,6 +1210,30 @@ class LeoApp:
             # ponytail: fixed 2s cadence, no new config knob. Raise to a setting
             # only if a channel starts rate-limiting us.
             await asyncio.sleep(2.0)
+
+    async def _announce_poll_gap(self, channel: str, adapter: Any) -> None:
+        """Tell the operator when the platform dropped updates.
+
+        Telegram never re-sends updates past a confirmed offset, so the
+        messages are gone. Saying so (once per gap) is honest: silence made a
+        lost message look like one LEO chose to ignore.
+        """
+        missing = int(getattr(adapter, "_gap_notice", 0) or 0)
+        if missing <= 0:
+            return
+        adapter._gap_notice = 0
+        target = str(getattr(self.settings.security.notify, "target", "") or "")
+        if not target or channel not in self.gateway.adapters:
+            return
+        try:
+            await self.gateway.send(
+                channel, target,
+                f"⚠️ {missing} Telegram update(s) were dropped by the platform "
+                "between polls and cannot be recovered. If a message of yours "
+                "got no answer, please send it again.",
+            )
+        except Exception as exc:  # noqa: BLE001 - a warning is never worth a crash
+            _LOG.warning("poll gap notice failed", extra={"channel": channel, "error": str(exc)})
 
     async def _scheduler_loop(self) -> None:
         """Scheduled work, durable dispatch and terminal delivery."""
