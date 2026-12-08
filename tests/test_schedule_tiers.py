@@ -202,6 +202,35 @@ def test_a_no_agent_script_job_is_t3() -> None:
     assert tier.reason == "runs a script"
 
 
+def test_a_script_monitor_is_t3() -> None:
+    """A monitor may be a script path; Monitor.check runs it before every
+    occurrence through the ScriptRunner, so it is script execution."""
+    tier = job_tier(
+        _spec(execution=ExecutionSpec(enabled_toolsets=[], monitor="check.py")),
+        delivery_plan=_plan(_telegram()),
+        failure_delivery_plan=_plan(_telegram()),
+        turn=_origin_turn(),
+    )
+    assert tier.tier == T3
+    assert tier.reason == "runs a monitor script"
+
+
+def test_a_url_monitor_is_t3() -> None:
+    """A URL monitor is network egress even when the tool scope is read-only."""
+    tier = job_tier(
+        _spec(
+            execution=ExecutionSpec(
+                enabled_toolsets=[], monitor="https://example.com/feed"
+            )
+        ),
+        delivery_plan=_plan(_telegram()),
+        failure_delivery_plan=_plan(_telegram()),
+        turn=_origin_turn(),
+    )
+    assert tier.tier == T3
+    assert tier.reason == "monitors a URL (network egress)"
+
+
 @pytest.mark.parametrize("name", ["search", "web", "vision"])
 def test_an_mcp_server_named_like_a_read_only_toolset_still_forces_t3(name) -> None:
     """The name is not the capability: server "web" is MCP, not web access."""
@@ -293,6 +322,43 @@ def test_a_job_the_user_did_not_ask_for_is_t2_not_t1() -> None:
     assert tier.reason == "nobody asked for it in this turn"
 
 
+def test_a_negated_request_never_grounds_the_job() -> None:
+    """"Don't water the plants" is the opposite of asking for the job."""
+    turn = _origin_turn(request="Don't water the plants.")
+    assert user_asked_for_job(turn, _spec()) is False
+    tier = job_tier(
+        _spec(),
+        delivery_plan=_plan(_telegram()),
+        failure_delivery_plan=_plan(_telegram()),
+        turn=turn,
+    )
+    assert tier.tier == T2
+
+
+def test_a_bare_question_never_grounds_an_imperative() -> None:
+    assert user_asked_for_job(
+        _origin_turn(request="Should I water the plants?"), _spec()
+    ) is False
+    # A requestive question is still a request.
+    assert user_asked_for_job(
+        _origin_turn(request="Can you water the plants every day?"), _spec()
+    ) is True
+
+
+def test_a_statement_without_a_scheduling_cue_never_grounds_the_job() -> None:
+    assert user_asked_for_job(
+        _origin_turn(request="The plants need water."), _spec()
+    ) is False
+
+
+def test_a_reordered_bag_of_words_never_grounds_the_job() -> None:
+    """Contiguous phrasing: words picked from different sentences are not a
+    request for this job."""
+    assert user_asked_for_job(
+        _origin_turn(request="Every day: plants first, then water."), _spec()
+    ) is False
+
+
 def test_generated_turns_never_count_as_the_user_asking() -> None:
     """Scheduled, agent and goal turns carry generated prompts, not requests."""
     for source, principal in (
@@ -333,3 +399,10 @@ def test_only_a_live_user_turn_records_its_text_as_a_user_request() -> None:
             principal=source, channel=source, surface=source, source=source
         )
         assert LeoApp._record_user_request(generated, "objective").user_request is None
+    # A goal continuation re-enters through the ordinary chat machinery with
+    # source="chat"; its generated prompt must still never be recorded.
+    goal = TurnContext(
+        principal="goal", channel="cli", surface="cli", source="chat",
+        origin="goal",
+    )
+    assert LeoApp._record_user_request(goal, "keep working on the goal").user_request is None

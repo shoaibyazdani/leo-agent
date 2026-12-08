@@ -19,7 +19,7 @@ import re
 from dataclasses import dataclass
 from typing import Any, Iterable
 
-from ..contracts import TurnContext
+from ..contracts import TurnContext, is_internal_principal
 from .delivery import DeliveryPlan
 from .domain import ScheduleSpec
 
@@ -54,16 +54,6 @@ READ_ONLY_TOOLSETS = frozenset(
 # unattended and delegated-agent turns carry generated text, not the
 # operator's own request.
 _LIVE_USER_SOURCES = frozenset({"chat", "gateway", "api", "cli", "web", "tui", "operator"})
-_INTERNAL_PRINCIPAL_PREFIXES = (
-    "agent",
-    "automation",
-    "scheduler",
-    "worker",
-    "system",
-    "goal",
-    "scheduled",
-    "subagent",
-)
 
 _WORD = re.compile(r"[a-z0-9]+")
 # Words that describe the act of scheduling rather than the job content.
@@ -74,6 +64,27 @@ _STOP_WORDS = frozenset(
         "every", "day", "week", "hour", "minute", "tomorrow", "today", "tonight",
         "will", "can", "could", "would", "should", "let", "know", "about",
     }
+)
+
+# A message can schedule something only if it reads like a request to do so.
+# "The plants need water" is a statement, not an instruction to act later.
+_SCHEDULING_CUE = re.compile(
+    r"\b(?:please|remind|schedule|recurring|repeat|every|each|daily|weekly|"
+    r"hourly|monthly|yearly|annually|cron|at|after|before|in|once|later|"
+    r"tomorrow|today|tonight|check|watch|monitor|notify|alert)\b",
+    re.IGNORECASE,
+)
+# A negated message is not a request for the job it names: "Don't water the
+# plants" must never ground "Water the plants". Fail closed to T2 (ask).
+_NEGATION = re.compile(
+    r"\b(?:not|never|without|stop|cancel|skip|avoid|"
+    r"don'?t|doesn'?t|won'?t|shouldn'?t|isn'?t|aren'?t)\b",
+    re.IGNORECASE,
+)
+# A bare question ("Should I water the plants?") is not an imperative request.
+# These markers turn a question into one ("can you water ...?").
+_REQUESTIVE = re.compile(
+    r"\b(?:please|can|could|would|will|remind|schedule)\b", re.IGNORECASE
 )
 
 
@@ -88,20 +99,32 @@ class JobTier:
         return {"tier": self.tier, "tier_reason": self.reason}
 
 
-def _tokens(text: Any) -> set[str]:
-    return {
+def _ordered_tokens(text: Any) -> list[str]:
+    """Content words in the order they were written (for contiguous matching)."""
+    return [
         word
         for word in _WORD.findall(str(text or "").lower())
         if len(word) >= 3 and word not in _STOP_WORDS
-    }
+    ]
 
 
-def _job_tokens(spec: ScheduleSpec) -> set[str]:
-    """The job's own content, in the user's vocabulary."""
-    tokens = _tokens(spec.prompt)
-    if tokens:
-        return tokens
-    return _tokens(str(spec.name or "").replace("-", " ").replace("_", " "))
+def _contains_contiguous(haystack: list[str], needle: list[str]) -> bool:
+    """True when ``needle`` appears as one unbroken phrase inside ``haystack``."""
+    if not needle:
+        return False
+    width = len(needle)
+    return any(
+        haystack[index : index + width] == needle
+        for index in range(len(haystack) - width + 1)
+    )
+
+
+def _job_phrase(spec: ScheduleSpec) -> list[str]:
+    """The job's own content as one ordered phrase."""
+    phrase = _ordered_tokens(spec.prompt)
+    if phrase:
+        return phrase
+    return _ordered_tokens(str(spec.name or "").replace("-", " ").replace("_", " "))
 
 
 def user_asked_for_job(turn: TurnContext | None, spec: ScheduleSpec) -> bool:
@@ -109,8 +132,14 @@ def user_asked_for_job(turn: TurnContext | None, spec: ScheduleSpec) -> bool:
 
     Provenance first: only a live user turn has a user message at all, and
     generated prompts from goals, schedules or subagents never qualify. Then
-    grounding: every content word of the job must appear in that message, so a
-    job that says more than the user did fails closed to T2 (ask).
+    grounding, which fails closed to T2 (ask) unless all of these hold:
+
+    - the message carries a scheduling-intent cue ("remind me ...", "every
+      day ...", "please ..."), not just the job's words;
+    - it is not negated ("Don't water the plants") and not a bare question
+      ("Should I water the plants?");
+    - the job's content words appear in it as one contiguous phrase, so a
+      bag of words picked from different sentences cannot ground the job.
     """
     if turn is None:
         return False
@@ -121,13 +150,19 @@ def user_asked_for_job(turn: TurnContext | None, spec: ScheduleSpec) -> bool:
     if source not in _LIVE_USER_SOURCES:
         return False
     principal = str(turn.principal or "").strip().lower()
-    if principal.startswith(_INTERNAL_PRINCIPAL_PREFIXES):
+    if is_internal_principal(principal):
         return False
-    wanted = _job_tokens(spec)
+    if _NEGATION.search(request):
+        return False
+    if "?" in request and not _REQUESTIVE.search(request):
+        return False
+    if not _SCHEDULING_CUE.search(request):
+        return False
+    wanted = _job_phrase(spec)
     if not wanted:
         # Nothing in the job to ground: never claim the user asked for it.
         return False
-    return wanted <= _tokens(request)
+    return _contains_contiguous(_ordered_tokens(request), wanted)
 
 
 def origin_identity(turn: TurnContext | None) -> tuple[str, str | None, str | None] | None:
@@ -230,6 +265,14 @@ def job_tier(
 
     if execution.script or execution.no_agent:
         return JobTier(T3, "runs a script")
+    if execution.monitor:
+        # A monitor is either a script the model controls (run through the
+        # ScriptRunner before every occurrence) or a URL the job fetches
+        # (network egress). Neither is a read-only, in-chat capability.
+        monitor = str(execution.monitor).strip().lower()
+        if monitor.startswith(("http://", "https://")):
+            return JobTier(T3, "monitors a URL (network egress)")
+        return JobTier(T3, "runs a monitor script")
     origin = origin_identity(turn)
     if not _plan_stays_here(delivery_plan, origin):
         return JobTier(T3, "delivers outside this chat")

@@ -311,7 +311,8 @@ class _ClaimingScheduleRouter:
                         "arguments": {
                             "name": "Water",
                             "schedule": "in 2h",
-                            "prompt": "Remind the user to drink water.",
+                            "prompt": "Drink water.",
+                            "enabled_toolsets": [],
                         },
                     }
                 ],

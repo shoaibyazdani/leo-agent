@@ -112,17 +112,20 @@ accepted: no interactive ask-for-reason flow is implemented on Telegram. Real
 free-text reasons are captured on web, TUI and API only: a web prompt, TUI's
 `/deny <id> [reason]`, or the API's `deny_reason` field.
 
-LEO follows the source project's no-card rule (Hermes, Teknium PR #158289):
-where no card can be shown, a model create or semantic edit saves at once,
-audited as `no-card save` / `no-card edit`, and a removal happens at once,
-audited as `no-card removal` — there is no approval wait and no durable
-proposal to resolve later. The model is not told to create jobs unasked on
-those surfaces, so the save only happens for a job the conversation actually
-asked for. A pending proposal replayed on a surface with no card still
-returns `approval_required` — the save-at-once rule applies to fresh creates
-and edits, not to a proposal the human has not answered. Trusted direct operator scheduling (create/patch/delete over HTTP,
-operator CLI, dashboard) stays unasked but audited as
-`api:<authenticated-principal>` or `operator:<surface>`.
+LEO follows the source project's no-card rule (Hermes, Teknium PR #158289)
+for jobs that are safe without a card: where no card can be shown, a `T1`
+model create saves at once, audited as `no-card save`, a semantic edit saves
+at once, audited as `no-card edit`, and a removal happens at once, audited as
+`no-card removal`. A `T2`/`T3` create on such a surface is never saved: the
+durable proposal stays pending (`approval_required`) for an operator decision
+and the model is told nothing was created. YOLO/approvals-off is not an
+authorization and does not change this; an explicit operator action or a live
+create grant still can. A pending proposal replayed on a surface with no card
+still returns `approval_required` - the save-at-once rule applies to fresh
+creates and edits, not to a proposal the human has not answered. Trusted
+direct operator scheduling (create/patch/delete over HTTP, operator CLI,
+dashboard) stays unasked but audited as `api:<authenticated-principal>` or
+`operator:<surface>`.
 
 A live schedule create grant still makes `schedule_create` save immediately
 with no card, in interactive turns only — it is what skips the card on an
@@ -135,15 +138,18 @@ record (never from model text) and recorded with its reason in the consent or
 creation audit row:
 
 - `T1` the user asked for it in this turn: the entry point recorded the
-  operator's own message, the job is bounded to read-only tools (or no tools),
+  operator's own message, that message carries a scheduling-intent cue and is
+  not negated or a bare question, the job's own words appear in it as one
+  contiguous phrase, the job is bounded to read-only tools (or no tools),
   delivers only to this chat / local history / the owner's home channel, and
-  has no script or model pin. A pinned job is never T1.
+  has no script, monitor or model pin. A pinned job is never T1.
 - `T2` the model suggested it: notify-only, but unasked, not approved by a
   review, or pinned to a model.
 - `T3` it acts outward: another destination (thread-aware - another thread in
-  the same chat counts), a script, MCP tools under any server name, or tools
-  beyond the read-only allowlist. An inherited tool scope is not bounded to
-  read-only, so it is T3 too.
+  the same chat counts), a script or monitor (a monitor script runs before
+  every occurrence; a monitor URL is network egress), MCP tools under any
+  server name, or tools beyond the read-only allowlist. An inherited tool
+  scope is not bounded to read-only, so it is T3 too.
 
 The tier explains the decision; it never widens authority. A card-free save
 also returns a structured `tell_user` undo line naming the durable schedule id

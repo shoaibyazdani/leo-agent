@@ -419,17 +419,22 @@ class Scheduler:
         crash leaves either the schedule with its runs or neither.
         """
         ref = str(identifier or "").strip()
+        # Exact id first: a schedule name must never shadow another schedule's
+        # id, or the undo line (which names the id) could retire the wrong row.
         row = (
-            await db.fetchone(
-                "SELECT * FROM schedules WHERE id=? OR name=? ORDER BY created_at LIMIT 1",
-                (ref, ref),
-            )
+            await db.fetchone("SELECT * FROM schedules WHERE id=?", (ref,))
             if ref
             else None
         )
+        if row is None and ref:
+            row = await db.fetchone(
+                "SELECT * FROM schedules WHERE name=? ORDER BY created_at LIMIT 1",
+                (ref,),
+            )
         if row is None:
             raise KeyError(f"unknown schedule: {ref}")
         schedule_id = str(row["id"])
+        schedule_name = str(row["name"])
         cancelled: list[str] = []
         async with db.transaction():
             fresh = await db.fetchone(
@@ -438,10 +443,13 @@ class Scheduler:
             if fresh is None:
                 raise KeyError(f"unknown schedule: {ref}")
             terminal = {status.value for status in TaskStatus if status.terminal}
+            # Both keyings are in use: current tasks carry schedule_id, legacy
+            # tasks carry only the schedule name.
             pending = await db.fetchall(
                 "SELECT id, status FROM tasks "
-                "WHERE json_extract(metadata, '$.schedule_id')=?",
-                (schedule_id,),
+                "WHERE json_extract(metadata, '$.schedule_id')=? "
+                "OR json_extract(metadata, '$.schedule')=?",
+                (schedule_id, schedule_name),
             )
             for task in pending:
                 if str(task["status"]) in terminal:

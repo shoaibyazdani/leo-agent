@@ -285,6 +285,22 @@ def surface_capabilities(surface: str | None) -> SurfaceCapabilities:
     return SURFACE_CAPABILITIES.get(key, INCAPABLE_SURFACE)
 
 
+# Principals that act for the system, not the operator. Their turns carry
+# generated text even when the transport reports a live source (a goal
+# continuation re-enters through the ordinary chat machinery), so they are
+# never the operator's own request.
+INTERNAL_PRINCIPAL_PREFIXES = (
+    "agent", "automation", "scheduler", "worker", "system", "goal",
+    "scheduled", "subagent",
+)
+
+
+def is_internal_principal(principal: str | None) -> bool:
+    """True for a system/delegated principal, never a live human one."""
+    text = str(principal or "").strip().lower()
+    return text.startswith(INTERNAL_PRINCIPAL_PREFIXES)
+
+
 class TurnContext(BaseModel):
     """Trusted, task-local facts about one turn.
 

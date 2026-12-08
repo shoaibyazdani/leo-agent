@@ -37,6 +37,7 @@ from ..contracts import (
     LIVE_AUTH_CLAIM_TTL_SECONDS,
     Decision,
     RiskLevel,
+    TaskStatus,
     TurnContext,
     current_turn_context,
     new_id,
@@ -77,7 +78,7 @@ from .proposals import (
     with_commit_meta,
 )
 from .store import ScheduleStore
-from .tiers import JobTier, job_tier
+from .tiers import T1, JobTier, job_tier, origin_identity
 
 _OPERATOR_PREFIX = "operator"
 # A turn with nobody watching cannot accept a silent, grant-backed schedule
@@ -391,8 +392,8 @@ class ScheduleService:
         pinned_model: str | None = None,
         skills: Any = None,
         adapters: Mapping[str, Any] | None = None,
-        mcp_tools: Sequence[str] | None = None,
-        mcp_servers: Sequence[str] | None = None,
+        mcp_tools: Sequence[str] | Callable[[], Sequence[str]] | None = None,
+        mcp_servers: Sequence[str] | Callable[[], Sequence[str]] | None = None,
     ) -> None:
         self.store = store
         self.scheduler = scheduler
@@ -417,9 +418,12 @@ class ScheduleService:
         self.skills = skills
         self.adapters = adapters
         # Operator-owned MCP roster: a job entry that names any of these (or an
-        # ``mcp_`` registry name) is MCP, whatever the server is called.
-        self.mcp_tools = tuple(str(item) for item in (mcp_tools or ()))
-        self.mcp_servers = tuple(str(item) for item in (mcp_servers or ()))
+        # ``mcp_`` registry name) is MCP, whatever the server is called. A
+        # callable is resolved when the tier is computed: MCP servers register
+        # their tools after this service is wired, so a snapshot taken at boot
+        # would miss them.
+        self.mcp_tools = mcp_tools or ()
+        self.mcp_servers = mcp_servers or ()
         self.approval = ApprovalService(permissions, committer=self.commit)
         # The Phase 4 resolver calls this exactly once, inside its transaction.
         if hasattr(permissions, "set_schedule_committer"):
@@ -534,12 +538,12 @@ class ScheduleService:
                 outcome = self._outcome(
                     stored, "approval_required", result.spec.name, result
                 )
-            else:
-                # Hermes (Teknium PR #158289): where no card can be shown,
-                # the job saves at once, audited — there is no approval wait
-                # and no durable proposal to resolve later. The model is not
-                # told to create jobs unasked on those surfaces, so this only
-                # fires for a job the conversation actually asked for.
+            elif tier.tier == T1:
+                # Hermes (Teknium PR #158289): where no card can be shown, a
+                # T1 job (the user asked for it in this turn and it can only
+                # read and talk back here) saves at once, audited. The tier is
+                # consulted here rather than assumed: a T2/T3 job never takes
+                # this path.
                 await self._commit_create(stored, actor=actor)
                 await self.store.update_proposal(
                     stored.id, status="committed", schedule_id=stored.schedule_id
@@ -554,6 +558,15 @@ class ScheduleService:
                 )
                 outcome = self._outcome(stored, "created", result.spec.name, result)
                 model_saved_without_card = True
+            else:
+                # No card can be shown and the job is not T1: it may act
+                # outward or nobody asked for it in this turn. Leaving the
+                # durable proposal pending is the only honest outcome - it can
+                # still be decided on a capable surface, and the model is told
+                # nothing was created. Never a silent commit.
+                outcome = self._outcome(
+                    stored, "approval_required", result.spec.name, result
+                )
         if model_saved_without_card:
             # A save nobody saw a card for must be reversible in one step. The
             # hint is structured outcome data, never scanned out of tool output,
@@ -1338,6 +1351,25 @@ class ScheduleService:
                 "The schedule changed after this removal was proposed.",
                 field="config_revision",
             )
+        # Removing the definition must also stop what it already queued: a run
+        # created before the removal would otherwise execute afterwards. Both
+        # keyings are in use - current tasks carry schedule_id, legacy tasks
+        # carry only the schedule name.
+        terminal = {status.value for status in TaskStatus if status.terminal}
+        pending = await db.fetchall(
+            "SELECT id, status FROM tasks WHERE "
+            "json_extract(metadata, '$.schedule_id')=? "
+            "OR json_extract(metadata, '$.schedule')=?",
+            (schedule_id, current.name),
+        )
+        for task in pending:
+            if str(task["status"]) in terminal:
+                continue
+            try:
+                await self.engine.cancel(str(task["id"]))
+            except ValueError:
+                # Raced to a terminal state; nothing left to cancel.
+                continue
         if self.events is not None:
             await self.events.emit(
                 "schedule.removed", schedule_id=schedule_id, name=current.name
@@ -1648,12 +1680,10 @@ class ScheduleService:
 
     def _delivery_context(self, turn: TurnContext | None) -> DeliveryContext:
         origin: Origin | None = None
-        if turn is not None:
-            origin = Origin(
-                platform=str(turn.channel or turn.surface or "chat"),
-                chat_id=str(turn.conversation_id or turn.target or turn.principal or "chat"),
-                thread_id=turn.thread_id,
-            )
+        identity = origin_identity(turn)
+        if identity is not None:
+            platform, chat_id, thread_id = identity
+            origin = Origin(platform=platform, chat_id=chat_id, thread_id=thread_id)
         return delivery_context_from_settings(
             self.settings, origin=origin, adapters=self.adapters
         )
@@ -1832,13 +1862,17 @@ class ScheduleService:
     # ------------------------------------------------------------------
     def _job_tier(self, result: CompileResult, turn: TurnContext | None) -> JobTier:
         """The capability tier of one validated create, for cards and audit."""
+
+        def roster(value: Any) -> Any:
+            return (value() if callable(value) else value) or ()
+
         return job_tier(
             result.spec,
             delivery_plan=result.delivery_plan,
             failure_delivery_plan=result.failure_delivery_plan,
             turn=turn,
-            mcp_tools=self.mcp_tools,
-            mcp_servers=self.mcp_servers,
+            mcp_tools=roster(self.mcp_tools),
+            mcp_servers=roster(self.mcp_servers),
         )
 
     def _outcome(

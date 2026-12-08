@@ -127,24 +127,21 @@ async def test_answerable_surface_presents_one_create_card(env):
     assert await db.fetchone("SELECT id FROM approvals WHERE id=?", (card["approval_id"],)) is not None
 
 
-async def test_incapable_surface_saves_at_once_audited(env):
-    """Hermes (Teknium PR #158289): where no card can be shown, the job
-    saves at once, audited — no approval wait, no proposal to resolve."""
+async def test_incapable_surface_leaves_a_t3_job_pending(env):
+    """No card can be shown and the job is not T1: the durable proposal stays
+    pending for a capable surface. It is never silently committed."""
     out = await env.service.create(
         {"name": "cli-job", "schedule": "1h", "prompt": "Check."},
         actor="chat:cli",
         turn=_chat("cli"),
     )
-    assert out["status"] == "created"
+    assert out["status"] == "approval_required"
     assert out["approval_id"] is None and out["card"] is None
-    assert await db.fetchone("SELECT id FROM schedules WHERE name='cli-job'") is not None
+    assert "tell_user" not in out
+    assert await db.fetchone("SELECT id FROM schedules WHERE name='cli-job'") is None
     assert await db.fetchall("SELECT id FROM approvals") == []
     proposal = await db.fetchone("SELECT status FROM schedule_proposals")
-    assert proposal["status"] == "committed"
-    audit = await db.fetchone(
-        "SELECT reason FROM audit_log WHERE action='schedule.created'"
-    )
-    assert audit["reason"] == "no-card save"
+    assert proposal["status"] == "pending"
 
 
 async def test_incapable_surface_edit_saves_at_once(env):
@@ -436,8 +433,9 @@ async def test_denied_card_releases_the_active_name(env):
     assert proposal["status"] == "denied"
     # The reservation no longer blocks a fresh create with the same name.
     second = await env.service.create(
-        {"name": "name", "schedule": "1h", "prompt": "b"},
-        actor="chat:web", turn=_chat("cli"),
+        {"name": "name", "schedule": "1h", "prompt": "Water the plants.",
+         "enabled_toolsets": []},
+        actor="chat:web", turn=_asked_turn(surface="cli"),
     )
     assert second["status"] == "created"
     assert await db.fetchone("SELECT id FROM schedules WHERE name='name'") is not None
@@ -616,10 +614,10 @@ async def test_run_now_creates_a_manual_task_and_cancel_stops_it(env):
 
 
 @pytest.mark.parametrize("source", ["scheduled", "unattended", "agent"])
-async def test_unattended_turn_saves_at_once_without_a_card(env, source):
-    """Hermes (Teknium PR #158289): a cron run that may schedule saves at
-    once where no card can be shown. The session grant is not inherited —
-    the audit shows the save came from the no-card rule, not the grant."""
+async def test_unattended_turn_leaves_a_job_pending_without_a_card(env, source):
+    """An unattended turn cannot show a card and is never T1, so its job stays
+    pending instead of silently saving. The session grant is not inherited:
+    the unattended-turn deny policy runs before any grant lookup."""
     first = await env.service.create(
         {"name": "one", "schedule": "1h", "prompt": "a"},
         actor="chat:web", turn=_chat("tui"),
@@ -638,15 +636,20 @@ async def test_unattended_turn_saves_at_once_without_a_card(env, source):
         {"name": "two", "schedule": "1h", "prompt": "b"},
         actor="chat:web", turn=unattended,
     )
-    assert second["status"] == "created"
+    assert second["status"] == "approval_required"
     assert second["card"] is None
-    assert await db.fetchone("SELECT id FROM schedules WHERE name='two'") is not None
+    assert await db.fetchone("SELECT id FROM schedules WHERE name='two'") is None
     assert len(await db.fetchall("SELECT id FROM approvals")) == 1
-    audit = await db.fetchone(
-        "SELECT reason FROM audit_log WHERE action='schedule.created' AND resource=?",
+    committed = await db.fetchone(
+        "SELECT status FROM schedule_proposals WHERE schedule_id=?",
+        (first["schedule_id"],),
+    )
+    pending = await db.fetchone(
+        "SELECT status FROM schedule_proposals WHERE schedule_id=?",
         (second["schedule_id"],),
     )
-    assert audit["reason"] == "no-card save"
+    assert committed["status"] == "committed"
+    assert pending["status"] == "pending"
 
 
 async def test_stay_paused_edit_commits_without_changing_enabled_state(env):
@@ -1219,13 +1222,16 @@ async def test_card_audit_records_the_capability_tier(env):
     audit = await db.fetchone(
         "SELECT metadata FROM audit_log WHERE action='schedule.consent.request'"
     )
-    assert json.loads(audit["metadata"])["tier"] == "T3"
+    consent = json.loads(audit["metadata"])
+    assert consent["tier"] == "T3"
+    assert consent["tier_reason"] == "inherits the agent's full tool scope"
 
 
 async def test_no_card_save_carries_a_structured_undo_line(env):
     out = await env.service.create(
-        {"name": "undoable", "schedule": "1h", "prompt": "Check."},
-        actor="chat:cli", turn=_chat("cli"),
+        {"name": "undoable", "schedule": "1h", "prompt": "Water the plants.",
+         "enabled_toolsets": []},
+        actor="chat:cli", turn=_asked_turn(surface="cli"),
     )
     assert out["status"] == "created"
     assert out["tell_user"] == (
@@ -1290,10 +1296,123 @@ async def test_yolo_t1_no_card_save_records_undo_and_audit(env):
     assert json.loads(row["metadata"])["tier"] == "T1"
 
 
+async def test_yolo_t3_cli_leaves_the_proposal_pending(env):
+    """YOLO/approvals-off is not an authorization: with no card surface and a
+    T3 job, nothing is saved, no undo line is offered and the durable proposal
+    stays pending."""
+    env.settings.security.approval_mode = "off"
+    out = await env.service.create(
+        {"name": "yolo-t3-cli", "schedule": "1h", "prompt": "Check."},
+        actor="chat:web", turn=_chat("cli"),
+    )
+    assert out["status"] == "approval_required"
+    assert out["card"] is None
+    assert "tell_user" not in out
+    assert await db.fetchone(
+        "SELECT id FROM schedules WHERE name='yolo-t3-cli'"
+    ) is None
+    proposal = await db.fetchone("SELECT status FROM schedule_proposals")
+    assert proposal["status"] == "pending"
+
+
+async def test_t2_cli_leaves_the_proposal_pending(env):
+    """A suggested-but-unasked job on a card-less surface waits for a decision;
+    it is not committed just because no card can be shown."""
+    out = await env.service.create(
+        {"name": "t2-cli", "schedule": "1h", "prompt": "Check.",
+         "enabled_toolsets": []},
+        actor="chat:web", turn=_chat("cli"),
+    )
+    assert out["status"] == "approval_required"
+    assert "tell_user" not in out
+    assert await db.fetchone("SELECT id FROM schedules WHERE name='t2-cli'") is None
+
+
+async def test_url_monitor_create_is_t3_on_the_card(env):
+    out = await env.service.create(
+        {"name": "watcher", "schedule": "1h", "prompt": "Check.",
+         "monitor": "https://example.com/feed"},
+        actor="chat:web", turn=_chat("tui"),
+    )
+    assert out["status"] == "approval_required"
+    row = await db.fetchone(
+        "SELECT metadata FROM approvals WHERE id=?", (out["approval_id"],)
+    )
+    metadata = json.loads(row["metadata"])
+    assert metadata["tier"] == "T3"
+    assert metadata["tier_reason"] == "monitors a URL (network egress)"
+
+
+async def test_retire_prefers_the_exact_id_over_a_schedule_named_like_it(env):
+    """A schedule name must never shadow another schedule's id: the undo line
+    names the id, and retiring it must hit that job and nothing else."""
+    victim = await _create_operator(env, name="victim", schedule="1h", prompt="a")
+    shadow = await _create_operator(
+        env, name=victim["schedule_id"], schedule="1h", prompt="b"
+    )
+    legacy = await env.engine.create("legacy run", metadata={"schedule": "victim"})
+
+    retired = await env.scheduler.retire(victim["schedule_id"])
+    assert retired["id"] == victim["schedule_id"]
+    assert retired["cancelled_runs"] == [legacy.id]
+    assert await db.fetchone(
+        "SELECT id FROM schedules WHERE id=?", (victim["schedule_id"],)
+    ) is None
+    assert await db.fetchone(
+        "SELECT id FROM schedules WHERE id=?", (shadow["schedule_id"],)
+    ) is not None
+
+
+async def test_retire_cancels_legacy_tasks_keyed_by_schedule_name(env):
+    """Older tasks carry only ``$.schedule`` (the name); retire cancels both."""
+    created = await _create_operator(env, name="legacy-key", schedule="1h", prompt="a")
+    queued = await env.engine.create("legacy run", metadata={"schedule": "legacy-key"})
+    retired = await env.scheduler.retire(created["schedule_id"])
+    assert retired["cancelled_runs"] == [queued.id]
+    assert (await env.engine.get(queued.id)).status.value == "cancelled"
+
+
+async def test_removing_a_schedule_cancels_its_pending_runs(env):
+    """Definition removal also stops queued runs, for both metadata keyings."""
+    created = await _create_operator(env, name="remove-runs", schedule="1h", prompt="a")
+    queued = await env.engine.create(
+        "queued run", metadata={"schedule_id": created["schedule_id"]}
+    )
+    legacy = await env.engine.create(
+        "legacy run", metadata={"schedule": "remove-runs"}
+    )
+    removed = await env.service.remove(
+        name="remove-runs", actor="operator:cli", turn=_operator()
+    )
+    assert removed["status"] == "removed"
+    assert (await env.engine.get(queued.id)).status.value == "cancelled"
+    assert (await env.engine.get(legacy.id)).status.value == "cancelled"
+
+
+async def test_mcp_roster_is_resolved_when_the_tier_is_computed(env):
+    """MCP tools register after the service is wired, so the roster is lazy."""
+    roster: list[str] = []
+    env.service.mcp_tools = lambda: list(roster)
+    roster.append("mcp_late_tool")
+    out = await env.service.create(
+        {"name": "late-mcp", "schedule": "1h", "prompt": "Check.",
+         "enabled_toolsets": ["mcp_late_tool"]},
+        actor="chat:web", turn=_chat("tui"),
+    )
+    assert out["status"] == "approval_required"
+    row = await db.fetchone(
+        "SELECT metadata FROM approvals WHERE id=?", (out["approval_id"],)
+    )
+    metadata = json.loads(row["metadata"])
+    assert metadata["tier"] == "T3"
+    assert metadata["tier_reason"] == "uses MCP tools"
+
+
 async def test_the_undo_line_target_retires_the_schedule_and_its_pending_runs(env):
     out = await env.service.create(
-        {"name": "undo-me", "schedule": "1h", "prompt": "Check."},
-        actor="chat:cli", turn=_chat("cli"),
+        {"name": "undo-me", "schedule": "1h", "prompt": "Water the plants.",
+         "enabled_toolsets": []},
+        actor="chat:cli", turn=_asked_turn(surface="cli"),
     )
     assert out["status"] == "created"
     assert out["tell_user"].endswith(f"/schedule remove {out['schedule_id']}")

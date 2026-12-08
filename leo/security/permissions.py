@@ -1281,7 +1281,8 @@ class PermissionManagerImpl:
                 approval_id=approval_id,
             ),
             metadata={"proposal_id": proposal_id, "digest": digest, "kind": kind,
-                      **({"tier": tier} if tier else {})},
+                      **({"tier": tier} if tier else {}),
+                      **({"tier_reason": tier_reason} if tier_reason else {})},
         )
         if self.events:
             await self.events.emit("approval.requested", **card.event_payload())

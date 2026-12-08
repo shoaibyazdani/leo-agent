@@ -21,8 +21,9 @@ from ..contracts import (
     ChatMessage, MemoryCategory, MemoryKind, MemoryRecord, MemoryScope,
     ModelRequest, RiskLevel, SURFACE_CAPABILITIES, StreamChunk,
     SurfaceCapabilities, ToolCall,
-    TurnContext, current_turn_context, new_id, reset_turn_context,
-    set_turn_context, surface_capabilities, turn_context, utcnow,
+    TurnContext, current_turn_context, is_internal_principal, new_id,
+    reset_turn_context, set_turn_context, surface_capabilities, turn_context,
+    utcnow,
 )
 from ..events import Event, EventBus
 from ..integrations.attachments import AttachmentStore
@@ -1095,15 +1096,18 @@ class LeoApp:
         pinned_provider, pinned_model = self._operator_pinned_target()
         # MCP is a capability, not a name: any registered MCP tool (category
         # ``mcp`` or an ``mcp_`` registry name) and every configured server
-        # forces a schedule job to T3, whatever the server is called.
-        mcp_tools = sorted(
-            {
-                str(spec.name)
-                for spec in specs
-                if str(getattr(spec, "category", "")) == "mcp"
-                or str(getattr(spec, "name", "")).startswith("mcp_")
-            }
-        )
+        # forces a schedule job to T3, whatever the server is called. Resolved
+        # lazily: MCP servers register their tools after this wiring runs.
+        def _mcp_tool_names() -> list[str]:
+            return sorted(
+                {
+                    str(spec.name)
+                    for spec in self.registry.list_specs()
+                    if str(getattr(spec, "category", "")) == "mcp"
+                    or str(getattr(spec, "name", "")).startswith("mcp_")
+                }
+            )
+
         mcp_config = getattr(self.settings, "mcp", None)
         mcp_servers = sorted(
             str(name) for name in (getattr(mcp_config, "servers", None) or {})
@@ -1124,7 +1128,7 @@ class LeoApp:
             pinned_model=pinned_model,
             skills=self.skills,
             adapters=getattr(getattr(self, "gateway", None), "adapters", None),
-            mcp_tools=mcp_tools,
+            mcp_tools=_mcp_tool_names,
             mcp_servers=mcp_servers,
         )
         self.permissions.set_schedule_committer(self.schedule_service.commit)
@@ -2207,6 +2211,7 @@ class LeoApp:
         persist_user: bool,
         persisted_user_row_id: int | None,
         reporter: ProgressReporter,
+        user_request_text: str | None = None,
     ) -> dict[str, Any]:
         """Consume ``ask_stream`` for a chat turn and return the final payload.
 
@@ -2230,6 +2235,7 @@ class LeoApp:
                 persist_user=persist_user,
                 persisted_user_row_id=persisted_user_row_id,
                 progress=reporter,
+                user_request_text=user_request_text,
             ):
                 kind = event.get("type")
                 if kind == "run.started":
@@ -2328,6 +2334,9 @@ class LeoApp:
             "conversation_id": payload.get("conversation_id"),
             "attachments": payload.get("attachments") or None,
             "turn": turn,
+            # The quoted reply context below is model-facing context, not the
+            # user's own request: record only what the user actually sent.
+            "user_request_text": text,
             # Without a usable ingress row id there is nothing to reuse, so the
             # turn must write its own user row rather than losing the message.
             "persist_user": ingress_row_id is None,
@@ -5023,11 +5032,16 @@ class LeoApp:
 
         Provenance, not authority: the text is what the entry point received.
         Generated prompts (scheduled runs, goal continuations, subagent
-        delegations) are excluded by source, and consumers still require a
-        live user principal before treating it as "the user asked".
+        delegations) are excluded by source and by internal principal, and
+        consumers still require a live user principal before treating it as
+        "the user asked".
         """
         source = str(getattr(turn, "source", "") or "").strip().lower()
-        if not str(text or "").strip() or source not in _USER_REQUEST_SOURCES:
+        if (
+            not str(text or "").strip()
+            or source not in _USER_REQUEST_SOURCES
+            or is_internal_principal(getattr(turn, "principal", None))
+        ):
             return turn
         return turn.model_copy(update={"user_request": str(text)})
 
@@ -5144,6 +5158,7 @@ class LeoApp:
         reply_to: str | None = None,
         persist_user: bool = True,
         persisted_user_row_id: int | None = None,
+        user_request_text: str | None = None,
     ) -> dict[str, Any]:
         """Run one blocking turn.
 
@@ -5151,6 +5166,9 @@ class LeoApp:
         inbound row (gateway ingress): the turn reuses that row instead of
         storing the same text a second time. ``persisted_user_row_id`` is the
         existing row id, kept for compaction's pending-row exclusion.
+        ``user_request_text`` overrides what is recorded as the operator's own
+        message when the model-facing text carries extra context (a quoted
+        reply) that is not the user's request.
         """
         await self.initialize()
         text = self._redact(text)
@@ -5159,7 +5177,9 @@ class LeoApp:
             turn, channel=channel, subject=subject,
             conversation_id=conversation_id,
         )
-        turn = self._record_user_request(turn, text)
+        turn = self._record_user_request(
+            turn, user_request_text if user_request_text is not None else text
+        )
         token = set_turn_context(turn)
         outcome_token = set_schedule_outcomes(ScheduleOutcomeRegistry())
         try:
@@ -5832,6 +5852,7 @@ class LeoApp:
         persist_user: bool = True,
         persisted_user_row_id: int | None = None,
         progress: ProgressReporter | None = None,
+        user_request_text: str | None = None,
     ) -> AsyncIterator[dict[str, Any]]:
         """Stream a chat turn as typed events.
 
@@ -5853,7 +5874,9 @@ class LeoApp:
             turn, channel=channel, subject=subject,
             conversation_id=conversation_id,
         )
-        turn = self._record_user_request(turn, text)
+        turn = self._record_user_request(
+            turn, user_request_text if user_request_text is not None else text
+        )
         token = set_turn_context(turn)
         outcome_token = set_schedule_outcomes(ScheduleOutcomeRegistry())
         try:
