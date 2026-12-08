@@ -347,6 +347,11 @@ def parse(text: str) -> ParsedCommand | None:
         parsed.error = "empty command; try /help"
         return parsed
     name = tokens[0].lower().lstrip("/")
+    if "@" in name:
+        # Telegram appends the bot username to a command in groups and forum
+        # topics ("/stop@termxxsbot"). The mention addresses this bot, it is
+        # not part of the command name.
+        name = name.split("@", 1)[0]
     if not _NAME_RE.match(name):
         parsed.error = f"invalid command name: {tokens[0]!r}"
         return parsed

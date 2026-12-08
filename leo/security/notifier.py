@@ -476,11 +476,17 @@ class ApprovalNotifier:
     async def _send_notice(
         self, adapter: Any, target: str, text: str,
         keyboard: dict[str, Any] | None, *, plain: bool,
+        thread_id: str | None = None,
     ) -> None:
         """Send once, with literal text on adapters that support it."""
         extra: dict[str, Any] = {}
         if keyboard is not None:
             extra["reply_markup"] = keyboard
+        if thread_id not in (None, ""):
+            # A forum topic is part of the destination: a card sent without
+            # its thread lands in the group root, away from the conversation
+            # that asked for the decision.
+            extra["thread_id"] = str(thread_id)
         if plain and self._accepts_plain(adapter.send):
             extra["plain_text"] = True
         try:
@@ -643,6 +649,8 @@ class ApprovalNotifier:
                 # Markdown interpretation of a classifier reason, and the
                 # lossless splitter for a long one.
                 plain=(channel == "telegram"),
+                # Ask in the topic the work came from, not the group root.
+                thread_id=str(payload.get("origin_thread_id") or "") or None,
             )
         except Exception as exc:  # noqa: BLE001 - never break the requesting call
             self._failed += 1
@@ -712,6 +720,26 @@ class ApprovalNotifier:
         )
 
     # -- review announcements ----------------------------------------------
+    async def _review_thread(self, payload: dict[str, Any]) -> str:
+        """Topic of the conversation a review report belongs to.
+
+        The review runs after the turn, so the live turn context is gone; the
+        conversation row still knows the channel and subject. A subject of the
+        form ``chat:topic:<id>`` (a Telegram forum topic) carries the thread.
+        """
+        conversation_id = str(payload.get("conversation_id") or "").strip()
+        if not conversation_id:
+            return ""
+        try:
+            row = await db.fetchone(
+                "SELECT subject FROM conversations WHERE id=?", (conversation_id,)
+            )
+        except Exception:  # noqa: BLE001 - routing detail, never break the review
+            return ""
+        subject = str((row["subject"] if row is not None else "") or "")
+        marker = ":topic:"
+        return subject.split(marker, 1)[1].strip() if marker in subject else ""
+
     @staticmethod
     def _review_message(payload: dict[str, Any]) -> str | None:
         """One short notice for a finished background pass, or None to stay quiet.
@@ -814,10 +842,12 @@ class ApprovalNotifier:
             # Skill ids are slugs. Telegram's Markdown would eat the underscores
             # and the line would read "installscriptdiagnosis", so the notice is
             # carried as literal text on adapters that support it.
+            thread = await self._review_thread(payload)
+            thread_kwargs = {"thread_id": thread} if thread else {}
             if self._accepts_plain(adapter.send):
-                await adapter.send(target, text, plain_text=True)
+                await adapter.send(target, text, plain_text=True, **thread_kwargs)
             else:
-                await adapter.send(target, text)
+                await adapter.send(target, text, **thread_kwargs)
         except Exception as exc:  # noqa: BLE001 - never break the review
             self._failed += 1
             _LOG.warning(

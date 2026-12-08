@@ -63,25 +63,31 @@ class SkillReadNotice:
             return 30.0
 
     # -- routing ------------------------------------------------------------
-    def _destination(self, ctx: Mapping[str, Any] | None) -> tuple[str, str]:
-        """Where the line belongs: the asking chat, else the notify channel."""
+    def _destination(self, ctx: Mapping[str, Any] | None) -> tuple[str, str, str]:
+        """Where the line belongs: the asking chat, else the notify channel.
+
+        The third value is the forum topic: a notice sent without it lands in
+        the group root instead of the topic the user wrote in.
+        """
         turn = current_turn_context()
         channel = str(getattr(turn, "channel", "") or "").strip() if turn else ""
         target = str(getattr(turn, "target", "") or "").strip() if turn else ""
+        thread = str(getattr(turn, "thread_id", "") or "").strip() if turn else ""
         if not (channel and target) and isinstance(ctx, Mapping):
             origin = ctx.get("origin_context")
             if isinstance(origin, Mapping):
                 channel = str(origin.get("channel") or "").strip()
                 target = str(origin.get("target") or "").strip()
+                thread = thread or str(origin.get("thread_id") or "").strip()
         if channel and target:
-            return channel, target
+            return channel, target, thread
         notify = getattr(getattr(self.settings, "security", None), "notify", None)
         if notify is not None and bool(getattr(notify, "enabled", False)):
             channel = str(getattr(notify, "channel", "") or "").strip()
             target = str(getattr(notify, "target", "") or "").strip()
             if channel and target:
-                return channel, target
-        return "", ""
+                return channel, target, thread
+        return "", "", ""
 
     @staticmethod
     def _skip_actor(ctx: Mapping[str, Any] | None) -> bool:
@@ -100,9 +106,10 @@ class SkillReadNotice:
             return False
         if self._skip_actor(ctx):
             return False
-        channel, target = self._destination(ctx)
+        channel, target, thread = self._destination(ctx)
         if not (channel and target):
             return False
+        thread_kwargs = {"thread_id": thread} if thread else {}
         key = (channel, target, skill)
         now = time.monotonic()
         window = self._dedupe_seconds()
@@ -125,9 +132,9 @@ class SkillReadNotice:
         # text; the id itself is rendered as a title. Adapters that do not take
         # the flag fall back to keyword-less send.
         for kwargs in (
-            {"silent": silent, "plain_text": True},
-            {"silent": silent},
-            {},
+            {"silent": silent, "plain_text": True, **thread_kwargs},
+            {"silent": silent, **thread_kwargs},
+            {**thread_kwargs},
         ):
             try:
                 await send(target, text, **kwargs)

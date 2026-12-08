@@ -39,7 +39,7 @@ CRASH_LOOP_FLOOR = timedelta(seconds=60)
 
 
 async def mark_restart_pending(
-    channel: str, subject: str, *, units: list[str] | None = None, at: str | None = None
+    channel: str, subject: str, *, units: list[str] | None = None, at: str | None = None,
 ) -> None:
     """Remember who asked for the restart, so the next boot can answer them.
 
@@ -360,6 +360,17 @@ async def announce_restart_if_pending(
         return None
     channel = str(payload.get("channel") or "")
     subject = str(payload.get("subject") or "")
+    # A forum topic is part of the destination: the notice belongs where the
+    # /restart was typed, not in the group root. The subject carries it as
+    # chat:topic:<id>; an explicit thread_id wins when one was stored.
+    marker = ":topic:"
+    thread = str(
+        payload.get("thread_id")
+        or (subject.split(marker, 1)[1] if marker in subject else "")
+    ).strip()
+    if marker in subject:
+        # The adapter address is the chat, not the session key.
+        subject = subject.split(marker, 1)[0]
     if only_marker_channel is not None and channel != only_marker_channel:
         return None
 
@@ -398,7 +409,10 @@ async def announce_restart_if_pending(
     attempts = 3
     for attempt in range(1, attempts + 1):
         try:
-            await adapter.send(subject, RESTART_ANNOUNCEMENT)
+            await adapter.send(
+                subject, RESTART_ANNOUNCEMENT,
+                **({"thread_id": thread} if thread else {}),
+            )
         except Exception as exc:  # noqa: BLE001 - a boot must never fail on courtesy
             if attempt >= attempts:
                 _LOG.warning(

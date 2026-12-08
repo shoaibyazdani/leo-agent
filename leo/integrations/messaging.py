@@ -571,7 +571,7 @@ class MessagingAdapter:
     def verify_webhook(self, payload: Any, headers: HeaderMap = None, *, raw_body: bytes | None = None) -> bool:
         raise NotImplementedError
 
-    async def send_typing(self, target: str) -> None:
+    async def send_typing(self, target: str, thread_id: str | None = None) -> None:
         """Best-effort 'is typing' indicator. Channels without one do nothing."""
         return None
 
@@ -782,7 +782,17 @@ class TelegramAdapter(MessagingAdapter):
             except httpx.HTTPError as exc:
                 raise MessagingError(f"telegram media failed: {type(exc).__name__}") from None
         if response.status_code >= 400:
-            raise MessagingError(f"telegram media failed: HTTP {response.status_code}")
+            # Telegram's description names the real cause (bad file, caption
+            # entities, wrong chat, ...). "HTTP 400" alone leaves the operator
+            # guessing, and this line never contains the token.
+            try:
+                description = str((response.json() or {}).get("description") or "")
+            except ValueError:
+                description = ""
+            detail = f": {description[:200]}" if description else ""
+            raise MessagingError(
+                f"telegram media failed: HTTP {response.status_code}{detail}"
+            )
         try:
             body = response.json()
         except ValueError as exc:
@@ -814,7 +824,7 @@ class TelegramAdapter(MessagingAdapter):
     supports_threaded_text = True
     supports_threaded_media = True
 
-    async def send_typing(self, target: str) -> None:
+    async def send_typing(self, target: str, thread_id: str | None = None) -> None:
         """Best-effort sendChatAction(typing); never raises to the caller.
 
         A failed hint is cosmetic and must not reach the reply path, so the
@@ -826,8 +836,11 @@ class TelegramAdapter(MessagingAdapter):
             if not token:
                 return None
             url = f"{self.API_BASE}/bot{token}/sendChatAction"
+            payload: dict[str, Any] = {"chat_id": str(target), "action": "typing"}
+            if thread_id:
+                payload["message_thread_id"] = str(thread_id)
             response = await self._http().post(
-                url, json={"chat_id": str(target), "action": "typing"}, timeout=self.timeout
+                url, json=payload, timeout=self.timeout
             )
             if response.status_code >= 400:
                 _LOG.warning("telegram typing failed", extra={
@@ -1114,11 +1127,19 @@ class TelegramAdapter(MessagingAdapter):
             attachments = self._attachments_from_message(message)
             body = str(message.get("text") or message.get("caption") or "")
             if not body.strip() and not attachments:
-                # A sticker, GIF or video carries no text and no descriptor of its
-                # own, so it used to enter the gateway as "". The operator saw the
-                # agent answer nothing at all, which reads as a dead bot. Name the
-                # media instead of staying silent.
-                body = _unsupported_media_label(message)
+                created = message.get("forum_topic_created")
+                if isinstance(created, dict):
+                    # Creating a forum topic sends only this service message, so
+                    # the first turn of every topic used to be "". Treat it as a
+                    # feature: open the topic with a real greeting instead of
+                    # answering an empty message.
+                    body = "New topic, fresh start \U0001F440 What are we building?"
+                else:
+                    # A sticker, GIF or video carries no text and no descriptor of
+                    # its own, so it used to enter the gateway as "". The operator
+                    # saw the agent answer nothing at all, which reads as a dead
+                    # bot. Name the media instead of staying silent.
+                    body = _unsupported_media_label(message)
             chat = message.get("chat") if isinstance(message.get("chat"), dict) else {}
             # The numeric id is the admission identity and the chat id is the
             # session key; the username is only a display label.
@@ -1232,6 +1253,9 @@ class TelegramAdapter(MessagingAdapter):
     # fetches and normalizes. Duplicating the check would give two sources of
     # truth for who may talk to LEO.
     _cursor: int | None = None
+    # Count of updates the platform dropped since the last confirmed offset.
+    # Read and cleared by the inbound loop, which tells the operator.
+    _gap_notice: int = 0
 
     async def poll(self, state: TransportState | None = None) -> list[NormalizedMessage]:
         token = credential("TELEGRAM_BOT_TOKEN")
@@ -1267,13 +1291,18 @@ class TelegramAdapter(MessagingAdapter):
                     # A confirmed offset followed by a higher id means the
                     # platform dropped the updates between them. Say so rather
                     # than presenting a silent hole as a clean poll.
+                    missing = update_id - offset
                     _LOG.warning(
                         "poll gap: %s update(s) missing between %s and %s",
-                        update_id - offset,
+                        missing,
                         offset,
                         update_id,
                         extra={"channel": self.channel, "kind": "transport_gap"},
                     )
+                    # Tell the operator in the chat too: those messages are
+                    # gone (Telegram never re-sends them) and silence made a
+                    # lost message look like a message LEO ignored.
+                    self._gap_notice = missing
                 latest = update_id + 1 if latest is None else max(latest, update_id + 1)
                 self._cursor = update_id + 1
         if state is not None and latest is not None:

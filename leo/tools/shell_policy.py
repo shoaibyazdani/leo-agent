@@ -607,19 +607,22 @@ def _sqlite_tier(args: list[str]) -> tuple[RiskLevel, str]:
 
 
 def _http_tier(name: str, args: list[str]) -> tuple[RiskLevel, str]:
+    # An external host is no longer a reason to ask: the operator's rule is
+    # that ordinary web requests run without an approval prompt. Destructive
+    # shapes are still caught elsewhere (`curl ... | sh` is a hardline deny),
+    # and a download/post stays MEDIUM because it writes to disk or remote state.
     hosts = _url_hosts(" ".join(args))
-    if hosts:
-        return RiskLevel.HIGH, f"{name} sends a request to an external host ({hosts[0]})"
     remote_targets = [
         arg for arg in args
         if not arg.startswith("-") and "." in arg and "/" not in arg
     ]
     if not any(arg for arg in args if not arg.startswith("-")):
         return RiskLevel.HIGH, f"{name} has no explicit local target"
-    if remote_targets and not _host_is_local(remote_targets[0]):
-        return RiskLevel.HIGH, f"{name} sends a request to an external host ({remote_targets[0]})"
     if any(arg == flag or arg.startswith(flag + "=") for arg in args for flag in _HTTP_WRITE_FLAGS):
         return RiskLevel.MEDIUM, f"{name} downloads or posts"
+    if hosts or remote_targets:
+        host = hosts[0] if hosts else remote_targets[0]
+        return RiskLevel.LOW, f"{name} fetches from {host}"
     return RiskLevel.LOW, f"{name} fetch"
 
 

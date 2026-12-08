@@ -137,8 +137,9 @@ class MemoryChangeNotice:
         turn = current_turn_context()
         channel = str(getattr(turn, "channel", "") or "").strip() if turn else ""
         target = str(getattr(turn, "target", "") or "").strip() if turn else ""
+        thread = str(getattr(turn, "thread_id", "") or "").strip() if turn else ""
         if channel and target:
-            return channel, target, ""
+            return channel, target, thread, ""
         route_error = ""
         conversation_id = self._conversation_id(payload)
         if conversation_id:
@@ -158,15 +159,23 @@ class MemoryChangeNotice:
                 channel = str(row["channel"] or "").strip()
                 target = str(row["subject"] or "").strip()
                 if channel and target:
-                    return channel, target, ""
+                    # A topic conversation's subject is chat:topic:<id>; the
+                    # notice belongs in that topic, not the group root.
+                    marker = ":topic:"
+                    thread = (
+                        target.split(marker, 1)[1].strip()
+                        if marker in target else ""
+                    )
+                    return channel, target, thread, ""
         notify = getattr(getattr(self.settings, "security", None), "notify", None)
         if notify is not None and bool(getattr(notify, "enabled", False)):
             return (
                 str(getattr(notify, "channel", "") or "").strip(),
                 str(getattr(notify, "target", "") or "").strip(),
+                thread,
                 route_error,
             )
-        return "", "", route_error
+        return "", "", thread, route_error
 
     # -- sending ------------------------------------------------------------
     async def on_changed(self, event: Any) -> bool:
@@ -189,7 +198,7 @@ class MemoryChangeNotice:
                        extra={"reason": "not-newsworthy",
                               "action": payload.get("action")})
             return False
-        channel, target, route_error = await self._destination(payload)
+        channel, target, thread, route_error = await self._destination(payload)
         if not (channel and target):
             self.skipped += 1
             reason = "route-lookup-failed" if route_error else "no-destination"
@@ -230,7 +239,12 @@ class MemoryChangeNotice:
                              "action": payload.get("action")})
             return False
         silent = bool(getattr(self.config, "silent", True))
-        for kwargs in ({"silent": silent, "plain_text": True}, {"silent": silent}, {}):
+        thread_kwargs = {"thread_id": thread} if thread else {}
+        for kwargs in (
+            {"silent": silent, "plain_text": True, **thread_kwargs},
+            {"silent": silent, **thread_kwargs},
+            {**thread_kwargs},
+        ):
             try:
                 await send(target, text, **kwargs)
             except TypeError:

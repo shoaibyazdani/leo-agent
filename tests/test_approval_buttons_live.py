@@ -597,8 +597,8 @@ async def test_a_hardline_approval_is_not_remembered_for_the_task(env) -> None:
 _HIGH_REASON_COMMANDS = (
     "rm -rf /", "echo $(rm -rf build)", "echo x > .env", "echo x > /etc/x",
     "systemctl reboot", "systemctl frobnicate", "sqlite3",
-    "curl https://example.invalid", "curl -s", "curl example.invalid",
-    "wget https://example.invalid", "awk 'BEGIN { system(\"id\") }'",
+    "curl -s",
+    "awk 'BEGIN { system(\"id\") }'",
     "git push --force origin main", "git push --force-with-lease origin main", "git rm -r foo", "systemctl restart nginx", "systemctl stop nginx",
     "git branch -D old", "git checkout -- README.md", "pip uninstall foo",
     "chmod -R 777 .", "cp a $OUTSIDE/x", 'cp a "/tmp/x\x00y"',

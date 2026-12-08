@@ -1327,6 +1327,11 @@ class LearningEngine:
             confidence=current.confidence,
             tags=current.tags,
             supersedes=list(current.supersedes),
+            # The chat (or forum topic) this note was learned from. The memory
+            # notice routes by it after the turn context is gone; without it
+            # the notice falls back to the operator's main chat and appears in
+            # the wrong place.
+            conversation_id=current.conversation_id,
         )
         try:
             saved = await self.store.add(record)

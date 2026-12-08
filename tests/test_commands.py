@@ -88,6 +88,18 @@ def test_parse_rejects_prose_empty_command_bad_name_and_unbalanced_quotes():
         assert parsed is not None and parsed.error, text
 
 
+def test_parse_strips_telegram_bot_mention_from_the_command_name():
+    """In groups and forum topics Telegram sends "/stop@termxxsbot"."""
+    parsed = parse("/stop@termxxsbot")
+    assert parsed is not None and not parsed.error
+    assert parsed.name == "stop"
+    assert parsed.argv == []
+    parsed = parse("/model@termxxsbot subq-savant-1.4-free")
+    assert parsed is not None and not parsed.error
+    assert parsed.name == "model"
+    assert parsed.argv == ["subq-savant-1.4-free"]
+
+
 def test_parser_never_expands_shell_metacharacters():
     parsed = parse('/memory add "a; rm -rf / && echo $HOME"')
     assert parsed.argv == ["add", "a; rm -rf / && echo $HOME"]

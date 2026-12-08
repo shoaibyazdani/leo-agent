@@ -179,6 +179,7 @@ REVIEWED_ALLOWLIST: dict[str, dict[str, str]] = {
         "1413": "only=openai key|assigned secret: synthetic fixture at its current line",
     },
     "leo/tools/shell_policy.py": {
+        "951": "only=assigned secret: a classifier helper's local variable holding a reason string, never a credential",
         "938": "only=assigned secret: variable naming a classifier helper result (a reason string, never a credential)",
     },
     "tests/test_tools_webhook.py": {"33": "test fixture"},

@@ -49,6 +49,30 @@ async def test_telegram_typing_posts_send_chat_action(monkeypatch):
     assert "100000001" in body and "typing" in body
 
 
+async def test_telegram_typing_carries_the_topic_thread_id(monkeypatch):
+    """Forum topics: sendChatAction is scoped only with message_thread_id."""
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "token")
+    requests: list[httpx.Request] = []
+    adapter = _telegram(requests)
+
+    await adapter.send_typing("-1006008898877", thread_id="42")
+
+    assert len(requests) == 1
+    body = requests[0].content.decode()
+    assert "message_thread_id" in body and "42" in body
+
+
+async def test_telegram_typing_without_thread_stays_plain(monkeypatch):
+    """Non-topic chats must not receive a spurious message_thread_id."""
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "token")
+    requests: list[httpx.Request] = []
+    adapter = _telegram(requests)
+
+    await adapter.send_typing("100000001")
+
+    assert "message_thread_id" not in requests[0].content.decode()
+
+
 async def test_base_adapter_typing_is_a_no_op(monkeypatch):
     """The Telegram HTTP implementation must not leak into the base adapter."""
     monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "token")
