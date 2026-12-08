@@ -11,6 +11,8 @@ import inspect
 import json
 import logging
 import sqlite3
+import threading
+import weakref
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -62,6 +64,128 @@ class _TransactionState:
 _active_transaction: ContextVar[_TransactionState | None] = ContextVar(
     "leo_active_transaction", default=None
 )
+
+
+# -- connection pool ---------------------------------------------------------
+# aiosqlite runs every connection on its own OS thread. Connecting once per
+# statement therefore churns threads and makes SQLite re-read the schema pages
+# of a large database on every call. Idle connections are kept per event loop
+# and per access mode instead:
+#
+# * ``auto``    - the plain helper connection used by :func:`connection`.
+# * ``immediate`` - connections owned by an explicit BEGIN IMMEDIATE block.
+#
+# A connection is still checked out by exactly one caller at a time; pooling
+# only removes the connect/close cost between calls. Connections are never
+# reused across event loops because aiosqlite futures are loop-bound, and never
+# across database paths.
+_POOL_MAX_IDLE = 8
+_MODE_AUTO = "auto"
+_MODE_IMMEDIATE = "immediate"
+_pool_lock = threading.Lock()
+_idle_connections: (
+    "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, dict[tuple[str, str], list[aiosqlite.Connection]]]"
+) = weakref.WeakKeyDictionary()
+
+
+def _stop_connections(connections: "list[aiosqlite.Connection]") -> None:
+    for conn in connections:
+        try:
+            conn.stop()
+        except Exception:  # noqa: BLE001 - best-effort cleanup
+            _log.debug("idle connection stop failed", exc_info=True)
+
+
+def _prune_pools() -> None:
+    """Stop idle connections that can no longer be reused.
+
+    A connection is unusable when its event loop is closed (tests and embedded
+    hosts create a fresh loop per scenario) or when the database path changed
+    since it was opened. Without this, finished loops and old databases would
+    keep their aiosqlite worker threads alive until process exit.
+    """
+    current = str(_db_path) if _db_path is not None else None
+    stopped: list[aiosqlite.Connection] = []
+    with _pool_lock:
+        for loop in list(_idle_connections):
+            pools = _idle_connections[loop]
+            if loop.is_closed():
+                _idle_connections.pop(loop)
+                for bucket in pools.values():
+                    stopped.extend(bucket)
+                continue
+            if current is None:
+                continue
+            for key in list(pools):
+                if key[0] != current:
+                    stopped.extend(pools.pop(key))
+    _stop_connections(stopped)
+
+
+def _take_connection(mode: str) -> aiosqlite.Connection | None:
+    """Check out an idle connection for this loop/path/mode, if one exists."""
+    _prune_pools()
+    loop = asyncio.get_running_loop()
+    key = (str(get_db_path()), mode)
+    with _pool_lock:
+        bucket = _idle_connections.get(loop, {}).get(key)
+        return bucket.pop() if bucket else None
+
+
+def _return_connection(conn: aiosqlite.Connection, mode: str, path: str) -> bool:
+    """Return a healthy connection to the pool; False means the caller closes it."""
+    if path != str(get_db_path()):
+        # The database changed while this connection was checked out; it can
+        # never be reused for the new path.
+        return False
+    loop = asyncio.get_running_loop()
+    with _pool_lock:
+        bucket = _idle_connections.setdefault(loop, {}).setdefault((path, mode), [])
+        if len(bucket) >= _POOL_MAX_IDLE:
+            return False
+        bucket.append(conn)
+        return True
+
+
+def _stop_idle_at_exit() -> None:
+    """Stop pooled worker threads before the interpreter joins them.
+
+    aiosqlite threads are non-daemon: a process with an idle pooled connection
+    would wait for it forever. ``stop`` only queues a close, so this stays
+    non-blocking; the worker thread closes its sqlite connection and exits.
+    """
+    stopped: list[aiosqlite.Connection] = []
+    with _pool_lock:
+        for pool in _idle_connections.values():
+            for bucket in pool.values():
+                stopped.extend(bucket)
+        _idle_connections.clear()
+    _stop_connections(stopped)
+
+
+# ``threading._register_atexit`` callbacks run inside ``threading._shutdown``
+# *before* non-daemon threads are joined (this is how ThreadPoolExecutor exits
+# cleanly). A plain ``atexit`` hook runs too late and the process would hang.
+_register_thread_exit = getattr(threading, "_register_atexit", None)
+if _register_thread_exit is not None:
+    _register_thread_exit(_stop_idle_at_exit)
+
+
+async def close_pool() -> int:
+    """Close idle pooled connections owned by the running event loop."""
+    loop = asyncio.get_running_loop()
+    with _pool_lock:
+        pools = _idle_connections.pop(loop, {})
+    closed = 0
+    for bucket in pools.values():
+        while bucket:
+            conn = bucket.pop()
+            try:
+                await conn.close()
+                closed += 1
+            except Exception:  # noqa: BLE001 - shutdown must not fail
+                _log.debug("pooled connection close failed", exc_info=True)
+    return closed
 
 SCHEMA = """
 PRAGMA foreign_keys=ON;
@@ -422,8 +546,14 @@ _FTS_BACKFILL_KEY = "messages_fts_backfilled"
 
 def set_db_path(path: str | Path) -> None:
     global _db_path
-    _db_path = Path(path).expanduser().resolve()
+    target = Path(path).expanduser().resolve()
+    changed = _db_path is not None and _db_path != target
+    _db_path = target
     _db_path.parent.mkdir(parents=True, exist_ok=True)
+    if changed:
+        # Pooled connections are keyed by path, but keeping a previous
+        # database's threads alive for the rest of the process is waste.
+        _prune_pools()
 
 
 def get_db_path() -> Path:
@@ -439,22 +569,40 @@ def database_path_configured() -> bool:
 
 @asynccontextmanager
 async def connection() -> AsyncIterator[aiosqlite.Connection]:
-    conn = await aiosqlite.connect(get_db_path(), timeout=10.0)
+    path = str(get_db_path())
+    conn = _take_connection(_MODE_AUTO)
+    fresh = conn is None
+    if fresh:
+        conn = await aiosqlite.connect(get_db_path(), timeout=10.0)
+    reusable = False
+    ready = not fresh
     try:
-        conn.row_factory = sqlite3.Row
-        await conn.execute("PRAGMA foreign_keys=ON")
-        await conn.execute("PRAGMA busy_timeout=5000")
-        try:
-            yield conn
-            await conn.commit()
-        except BaseException:
-            await conn.rollback()
-            raise
+        if fresh:
+            # Inside the try: a PRAGMA failure must close the new connection
+            # (and its worker thread) instead of leaking it.
+            conn.row_factory = sqlite3.Row
+            await conn.execute("PRAGMA foreign_keys=ON")
+            await conn.execute("PRAGMA busy_timeout=5000")
+        ready = True
+        yield conn
+        await conn.commit()
+        reusable = True
+    except BaseException:
+        if ready:
+            try:
+                await conn.rollback()
+                reusable = True
+            except BaseException:  # noqa: BLE001 - a broken connection is discarded
+                _log.debug("rollback failed; discarding pooled connection", exc_info=True)
+        raise
     finally:
-        # Always close, even when PRAGMA setup raises before the inner try is
-        # entered; otherwise a locked/erroring DB leaks connections (and their
-        # aiosqlite worker threads) under stress.
-        await conn.close()
+        if not (reusable and _return_connection(conn, _MODE_AUTO, path)):
+            # Close on error or when the pool is full; a close failure must
+            # never mask the caller's exception.
+            try:
+                await conn.close()
+            except BaseException:  # noqa: BLE001
+                _log.debug("connection close failed", exc_info=True)
 
 
 @asynccontextmanager
@@ -498,18 +646,27 @@ async def transaction() -> AsyncIterator[aiosqlite.Connection]:
             own_state.depth -= 1
         return
 
-    conn = await aiosqlite.connect(
-        # isolation_level=None must be set at connect time: it is applied on
-        # aiosqlite's worker thread, so explicit BEGIN/COMMIT control is safe.
-        get_db_path(), timeout=10.0, isolation_level=None
-    )
+    path = str(get_db_path())
+    conn = _take_connection(_MODE_IMMEDIATE)
+    fresh = conn is None
+    if fresh:
+        conn = await aiosqlite.connect(
+            # isolation_level=None must be set at connect time: it is applied on
+            # aiosqlite's worker thread, so explicit BEGIN/COMMIT control is safe.
+            get_db_path(), timeout=10.0, isolation_level=None
+        )
     state = _TransactionState(conn=conn, owner=asyncio.current_task())
     token = _active_transaction.set(state)
     callbacks: list[Callable[[], Any]] = []
+    reusable = False
+    ready = not fresh
     try:
-        conn.row_factory = sqlite3.Row
-        await conn.execute("PRAGMA foreign_keys=ON")
-        await conn.execute("PRAGMA busy_timeout=5000")
+        if fresh:
+            # Inside the try: setup failure must close the connection.
+            conn.row_factory = sqlite3.Row
+            await conn.execute("PRAGMA foreign_keys=ON")
+            await conn.execute("PRAGMA busy_timeout=5000")
+        ready = True
         try:
             await conn.execute("BEGIN IMMEDIATE")
             yield conn
@@ -517,18 +674,24 @@ async def transaction() -> AsyncIterator[aiosqlite.Connection]:
             state.callbacks.clear()
             try:
                 await conn.execute("ROLLBACK")
+                reusable = True
             except Exception:  # noqa: BLE001 - rollback is best-effort cleanup
                 pass
             raise
         else:
             await conn.execute("COMMIT")
-            # Capture and clear before the connection closes; callbacks run
-            # after the write lock is released, never before commit.
+            reusable = True
+            # Capture and clear before the connection is released; callbacks
+            # run after the write lock is released, never before commit.
             callbacks, state.callbacks = list(state.callbacks), []
     finally:
         _active_transaction.reset(token)
-        # See connection(): never leak the connection if PRAGMA/BEGIN fails.
-        await conn.close()
+        if not (reusable and _return_connection(conn, _MODE_IMMEDIATE, path)):
+            # See connection(): never leak the connection if BEGIN/COMMIT fails.
+            try:
+                await conn.close()
+            except BaseException:  # noqa: BLE001 - never mask the caller's error
+                _log.debug("transaction connection close failed", exc_info=True)
     await _run_callbacks(callbacks)
 
 
