@@ -381,6 +381,23 @@ CREATE INDEX IF NOT EXISTS idx_metrics_name_ts ON metrics(name, ts);
 CREATE TABLE IF NOT EXISTS kv (
   key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS team_items (
+  id TEXT PRIMARY KEY, source TEXT NOT NULL, external_key TEXT NOT NULL,
+  kind TEXT NOT NULL, state TEXT NOT NULL, title TEXT, url TEXT,
+  priority TEXT NOT NULL DEFAULT 'P2', fixer_agent_id TEXT, reviewer_agent_id TEXT,
+  head_sha TEXT, reviewed_sha TEXT, round INTEGER NOT NULL DEFAULT 0,
+  payload TEXT NOT NULL DEFAULT '{}', created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+  UNIQUE(source, external_key)
+);
+CREATE INDEX IF NOT EXISTS idx_team_items_state ON team_items(state, updated_at);
+CREATE TABLE IF NOT EXISTS team_events (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, item_id TEXT NOT NULL, at TEXT NOT NULL,
+  kind TEXT NOT NULL, actor TEXT, detail TEXT, data TEXT, dedupe_key TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_team_events_item ON team_events(item_id, id);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_team_events_dedupe
+  ON team_events(item_id, dedupe_key) WHERE dedupe_key IS NOT NULL;
 """
 
 # Execute schema statements one at a time instead of via ``executescript``.
