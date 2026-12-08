@@ -55,10 +55,5 @@ def _topic_created(name: str = "Github expert", thread_id: int = 42) -> dict:
 def test_a_new_topic_opens_with_a_greeting_not_an_empty_turn(adapter) -> None:
     messages = adapter._messages_from_updates([_topic_created()])
     assert len(messages) == 1
-    assert messages[0].text == "New topic \u201cGithub expert\u201d \u2014 what are we building?"
+    assert messages[0].text == "New topic, fresh start \U0001F440 What are we building?"
     assert messages[0].thread == "42"
-
-
-def test_a_nameless_topic_still_gets_a_real_message(adapter) -> None:
-    messages = adapter._messages_from_updates([_topic_created(name="")])
-    assert messages[0].text == "New topic \u2014 what are we building?"

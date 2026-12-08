@@ -1131,13 +1131,9 @@ class TelegramAdapter(MessagingAdapter):
                 if isinstance(created, dict):
                     # Creating a forum topic sends only this service message, so
                     # the first turn of every topic used to be "". Treat it as a
-                    # feature: open the topic with a real greeting, named after
-                    # the topic, instead of answering an empty message.
-                    title = str(created.get("name") or "").strip()
-                    body = (
-                        f"New topic \u201c{title}\u201d \u2014 what are we building?"
-                        if title else "New topic \u2014 what are we building?"
-                    )
+                    # feature: open the topic with a real greeting instead of
+                    # answering an empty message.
+                    body = "New topic, fresh start \U0001F440 What are we building?"
                 else:
                     # A sticker, GIF or video carries no text and no descriptor of
                     # its own, so it used to enter the gateway as "". The operator
