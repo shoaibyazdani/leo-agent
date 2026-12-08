@@ -833,7 +833,10 @@ async def test_quota_charges_only_dispatched_calls_and_expires(env):
 
 
 # --- durable, actor-scoped quotas (second remediation wave) ---
-async def test_durable_quota_survives_executor_restart(env):
+async def test_durable_quota_survives_executor_restart(env, monkeypatch):
+    # A 60s window can roll over between the two calls on a slow CI runner,
+    # which made this test flaky: pin one long window for the whole test.
+    monkeypatch.setattr(ToolExecutorImpl, "QUOTA_WINDOW_SECONDS", 3600.0)
     env.settings.security.max_tool_calls_per_task = 1
     _register(env, "durable", RiskLevel.LOW)
     call = ToolCall(name="durable", task_id="restart", actor="alice")
