@@ -30,7 +30,7 @@ import threading
 from contextlib import suppress
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Callable, Mapping, Sequence
+from typing import Any, Callable, Iterable, Mapping, Sequence
 
 from .. import db
 from ..contracts import (
@@ -79,6 +79,7 @@ from .proposals import (
     strip_commit_meta,
     with_commit_meta,
 )
+from .scan import scan_text
 from .store import ScheduleStore
 
 _OPERATOR_PREFIX = "operator"
@@ -113,6 +114,33 @@ class ScheduleServiceError(ValueError):
 
 def _fail(code: str, message: str, *, field: str | None = None) -> ScheduleServiceError:
     return ScheduleServiceError(code, message, field=field)
+
+
+def _string_leaves(value: Any) -> Iterable[str]:
+    """Every string in a model-supplied argument tree, keys included."""
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, Mapping):
+        for key, item in value.items():
+            yield from _string_leaves(key)
+            yield from _string_leaves(item)
+    elif isinstance(value, (list, tuple, set, frozenset)):
+        for item in value:
+            yield from _string_leaves(item)
+
+
+def _has_unsafe_text(value: Any) -> bool:
+    """Whether any string leaf would trip the executor's secret preflight.
+
+    The executor scans every model-supplied string of a call before its
+    handler, but a round sibling has not run through that gate when another
+    call's handler reserves it. Reserving it anyway would persist unscanned
+    arguments in a pending proposal -- and the batched card could then commit
+    a job its own call would have refused. Apply the same scan here first.
+    """
+    return any(
+        scan_text(text, scope="prompt").findings for text in _string_leaves(value)
+    )
 
 
 # One durable approval is one capability. Both the schedule service and the
@@ -707,12 +735,27 @@ class ScheduleService:
             # A sibling that already reserved (or replayed) keeps its own path.
             if await self.store.find_proposal_by_request(principal, _CREATE, entry_key):
                 continue
+            raw = (
+                # The running call's own payload is authoritative for it
+                # (the handler already stripped control fields).
+                dict(arguments)
+                if entry_key == request_key
+                else dict(entry.get("arguments") or {})
+            )
+            if entry_key != request_key and (
+                # The running call has already passed the executor preflight;
+                # a sibling has not. Scan what its call would scan -- including
+                # its request key, which batch tagging moved out of arguments
+                # but the proposal still stores.
+                _has_unsafe_text(raw)
+                or _has_unsafe_text(entry.get("request_key"))
+            ):
+                # Never reserve a job its own call would refuse. Its turn
+                # reports the refusal exactly as it would without batching.
+                continue
             try:
                 result = compiler.compile_create(
-                    # The running call's own payload is authoritative for it
-                    # (the handler already stripped control fields).
-                    dict(arguments) if entry_key == request_key
-                    else dict(entry.get("arguments") or {}),
+                    raw,
                     operator=False,
                     delivery_context=delivery_context,
                 )

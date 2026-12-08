@@ -428,3 +428,57 @@ async def test_a_job_resolved_elsewhere_cannot_be_reapproved(env):
     assert [job.status for job in stored.jobs] == ["approved", "approved", "left_out"]
     names = {row["name"] for row in await db.fetchall("SELECT name FROM schedules")}
     assert names == {"pack", "taxi"}
+
+
+# ---------------------------------------------------- sibling secret preflight
+
+SECRET = "sk-A1b2C3d4E5f6G7h8I9j0"
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("skills", [SECRET]),
+        ("enabled_toolsets", [SECRET]),
+    ],
+)
+async def test_a_sibling_with_a_secret_in_a_non_prompt_field_is_never_reserved(
+    env, field, value
+):
+    """A sibling's own executor preflight has not run yet.
+
+    Reserving it from another call's handler would persist unscanned
+    arguments and let the card commit a job its own call would refuse. It must
+    never reach the card or a proposal, in any field -- not only the prompt.
+    """
+    calls = _round_calls(
+        {"name": "pack", "schedule": "in 3h", "prompt": "Pack for Lisbon."},
+        {
+            "name": "leaky",
+            "schedule": "in 4h",
+            "prompt": "Check the deploy.",
+            field: value,
+        },
+        {"name": "checkin", "schedule": "in 5h", "prompt": "Check in online."},
+    )
+    tags = _tags(calls)
+    first = await env.service.create(
+        dict(calls[0]["arguments"]),
+        actor="chat:web",
+        turn=_chat("tui"),
+        request_key="call-1",
+        tool_call_id="call-1",
+        round_scope=tags["call-1"],
+    )
+    card = first["card"]
+    assert [job["name"] for job in card["jobs"]] == ["pack", "checkin"]
+    proposals = await db.fetchall("SELECT request_key, spec FROM schedule_proposals")
+    assert {row["request_key"] for row in proposals} == {"call-1", "call-3"}
+    assert all(SECRET not in str(row["spec"]) for row in proposals)
+
+    # Fail-closed include semantics still hold: only the shown jobs commit.
+    await _resolve(
+        env, card["approval_id"], digest=card["proposal_digest"], include=[1, 2]
+    )
+    names = {row["name"] for row in await db.fetchall("SELECT name FROM schedules")}
+    assert names == {"pack", "checkin"}
