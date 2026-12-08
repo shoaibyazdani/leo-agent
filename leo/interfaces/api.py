@@ -21,7 +21,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictInt, field_validator
 
 from .. import db
 from ..contracts import (
@@ -534,8 +534,9 @@ class ApprovalRequest(BaseModel):
     confirm_proposal_digest: str | None = None
     deny_reason: str | None = None
     # On a batched schedule card this names the 1-based jobs to keep. It is
-    # required for an allow and is never defaulted to "all".
-    include: list[int] | None = None
+    # required for an allow and is never defaulted to "all". Strict integers
+    # only: [true], ["1"] and [1.0] must be refused, not silently coerced.
+    include: list[StrictInt] | None = None
 
 
 class ApprovalAckRequest(BaseModel):

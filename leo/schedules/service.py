@@ -677,7 +677,18 @@ class ScheduleService:
         )
         deny_reason = None
         if status == "denied":
-            deny_reason = str(proposal.error or "").strip() or "left out on the schedule card"
+            deny_reason = str(proposal.error or "").strip()
+            if not deny_reason or deny_reason == "left out on the schedule card":
+                # A whole-card deny leaves no per-job error; the card carries
+                # the human's reason and is the honest thing to report.
+                card_row = await self._card_row_for_proposal(proposal.id)
+                card_reason = (
+                    str(card_row["deny_reason"] or "").strip()
+                    if card_row is not None else ""
+                )
+                deny_reason = (
+                    card_reason or deny_reason or "left out on the schedule card"
+                )
         return self._finish(
             ScheduleOutcome(
                 operation=_CREATE,
@@ -689,6 +700,23 @@ class ScheduleService:
             ),
             replayed=True,
         )
+
+    async def _card_row_for_proposal(self, proposal_id: str) -> Any:
+        """The latest approval row holding *proposal_id*, whatever its status."""
+        row = await db.fetchone(
+            "SELECT * FROM approvals WHERE proposal_id=? "
+            "ORDER BY created_at DESC LIMIT 1",
+            (proposal_id,),
+        )
+        if row is None:
+            row = await db.fetchone(
+                "SELECT a.* FROM approvals a, json_each(a.card, '$.jobs') j "
+                "WHERE json_valid(a.card) "
+                "AND json_extract(j.value, '$.proposal_id')=? "
+                "ORDER BY a.created_at DESC LIMIT 1",
+                (proposal_id,),
+            )
+        return row
 
     async def _batch_card_id(self, proposal_id: str) -> str | None:
         """The pending card holding *proposal_id*, whether single or batched."""
@@ -1471,7 +1499,11 @@ class ScheduleService:
                         f"Job {job.index} has no durable proposal.",
                     )
                 if proposal.status == "committed":
-                    schedule_ids.append(str(proposal.schedule_id or ""))
+                    # A job answered elsewhere counts only when this answer
+                    # actually kept it; a left-out job is not part of the
+                    # card's committed schedule list.
+                    if int(job.index) in kept:
+                        schedule_ids.append(str(proposal.schedule_id or ""))
                     continue
                 if proposal.status != "pending":
                     # Answered elsewhere already: never re-open or re-save it.

@@ -1466,28 +1466,41 @@ class PermissionManagerImpl:
         self, approval_id: str, *, stale: bool = False,
         decline_override: str | None = None,
     ) -> Any:
-        row = await self._schedule_row(approval_id)
-        card = card_from_row(row)
-        if card.status != "pending":
-            return card
-        config = kind_config(card.kind)
-        outcome = config.stale_outcome if stale else config.timeout_outcome
-        decline = decline_override or (
-            DECLINE_MESSAGES["stale_create"]
-            if stale and card.kind == KIND_SCHEDULE_CREATE
-            else DECLINE_MESSAGES["stale_edit"]
-            if stale
-            else DECLINE_MESSAGES["timeout"]
-        )
-        now = self._now_iso()
-        await db.execute(
-            "UPDATE approvals SET status='expired', answered_at=?, "
-            "metadata=json_set(COALESCE(metadata,'{}'),'$.resolved_by',?,"
-            "'$.outcome',?,'$.decline_message',?) "
-            "WHERE id=? AND status='pending'",
-            (now, "system:expiry", outcome, decline, approval_id),
-        )
-        await self._settle_schedule_proposal(row, "expired")
+        # The whole read-check-write runs in one write transaction (reentrant
+        # when a resolver already owns one), so a concurrent human decision
+        # can neither commit between the read and the update nor be relabeled
+        # by a late expiry that wrote nothing.
+        lost_race = False
+        async with db.transaction():
+            row = await self._schedule_row(approval_id)
+            card = card_from_row(row)
+            if card.status != "pending":
+                return card
+            config = kind_config(card.kind)
+            outcome = config.stale_outcome if stale else config.timeout_outcome
+            decline = decline_override or (
+                DECLINE_MESSAGES["stale_create"]
+                if stale and card.kind == KIND_SCHEDULE_CREATE
+                else DECLINE_MESSAGES["stale_edit"]
+                if stale
+                else DECLINE_MESSAGES["timeout"]
+            )
+            now = self._now_iso()
+            updated = await db.execute(
+                "UPDATE approvals SET status='expired', answered_at=?, "
+                "metadata=json_set(COALESCE(metadata,'{}'),'$.resolved_by',?,"
+                "'$.outcome',?,'$.decline_message',?) "
+                "WHERE id=? AND status='pending'",
+                (now, "system:expiry", outcome, decline, approval_id),
+            )
+            if int(updated.rowcount or 0) == 1:
+                await self._settle_schedule_proposal(row, "expired")
+            else:
+                # A concurrent resolver won: never settle, audit or announce
+                # an expiry that did not set the terminal state.
+                lost_race = True
+        if lost_race:
+            return await self.get_schedule_card(approval_id)
         risk = RiskLevel(str(row["risk"]))
         await self._audit(
             "system:expiry", str(row["action"]), row["resource"], risk,
@@ -1625,10 +1638,15 @@ class PermissionManagerImpl:
                 kept = await self._validate_batch_include(approval_id, card, include)
             if canonical == "deny":
                 reason = _bounded_deny_reason(deny_reason) or "denied by operator"
-                deny_outcome = (
-                    f"denied \u2014 {len(card.jobs)} jobs were not created"
-                    if card.jobs else config.deny_outcome
-                )
+                # Settle first so the outcome counts what actually happened:
+                # a job already created elsewhere is not "not created".
+                settled = await self._settle_schedule_proposal(row, "denied")
+                deny_outcome = config.deny_outcome
+                if card.jobs:
+                    not_created = len(card.jobs) - int(settled.get("created", 0))
+                    deny_outcome = (
+                        f"denied \u2014 {not_created} jobs were not created"
+                    )
                 await conn.execute(
                     "UPDATE approvals SET status='denied', answered_at=?, "
                     "deny_reason=?, metadata=json_set(COALESCE(metadata,'{}'),"
@@ -1652,7 +1670,6 @@ class PermissionManagerImpl:
                         "choice": canonical, "kind": card.kind,
                     },
                 )
-                await self._settle_schedule_proposal(row, "denied")
                 resolved = await self.get_schedule_card(approval_id)
                 if self.events and resolved is not None:
                     await self.events.emit(
@@ -2249,14 +2266,21 @@ class PermissionManagerImpl:
         """
         await self._audit(actor, action, resource, risk, decision, metadata)
 
-    async def _settle_schedule_proposal(self, row: Any, status: str) -> None:
+    async def _settle_schedule_proposal(
+        self, row: Any, status: str
+    ) -> dict[str, int]:
         """Release every proposal reservation after a deny/timeout.
 
         A pending proposal holds an active schedule name through a partial
         unique index. When a human denies or lets the card expire, the proposal
         must leave ``pending`` in the same durable step or that name stays
         blocked forever. A batched card settles each of its own job proposals,
-        and the frozen card records each job's terminal state.
+        and the frozen card records each job's real terminal state: a row that
+        was already resolved elsewhere keeps that answer.
+
+        Returns counts of the proposal rows this call settled and the jobs it
+        found already created, so the caller can describe what actually
+        happened instead of assuming every listed job was refused.
         """
         keys = row.keys() if hasattr(row, "keys") else ()
         proposal_id = row["proposal_id"] if "proposal_id" in keys else None
@@ -2279,20 +2303,46 @@ class PermissionManagerImpl:
                 job_proposal = str(item.get("proposal_id") or "")
                 if job_proposal:
                     ids.append(job_proposal)
+        settled = 0
         for candidate in dict.fromkeys(ids):
-            await db.execute(
+            cursor = await db.execute(
                 "UPDATE schedule_proposals SET status=?, updated_at=? "
                 "WHERE id=? AND status='pending'",
                 (str(status), self._now_iso(), str(candidate)),
             )
+            settled += max(0, int(cursor.rowcount or 0))
+        created = 0
         if isinstance(jobs, list) and isinstance(stored, dict):
             changed = False
             for item in jobs:
-                if isinstance(item, dict) and str(item.get("status") or "pending") == "pending":
+                if not isinstance(item, dict):
+                    continue
+                durable_status = ""
+                job_proposal = str(item.get("proposal_id") or "")
+                if job_proposal:
+                    durable = await db.fetchone(
+                        "SELECT status FROM schedule_proposals WHERE id=?",
+                        (job_proposal,),
+                    )
+                    durable_status = (
+                        str(durable["status"]) if durable is not None else ""
+                    )
+                if durable_status == "committed":
+                    created += 1
+                if str(item.get("status") or "pending") != "pending":
+                    continue
+                if durable_status == "committed":
+                    item["status"] = "approved"
+                elif durable_status == "expired":
+                    item["status"] = "expired"
+                elif durable_status == "denied":
+                    item["status"] = "denied"
+                else:
                     item["status"] = str(status)
-                    changed = True
+                changed = True
             if changed:
                 await db.execute(
                     "UPDATE approvals SET card=? WHERE id=?",
                     (json.dumps(stored, ensure_ascii=False), row["id"]),
                 )
+        return {"settled": settled, "created": created}

@@ -8,7 +8,7 @@ selection is never read as "keep everything".
 from __future__ import annotations
 
 import json
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import pytest
@@ -103,13 +103,14 @@ async def _run_round(env, calls: list[dict], *, turn: TurnContext | None = None)
 
 async def _resolve(
     env, approval_id: str, *, choice: str = "once", digest: str,
-    include=None, resolver: str = "operator:local",
+    include=None, resolver: str = "operator:local", deny_reason=None,
 ):
     return await env.permissions.resolve_schedule_card(
         approval_id,
         choice=choice,
         resolver=resolver,
         confirm_proposal_digest=digest,
+        deny_reason=deny_reason,
         commit=env.service.commit,
         include=include,
     )
@@ -482,3 +483,93 @@ async def test_a_sibling_with_a_secret_in_a_non_prompt_field_is_never_reserved(
     )
     names = {row["name"] for row in await db.fetchall("SELECT name FROM schedules")}
     assert names == {"pack", "checkin"}
+
+
+# ------------------------------------------------------- deny and expiry settle
+
+
+async def test_a_full_deny_settles_every_job_and_reports_its_reason(env):
+    results = await _run_round(env, _round_calls(*JOBS))
+    card = results[0]["card"]
+    denied = await _resolve(
+        env, card["approval_id"], choice="deny",
+        digest=card["proposal_digest"], deny_reason="owner said no",
+    )
+    assert denied.status == "denied"
+    assert denied.outcome == "denied \u2014 3 jobs were not created"
+    assert await db.fetchall("SELECT id FROM schedules") == []
+    statuses = {
+        row["id"]: row["status"]
+        for row in await db.fetchall("SELECT id,status FROM schedule_proposals")
+    }
+    assert set(statuses.values()) == {"denied"}
+    stored = await env.permissions.get_schedule_card(card["approval_id"])
+    assert [job.status for job in stored.jobs] == ["denied", "denied", "denied"]
+    assert stored.deny_reason == "owner said no"
+    # A later sibling call reports the human's denial, not a silent "left out".
+    tags = _tags(_round_calls(*JOBS))
+    again = await env.service.create(
+        dict(JOBS[1]), actor="chat:web", turn=_chat("tui"),
+        request_key="call-2", tool_call_id="call-2", round_scope=tags["call-2"],
+    )
+    assert again["status"] == "denied"
+    assert again["deny_reason"] == "owner said no"
+
+
+async def test_an_expired_card_settles_every_job(env):
+    results = await _run_round(env, _round_calls(*JOBS))
+    card = results[0]["card"]
+    past = (NOW - timedelta(minutes=1)).isoformat()
+    await db.execute(
+        "UPDATE approvals SET expires_at=? WHERE id=?",
+        (past, card["approval_id"]),
+    )
+    expired = await env.permissions.wait_for_schedule_card(
+        card["approval_id"], timeout=5
+    )
+    assert expired.status == "expired"
+    assert [job.status for job in expired.jobs] == ["expired", "expired", "expired"]
+    statuses = {
+        row["status"]
+        for row in await db.fetchall("SELECT status FROM schedule_proposals")
+    }
+    assert statuses == {"expired"}
+    assert await db.fetchall("SELECT id FROM schedules") == []
+
+
+async def test_a_late_expiry_never_overwrites_a_human_answer(env, monkeypatch):
+    """The expiry re-checks the row it is about to settle.
+
+    A stale read (pinned to the pre-answer row) must lose to the committed
+    approval: no card rewrite, no ``system:expiry`` audit and no event.
+    """
+    results = await _run_round(env, _round_calls(*JOBS))
+    card = results[0]["card"]
+    stale_row = dict(await db.fetchone(
+        "SELECT * FROM approvals WHERE id=?", (card["approval_id"],)
+    ))
+    await _resolve(
+        env, card["approval_id"], digest=card["proposal_digest"], include=[2]
+    )
+    approved = await env.permissions.get_schedule_card(card["approval_id"])
+    assert [job.status for job in approved.jobs] == [
+        "left_out", "approved", "left_out",
+    ]
+    audit_before = len(await db.fetchall("SELECT id FROM audit_log"))
+
+    async def stale_schedule_row(approval_id):
+        return stale_row
+
+    monkeypatch.setattr(env.permissions, "_schedule_row", stale_schedule_row)
+    late = await env.permissions._expire_schedule_card(card["approval_id"])
+    assert late.status == "approved"
+    after = await env.permissions.get_schedule_card(card["approval_id"])
+    assert [job.status for job in after.jobs] == [
+        "left_out", "approved", "left_out",
+    ]
+    assert len(await db.fetchall("SELECT id FROM audit_log")) == audit_before
+    statuses = {
+        row["status"]
+        for row in await db.fetchall("SELECT status FROM schedule_proposals")
+    }
+    assert statuses == {"committed", "denied"}

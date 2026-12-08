@@ -285,6 +285,19 @@
       reason.textContent = `reason: ${view.deny_reason}`;
       container.appendChild(reason);
     }
+    if (view.jobs.length) {
+      // A decided batch keeps each job's own outcome visible; the verdict
+      // below summarizes the card, never the individual rows.
+      const list = document.createElement('div');
+      list.className = 'approval-card__jobs';
+      view.jobs.forEach((job) => {
+        const line = document.createElement('p');
+        line.className = 'approval-card__job';
+        line.textContent = `${job.index}. ${job.name}${job.summary ? ` \u2014 ${job.summary}` : ''} (${job.status})`;
+        list.appendChild(line);
+      });
+      container.appendChild(list);
+    }
     const verdict = document.createElement('p');
     verdict.className = 'approval-card__terminal';
     const state = String(status || view.status || '');
