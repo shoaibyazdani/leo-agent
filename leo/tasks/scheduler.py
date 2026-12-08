@@ -10,7 +10,7 @@ from typing import Any, Mapping
 
 from .. import db
 from ..config import Settings
-from ..contracts import TaskRecord, new_id
+from ..contracts import TaskRecord, TaskStatus, new_id
 from ..events import Event, EventBus
 from ..logging import get_logger
 from ..schedules.clock import Clock, SystemClock
@@ -409,6 +409,55 @@ class Scheduler:
         if row is None:
             raise KeyError(f"unknown schedule: {name}")
         return _row_to_schedule(row)
+
+    async def retire(self, identifier: str) -> dict[str, Any]:
+        """Tombstone, delete and cancel the pending runs of one schedule.
+
+        Accepts the schedule name or its durable id. The undo line names the
+        id, so a name with spaces or a later rename cannot retarget it. Runs
+        are cancelled in the same transaction as the tombstone/delete: a
+        crash leaves either the schedule with its runs or neither.
+        """
+        ref = str(identifier or "").strip()
+        row = (
+            await db.fetchone(
+                "SELECT * FROM schedules WHERE id=? OR name=? ORDER BY created_at LIMIT 1",
+                (ref, ref),
+            )
+            if ref
+            else None
+        )
+        if row is None:
+            raise KeyError(f"unknown schedule: {ref}")
+        schedule_id = str(row["id"])
+        cancelled: list[str] = []
+        async with db.transaction():
+            fresh = await db.fetchone(
+                "SELECT * FROM schedules WHERE id=?", (schedule_id,)
+            )
+            if fresh is None:
+                raise KeyError(f"unknown schedule: {ref}")
+            terminal = {status.value for status in TaskStatus if status.terminal}
+            pending = await db.fetchall(
+                "SELECT id, status FROM tasks "
+                "WHERE json_extract(metadata, '$.schedule_id')=?",
+                (schedule_id,),
+            )
+            for task in pending:
+                if str(task["status"]) in terminal:
+                    continue
+                try:
+                    await self.engine.cancel(str(task["id"]))
+                except ValueError:
+                    # Raced to a terminal state; nothing left to cancel.
+                    continue
+                cancelled.append(str(task["id"]))
+            await self._retire(fresh, reason="removed by operator")
+        return {
+            "id": schedule_id,
+            "name": str(fresh["name"]),
+            "cancelled_runs": cancelled,
+        }
 
     async def list_schedules(self, enabled_only: bool = False) -> list[dict[str, Any]]:
         sql = "SELECT * FROM schedules"

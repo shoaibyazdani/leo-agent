@@ -203,6 +203,12 @@ _GRANTED_SCHEDULE_GUIDANCE = (
 _UNATTENDED_TURN_SOURCES = frozenset({
     "scheduled", "schedule", "unattended", "agent",
 })
+# Sources whose turn text is the operator's own message. Generated prompts
+# (scheduled runs, goal continuations, agent delegations) are never recorded
+# as a user request.
+_USER_REQUEST_SOURCES = frozenset({
+    "chat", "gateway", "api", "cli", "web", "tui", "operator",
+})
 # Sources a standing-goal judge may run for. Scheduled, agent and unattended
 # turns are excluded: no human is there to steer the goal, and an automated
 # turn must not silently spend a conversation's goal budget. Harness channels
@@ -1087,6 +1093,21 @@ class LeoApp:
             }
         )
         pinned_provider, pinned_model = self._operator_pinned_target()
+        # MCP is a capability, not a name: any registered MCP tool (category
+        # ``mcp`` or an ``mcp_`` registry name) and every configured server
+        # forces a schedule job to T3, whatever the server is called.
+        mcp_tools = sorted(
+            {
+                str(spec.name)
+                for spec in specs
+                if str(getattr(spec, "category", "")) == "mcp"
+                or str(getattr(spec, "name", "")).startswith("mcp_")
+            }
+        )
+        mcp_config = getattr(self.settings, "mcp", None)
+        mcp_servers = sorted(
+            str(name) for name in (getattr(mcp_config, "servers", None) or {})
+        )
 
         self.schedule_service = ScheduleService(
             store=self.schedule_store,
@@ -1103,6 +1124,8 @@ class LeoApp:
             pinned_model=pinned_model,
             skills=self.skills,
             adapters=getattr(getattr(self, "gateway", None), "adapters", None),
+            mcp_tools=mcp_tools,
+            mcp_servers=mcp_servers,
         )
         self.permissions.set_schedule_committer(self.schedule_service.commit)
         self.schedule_execution = ScheduleExecution(
@@ -4995,6 +5018,20 @@ class LeoApp:
         return turn.model_copy(update=updates) if updates else turn
 
     @staticmethod
+    def _record_user_request(turn: TurnContext, text: str) -> TurnContext:
+        """Attach the operator's own message to a live user turn.
+
+        Provenance, not authority: the text is what the entry point received.
+        Generated prompts (scheduled runs, goal continuations, subagent
+        delegations) are excluded by source, and consumers still require a
+        live user principal before treating it as "the user asked".
+        """
+        source = str(getattr(turn, "source", "") or "").strip().lower()
+        if not str(text or "").strip() or source not in _USER_REQUEST_SOURCES:
+            return turn
+        return turn.model_copy(update={"user_request": str(text)})
+
+    @staticmethod
     def _legacy_origin_snapshot(
         turn: TurnContext, *, subject: str | None, channel: str
     ) -> dict[str, str]:
@@ -5122,6 +5159,7 @@ class LeoApp:
             turn, channel=channel, subject=subject,
             conversation_id=conversation_id,
         )
+        turn = self._record_user_request(turn, text)
         token = set_turn_context(turn)
         outcome_token = set_schedule_outcomes(ScheduleOutcomeRegistry())
         try:
@@ -5815,6 +5853,7 @@ class LeoApp:
             turn, channel=channel, subject=subject,
             conversation_id=conversation_id,
         )
+        turn = self._record_user_request(turn, text)
         token = set_turn_context(turn)
         outcome_token = set_schedule_outcomes(ScheduleOutcomeRegistry())
         try:

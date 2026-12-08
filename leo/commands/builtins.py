@@ -3117,13 +3117,28 @@ async def schedule_command(ctx: CommandContext) -> CommandResult:
                         {"tasks": [_dump(task) for task in created]})
     if sub in ("remove", "delete", "rm"):
         name = _schedule_name(ctx)
-        await scheduler.get(name)  # verify before mutating, same as the API
-        async with db.transaction() as conn:
-            await conn.execute("DELETE FROM schedules WHERE name=?", (name,))
-        await _audit(ctx, "slash.schedule.delete", name, "schedule removed via slash",
-                     risk=RiskLevel.MEDIUM, metadata={"name": name})
-        await _emit(ctx.app, "schedule.deleted", name=name)
-        return _summary(ctx, "schedule", f"Removed schedule {name}", {"deleted": name})
+        try:
+            retired = await scheduler.retire(name)
+        except KeyError as exc:
+            raise ValueError(str(exc).strip("'\"")) from exc
+        await _audit(
+            ctx, "slash.schedule.delete", name, "schedule removed via slash",
+            risk=RiskLevel.MEDIUM,
+            metadata={
+                "name": name,
+                "schedule_id": retired.get("id"),
+                "cancelled_runs": list(retired.get("cancelled_runs") or []),
+            },
+        )
+        await _emit(
+            ctx.app, "schedule.deleted", name=name,
+            cancelled_runs=len(retired.get("cancelled_runs") or []),
+        )
+        return _summary(
+            ctx, "schedule",
+            f"Removed schedule {name} and retired its pending runs",
+            {"deleted": name, **retired},
+        )
     raise ValueError(f"unknown /schedule subcommand {sub!r}; try list, add, cron, enable, disable, run, remove")
 
 

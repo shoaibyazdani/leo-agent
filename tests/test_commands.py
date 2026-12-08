@@ -647,6 +647,23 @@ async def test_schedule_cron_loop_toggle_trigger_and_remove(registry, app):
     assert audit
 
 
+async def test_schedule_remove_retires_pending_runs_and_accepts_the_id(registry, app):
+    """The undo line names the durable id; removing it retires queued runs."""
+    added = await call(registry, app, "/schedule add undo-me 3600 check the queue")
+    assert added.status is CommandStatus.OK
+    row = await db.fetchone("SELECT id FROM schedules WHERE name='undo-me'")
+    queued = await app.tasks.create("queued run", metadata={"schedule_id": row["id"]})
+
+    removed = await call(registry, app, f"/schedule remove {row['id']}")
+    assert removed.status is CommandStatus.OK
+    assert removed.data["cancelled_runs"] == [queued.id]
+    assert await db.fetchone("SELECT id FROM schedules WHERE id=?", (row["id"],)) is None
+    assert (await app.tasks.get(queued.id)).status.value == "cancelled"
+
+    missing = await call(registry, app, "/schedule remove sch_does_not_exist")
+    assert missing.status is CommandStatus.ERROR
+
+
 async def test_stop_cancels_a_live_run_truthfully(registry, app):
     app._start_run("run-test", "conv-commands")
     result = await call(registry, app, "/stop run-test")

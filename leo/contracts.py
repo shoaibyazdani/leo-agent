@@ -312,6 +312,12 @@ class TurnContext(BaseModel):
     origin: str | None = None
     # Provenance class: chat/api/gateway/agent/operator/scheduled/unattended.
     source: str = "chat"
+    # The operator's own message for this turn, when a live user turn has one.
+    # Filled only at an entry point that received it (never from model output,
+    # tool results or fetched pages). Generated prompts - goals, schedules,
+    # subagent delegations - leave it None, so it can never make a job look
+    # user-requested.
+    user_request: str | None = None
 
     @model_validator(mode="before")
     @classmethod

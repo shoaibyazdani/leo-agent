@@ -63,7 +63,7 @@ from .domain import (
     ScheduleView,
     new_schedule_id,
 )
-from .outcome import ScheduleOutcome, record_schedule_outcome
+from .outcome import ScheduleOutcome, record_schedule_outcome, undo_hint
 from .proposals import (
     build_create_proposal,
     build_remove_proposal,
@@ -77,6 +77,7 @@ from .proposals import (
     with_commit_meta,
 )
 from .store import ScheduleStore
+from .tiers import JobTier, job_tier
 
 _OPERATOR_PREFIX = "operator"
 # A turn with nobody watching cannot accept a silent, grant-backed schedule
@@ -390,6 +391,8 @@ class ScheduleService:
         pinned_model: str | None = None,
         skills: Any = None,
         adapters: Mapping[str, Any] | None = None,
+        mcp_tools: Sequence[str] | None = None,
+        mcp_servers: Sequence[str] | None = None,
     ) -> None:
         self.store = store
         self.scheduler = scheduler
@@ -413,6 +416,10 @@ class ScheduleService:
         # durable config at create/update time, never read at run time.
         self.skills = skills
         self.adapters = adapters
+        # Operator-owned MCP roster: a job entry that names any of these (or an
+        # ``mcp_`` registry name) is MCP, whatever the server is called.
+        self.mcp_tools = tuple(str(item) for item in (mcp_tools or ()))
+        self.mcp_servers = tuple(str(item) for item in (mcp_servers or ()))
         self.approval = ApprovalService(permissions, committer=self.commit)
         # The Phase 4 resolver calls this exactly once, inside its transaction.
         if hasattr(permissions, "set_schedule_committer"):
@@ -475,6 +482,9 @@ class ScheduleService:
                 f"An active schedule named {result.spec.name!r} already exists.",
                 field="name",
             )
+        # The tier is computed from the validated record (after the compiler's
+        # own timezone/repeat/skill validation), never from model text.
+        tier = self._job_tier(result, turn)
 
         proposal = build_create_proposal(
             spec=with_commit_meta(result.spec, result, actor=actor),
@@ -491,6 +501,7 @@ class ScheduleService:
         card = None
         outcome: ScheduleOutcome
         extra: dict[str, Any] = {}
+        model_saved_without_card = False
         async with db.transaction():
             stored = await self._create_proposal(proposal)
             grant_authorized = not self._unattended_turn(turn) and await self._has_create_grant(
@@ -506,15 +517,20 @@ class ScheduleService:
                     "schedule.created",
                     stored.schedule_id,
                     "operator direct create" if is_operator else "create grant",
-                    {"schedule_id": stored.schedule_id, "name": result.spec.name},
+                    {
+                        "schedule_id": stored.schedule_id,
+                        "name": result.spec.name,
+                        **tier.as_metadata(),
+                    },
                 )
                 outcome = self._outcome(stored, "created", result.spec.name, result)
+                model_saved_without_card = not is_operator
             elif self._can_answer(turn):
                 # The proposal and its approval card commit here. Presentation
                 # follows outside this transaction: a split gateway reads the
                 # card on its own SQLite connection and cannot see an uncommitted
                 # row, so no gateway RPC may run inside a write transaction.
-                card = await self._create_create_card(stored, result, actor)
+                card = await self._create_create_card(stored, result, actor, tier)
                 outcome = self._outcome(
                     stored, "approval_required", result.spec.name, result
                 )
@@ -530,9 +546,19 @@ class ScheduleService:
                 )
                 await self._audit(
                     actor, "schedule.created", stored.schedule_id, "no-card save",
-                    {"schedule_id": stored.schedule_id, "name": result.spec.name},
+                    {
+                        "schedule_id": stored.schedule_id,
+                        "name": result.spec.name,
+                        **tier.as_metadata(),
+                    },
                 )
                 outcome = self._outcome(stored, "created", result.spec.name, result)
+                model_saved_without_card = True
+        if model_saved_without_card:
+            # A save nobody saw a card for must be reversible in one step. The
+            # hint is structured outcome data, never scanned out of tool output,
+            # so a fetched page cannot plant an undo affordance.
+            extra["tell_user"] = undo_hint(outcome)
         if card is not None:
             # A transport failure leaves the committed proposal/card pending for
             # another surface instead of rolling back the human's request.
@@ -1326,6 +1352,7 @@ class ScheduleService:
         proposal: ScheduleProposal,
         result: CompileResult,
         actor: str,
+        tier: JobTier | None = None,
     ) -> Any:
         """Persist the create card inside the caller's proposal transaction."""
         spec = result.spec
@@ -1382,6 +1409,8 @@ class ScheduleService:
                 and spec.expression.kind == "once"
                 else None
             ),
+            tier=tier.tier if tier is not None else None,
+            tier_reason=tier.reason if tier is not None else None,
         )
         return card
 
@@ -1801,6 +1830,17 @@ class ScheduleService:
     # ------------------------------------------------------------------
     # Result / audit / small helpers
     # ------------------------------------------------------------------
+    def _job_tier(self, result: CompileResult, turn: TurnContext | None) -> JobTier:
+        """The capability tier of one validated create, for cards and audit."""
+        return job_tier(
+            result.spec,
+            delivery_plan=result.delivery_plan,
+            failure_delivery_plan=result.failure_delivery_plan,
+            turn=turn,
+            mcp_tools=self.mcp_tools,
+            mcp_servers=self.mcp_servers,
+        )
+
     def _outcome(
         self,
         proposal: ScheduleProposal,

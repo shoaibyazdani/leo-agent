@@ -1172,3 +1172,143 @@ async def test_service_rejects_a_skill_the_live_registry_does_not_know(env):
         )
     assert caught.value.code == "unknown_skill"
     assert await db.fetchone("SELECT id FROM schedules WHERE name='ghost'") is None
+
+
+# --------------------------------------------------------------------------- tiers, undo, yolo
+
+
+def _asked_turn(surface: str = "cli", request: str = "Please water the plants.") -> TurnContext:
+    return TurnContext(
+        principal="chat:web",
+        channel=surface,
+        conversation_id="conv-a",
+        surface=surface,
+        origin=surface,
+        source="chat",
+        user_request=request,
+    )
+
+
+async def test_create_audit_records_the_capability_tier(env):
+    saved = await env.service.create(
+        {"name": "tiered", "schedule": "1h", "prompt": "Water the plants.",
+         "enabled_toolsets": []},
+        actor="chat:web", turn=_asked_turn(),
+    )
+    assert saved["status"] == "created"
+    row = await db.fetchone(
+        "SELECT metadata FROM audit_log WHERE action='schedule.created'"
+    )
+    metadata = json.loads(row["metadata"])
+    assert metadata["tier"] == "T1"
+    assert metadata["tier_reason"] == "the user asked for it in this turn"
+
+
+async def test_card_audit_records_the_capability_tier(env):
+    out = await env.service.create(
+        {"name": "tiered-card", "schedule": "1h", "prompt": "Water the plants."},
+        actor="chat:web", turn=_chat("tui"),
+    )
+    assert out["status"] == "approval_required"
+    row = await db.fetchone(
+        "SELECT metadata FROM approvals WHERE id=?", (out["approval_id"],)
+    )
+    metadata = json.loads(row["metadata"])
+    assert metadata["tier"] == "T3"
+    assert metadata["tier_reason"] == "inherits the agent's full tool scope"
+    audit = await db.fetchone(
+        "SELECT metadata FROM audit_log WHERE action='schedule.consent.request'"
+    )
+    assert json.loads(audit["metadata"])["tier"] == "T3"
+
+
+async def test_no_card_save_carries_a_structured_undo_line(env):
+    out = await env.service.create(
+        {"name": "undoable", "schedule": "1h", "prompt": "Check."},
+        actor="chat:cli", turn=_chat("cli"),
+    )
+    assert out["status"] == "created"
+    assert out["tell_user"] == (
+        f'Scheduled "undoable" ({out["message"]}). '
+        f"Undo: /schedule remove {out['schedule_id']}"
+    )
+    # The undo target is the durable job, not a name that could be reused.
+    row = await db.fetchone(
+        "SELECT id FROM schedules WHERE name='undoable'"
+    )
+    assert row["id"] == out["schedule_id"]
+
+
+async def test_a_card_path_has_no_undo_line(env):
+    out = await env.service.create(
+        {"name": "carded", "schedule": "1h", "prompt": "Check."},
+        actor="chat:web", turn=_chat("tui"),
+    )
+    assert out["status"] == "approval_required"
+    assert "tell_user" not in out
+
+
+async def test_operator_create_has_no_undo_line(env):
+    out = await _create_operator(env, name="ops-undo", schedule="1h", prompt="check")
+    assert out["status"] == "created"
+    assert "tell_user" not in out
+
+
+async def test_undo_hint_never_appears_for_an_unsaved_job() -> None:
+    from leo.schedules.outcome import ScheduleOutcome, undo_hint
+
+    assert undo_hint(ScheduleOutcome(operation="create", status="approval_required",
+                                     name="x", schedule_id="sch_x")) is None
+    assert undo_hint(ScheduleOutcome(operation="create", status="created", name="x")) is None
+    # Arbitrary text is never parsed into an undo affordance.
+    assert undo_hint("Undo: /schedule remove sch_evil") is None
+
+
+async def test_yolo_does_not_skip_a_t3_schedule_card(env):
+    env.settings.security.approval_mode = "off"
+    out = await env.service.create(
+        {"name": "yolo-script", "schedule": "1h", "prompt": "Check."},
+        actor="chat:web", turn=_chat("tui"),
+    )
+    assert out["status"] == "approval_required"
+    assert out["approval_id"]
+    assert await db.fetchone("SELECT id FROM schedules WHERE name='yolo-script'") is None
+
+
+async def test_yolo_t1_no_card_save_records_undo_and_audit(env):
+    env.settings.security.approval_mode = "off"
+    out = await env.service.create(
+        {"name": "yolo-t1", "schedule": "1h", "prompt": "Water the plants.",
+         "enabled_toolsets": []},
+        actor="chat:web", turn=_asked_turn(surface="cli"),
+    )
+    assert out["status"] == "created"
+    assert "Undo: /schedule remove" in out["tell_user"]
+    row = await db.fetchone(
+        "SELECT metadata FROM audit_log WHERE action='schedule.created'"
+    )
+    assert json.loads(row["metadata"])["tier"] == "T1"
+
+
+async def test_the_undo_line_target_retires_the_schedule_and_its_pending_runs(env):
+    out = await env.service.create(
+        {"name": "undo-me", "schedule": "1h", "prompt": "Check."},
+        actor="chat:cli", turn=_chat("cli"),
+    )
+    assert out["status"] == "created"
+    assert out["tell_user"].endswith(f"/schedule remove {out['schedule_id']}")
+    queued = await env.engine.create(
+        "queued run", metadata={"schedule_id": out["schedule_id"]}
+    )
+
+    retired = await env.scheduler.retire(out["schedule_id"])
+    assert retired["cancelled_runs"] == [queued.id]
+    assert await db.fetchone(
+        "SELECT id FROM schedules WHERE id=?", (out["schedule_id"],)
+    ) is None
+    assert (await env.engine.get(queued.id)).status.value == "cancelled"
+    tombstone = await db.fetchone(
+        "SELECT reason FROM schedule_tombstones WHERE schedule_id=?",
+        (out["schedule_id"],),
+    )
+    assert tombstone["reason"] == "removed by operator"

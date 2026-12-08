@@ -351,3 +351,56 @@ async def test_app_final_answer_keeps_a_true_success_claim_after_a_no_card_creat
     assert await db.fetchall("SELECT id FROM approvals") == []
     proposal = await db.fetchone("SELECT status FROM schedule_proposals")
     assert proposal["status"] == "committed"
+
+
+class _DeclineAwareStub:
+    """A scripted model stub that keeps calling the tool unless told to stop.
+
+    It is the smallest honest stand-in for a small model that retries a denied
+    job: the only thing that can end the loop is the decline text itself.
+    """
+
+    def __init__(self) -> None:
+        self.tool_rounds = 0
+        self.final: str | None = None
+
+    async def complete(self, request):
+        from leo.contracts import ModelResponse
+
+        last = str(request.messages[-1].content or "") if request.messages else ""
+        if "do not retry" in last.lower():
+            self.final = "The Water job was declined; I won't retry it."
+            return ModelResponse(
+                content=self.final, model="stub", provider="stub",
+            )
+        self.tool_rounds += 1
+        return ModelResponse(
+            content="",
+            model="stub",
+            provider="stub",
+            tool_calls=[
+                {"id": f"c{self.tool_rounds}", "name": "schedule_create", "arguments": {}}
+            ],
+        )
+
+
+async def test_a_declined_job_is_not_retried_by_a_scripted_stub() -> None:
+    from leo.contracts import ChatMessage, ModelRequest
+    from leo.security.approval_cards import DECLINE_MESSAGES
+
+    assert "do not retry it" in DECLINE_MESSAGES["denied"].lower()
+    assert "do not retry it" in DECLINE_MESSAGES["timeout"].lower()
+    assert "do not retry it" in DECLINE_MESSAGES["other"].lower()
+
+    stub = _DeclineAwareStub()
+    messages = [ChatMessage(role="user", content="Schedule Water at 8am.")]
+    for _ in range(5):
+        response = await stub.complete(ModelRequest(messages=messages))
+        if not response.tool_calls:
+            break
+        # A declined card returns the structured decline, not a bare error.
+        messages.append(
+            ChatMessage(role="tool", content=DECLINE_MESSAGES["denied"])
+        )
+    assert stub.tool_rounds == 1
+    assert stub.final is not None and "won't retry" in stub.final

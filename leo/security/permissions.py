@@ -1168,6 +1168,8 @@ class PermissionManagerImpl:
         expires_at: str | None = None,
         shown_first_run: str | None = None,
         timeout_seconds: float | None = None,
+        tier: str | None = None,
+        tier_reason: str | None = None,
     ) -> Any:
         """Persist one pending schedule consent card.
 
@@ -1248,6 +1250,10 @@ class PermissionManagerImpl:
             "run_id": run_id,
             "tool_call_id": tool_call_id,
         }
+        if tier:
+            metadata["tier"] = tier
+        if tier_reason:
+            metadata["tier_reason"] = tier_reason
         await db.execute(
             "INSERT INTO approvals(id,created_at,status,actor,action,resource,risk,"
             "reason,requested_by,metadata,kind,protocol_version,proposal_id,digest,"
@@ -1274,7 +1280,8 @@ class PermissionManagerImpl:
                 risk=RiskLevel.HIGH, requires_approval=True,
                 approval_id=approval_id,
             ),
-            metadata={"proposal_id": proposal_id, "digest": digest, "kind": kind},
+            metadata={"proposal_id": proposal_id, "digest": digest, "kind": kind,
+                      **({"tier": tier} if tier else {})},
         )
         if self.events:
             await self.events.emit("approval.requested", **card.event_payload())
@@ -1556,6 +1563,17 @@ class PermissionManagerImpl:
                 raise ValueError(f"approval already {status}")
             card = card_from_row(row)
             self._assert_resolver_not_requester(card, resolver)
+            try:
+                stored_metadata = json.loads(row["metadata"] or "{}")
+            except (TypeError, ValueError):
+                stored_metadata = {}
+            if not isinstance(stored_metadata, dict):
+                stored_metadata = {}
+            tier_metadata = {
+                key: stored_metadata[key]
+                for key in ("tier", "tier_reason")
+                if stored_metadata.get(key)
+            }
             if not proposal_digest_matches(row, confirm_proposal_digest):
                 raise ValueError("proposal digest mismatch")
             if card.proposal_digest and str(row["digest"]) != str(card.proposal_digest):
@@ -1627,6 +1645,7 @@ class PermissionManagerImpl:
                     metadata={
                         "approval_id": approval_id, "resolver": str(resolver),
                         "choice": canonical, "kind": card.kind,
+                        **tier_metadata,
                     },
                 )
                 await self._settle_schedule_proposal(row, "denied")
@@ -1717,6 +1736,7 @@ class PermissionManagerImpl:
                     "approval_id": approval_id, "resolver": str(resolver),
                     "choice": canonical, "kind": card.kind,
                     "grant_id": grant_id, "schedule_id": committed_schedule,
+                    **tier_metadata,
                 },
             )
             resolved = await self.get_schedule_card(approval_id)

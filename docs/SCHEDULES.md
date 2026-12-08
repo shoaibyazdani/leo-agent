@@ -130,6 +130,27 @@ answerable surface. It never covers edits, scheduled, unattended or
 delegated-agent turns. Prompts are reworded while a grant is live so the
 model does not describe an immediate save as pending approval.
 
+Each create is also given a capability tier, computed from the validated
+record (never from model text) and recorded with its reason in the consent or
+creation audit row:
+
+- `T1` the user asked for it in this turn: the entry point recorded the
+  operator's own message, the job is bounded to read-only tools (or no tools),
+  delivers only to this chat / local history / the owner's home channel, and
+  has no script or model pin. A pinned job is never T1.
+- `T2` the model suggested it: notify-only, but unasked, not approved by a
+  review, or pinned to a model.
+- `T3` it acts outward: another destination (thread-aware - another thread in
+  the same chat counts), a script, MCP tools under any server name, or tools
+  beyond the read-only allowlist. An inherited tool scope is not bounded to
+  read-only, so it is T3 too.
+
+The tier explains the decision; it never widens authority. A card-free save
+also returns a structured `tell_user` undo line naming the durable schedule id
+(`/schedule remove <id>`, which tombstones the job and cancels its pending
+runs). The line is built from the outcome, never parsed out of tool output, so
+untrusted text cannot plant an undo affordance.
+
 ## Delivery grammar
 
 Accepted tokens: omitted (`origin` when capturable, else `local`), `origin`,

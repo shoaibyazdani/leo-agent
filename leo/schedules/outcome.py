@@ -329,6 +329,27 @@ def summary_line(outcome: ScheduleOutcome) -> str:
     return line
 
 
+def undo_hint(outcome: ScheduleOutcome) -> str | None:
+    """One-step undo line for a save that showed no card.
+
+    Returns None unless the outcome is a durable, successful save with a
+    stable schedule id - the line must never appear for a job that was not
+    actually saved. It is built from the structured outcome, never parsed out
+    of tool output, so untrusted text cannot forge it.
+    """
+    if not isinstance(outcome, ScheduleOutcome):
+        # Only a structured outcome can carry an undo affordance. Arbitrary
+        # text (tool output, a fetched page) is never parsed for one.
+        return None
+    if outcome.status != "created" or not outcome.schedule_id or not outcome.name:
+        return None
+    when = f" ({outcome.message})" if outcome.message else ""
+    return (
+        f'Scheduled "{outcome.name}"{when}. '
+        f"Undo: /schedule remove {outcome.schedule_id}"
+    )
+
+
 def truthful_summary(outcomes: list[ScheduleOutcome]) -> str:
     lines = [summary_line(item) for item in outcomes]
     operations = {item.operation for item in outcomes}
@@ -406,4 +427,5 @@ __all__ = [
     "set_schedule_outcomes",
     "summary_line",
     "truthful_summary",
+    "undo_hint",
 ]
