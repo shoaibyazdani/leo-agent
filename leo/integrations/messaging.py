@@ -1127,11 +1127,23 @@ class TelegramAdapter(MessagingAdapter):
             attachments = self._attachments_from_message(message)
             body = str(message.get("text") or message.get("caption") or "")
             if not body.strip() and not attachments:
-                # A sticker, GIF or video carries no text and no descriptor of its
-                # own, so it used to enter the gateway as "". The operator saw the
-                # agent answer nothing at all, which reads as a dead bot. Name the
-                # media instead of staying silent.
-                body = _unsupported_media_label(message)
+                created = message.get("forum_topic_created")
+                if isinstance(created, dict):
+                    # Creating a forum topic sends only this service message, so
+                    # the first turn of every topic used to be "". Treat it as a
+                    # feature: open the topic with a real greeting, named after
+                    # the topic, instead of answering an empty message.
+                    title = str(created.get("name") or "").strip()
+                    body = (
+                        f"New topic \u201c{title}\u201d \u2014 what are we building?"
+                        if title else "New topic \u2014 what are we building?"
+                    )
+                else:
+                    # A sticker, GIF or video carries no text and no descriptor of
+                    # its own, so it used to enter the gateway as "". The operator
+                    # saw the agent answer nothing at all, which reads as a dead
+                    # bot. Name the media instead of staying silent.
+                    body = _unsupported_media_label(message)
             chat = message.get("chat") if isinstance(message.get("chat"), dict) else {}
             # The numeric id is the admission identity and the chat id is the
             # session key; the username is only a display label.
