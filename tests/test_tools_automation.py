@@ -8,6 +8,7 @@ presents a real card on an answerable surface or fails closed with no write.
 from __future__ import annotations
 
 import json
+import uuid
 from datetime import datetime, timezone
 from types import SimpleNamespace
 
@@ -527,7 +528,7 @@ async def test_a_round_sibling_with_a_secret_is_refused_by_its_own_preflight(env
     """
     from leo.schedules.batch import schedule_round_tags
 
-    secret = "sk-A1b2C3d4E5f6G7h8I9j0"
+    secret = "sk-" + uuid.uuid4().hex
     calls = [
         {
             "id": "call-round-1", "name": "schedule_create",
