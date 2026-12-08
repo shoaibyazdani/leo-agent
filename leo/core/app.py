@@ -1308,6 +1308,11 @@ class LeoApp:
                 await self.review.drain()
             except Exception as exc:  # noqa: BLE001 - shutdown must not fail
                 _LOG.debug("review drain failed", extra={"error": str(exc)})
+        # Release idle SQLite connections and their worker threads before exit.
+        try:
+            await db.close_pool()
+        except Exception as exc:  # noqa: BLE001 - shutdown must not fail
+            _LOG.debug("database pool close failed", extra={"error": str(exc)})
         await self.events.emit("app.shutdown")
 
     # ---- background worker/delivery handlers --------------------------------
