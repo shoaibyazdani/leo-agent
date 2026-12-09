@@ -155,6 +155,13 @@ Details and evidence: deep research synthesis.
   gaps: they are persisted per tool/scope in `tool_counters` (see the
   limitations section).
 
+- **Memory recall now has a per-request opt-out** (previously a partial gap):
+  `memory_recall: false` on the API request / turn options (or
+  `leo ask --no-memory-recall`), plus a per-conversation setting
+  (`/memory recall-enabled`, `GET|POST /memory/recall`) and the global
+  `context.recall_enabled` default. Precedence is request > conversation >
+  global; a request opt-out is never persisted and never mutates stored memory.
+
 - **Design decisions, documented not hidden**: agent isolation is
   cooperative (worktrees for files, no process/network/DB sandbox).
 - **Fixed since this entry was written** (verified against the code and

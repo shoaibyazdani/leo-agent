@@ -301,3 +301,53 @@ async def test_injected_services_are_used(monkeypatch: pytest.MonkeyPatch) -> No
     await env.permissions.resolve_approval(approval_id, True, resolver="operator:cli")
     removed = await _approved_forget(env, stored["id"], approval_id)
     assert calls["delete"] == 1 and removed["deleted"] is True
+
+
+# --------------------------------------------------- recall opt-out logic
+async def test_recall_state_resolves_request_over_conversation_over_global() -> None:
+    from leo.memory.recall_state import RecallState
+
+    state = RecallState()
+    conversation_id = "conv_recall_state"
+    # Nothing stored: the global default decides.
+    decision = await state.resolve(conversation_id, request_value=None, default=True)
+    assert decision["enabled"] is True and decision["source"] == "global"
+    assert decision["conversation"] is None and decision["request"] is None
+
+    # A conversation override beats the global default.
+    await state.set(conversation_id, False)
+    decision = await state.resolve(conversation_id, request_value=None, default=True)
+    assert decision["enabled"] is False and decision["source"] == "conversation"
+
+    # A request flag beats the conversation override, both ways.
+    decision = await state.resolve(conversation_id, request_value=True, default=True)
+    assert decision["enabled"] is True and decision["source"] == "request"
+    await state.set(conversation_id, True)
+    decision = await state.resolve(conversation_id, request_value=False, default=True)
+    assert decision["enabled"] is False and decision["source"] == "request"
+
+    # The request flag was never persisted: the stored value is unchanged.
+    assert await state.get(conversation_id) is True
+
+    # Clearing restores the global default.
+    await state.set(conversation_id, None)
+    assert await state.get(conversation_id) is None
+    decision = await state.resolve(conversation_id, request_value=None, default=False)
+    assert decision["enabled"] is False and decision["source"] == "global"
+
+
+async def test_recall_state_is_scoped_per_conversation() -> None:
+    from leo.memory.recall_state import RecallState
+
+    state = RecallState()
+    await state.set("conv_one", False)
+    assert await state.get("conv_one") is False
+    assert await state.get("conv_two") is None
+
+
+async def test_recall_state_reads_string_flags() -> None:
+    from leo.memory.recall_state import normalize
+
+    assert normalize(False) is False and normalize(True) is True
+    assert normalize("off") is False and normalize("ON") is True
+    assert normalize("maybe") is None and normalize(None) is None

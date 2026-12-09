@@ -196,6 +196,10 @@ class ChatCompletionRequest(BaseModel):
     max_tokens: int | None = None
     max_completion_tokens: int | None = None
     user: str | None = None
+    # Extension field (not in the OpenAI spec): per-request memory-recall
+    # opt-out, matching LEO's native /chat. ``false`` skips automatic recall
+    # for this request only; nothing stored is changed.
+    memory_recall: bool | None = None
 
 
 # --------------------------------------------------------------------------
@@ -414,6 +418,7 @@ async def _stream_completion(
     model: str,
     completion_id: str,
     created: int,
+    memory_recall: bool | None = None,
 ) -> AsyncIterator[str]:
     """Translate LEO's event stream into OpenAI chat-completion chunks.
 
@@ -457,7 +462,8 @@ async def _stream_completion(
     streamed = ""
     try:
         stream = app.ask_stream(
-            prompt, "api", None, None, None, turn=_turn(request)
+            prompt, "api", None, None, None, turn=_turn(request),
+            memory_recall=memory_recall,
         )
         async for event in _keeplaived(stream):
             if event is None:
@@ -581,6 +587,7 @@ async def chat_completions(request: Request) -> Response:
                 model=response_model,
                 completion_id=completion_id,
                 created=created,
+                memory_recall=body.memory_recall,
             ),
             media_type="text/event-stream",
             headers=_SSE_HEADERS,
@@ -588,7 +595,8 @@ async def chat_completions(request: Request) -> Response:
 
     try:
         result = await app.ask(
-            prompt, "api", None, None, None, turn=_turn(request)
+            prompt, "api", None, None, None, turn=_turn(request),
+            memory_recall=body.memory_recall,
         )
     except Exception:  # noqa: BLE001 - never leak an exception string to a client
         return openai_error(

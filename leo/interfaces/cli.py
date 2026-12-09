@@ -488,11 +488,22 @@ def configure_cmd(
 
 
 @cli.command()
-def ask(message: str, channel: str = "cli", conversation: str | None = None) -> None:
+def ask(
+    message: str,
+    channel: str = "cli",
+    conversation: str | None = None,
+    no_memory_recall: bool = typer.Option(
+        False, "--no-memory-recall",
+        help="Skip automatic memory recall for this one request (nothing stored changes)",
+    ),
+) -> None:
     """Send a message to LEO."""
     if not message.strip():
         fail("message must not be empty", code=2)
-    show(run(_app().ask, message, channel=channel, conversation_id=conversation))
+    show(run(
+        _app().ask, message, channel=channel, conversation_id=conversation,
+        memory_recall=False if no_memory_recall else None,
+    ))
 
 
 def _start_chat(conversation: str | None) -> None:

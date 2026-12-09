@@ -2634,6 +2634,34 @@ async def memory_command(ctx: CommandContext) -> CommandResult:
             f"{counts['skipped']} already present or too short",
             counts,
         )
+    if sub in ("recall-enabled", "recall_enabled", "auto-recall", "auto_recall"):
+        # Per-conversation recall setting. It only affects recall for this
+        # chat; no memory is deleted and the global default is untouched.
+        action = ctx.argv[1].lower() if len(ctx.argv) > 1 else "status"
+        state = getattr(ctx.app, "recall_state", None)
+        if state is None:
+            raise ValueError("memory recall state is not available in this runtime")
+        decision = await ctx.app._recall_decision(None, ctx.conversation_id)
+        if action in ("on", "enable", "enabled", "true"):
+            await state.set(ctx.conversation_id, True)
+            decision = await ctx.app._recall_decision(None, ctx.conversation_id)
+            await _audit(ctx, "slash.memory.recall", "on", "enabled recall for this conversation")
+        elif action in ("off", "disable", "disabled", "false"):
+            await state.set(ctx.conversation_id, False)
+            decision = await ctx.app._recall_decision(None, ctx.conversation_id)
+            await _audit(ctx, "slash.memory.recall", "off", "disabled recall for this conversation")
+        elif action in ("clear", "reset", "default"):
+            await state.set(ctx.conversation_id, None)
+            decision = await ctx.app._recall_decision(None, ctx.conversation_id)
+            await _audit(ctx, "slash.memory.recall", "clear", "cleared the conversation recall setting")
+        elif action not in ("status", "show"):
+            raise ValueError("usage: /memory recall-enabled [on|off|clear|status]")
+        verb = "on" if decision["enabled"] else "off"
+        return _summary(
+            ctx, "memory",
+            f"Memory recall is {verb} (source: {decision.get('source')})",
+            {"recall": decision},
+        )
     if sub == "add":
         words, options = _kv(ctx.argv[1:])
         # Option values are consumed by ctx.option separately; remove them from
@@ -2681,7 +2709,10 @@ async def memory_command(ctx: CommandContext) -> CommandResult:
                      risk=RiskLevel.HIGH)
         await _emit(ctx.app, "slash.memory.forgotten", memory_id=memory_id, actor=ctx.actor)
         return _summary(ctx, "memory", f"Forgot memory {memory_id}", {"memory_id": memory_id, "deleted": True})
-    raise ValueError(f"unknown /memory subcommand {sub!r}; try list, search, get, add, forget")
+    raise ValueError(
+        f"unknown /memory subcommand {sub!r}; try list, search, get, add, forget, "
+        "recall-enabled"
+    )
 
 
 async def remember_command(ctx: CommandContext) -> CommandResult:
@@ -3636,8 +3667,9 @@ def register_builtins(registry: CommandRegistry | None = None) -> CommandRegistr
 
     # -- memory --------------------------------------------------------------
     registry.register(_spec(
-        "memory", "List, search, get, add or forget durable memories",
-        memory_command, args_hint="[list|search <q>|get <id>|add <text>|forget <id>]",
+        "memory", "List, search, get, add or forget durable memories; toggle recall",
+        memory_command,
+        args_hint="[list|search <q>|get <id>|add <text>|forget <id>|recall-enabled on|off|clear]",
         args=(ArgumentSpec("subcommand", "memory operation", variadic=True),),
         category="memory", risk=RiskLevel.MEDIUM,
     ))

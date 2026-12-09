@@ -349,6 +349,12 @@ class TurnContext(BaseModel):
     # subagent delegations - leave it None, so it can never make a job look
     # user-requested.
     user_request: str | None = None
+    # Per-request memory-recall opt-out. ``None`` means "no request choice"
+    # (fall through to the conversation setting, then the global default);
+    # ``False`` disables recall for this turn only without touching stored
+    # memory or any persisted setting. Set by a trusted entry point from its
+    # own request body, never from model output.
+    memory_recall: bool | None = None
 
     @model_validator(mode="before")
     @classmethod

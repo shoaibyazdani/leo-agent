@@ -418,6 +418,18 @@ class ChatRequest(BaseModel):
     conversation_id: str | None = None
     attachments: list[Any] = Field(default_factory=list)
     attachment_ids: list[str] = Field(default_factory=list)
+    # Per-request memory-recall opt-out. Omitted (null) means "no request
+    # choice": fall through to the conversation setting, then the global
+    # default. ``false`` skips recall for this request only; nothing stored is
+    # changed. It is not persisted, so the next request recalls normally.
+    memory_recall: bool | None = Field(
+        default=None,
+        description=(
+            "Set false to skip automatic memory recall for this request only. "
+            "Omit to use the conversation setting or the global default. Stored "
+            "memory and settings are never modified."
+        ),
+    )
 
     @field_validator("message")
     @classmethod
@@ -489,6 +501,14 @@ class ChatStreamRequest(BaseModel):
     conversation_id: str | None = None
     attachments: list[dict[str, Any]] = Field(default_factory=list)
     attachment_ids: list[str] = Field(default_factory=list)
+    # Same per-request opt-out as ChatRequest.memory_recall.
+    memory_recall: bool | None = Field(
+        default=None,
+        description=(
+            "Set false to skip automatic memory recall for this request only. "
+            "Omit to use the conversation setting or the global default."
+        ),
+    )
 
     @field_validator("message")
     @classmethod
@@ -767,7 +787,7 @@ async def chat(request: Request, req: ChatRequest) -> dict[str, Any]:
         )
         result = await get_app().ask(
             req.message, req.channel, req.subject, req.conversation_id, combined,
-            turn=turn,
+            turn=turn, memory_recall=req.memory_recall,
         )
     except Exception as exc:  # noqa: BLE001 - boundary must never leak a 500/raw traceback
         code = str(getattr(exc, "code", None) or type(exc).__name__)[:80]
@@ -825,7 +845,7 @@ async def chat_stream(request: Request, req: ChatStreamRequest) -> StreamingResp
             )
             async for event in app.ask_stream(
                 req.message, req.channel, req.subject, req.conversation_id,
-                combined, turn=turn,
+                combined, turn=turn, memory_recall=req.memory_recall,
             ):
                 # tool.finished echoes tool results, which can contain a live
                 # preview URL. A browser without the API token must not be able
@@ -1584,6 +1604,47 @@ async def add_memory(req: MemoryRequest) -> dict[str, Any]:
 async def search_memory(q: str, limit: int = 10) -> dict[str, Any]:
     results = await get_app().search.search(q, limit=_positive_limit(limit, cap=100, default=10))
     return {"results": [m.model_dump(mode="json") for m in results]}
+
+
+class RecallSettingRequest(BaseModel):
+    # ``null`` clears the per-conversation override so the global default
+    # applies again; true/false pins one value for this conversation.
+    enabled: bool | None = None
+
+
+@api.get("/memory/recall")
+async def get_recall_setting(conversation_id: str) -> dict[str, Any]:
+    """The per-conversation recall setting plus the effective decision.
+
+    ``conversation`` is the stored override (null when unset); ``enabled`` and
+    ``source`` are what a turn in this conversation would use right now
+    (request > conversation > global).
+    """
+    app = get_app()
+    decision = await app._recall_decision(None, conversation_id)
+    return {
+        "conversation_id": conversation_id,
+        "conversation": decision.get("conversation"),
+        "enabled": decision["enabled"],
+        "source": decision.get("source"),
+        "global": decision.get("global"),
+    }
+
+
+@api.post("/memory/recall")
+async def set_recall_setting(
+    conversation_id: str, req: RecallSettingRequest
+) -> dict[str, Any]:
+    """Set or clear (``enabled=null``) recall for one conversation."""
+    app = get_app()
+    await app.recall_state.set(conversation_id, req.enabled)
+    decision = await app._recall_decision(None, conversation_id)
+    return {
+        "conversation_id": conversation_id,
+        "conversation": decision.get("conversation"),
+        "enabled": decision["enabled"],
+        "source": decision.get("source"),
+    }
 
 
 @api.get("/models/usage")

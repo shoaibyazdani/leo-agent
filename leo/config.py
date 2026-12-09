@@ -448,6 +448,10 @@ class ContextConfig(BaseModel):
     max_message_chars: int = Field(default=12_000, ge=0)
     tool_output_chars: int = Field(default=2_000, ge=0)
     max_memories: int = Field(default=5, ge=0)
+    # Global default for automatic memory recall. A per-request flag or a
+    # per-conversation setting overrides it; ``false`` skips recall everywhere
+    # without deleting anything.
+    recall_enabled: bool = True
     compact: bool = True
     min_memory_score: float = Field(default=0.0, ge=0.0)
     protect_head_messages: int = Field(default=2, ge=0, le=50)
@@ -1226,8 +1230,8 @@ class Settings(BaseModel):
             ],
             "context": [
                 "max_message_chars", "tool_output_chars", "max_memories", "compact",
-                "min_memory_score", "protect_head_messages", "protect_head_tokens",
-                "protect_tail_messages", "protect_tail_tokens",
+                "recall_enabled", "min_memory_score", "protect_head_messages",
+                "protect_head_tokens", "protect_tail_messages", "protect_tail_tokens",
             ],
             "stall_guard": ["enabled", "max_nudges", "max_reply_chars", "tail_chars"],
             "updates": ["channel", "auto_check", "check_interval_hours"],

@@ -1861,8 +1861,9 @@ async def test_chat_route_identity_wins_over_body_fields(offline_app: LeoApp) ->
     captured: dict = {}
 
     async def fake_ask(text, channel="cli", subject=None, conversation_id=None,
-                       attachments=None, *, turn=None):
+                       attachments=None, *, turn=None, memory_recall=None):
         captured["turn"] = turn
+        captured["memory_recall"] = memory_recall
         return {
             "conversation_id": "conv_identity",
             "content": "ok",
@@ -1899,8 +1900,9 @@ async def test_api_token_principal_wins_over_body_fields(
     captured: dict = {}
 
     async def fake_ask(text, channel="cli", subject=None, conversation_id=None,
-                       attachments=None, *, turn=None):
+                       attachments=None, *, turn=None, memory_recall=None):
         captured["turn"] = turn
+        captured["memory_recall"] = memory_recall
         return {
             "conversation_id": "conv_token",
             "content": "ok",
@@ -1976,3 +1978,53 @@ async def test_stream_route_uses_the_authenticated_web_surface(offline_app: LeoA
     assert turn.surface == "web"
     assert turn.channel == "telegram"
     assert turn.capabilities.can_present_card is True
+
+
+# --- memory recall: the per-request API flag -------------------------------
+async def test_chat_request_memory_recall_flag_reaches_the_turn(
+    offline_app: LeoApp, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`memory_recall: false` on POST /chat disables recall for that request only."""
+    from leo.contracts import ModelResponse
+
+    await offline_app.remember("The launch code word is orion")
+    seen: list[Any] = []
+
+    async def complete(request: Any) -> ModelResponse:
+        seen.append(request)
+        return ModelResponse(content="done", model="mock", provider="mock")
+
+    monkeypatch.setattr(offline_app.router, "complete", complete)
+    transport = httpx.ASGITransport(app=api_module.api)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        with_flag = await client.post(
+            "/chat", json={"message": "what is the launch code word", "memory_recall": False}
+        )
+        assert with_flag.status_code == 200, with_flag.text
+        without = await client.post("/chat", json={"message": "what is the launch code word"})
+        assert without.status_code == 200, without.text
+
+    assert not any(m.name == "memory" for m in seen[0].messages)
+    assert all("orion" not in m.content for m in seen[0].messages)
+    assert any(m.name == "memory" for m in seen[1].messages)
+
+
+async def test_recall_setting_routes_round_trip(
+    offline_app: LeoApp, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The per-conversation setting is durable through the API, not global."""
+    transport = httpx.ASGITransport(app=api_module.api)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        initial = await client.get("/memory/recall", params={"conversation_id": "conv_a"})
+        assert initial.status_code == 200 and initial.json()["conversation"] is None
+        off = await client.post(
+            "/memory/recall", params={"conversation_id": "conv_a"}, json={"enabled": False}
+        )
+        assert off.status_code == 200 and off.json()["enabled"] is False
+        assert off.json()["source"] == "conversation"
+        other = await client.get("/memory/recall", params={"conversation_id": "conv_b"})
+        assert other.json()["enabled"] is True and other.json()["source"] == "global"
+        cleared = await client.post(
+            "/memory/recall", params={"conversation_id": "conv_a"}, json={"enabled": None}
+        )
+        assert cleared.json()["conversation"] is None and cleared.json()["source"] == "global"
