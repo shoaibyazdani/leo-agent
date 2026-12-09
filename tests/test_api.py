@@ -2028,3 +2028,11 @@ async def test_recall_setting_routes_round_trip(
             "/memory/recall", params={"conversation_id": "conv_a"}, json={"enabled": None}
         )
         assert cleared.json()["conversation"] is None and cleared.json()["source"] == "global"
+
+        # The conversation id is validated exactly like the chat body's.
+        bad = await client.get("/memory/recall", params={"conversation_id": "a\nb"})
+        assert bad.status_code == 400
+        empty = await client.get("/memory/recall", params={"conversation_id": ""})
+        assert empty.status_code == 400
+        long_id = await client.get("/memory/recall", params={"conversation_id": "x" * 257})
+        assert long_id.status_code == 400

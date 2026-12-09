@@ -231,6 +231,40 @@ async def test_memory_recall_precedence_request_over_conversation(mock_settings,
 
 
 @pytest.mark.asyncio
+async def test_memories_used_reports_only_injected_memories(mock_settings, monkeypatch) -> None:
+    """`memories_used` is what the optimizer injected, not every search hit.
+
+    A tight budget makes ``select_memories`` drop hits the search still
+    returned; the response must list only the survivors, matching the
+    streaming and terminal-error paths.
+    """
+    app = LeoApp(mock_settings)
+    await app.initialize()
+    for index in range(4):
+        await app.remember(
+            f"Project Apollo launch detail number {index}: staging checklist item {index}"
+        )
+    # A small budget keeps the memory share (a quarter) too small for all four.
+    monkeypatch.setattr(app, "_context_budget", lambda *a, **k: 200)
+    router = _CapturingRouter()
+    monkeypatch.setattr(app, "router", router)
+    result = await app.ask("apollo launch checklist staging")
+
+    hits = await app.search.search(
+        "apollo launch checklist staging", limit=5, conversation_id=None
+    )
+    injected = [m.id for m in app.context.select_memories(hits, 200)]
+    assert len(hits) > len(injected), (len(hits), len(injected))
+    assert result["memories_used"] == injected
+    # And the prompt only carries those injected memories, never the rest.
+    prompt = _prompt_text(router.requests[0])
+    dropped = [m for m in hits if m.id not in injected]
+    assert dropped
+    assert all(m.content not in prompt for m in dropped)
+    await app.shutdown()
+
+
+@pytest.mark.asyncio
 async def test_memory_recall_never_leaks_memory_text_when_disabled(mock_settings, monkeypatch) -> None:
     app = LeoApp(mock_settings)
     await app.initialize()

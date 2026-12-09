@@ -198,7 +198,10 @@ class ChatCompletionRequest(BaseModel):
     user: str | None = None
     # Extension field (not in the OpenAI spec): per-request memory-recall
     # opt-out, matching LEO's native /chat. ``false`` skips automatic recall
-    # for this request only; nothing stored is changed.
+    # for this request only; nothing stored is changed. With extra="allow"
+    # this is read only under the exact name ``memory_recall`` (a camelCase
+    # ``memoryRecall`` would fall into the ignored extras), and a non-boolean
+    # value is a 422 here rather than a silently ignored opt-out.
     memory_recall: bool | None = None
 
 

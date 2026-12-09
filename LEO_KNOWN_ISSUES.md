@@ -161,6 +161,8 @@ Details and evidence: deep research synthesis.
   (`/memory recall-enabled`, `GET|POST /memory/recall`) and the global
   `context.recall_enabled` default. Precedence is request > conversation >
   global; a request opt-out is never persisted and never mutates stored memory.
+  It disables automatic recall memory only: standing instructions and the
+  explicit `memory_search` tool are unaffected.
 
 - **Design decisions, documented not hidden**: agent isolation is
   cooperative (worktrees for files, no process/network/DB sandbox).

@@ -2499,27 +2499,34 @@ class LeoApp:
         """Search memory for this turn unless recall is disabled.
 
         Returns the (possibly empty) records and the decision that produced
-        them. A disabled recall records ``recall_skipped`` and returns no
-        records, so nothing from memory can reach the prompt. Secret-explicit
-        memory requests handled elsewhere are unaffected: this only gates the
-        automatic recall that feeds a model turn.
+        them. The decision is recorded as a metric/event every time (used or
+        skipped). A disabled recall returns no records, so no automatic-recall
+        memory can reach the prompt. ``selected_ids`` is what the optimizer
+        would actually inject (budget, expiry, dedupe and ``max_memories``
+        applied), not the raw search hits. Standing instructions and the
+        explicit ``memory_search`` tool are separate paths and are unaffected.
         """
-        decision = await self._recall_decision(turn, conversation_id)
-        if not decision["enabled"]:
-            from ..memory.recall_state import record_decision
+        from ..memory.recall_state import record_decision
 
-            await record_decision(
-                getattr(self, "evaluation", None), getattr(self, "events", None),
-                enabled=False, source=str(decision.get("source") or "global"),
-                conversation_id=conversation_id,
-                surface=getattr(turn, "surface", None),
+        decision = await self._recall_decision(turn, conversation_id)
+        memories: list[Any] = []
+        if decision["enabled"]:
+            memories = (
+                await self.search.search(query, limit=limit, conversation_id=conversation_id)
+                if self.search else []
             )
-            return [], decision
-        memories = (
-            await self.search.search(query, limit=limit, conversation_id=conversation_id)
-            if self.search else []
+            decision["selected_ids"] = [
+                m.id for m in self.context.select_memories(memories, self._context_budget())
+            ]
+        else:
+            decision["selected_ids"] = []
+        await record_decision(
+            getattr(self, "evaluation", None), getattr(self, "events", None),
+            enabled=bool(decision["enabled"]),
+            source=str(decision.get("source") or "global"),
+            conversation_id=conversation_id,
+            surface=getattr(turn, "surface", None),
         )
-        decision["selected_ids"] = [m.id for m in memories]
         return memories, decision
 
     def _model_provenance(self) -> tuple[bool, dict[str, Any]]:
@@ -5878,8 +5885,9 @@ class LeoApp:
                 "provider": response.provider,
                 "model": response.model,
                 "usage": response.usage.model_dump(),
-                # Empty when recall was disabled: the decision that produced
-                # these records is the same one that gated the search.
+                # Only what the optimizer actually injected (budget, expiry,
+                # dedupe and max_memories applied); empty when recall was
+                # disabled. Matches the streaming and terminal-error paths.
                 "memories_used": list(_recall.get("selected_ids") or []),
                 "tool_results": tool_results,
                 "tool_calls_pending": pending_names,

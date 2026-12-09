@@ -351,3 +351,16 @@ async def test_recall_state_reads_string_flags() -> None:
     assert normalize(False) is False and normalize(True) is True
     assert normalize("off") is False and normalize("ON") is True
     assert normalize("maybe") is None and normalize(None) is None
+
+
+async def test_recall_state_set_rejects_unparseable_and_accepts_strings() -> None:
+    from leo.memory.recall_state import RecallState
+
+    state = RecallState()
+    conversation_id = "conv_recall_set"
+    assert await state.set(conversation_id, "off") is False  # type: ignore[arg-type]
+    assert await state.get(conversation_id) is False
+    with pytest.raises(ValueError, match="boolean or null"):
+        await state.set(conversation_id, "maybe")  # type: ignore[arg-type]
+    # A rejected value did not overwrite the stored one.
+    assert await state.get(conversation_id) is False

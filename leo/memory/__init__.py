@@ -26,7 +26,7 @@ from .instructions import (
 )
 from .intent import MemoryIntent, classify_memory_intent
 from .recall import format_recall, provenance_line
-from .recall_state import RecallState, normalize as normalize_recall, record_decision
+from .recall_state import RecallState
 from .secrets import (
     assert_memory_safe,
     contains_secret,

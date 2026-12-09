@@ -1612,6 +1612,21 @@ class RecallSettingRequest(BaseModel):
     enabled: bool | None = None
 
 
+def _recall_conversation_id(conversation_id: str) -> str:
+    """Apply the same conversation-id rule as the chat request body.
+
+    The setting is a durable ``kv`` key, so a control character or an
+    unbounded string must be a 400 here rather than a stored key.
+    """
+    try:
+        checked = ChatRequest._check_conversation_id(conversation_id)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    if not checked:
+        raise HTTPException(400, "conversation_id must not be empty")
+    return checked
+
+
 @api.get("/memory/recall")
 async def get_recall_setting(conversation_id: str) -> dict[str, Any]:
     """The per-conversation recall setting plus the effective decision.
@@ -1620,6 +1635,7 @@ async def get_recall_setting(conversation_id: str) -> dict[str, Any]:
     ``source`` are what a turn in this conversation would use right now
     (request > conversation > global).
     """
+    conversation_id = _recall_conversation_id(conversation_id)
     app = get_app()
     decision = await app._recall_decision(None, conversation_id)
     return {
@@ -1636,8 +1652,12 @@ async def set_recall_setting(
     conversation_id: str, req: RecallSettingRequest
 ) -> dict[str, Any]:
     """Set or clear (``enabled=null``) recall for one conversation."""
+    conversation_id = _recall_conversation_id(conversation_id)
     app = get_app()
-    await app.recall_state.set(conversation_id, req.enabled)
+    try:
+        await app.recall_state.set(conversation_id, req.enabled)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
     decision = await app._recall_decision(None, conversation_id)
     return {
         "conversation_id": conversation_id,

@@ -17,9 +17,10 @@ A request flag is ephemeral by construction: it lives on the turn context, is
 read once when the turn assembles its prompt, and is never written back. That is
 what makes "off for this request" not persist to the next one.
 
-The decision is also reported as a metric (``leo.memory.recall_skipped`` /
-``leo.memory.recall_used``) and an event, so a skipped recall is observable
-without appearing in the reply text -- the response stays silent about it.
+Every decision is reported as a metric (``leo.memory.recall_skipped`` when
+recall is off, ``leo.memory.recall_used`` when it runs) and an event, so a
+skipped recall is observable without appearing in the reply text -- the
+response stays silent about it.
 """
 
 from __future__ import annotations
@@ -47,7 +48,12 @@ def _bool_or_none(value: Any) -> bool | None:
 
 
 def normalize(value: Any) -> bool | None:
-    """Coerce a request/config value to an explicit bool or ``None`` (unset)."""
+    """Coerce a request/config value to an explicit bool or ``None`` (unset).
+
+    A non-``None`` value that cannot be read as a boolean is treated as unset
+    but logged: silently ignoring it (e.g. ``memory_recall: "maybe"``) would
+    make a client believe it disabled something it did not.
+    """
     if value is None:
         return None
     if isinstance(value, bool):
@@ -58,7 +64,13 @@ def normalize(value: Any) -> bool | None:
             return True
         if text in {"0", "false", "no", "off", "disable", "disabled"}:
             return False
-    return _bool_or_none(value)
+    result = _bool_or_none(value)
+    if result is None:
+        _LOG.warning(
+            "ignoring unparseable memory-recall value",
+            extra={"value": repr(value)[:80], "type": type(value).__name__},
+        )
+    return result
 
 
 class RecallState:
@@ -90,7 +102,11 @@ class RecallState:
         if enabled is None:
             await db.execute("DELETE FROM kv WHERE key=?", (key,))
             return None
-        value = bool(enabled)
+        value = normalize(enabled)
+        if value is None:
+            raise ValueError(
+                f"recall setting must be a boolean or null, got {enabled!r}"
+            )
         await db.execute(
             "INSERT INTO kv(key,value,updated_at) VALUES(?,?,?) "
             "ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
