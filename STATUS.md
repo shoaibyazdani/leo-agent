@@ -65,6 +65,14 @@ narrative changelog.
   reasoning parameter, clamped downward when unsupported, and inherited by
   subagents. Raw chain-of-thought is never shown. See
   [docs/REASONING.md](docs/REASONING.md).
+- Onboarding: `leo onboard` uses one arrow-key selector (Up/Down or j/k,
+  Home/End, Enter, Esc/q; windowed for long lists; a numbered prompt when
+  stdin/stdout is not a TTY) for setup mode, provider preset, model, fallback,
+  vision and channel choices, while secrets keep the hidden free-text prompt.
+  Presets include OpenCode Go (`opencode-go`, LEO's inference gateway) and
+  OpenCode Zen (`opencode-zen`, the separate OpenAI-compatible pay-as-you-go
+  surface), with `opencode`/`go` resolving to `opencode-go`; a setup re-run
+  preserves transport details a preset does not model.
 - `/update` follows a release channel (`stable` = `origin/main`, `dev` = the
   checked-out branch, `extended` = newest stable tag, or an explicit verified
   ref): the bare command reports channel/ref, behind/ahead and incoming

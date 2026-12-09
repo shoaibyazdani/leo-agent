@@ -24,7 +24,9 @@ verified), and uses it to provision Python 3.12 into a private virtualenv. If
 never executes a downloaded installer script; if the `uv` download fails it
 falls back to an existing Python 3.11+ with a clear reason. It then installs
 LEO and runs `leo onboard`. The wizard walks through provider, key, models,
-channels and a boot service, then runs `leo doctor`. Non-secret settings go to
+channels and a boot service, then runs `leo doctor`. Enumerated choices are
+arrow-key menus (with a numbered prompt when stdin/stdout is not a terminal);
+secrets keep a hidden free-text prompt. Non-secret settings go to
 `leo.yaml`; keys go only to `~/.config/leo/env` (mode `0600`) and are never
 printed. Each tier gets its own key env (`OPENROUTER_API_KEY`,
 `OPENROUTER_FALLBACK_1_API_KEY`, `OPENROUTER_VISION_API_KEY`) so a slot can be
@@ -159,6 +161,12 @@ a model alias in the provider slot or a different vendor's model ID in `model`,
 or traffic goes to the wrong backend. `mock` provider is always available for
 offline use and tests. Never put a secret value in config, prompts, logs or
 tool output.
+
+`leo onboard` offers both OpenCode surfaces as presets: `opencode-go` (the
+inference gateway above, keyed by `ANTHROPIC_AUTH_TOKEN`) and `opencode-zen`
+(the separate OpenAI-compatible pay-as-you-go endpoint at
+`https://opencode.ai/zen/v1`, keyed by `OPENCODE_ZEN_API_KEY`). They are
+different product paths; pick the preset that matches the service you mean.
 
 ## Agent persona
 
