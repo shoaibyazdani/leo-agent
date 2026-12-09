@@ -1004,6 +1004,10 @@ class Gateway:
         # back to pending for the NEXT drain instead of being retried in a hot
         # loop inside this one.
         attempted: set[str] = set()
+        # Idle backoff: an empty outbox does not need a claim every second.
+        # 1s -> 2s -> 4s -> 5s while there is nothing to do, and the first row
+        # found resets it, so a busy chat is still served at full cadence.
+        idle_delay = 0.0
         while True:
             while claimed and len(inflight) < slot_count:
                 row = claimed.pop(0)
@@ -1054,6 +1058,14 @@ class Gateway:
                     max(1, min(int(limit), 100)), channel, max_attempts,
                     exclude=attempted,
                 )
+                if claimed:
+                    idle_delay = 0.0
+                elif not inflight:
+                    # Nothing claimed and nothing running: back off before
+                    # asking the database again. A message that arrives during
+                    # the pause is picked up on the next claim.
+                    idle_delay = min(5.0, idle_delay * 2 if idle_delay else 1.0)
+                    await asyncio.sleep(idle_delay)
             # Nothing left to claim and every row retired: the outbox is done.
             # Retiring first and only then re-claiming is what keeps this loop
             # from spinning on its own in-flight rows.
