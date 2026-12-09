@@ -24,8 +24,17 @@ def _scanner():
 
 def test_reviewed_entries_are_explicit_and_pattern_restricted() -> None:
     scanner = _scanner()
-    assert scanner.is_reviewed("tests/test_model_presets.py", 64, "openai project key")
-    assert not scanner.is_reviewed("tests/test_model_presets.py", 64, "private key")
+    # The preset fixture is allowed by pattern, not line number: find it so the
+    # assertion tracks the file instead of rotting on a move.
+    fixture = next(
+        number
+        for number, line in enumerate(
+            (ROOT / "tests" / "test_model_presets.py").read_text().splitlines(), 1
+        )
+        if "sk-proj-" in line
+    )
+    assert scanner.is_reviewed("tests/test_model_presets.py", fixture, "openai project key")
+    assert not scanner.is_reviewed("tests/test_model_presets.py", fixture, "private key")
     assert scanner.is_reviewed("object:commit:1d0cba3cf52c:msg", 21, "long hex")
     assert not scanner.is_reviewed("object:commit:1d0cba3cf52c:msg", 21, "openai key")
     for entry, reasons in scanner.REVIEWED_ALLOWLIST.items():

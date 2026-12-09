@@ -10,7 +10,7 @@ import yaml
 from typer.testing import CliRunner
 
 from leo.interfaces import cli as cli_mod
-from leo.models.catalog import ProbeResult
+from leo.models.catalog import CatalogResult, ProbeResult
 from leo.onboarding_wizard import WizardAnswers, load_env_file, run_wizard
 
 FAKE_KEY = "unit-key-123"
@@ -202,6 +202,123 @@ def test_rerun_updates_existing_setup_and_preserves_unrelated_data(tmp_path: Any
     assert env["UNRELATED"] == "keep-me"
     assert env["OPENROUTER_API_KEY"] == FAKE_KEY
     assert config.with_name("leo.yaml.bak-onboard").is_file()
+
+
+def test_rerun_preserves_transport_details_on_every_tier(tmp_path: Any) -> None:
+    """A re-run rebuilds slots from the preset; unknown fields must survive."""
+    config = tmp_path / "leo.yaml"
+    shared = {
+        "kind": "openai-compatible",
+        "base_url": "https://example.invalid/v1",
+        "api_key_env": "OPENROUTER_API_KEY",
+        "context_window": 1_000_000,
+        "cost_per_million_input": 0.5,
+        "cost_per_million_output": 1.5,
+        "timeout_seconds": 42,
+        "extra_headers": {"X-Gateway": "unit"},
+    }
+    config.write_text(yaml.safe_dump({
+        "models": {
+            "default": "openrouter",
+            "providers": {
+                "openrouter": {**shared, "model": "model-a"},
+                "openrouter-fallback-1": {**shared, "model": "model-b"},
+                "openrouter-vision": {**shared, "model": "vision-1"},
+            },
+        },
+    }))
+    result = run_wizard(
+        _answers(
+            mode="advanced", model="model-a",
+            fallback_models=["model-b"], vision_model="vision-1",
+        ),
+        config_path=config, env_file=tmp_path / "env",
+        probe=_ok_probe, service_installer=_installer,
+    )
+    assert result.ok, result.error
+    providers = yaml.safe_load(config.read_text())["models"]["providers"]
+    for slot in ("openrouter", "openrouter-fallback-1", "openrouter-vision"):
+        entry = providers[slot]
+        assert entry["context_window"] == 1_000_000, slot
+        assert entry["cost_per_million_input"] == 0.5, slot
+        assert entry["timeout_seconds"] == 42, slot
+        assert entry["extra_headers"] == {"X-Gateway": "unit"}, slot
+
+
+def test_opencode_preset_collects_and_keeps_its_session_header(
+    tmp_path: Any, monkeypatch: Any
+) -> None:
+    """A fresh opencode-go install needs LEO_OPENCODE_SESSION to be routable."""
+    monkeypatch.delenv("LEO_OPENCODE_SESSION", raising=False)
+    config = tmp_path / "leo.yaml"
+    env_file = tmp_path / "env"
+    seen: dict[str, Any] = {}
+
+    def probe(*args: Any, **kwargs: Any) -> ProbeResult:
+        seen.update(kwargs)
+        return ProbeResult(True, "key accepted", ("model-a",))
+
+    first = run_wizard(
+        _answers(preset="opencode-go"),
+        config_path=config, env_file=env_file,
+        probe=probe, service_installer=_installer,
+    )
+    assert first.ok, first.error
+    env = load_env_file(env_file)
+    session = env["LEO_OPENCODE_SESSION"]
+    assert session
+    assert seen["extra_headers"]["x-opencode-session"] == session
+    assert seen["extra_headers"]["User-Agent"].startswith("leo-agent-os/")
+    data = yaml.safe_load(config.read_text())
+    assert data["models"]["providers"]["opencode-go"]["extra_header_env"] == {
+        "x-opencode-session": "LEO_OPENCODE_SESSION"
+    }
+    assert session not in config.read_text()
+
+    # A re-run keeps the same stable session id instead of minting a new one.
+    second = run_wizard(
+        _answers(preset="opencode-go"),
+        config_path=config, env_file=env_file,
+        probe=probe, service_installer=_installer,
+    )
+    assert second.ok, second.error
+    assert load_env_file(env_file)["LEO_OPENCODE_SESSION"] == session
+
+
+def test_onboard_advanced_menus_keep_the_full_catalog_and_many_fallbacks(
+    tmp_path: Any, monkeypatch: Any
+) -> None:
+    catalog_models = tuple(f"m-{i}" for i in range(25)) + ("none-model",)
+    monkeypatch.setattr(
+        "leo.models.catalog.fetch_catalog",
+        lambda *a, **k: CatalogResult(True, models=catalog_models, detail="unit"),
+    )
+    monkeypatch.setattr("leo.onboarding_wizard.probe_provider", _ok_probe)
+    seen: dict[str, tuple[str, ...]] = {}
+    answers = iter([
+        "advanced", catalog_models[0], "m-1", "m-2", "done", "none-model", "none",
+    ])
+
+    def fake_select(prompt: str, options: tuple[str, ...], default: str) -> str:
+        seen[prompt] = tuple(options)
+        return next(answers)
+
+    monkeypatch.setattr(cli_mod, "select_option", fake_select)
+    cli_mod._state.clear()
+    config = tmp_path / "leo.yaml"
+    result = CliRunner().invoke(cli_mod.cli, [
+        "onboard", "--provider", "openrouter", "--key", FAKE_KEY,
+        "--mode", "advanced", "--config", str(config),
+        "--env-file", str(tmp_path / "env"), "--no-service", "--skip-doctor",
+    ])
+    assert result.exit_code == 0, result.output
+    # Every catalog model is offered, not just the first 20.
+    assert catalog_models[-1] in seen["Default model"]
+    providers = yaml.safe_load(config.read_text())["models"]["providers"]
+    assert providers["openrouter-fallback-1"]["model"] == "m-1"
+    assert providers["openrouter-fallback-2"]["model"] == "m-2"
+    # A vision id that merely starts with "none" is not the skip sentinel.
+    assert providers["openrouter-vision"]["model"] == "none-model"
 
 
 def test_channel_without_token_is_rejected_before_writes(tmp_path: Any) -> None:

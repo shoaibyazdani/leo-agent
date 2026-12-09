@@ -174,6 +174,19 @@ def _step(name: str, detail: str) -> dict[str, str]:
     return {"step": name, "detail": detail}
 
 
+def _preserve_transport(existing: Any, entry: dict[str, Any]) -> dict[str, Any]:
+    """Keep fields a preset does not model: gateway headers, context, costs, timeouts.
+
+    Re-running setup rebuilds each slot from the preset; without this merge a
+    fallback or vision slot would silently lose the operator's transport
+    details. Fields the new entry already decided (model, key env) win.
+    """
+    if isinstance(existing, dict):
+        for field_name, field_value in existing.items():
+            entry.setdefault(field_name, field_value)
+    return entry
+
+
 # Friendly names users type for a preset whose canonical provider name differs.
 _PRESET_ALIASES = {"opencode": "opencode-go", "go": "opencode-go"}
 
@@ -270,6 +283,23 @@ def run_wizard(
         ):
             raise ValueError(f"missing credential: set {env_name} or paste a key")
 
+        # A preset can require non-secret gateway headers backed by env vars
+        # (opencode-go's session id). Without a value the provider fails closed,
+        # so mint a stable one on first run and keep it in the private env file.
+        header_env: dict[str, str] = {}
+        for var_name in (template.get("extra_header_env") or {}).values():
+            var_name = str(var_name)
+            if not _ENV_NAME.match(var_name):
+                raise ValueError(f"invalid extra header environment name: {var_name!r}")
+            header_env[var_name] = (
+                os.getenv(var_name)
+                or load_env_file(env_target).get(var_name)
+                or os.urandom(16).hex()
+            )
+        extra_headers = dict(template.get("extra_headers") or {})
+        for header, var_name in (template.get("extra_header_env") or {}).items():
+            extra_headers[str(header)] = header_env[str(var_name)]
+
         # Validate before any file is touched. The probe is a single cheap GET
         # (catalog read) and no response body or key is retained in the result.
         check = probe or probe_provider
@@ -283,6 +313,7 @@ def run_wizard(
             api_key=key,
             kind=template["kind"],
             skip=answers.skip_probe,
+            extra_headers=extra_headers or None,
         )
         if not verdict.ok:
             raise ValueError(f"key validation failed: {verdict.detail}")
@@ -295,6 +326,7 @@ def run_wizard(
             listed = catalog(
                 answers.base_url or template.get("base_url") or "",
                 api_key=key, kind=template["kind"],
+                extra_headers=extra_headers or None,
             )
             models = tuple(getattr(listed, "models", listed) or ())
         if not models and not answers.model:
@@ -333,6 +365,9 @@ def run_wizard(
         result.steps.append(_step("channel", ", ".join(channels) if channels else "none"))
 
         updates: dict[str, str] = {}
+        if header_env:
+            updates.update(header_env)
+            result.steps.append(_step("gateway headers", ", ".join(sorted(header_env))))
         # Persist the key even when it came from an exported shell variable or
         # a previous env file: services and the launcher read the env file, not
         # the shell that happened to run the wizard.
@@ -423,20 +458,16 @@ def run_wizard(
             name, model, api_key_env=env_name,
             base_url=answers.base_url, capabilities=capabilities,
         )
-        existing_entry = providers.get(name)
-        if isinstance(existing_entry, dict):
-            # Re-running setup must not drop transport details the preset does
-            # not model: gateway headers, context window, costs, timeouts.
-            # (Names avoid shadowing the outer ``key``/``value`` credential.)
-            for field_name, field_value in existing_entry.items():
-                entry.setdefault(field_name, field_value)
-        providers[name] = entry
+        providers[name] = _preserve_transport(providers.get(name), entry)
         fallback_names: list[str] = []
         for index, fallback in enumerate(fallbacks, start=1):
             slot = f"{name}-fallback-{index}"
-            providers[slot] = build_provider_entry(
-                name, fallback, api_key_env=fallback_envs[index - 1],
-                base_url=answers.base_url, capabilities=capabilities,
+            providers[slot] = _preserve_transport(
+                providers.get(slot),
+                build_provider_entry(
+                    name, fallback, api_key_env=fallback_envs[index - 1],
+                    base_url=answers.base_url, capabilities=capabilities,
+                ),
             )
             fallback_names.append(slot)
         if vision_model:
@@ -444,9 +475,12 @@ def run_wizard(
             vision_caps = list(capabilities)
             if "vision" not in vision_caps:
                 vision_caps.append("vision")
-            providers[vision_slot] = build_provider_entry(
-                name, vision_model, api_key_env=vision_env,
-                base_url=answers.base_url, capabilities=vision_caps,
+            providers[vision_slot] = _preserve_transport(
+                providers.get(vision_slot),
+                build_provider_entry(
+                    name, vision_model, api_key_env=vision_env,
+                    base_url=answers.base_url, capabilities=vision_caps,
+                ),
             )
             vision_cfg = models_cfg.setdefault("vision", {})
             if not isinstance(vision_cfg, dict):
@@ -518,7 +552,7 @@ def run_wizard(
         secrets = [value for value in (
             answers.api_key, answers.telegram_token, answers.whatsapp_token,
             answers.whatsapp_phone_id, answers.vision_key,
-            *answers.fallback_keys,
+            *answers.fallback_keys, *header_env.values(),
         ) if value]
         Settings.model_validate(data)
 
