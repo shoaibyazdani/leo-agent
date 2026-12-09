@@ -55,7 +55,7 @@ Explicit command, not a silent startup rewrite.
 | Read-before-patch / diff helper with clearer drift errors | Hermes `patch` | Planned |
 | `config_get` argument aliases and YAML-path errors | OpenClaw config UX | Planned |
 | Browser readiness check in `leo doctor` + install path | OpenClaw doctor | Planned |
-| Background process tool (`process_start/status/log`) | Hermes `process_manage` | Planned |
+| Background process tool (`process_start/status/log/stop`) | Hermes `process_manage` | Done |
 | A real restart/service tool for the owner | OpenClaw daemon UX | Planned |
 
 **This PR:** the shell aliases alone remove the 77 observed

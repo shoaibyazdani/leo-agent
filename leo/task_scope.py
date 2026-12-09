@@ -49,7 +49,8 @@ _FILE_TOOLS = frozenset({
 })
 
 _SHELL_TOOLS = frozenset({
-    "shell", "terminal", "calculator", "current_time", "token_estimate",
+    "shell", "terminal", "process_start", "process_status", "process_log",
+    "process_stop", "calculator", "current_time", "token_estimate",
     "git_status", "git_diff", "git_log", "git_show",
 }) | _FILE_TOOLS
 

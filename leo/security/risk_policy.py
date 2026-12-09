@@ -99,6 +99,17 @@ def _assess_call(
 
         return shell_policy.assess_command(str(arguments.get("command") or ""), settings)
 
+    if name == "process_start":
+        # Same command classifier as shell, with MEDIUM as the floor: a
+        # background process is at least an audited, reversible write, and a
+        # dangerous command still escalates to an approval.
+        from ..tools import shell_policy
+
+        risk, reason = shell_policy.assess_command(str(arguments.get("command") or ""), settings)
+        if risk is RiskLevel.HIGH:
+            return risk, reason
+        return RiskLevel.MEDIUM, f"background process: {reason}"
+
     if name in SELF_MODIFY_TOOLS:
         return RiskLevel.HIGH, "changes the agent's own model or skills"
 
