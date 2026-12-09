@@ -518,6 +518,20 @@ CREATE TABLE IF NOT EXISTS agent_profile (
   updated_at TEXT NOT NULL,
   metadata TEXT NOT NULL DEFAULT '{}'
 );
+
+-- Mid-turn steering: an operator correction queued while a turn runs. A turn
+-- claims pending rows atomically at its next model boundary and applies each
+-- exactly once. Rows still pending when the run ends are cancelled.
+CREATE TABLE IF NOT EXISTS turn_steers (
+  id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL, run_id TEXT,
+  created_at TEXT NOT NULL, content TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'pending', applied_at TEXT,
+  metadata TEXT NOT NULL DEFAULT '{}'
+);
+CREATE INDEX IF NOT EXISTS idx_turn_steers_conversation
+  ON turn_steers(conversation_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_turn_steers_pending
+  ON turn_steers(conversation_id, status, created_at);
 """
 
 # Execute schema statements one at a time instead of via ``executescript``.

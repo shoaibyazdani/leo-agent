@@ -1867,6 +1867,44 @@ async def stop_command(ctx: CommandContext) -> CommandResult:
     )
 
 
+async def steer_command(ctx: CommandContext) -> CommandResult:
+    """Queue an operator correction for the turn running in this conversation.
+
+    The correction is durable, so it crosses processes: the running turn claims
+    it atomically before its next model call. This never stops the turn and
+    never touches its in-flight tool calls.
+    """
+    text = ctx.rest().strip()
+    if not text:
+        raise ValueError("usage: /steer <text>")
+    conversation_id = ctx.conversation_id
+    if not conversation_id:
+        raise ValueError("/steer needs a conversation_id in the command context")
+    from ..gateway.steer import enqueue_steer
+
+    steer_id = await enqueue_steer(
+        conversation_id,
+        text,
+        metadata={
+            "source": "slash",
+            "channel": ctx.channel,
+            "principal": ctx.principal,
+        },
+    )
+    await _audit(
+        ctx, "slash.steer", conversation_id,
+        "operator correction queued for the live turn",
+        metadata={"steer_id": steer_id},
+    )
+    await _emit(ctx.app, "chat.steer", conversation_id=conversation_id,
+                steer_id=steer_id)
+    return _summary(
+        ctx, "steer",
+        f"Steer queued ({steer_id}); it lands at the next model step.",
+        {"steer_id": steer_id, "conversation_id": conversation_id},
+    )
+
+
 async def diff_command(ctx: CommandContext) -> CommandResult:
     staged = False
     stat = False
@@ -3402,8 +3440,6 @@ UNAVAILABLE: tuple[tuple[str, tuple[str, ...], str, str, str], ...] = (
      "No message-level fork or rewind primitive exists in LEO."),
     ("branch", ("fork",), "[--here] [name]", "Branch or fork the current conversation",
      "LEO can create a new conversation (/new) but cannot copy an existing transcript into a branch."),
-    ("steer", ("tell", "s"), "<prompt>", "Inject guidance into a running turn",
-     "Mid-turn text injection is not supported; /stop ends the live turn at its next step."),
     ("queue", ("q",), "<prompt>|list|rm N|clear", "Queue prompts for later turns",
      "LEO has no shared prompt queue; tasks are durable objectives (/tasks create)."),
     ("bg", ("background",), "<prompt>", "Run a prompt in a background session",
@@ -3673,6 +3709,14 @@ def register_builtins(registry: CommandRegistry | None = None) -> CommandRegistr
         "stop", "Stop the turn that is running in this conversation (or a run by id)",
         stop_command, aliases=("cancel",), args_hint="[run_id]", category="session",
         risk=RiskLevel.MEDIUM, busy_policy="interrupt",
+    ))
+    registry.register(_spec(
+        "steer", "Queue guidance for the turn running in this conversation",
+        steer_command, aliases=("tell", "s"), args_hint="<text>", category="session",
+        min_args=1,
+        # "interrupt" means "dispatch inline while a turn is live", not "stop
+        # it": the handler only queues a correction the live turn claims.
+        busy_policy="interrupt",
     ))
     registry.register(_spec(
         "diff", "Read workspace git changes through the audited git_diff tool",

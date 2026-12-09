@@ -4972,6 +4972,44 @@ class LeoApp:
         )
         return result, self._redact(str(getattr(result, "message", "") or "")), self._slash_status(result)
 
+    # -- mid-turn steering ---------------------------------------------------
+    async def _apply_pending_steers(
+        self, request: Any, conversation_id: str, run_id: str | None = None
+    ) -> int:
+        """Append operator corrections queued for this conversation.
+
+        Called only at the top of the model loop, before the next model call:
+        by then every tool call of the previous round has its result appended,
+        so a steer can never split a tool_use/tool_result pair or reorder
+        results. The store claims atomically, so each correction lands once.
+        """
+        from ..gateway.steer import claim_pending_steers
+
+        claimed = await claim_pending_steers(conversation_id, run_id=run_id)
+        for item in claimed:
+            request.messages.append(ChatMessage(
+                role="user",
+                content=(
+                    "[Operator correction sent while you were working] "
+                    f"{item.get('content', '')}\n\n"
+                    "Apply this correction to the remaining work. Keep the results "
+                    "you already have; do not repeat completed tool calls unless the "
+                    "correction requires it."
+                ),
+            ))
+        return len(claimed)
+
+    async def _cancel_pending_steers(self, conversation_id: str | None) -> None:
+        """Close out unclaimed corrections once their run is over."""
+        if not conversation_id:
+            return
+        try:
+            from ..gateway.steer import cancel_pending_steers
+
+            await cancel_pending_steers(conversation_id)
+        except Exception:  # noqa: BLE001 - bookkeeping must never fail a turn
+            _LOG.debug("pending steer cancellation failed", exc_info=True)
+
     @staticmethod
     def _slash_row_metadata(result: Any, status: str, *, role: str) -> dict[str, Any]:
         raw_status = getattr(result, "status", None)
@@ -5561,6 +5599,9 @@ class LeoApp:
                 model_calls += 1
                 if await self._turn_stop_requested(conversation_id, turn_started):
                     raise TurnStopped(conversation_id)
+                # Durable operator corrections land here and nowhere else: all
+                # tool results from the previous round are already appended.
+                await self._apply_pending_steers(request, conversation_id)
                 final_call = force_final or model_calls >= self.round_budget + 1
                 if final_call and not final_instruction_added:
                     self._append_final_answer_instruction(request)
@@ -5871,6 +5912,9 @@ class LeoApp:
             )
         finally:
             reset_current_reasoning(reasoning_token)
+            # No run remains to apply a correction that was still pending when
+            # this one ended. Claimed rows stay applied; only pending moves.
+            await self._cancel_pending_steers(conversation_id)
 
     async def ask_stream(
         self,
@@ -6304,6 +6348,9 @@ class LeoApp:
                 cancellation_guard()
                 if await self._turn_stop_requested(conversation_id, turn_started):
                     raise TurnStopped(conversation_id)
+                # Durable operator corrections land here and nowhere else: all
+                # tool results from the previous round are already appended.
+                await self._apply_pending_steers(request, conversation_id, run_id)
                 final_call = force_final or model_calls >= self.round_budget + 1
                 if final_call and not final_instruction_added:
                     self._append_final_answer_instruction(request)
@@ -6807,6 +6854,10 @@ class LeoApp:
         finally:
             if reasoning_token is not None:
                 reset_current_reasoning(reasoning_token)
+            # A slash turn (a /steer invocation itself) is not the run its own
+            # correction targets, so it must not cancel what it just queued.
+            if not is_slash:
+                await self._cancel_pending_steers(conversation_id)
 
     async def operator_resolve_approval(
         self, approval_id: str, approved: bool, *, actor: str = "operator:cli"
