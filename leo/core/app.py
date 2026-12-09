@@ -3163,63 +3163,33 @@ class LeoApp:
         """Prune delivered state and cap old task/tool payloads.
 
         Never deletes pending deliveries, live tasks or recent rows. Tool
-        output is data, so only old tool rows are truncated; user/assistant
-        messages are untouched.
+        output is data, so only old tool rows are capped (with an audit
+        marker); user/assistant messages are untouched. The work lives in
+        :mod:`leo.maintenance`; this method keeps the app-facing name and
+        emits the durable summary event.
         """
+        from ..maintenance import run_retention
+
         cfg = getattr(self.settings, "storage", Settings().storage)
-        now = datetime.now(UTC)
-        event_cutoff = (now - timedelta(days=int(cfg.event_days))).isoformat()
-        delivery_cutoff = (now - timedelta(days=int(cfg.delivery_days))).isoformat()
-        task_cutoff = (now - timedelta(days=int(cfg.task_days))).isoformat()
-        tool_cutoff = (now - timedelta(days=int(cfg.tool_content_days))).isoformat()
-        payload_cap = int(cfg.task_payload_chars)
-        tool_cap = int(cfg.tool_content_chars)
-        counts = {"events": 0, "deliveries": 0, "outbox": 0, "tasks": 0, "messages": 0}
-
-        async with db.connection() as conn:
-            cursor = await conn.execute(
-                "DELETE FROM event_deliveries WHERE created_at < ? "
-                "AND status IN ('delivered','processed','failed','cancelled')",
-                (delivery_cutoff,),
-            )
-            counts["deliveries"] = max(0, int(cursor.rowcount or 0))
-            cursor = await conn.execute(
-                "DELETE FROM event_outbox WHERE created_at < ? "
-                "AND status IN ('processed','failed','cancelled')",
-                (delivery_cutoff,),
-            )
-            counts["outbox"] = max(0, int(cursor.rowcount or 0))
-            # Keep an event while any delivery/outbox row still references it,
-            # so a pending or failed consumer can still replay it.
-            cursor = await conn.execute(
-                "DELETE FROM events WHERE created_at < ? "
-                "AND NOT EXISTS (SELECT 1 FROM event_deliveries d WHERE d.event_id = events.id) "
-                "AND NOT EXISTS (SELECT 1 FROM event_outbox o WHERE o.id = events.id)",
-                (event_cutoff,),
-            )
-            counts["events"] = max(0, int(cursor.rowcount or 0))
-            cursor = await conn.execute(
-                "UPDATE tasks SET plan='[]', history='[]', checkpoints='[]', evidence='[]', "
-                "result=CASE WHEN result IS NULL THEN NULL ELSE substr(result, 1, ?) END "
-                "WHERE status IN ('completed','failed','cancelled') AND updated_at < ? "
-                "AND (plan != '[]' OR history != '[]' OR checkpoints != '[]' "
-                "OR evidence != '[]' OR length(result) > ?)",
-                (payload_cap, task_cutoff, payload_cap),
-            )
-            counts["tasks"] = max(0, int(cursor.rowcount or 0))
-            cursor = await conn.execute(
-                "UPDATE messages SET content=substr(content, 1, ?) "
-                "WHERE role='tool' AND created_at < ? AND length(content) > ?",
-                (tool_cap, tool_cutoff, tool_cap),
-            )
-            counts["messages"] = max(0, int(cursor.rowcount or 0))
-
+        report = await run_retention(self.settings)
+        counts = dict(report.counts)
         try:
             await self.events.emit(
-                "storage.retention.completed", **counts, actor="state-retention"
+                "storage.retention.completed",
+                **counts,
+                reclaimed_bytes=report.reclaimed_bytes,
+                actor="state-retention",
             )
         except Exception as exc:  # noqa: BLE001 - audit must not fail retention
             _LOG.warning("state retention event failed", extra={"error": str(exc)})
+        _LOG.info("state retention completed", extra={
+            **counts,
+            "reclaimed_bytes": report.reclaimed_bytes,
+            "event_days": cfg.event_days,
+            "delivery_days": cfg.delivery_days,
+            "task_days": cfg.task_days,
+            "tool_content_days": cfg.tool_content_days,
+        })
         return counts
 
     async def _learning_history_has_real_source(self) -> bool:
@@ -4281,7 +4251,26 @@ class LeoApp:
             return history
         if stats.cleared:
             _LOG.info("replayed tool output pruned", extra=stats.as_log())
-        return pruned
+        # Hard-clear only drops the oldest results to the placeholder; a single
+        # giant result inside the kept window is still unbounded. Cap it to the
+        # same char limit the durable retention uses, so replay cost is bounded
+        # even when nothing was cleared.
+        storage = getattr(self.settings, "storage", None)
+        if storage is None:
+            return pruned
+        try:
+            from ..maintenance import cap_tool_outputs_sync
+
+            return cap_tool_outputs_sync(
+                pruned,
+                keep_recent=int(getattr(cfg, "keep_recent_tools", DEFAULT_KEEP_RECENT_TOOLS)),
+                cap=int(storage.tool_content_chars),
+            )
+        except Exception as exc:  # noqa: BLE001 - capping must never fail a turn
+            _LOG.warning("replay tool-output cap failed; sending pruned history", extra={
+                "error": type(exc).__name__,
+            })
+            return pruned
 
     def _history_char_budget(self) -> int:
         """Character ceiling for replay, scaled to the model's real window.

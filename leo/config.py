@@ -570,6 +570,11 @@ class StorageConfig(BaseModel):
     # Old tool output is data, not conversation: cap it after this window.
     tool_content_days: int = Field(default=30, ge=1, le=3650)
     tool_content_chars: int = Field(default=4_000, ge=500, le=100_000)
+    # The newest turns stay verbatim regardless of age: a session being read
+    # right now must never lose the tool results it is about to reuse.
+    tool_keep_recent_turns: int = Field(default=40, ge=0, le=10_000)
+    # model_usage is a counter, not evidence; 0 keeps it forever.
+    usage_days: int = Field(default=365, ge=0, le=36_500)
 
 
 class MemoryNoticeConfig(BaseModel):

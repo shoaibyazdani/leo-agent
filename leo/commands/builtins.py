@@ -22,7 +22,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable, Mapping
 
-from .. import db
+from .. import db, maintenance
 from ..config import Settings
 from ..contracts import MemoryCategory, MemoryKind, RiskLevel, ToolCall, new_id, utcnow
 from ..security.permissions import ApprovalRequired
@@ -3104,6 +3104,61 @@ async def insights_command(ctx: CommandContext) -> CommandResult:
     return _summary(ctx, "insights", f"{len(usage)} model calls, {len(tasks)} tasks", data)
 
 
+async def maintenance_command(ctx: CommandContext) -> CommandResult:
+    """/maintenance [status|retention]: durable-state housekeeping.
+
+    ``retention`` runs the same pruning the nightly schedule runs and reports
+    the counts per table; ``status`` only reports the configured windows and
+    current table sizes, so inspecting never deletes anything.
+    """
+    sub = ctx.argv[0].lower() if ctx.argv else "status"
+    settings = getattr(ctx.app, "settings", Settings())
+    cfg = settings.storage
+    if sub in ("status", "show"):
+        sizes: dict[str, int] = {}
+        for table in ("events", "event_deliveries", "event_outbox", "tasks", "messages", "model_usage"):
+            try:
+                row = await db.fetchone(f"SELECT COUNT(*) AS n FROM {table}")  # noqa: S608 - fixed names
+            except Exception:  # noqa: BLE001 - a missing table is simply zero
+                row = None
+            sizes[table] = int(row["n"] or 0) if row is not None else 0
+        data = {
+            "policy": {
+                "event_days": cfg.event_days,
+                "delivery_days": cfg.delivery_days,
+                "task_days": cfg.task_days,
+                "task_payload_chars": cfg.task_payload_chars,
+                "tool_content_days": cfg.tool_content_days,
+                "tool_content_chars": cfg.tool_content_chars,
+                "tool_keep_recent_turns": cfg.tool_keep_recent_turns,
+                "usage_days": cfg.usage_days,
+                "scheduled": bool(cfg.retention_enabled),
+                "cron": cfg.retention_cron,
+            },
+            "rows": sizes,
+        }
+        return _summary(
+            ctx, "maintenance",
+            f"Retention: events>{cfg.event_days}d, deliveries>{cfg.delivery_days}d, "
+            f"terminal tasks>{cfg.task_days}d, tool output>{cfg.tool_content_days}d "
+            f"(keeping {cfg.tool_keep_recent_turns} recent turns). "
+            f"{sum(sizes.values())} rows stored. Run /maintenance retention to prune.",
+            data,
+        )
+    if sub not in ("retention", "prune", "run"):
+        raise ValueError("usage: /maintenance [status|retention]")
+    report = await maintenance.run_retention(settings)
+    counts = report.as_dict()
+    message = (
+        "Retention pruned "
+        f"{counts['events']} events, {counts['deliveries']} deliveries, "
+        f"{counts['outbox']} outbox rows; compacted {counts['tasks']} tasks "
+        f"and {counts['messages']} tool rows. "
+        f"~{report.reclaimed_bytes} bytes reclaimable (VACUUM is not run live)."
+    )
+    return _summary(ctx, "maintenance", message, counts)
+
+
 # ---------------------------------------------------------------------------
 # scheduling and channels
 
@@ -3748,6 +3803,13 @@ def register_builtins(registry: CommandRegistry | None = None) -> CommandRegistr
         "insights", "Summarize local usage counters",
         insights_command, args_hint="[days]", category="observability",
     ))
+    registry.register(_spec(
+        "maintenance",
+        "Durable-state housekeeping: retention policy, row counts, or a pruning run",
+        maintenance_command, aliases=("retain",), args_hint="[status|retention]",
+        category="observability", admin_only=True,
+        args=(ArgumentSpec("subcommand", "status or retention", variadic=True),),
+    ))
 
     # -- scheduling and integrations ----------------------------------------
     registry.register(_spec(
@@ -3781,7 +3843,7 @@ def register_builtins(registry: CommandRegistry | None = None) -> CommandRegistr
                   "approvals_mode", "memory_review", "plan", "review"},
         "maintenance": {"init", "insights_upload", "reload", "reload-mcp", "reload-skills",
                         "update", "restart", "pause", "start", "discard", "answer", "topic",
-                        "sethome", "platform", "handoff", "autoprune", "codex-runtime", "egress",
+                        "sethome", "platform", "handoff", "codex-runtime", "egress",
                         "profile", "snapshot"},
         "integrations": {"login", "subscription", "topup", "wake", "pet", "hatch",
                          "skin", "theme", "plugins", "bundles", "curator", "moa", "blueprint",
