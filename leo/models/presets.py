@@ -52,6 +52,28 @@ PRESETS: dict[str, dict[str, Any]] = {
         "api_key_env": "OPENROUTER_API_KEY",
         "capabilities": [*_BASE_CAPS, "vision"],
     },
+    "opencode-go": {
+        "kind": "anthropic-compatible",
+        # LEO's inference gateway. The IDE's /zen/go surface is a different
+        # product path; never point LEO at it.
+        "base_url": "https://opencode.ai/inference/go/anthropic",
+        # The gateway's token lives in the same variable the shipped leo.yaml
+        # uses, so an existing install keeps working when setup is re-run.
+        "api_key_env": "ANTHROPIC_AUTH_TOKEN",
+        "capabilities": [*_BASE_CAPS, "vision"],
+        # OpenCode Go requires a stable session id per LEO instance and
+        # rejects generic library user agents (Cloudflare 1010).
+        "extra_header_env": {"x-opencode-session": "LEO_OPENCODE_SESSION"},
+        "extra_headers": {"User-Agent": "leo-agent-os/0.1.0"},
+    },
+    "opencode-zen": {
+        "kind": "openai-compatible",
+        # OpenCode Zen: the pay-as-you-go surface (OpenAI-compatible), distinct
+        # from the Go subscription gateway above.
+        "base_url": "https://opencode.ai/zen/v1",
+        "api_key_env": "OPENCODE_ZEN_API_KEY",
+        "capabilities": [*_BASE_CAPS, "vision"],
+    },
     "groq": {
         "kind": "openai-compatible",
         "base_url": "https://api.groq.com/openai/v1",
@@ -264,6 +286,9 @@ def build_provider_entry(
                 "api_key_env must be an environment-variable NAME like OPENAI_API_KEY"
             )
         entry["api_key_env"] = env_name
+    for extra in ("extra_headers", "extra_header_env"):
+        if template.get(extra):
+            entry[extra] = dict(template[extra])
     return entry
 
 

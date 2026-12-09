@@ -24,6 +24,32 @@ def test_presets_cover_major_providers() -> None:
     assert PRESETS["ollama"]["api_key_env"] is None
 
 
+def test_opencode_preset_targets_the_inference_gateway() -> None:
+    template = PRESETS["opencode-go"]
+    assert template["kind"] == "anthropic-compatible"
+    assert template["base_url"] == "https://opencode.ai/inference/go/anthropic"
+    assert template["api_key_env"] == "ANTHROPIC_AUTH_TOKEN"
+    entry = build_provider_entry("opencode-go", "some-model")
+    assert entry["extra_header_env"] == {"x-opencode-session": "LEO_OPENCODE_SESSION"}
+    assert entry["extra_headers"] == {"User-Agent": "leo-agent-os/0.1.0"}
+
+
+def test_opencode_zen_preset_is_the_openai_compatible_surface() -> None:
+    template = PRESETS["opencode-zen"]
+    assert template["kind"] == "openai-compatible"
+    assert template["base_url"] == "https://opencode.ai/zen/v1"
+    assert template["api_key_env"] == "OPENCODE_ZEN_API_KEY"
+    assert "vision" in template["capabilities"]
+
+
+def test_opencode_is_a_friendly_alias_for_opencode_go() -> None:
+    from leo.onboarding_wizard import _resolve_preset
+
+    name, template = _resolve_preset("opencode")
+    assert name == "opencode-go"
+    assert template is PRESETS["opencode-go"]
+
+
 def test_build_entry_requires_model_and_valid_env_name() -> None:
     with pytest.raises(ValueError, match="model id is required"):
         build_provider_entry("openrouter", "  ")
