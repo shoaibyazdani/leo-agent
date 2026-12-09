@@ -25,6 +25,7 @@ from pydantic import BaseModel, ConfigDict, Field, StrictInt, field_validator
 
 from .. import db
 from ..contracts import (
+    GoalScope,
     SurfaceCapabilities,
     TurnContext,
     new_id,
@@ -270,7 +271,7 @@ api.add_middleware(
     CORSMiddleware,
     allow_origins=cors_origins(_Settings.load().server.cors_origins),
     allow_credentials=True,
-    allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
+    allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=["Authorization", "Content-Type", "X-Leo-Token"],
     expose_headers=["Content-Type"],
 )
@@ -510,6 +511,28 @@ class TaskRequest(BaseModel):
     plan: list[str] | None = None
     dependencies: list[str] | None = None
     owner_agent: str | None = None
+
+
+class GoalCreateRequest(BaseModel):
+    text: str = Field(min_length=1, max_length=4000)
+    # Operator goals are the default for the global surface; a conversation
+    # goal must name its chat and keeps the existing one-live-per-chat rule.
+    scope: str = "operator"
+    conversation_id: str | None = None
+    criteria: list[str] = Field(default_factory=list)
+    max_continuations: int | None = Field(default=None, ge=1, le=20)
+    token_budget: int | None = Field(default=None, ge=1, le=1_000_000)
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+
+class GoalUpdateRequest(BaseModel):
+    # "judge" runs one progress-only pass (never enqueues a turn). Any other
+    # value is a plain edit of the fields below.
+    action: str | None = None
+    text: str | None = Field(default=None, min_length=1, max_length=4000)
+    criteria: list[str] | None = None
+    metadata: dict[str, Any] | None = None
+    transcript: str | None = Field(default=None, max_length=50_000)
 
 
 class MemoryRequest(BaseModel):
@@ -1187,6 +1210,159 @@ async def run_task(task_id: str) -> dict[str, Any]:
         "success": succeeded,
         "task": finished.model_dump(mode="json"),
     }
+
+
+# -- standing goals: operator list and per-conversation goals -----------------
+# Continuation is explicit in every response so no caller can assume a silent
+# loop: conversation goals keep the bounded post-turn loop, operator goals are
+# only ever advanced by an explicit judge pass (which never enqueues a turn).
+_GOAL_CONTINUATION: dict[str, dict[str, Any]] = {
+    "conversation": {
+        "mode": "post_turn_loop",
+        "auto_continue": True,
+        "detail": (
+            "after a qualifying turn the judge may enqueue one more ordinary "
+            "turn in the goal's conversation, bounded by max_continuations and "
+            "token_budget"
+        ),
+    },
+    "operator": {
+        "mode": "manual_progress",
+        "auto_continue": False,
+        "detail": (
+            "no turn is ever enqueued; PATCH /goals/{id} with action=judge "
+            "records the verdict in place and may complete the goal"
+        ),
+    },
+}
+
+
+def _goal_view(goal: Any) -> dict[str, Any]:
+    data = goal.model_dump(mode="json")
+    scope = str(data.get("scope") or GoalScope.CONVERSATION.value)
+    data["continuation"] = _GOAL_CONTINUATION.get(
+        scope, _GOAL_CONTINUATION[GoalScope.CONVERSATION.value]
+    )
+    return data
+
+
+async def _goal_mutation(awaitable: Any) -> dict[str, Any]:
+    """Map the service's lifecycle errors onto HTTP without inventing state."""
+    try:
+        goal = await awaitable
+    except KeyError:
+        raise HTTPException(404, "goal not found")
+    except ValueError as exc:
+        raise HTTPException(409, str(exc))
+    return {"goal": _goal_view(goal)}
+
+
+@api.get("/goals")
+async def list_goals(
+    scope: str | None = None,
+    status: str | None = None,
+    conversation_id: str | None = None,
+    limit: int = 100,
+) -> dict[str, Any]:
+    if scope is not None and scope not in {item.value for item in GoalScope}:
+        raise HTTPException(400, f"unknown goal scope: {scope!r}")
+    goals = await get_app().goals.list(
+        conversation_id=conversation_id,
+        scope=scope,
+        status=status,
+        limit=_positive_limit(limit, cap=1000, default=100),
+    )
+    return {
+        "goals": [_goal_view(goal) for goal in goals],
+        "continuation": _GOAL_CONTINUATION,
+    }
+
+
+@api.post("/goals")
+async def create_goal(req: GoalCreateRequest) -> dict[str, Any]:
+    try:
+        scope = GoalScope(req.scope)
+    except ValueError:
+        raise HTTPException(400, f"unknown goal scope: {req.scope!r}")
+    app = get_app()
+    try:
+        if scope is GoalScope.CONVERSATION:
+            conversation = str(req.conversation_id or "").strip()
+            if not conversation:
+                raise HTTPException(400, "conversation goals require conversation_id")
+            goal = await app.goals.create(
+                conversation,
+                req.text,
+                criteria=req.criteria,
+                max_continuations=req.max_continuations,
+                token_budget=req.token_budget,
+                metadata=req.metadata,
+            )
+        else:
+            goal = await app.goals.create_operator(
+                req.text,
+                criteria=req.criteria,
+                conversation_id=req.conversation_id,
+                max_continuations=req.max_continuations,
+                token_budget=req.token_budget,
+                metadata=req.metadata,
+            )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    return {"goal": _goal_view(goal)}
+
+
+@api.patch("/goals/{goal_id}")
+async def update_goal(goal_id: str, req: GoalUpdateRequest) -> dict[str, Any]:
+    app = get_app()
+    action = str(req.action or "").strip().lower()
+    if action == "judge":
+        try:
+            decision = await app.goals.judge_goal(
+                goal_id, transcript=req.transcript or ""
+            )
+        except KeyError:
+            raise HTTPException(404, "goal not found")
+        except ValueError as exc:
+            raise HTTPException(409, str(exc))
+        goal = await app.goals.get(goal_id)
+        if goal is None:
+            raise HTTPException(404, "goal not found")
+        return {
+            "goal": _goal_view(goal),
+            "decision": decision.model_dump(mode="json"),
+        }
+    if action not in ("", "show", "get", "edit", "update"):
+        raise HTTPException(400, f"unknown goal action: {action!r}")
+    try:
+        if req.text is not None or req.criteria is not None or req.metadata is not None:
+            goal = await app.goals.update_goal(
+                goal_id, text=req.text, criteria=req.criteria, metadata=req.metadata
+            )
+        else:
+            goal = await app.goals.get(goal_id)
+            if goal is None:
+                raise KeyError(goal_id)
+    except KeyError:
+        raise HTTPException(404, "goal not found")
+    except ValueError as exc:
+        raise HTTPException(409, str(exc))
+    return {"goal": _goal_view(goal)}
+
+
+@api.post("/goals/{goal_id}/pause")
+async def pause_goal(goal_id: str) -> dict[str, Any]:
+    return await _goal_mutation(get_app().goals.pause_goal(goal_id))
+
+
+@api.post("/goals/{goal_id}/resume")
+async def resume_goal(goal_id: str) -> dict[str, Any]:
+    return await _goal_mutation(get_app().goals.resume_goal(goal_id))
+
+
+@api.post("/goals/{goal_id}/complete")
+async def complete_goal(goal_id: str) -> dict[str, Any]:
+    return await _goal_mutation(get_app().goals.complete_goal(goal_id))
 
 
 @api.get("/approvals")

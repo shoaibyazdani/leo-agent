@@ -2843,6 +2843,88 @@ def _goal_line(goal: Any) -> str:
     )
 
 
+async def goals_command(ctx: CommandContext) -> CommandResult:
+    """Manage the operator's global standing-goal list and plan view.
+
+    ``/goal`` is one conversation's goal; ``/goals`` addresses the operator list
+    by id. It never starts a turn: ``judge`` records progress in place, and the
+    continuation story is reported with the result instead of being implied.
+    """
+    goals = _require_service(ctx, "goals")
+    sub = ctx.argv[0].lower() if ctx.argv else "list"
+    continuation = (
+        "manual: judge records progress in place; no turn is enqueued"
+    )
+    if sub in ("list", "ls"):
+        status = ctx.option("--status")
+        records = await goals.list(
+            scope="operator", status=status, limit=_token_limit(ctx)
+        )
+        lines = "\n".join(
+            f"{goal.id} [{getattr(goal.status, 'value', goal.status)}] {goal.text}"
+            for goal in records
+        )
+        message = f"{len(records)} operator goals" + (f"\n{lines}" if lines else "")
+        return _summary(ctx, "goals", message, {
+            "goals": [_dump(goal) for goal in records],
+            "continuation": continuation,
+        })
+    if sub in ("show", "get", "status"):
+        goal_id = ctx.require(1, "goal id")
+        goal = await goals.get(goal_id)
+        if goal is None:
+            raise ValueError(f"unknown goal: {goal_id}")
+        scope = getattr(goal.scope, "value", goal.scope)
+        plan = "\n".join(
+            f"{index}. {item}" for index, item in enumerate(goal.criteria, start=1)
+        ) or "(no plan steps)"
+        return _summary(
+            ctx, "goals",
+            f"{_goal_line(goal)}\nscope: {scope}\nplan:\n{plan}\ncontinuation: {continuation}",
+            {"goal": _dump(goal), "plan": list(goal.criteria),
+             "continuation": continuation},
+        )
+    if sub in ("new", "create", "add"):
+        text = ctx.rest(1).strip()
+        if not text:
+            raise ValueError("usage: /goals new <text>")
+        goal = await goals.create_operator(
+            text,
+            metadata={
+                "channel": ctx.channel, "surface": ctx.surface,
+                "created_by": "slash",
+            },
+        )
+        await _audit(ctx, "slash.goals.create", goal.id, "operator goal created via slash")
+        return _summary(ctx, "goals", _goal_line(goal), {"goal": _dump(goal)})
+    if sub in ("pause", "resume", "complete"):
+        goal_id = ctx.require(1, "goal id")
+        if sub == "pause":
+            goal = await goals.pause_goal(goal_id)
+        elif sub == "resume":
+            goal = await goals.resume_goal(goal_id)
+        else:
+            goal = await goals.complete_goal(goal_id)
+        await _audit(ctx, f"slash.goals.{sub}", goal.id, f"operator goal {sub} via slash")
+        return _summary(ctx, "goals", f"{sub}: {goal.text}", {"goal": _dump(goal)})
+    if sub == "judge":
+        goal_id = ctx.require(1, "goal id")
+        decision = await goals.judge_goal(goal_id, transcript=ctx.rest(2).strip())
+        goal = await goals.get(goal_id)
+        await _audit(ctx, "slash.goals.judge", goal_id, "operator goal judged via slash")
+        return _summary(
+            ctx, "goals",
+            f"done={decision.done} confidence={decision.confidence:.2f}: "
+            f"{decision.reason}",
+            {"goal": _dump(goal), "decision": _dump(decision),
+             "continuation": continuation},
+        )
+    raise ValueError(
+        "usage: /goals [list|show <id>|new <text>|pause <id>|resume <id>|"
+        "complete <id>|judge <id> [transcript]]"
+    )
+
+
 def _criteria_text(criteria: list[str]) -> str:
     if not criteria:
         return "No acceptance criteria."
@@ -3672,6 +3754,12 @@ def register_builtins(registry: CommandRegistry | None = None) -> CommandRegistr
         "subgoal", "Add, list, remove or clear acceptance criteria on the active goal",
         subgoal_command, args_hint="[text|remove N|clear]", category="goals",
         risk=RiskLevel.MEDIUM,
+    ))
+    registry.register(_spec(
+        "goals", "List, inspect, create or control operator-scoped standing goals",
+        goals_command,
+        args_hint="[list|show <id>|new <text>|pause <id>|resume <id>|complete <id>|judge <id>]",
+        category="goals", risk=RiskLevel.MEDIUM,
     ))
 
     # -- approvals (trusted operator only) ----------------------------------
