@@ -37,7 +37,7 @@ server:
 security:
   workspace_only: true
   max_tool_calls_per_task: 55
-  # Confined roots: the production default is [/] (OpenClaw-like).
+  # Confined roots: the production default is [/].
   allowed_roots: []
 automation:
   max_concurrent_tasks: 3
@@ -97,10 +97,10 @@ async def env(tmp_path, monkeypatch):
     monkeypatch.setenv("ANTHROPIC_MODEL", MODEL_VALUE)
 
     settings = Settings.load(config)
-    # Confined roots: the production default is [/] (OpenClaw-like).
+    # Confined roots: the production default is [/].
     settings.security.allowed_roots = []
     executor_settings = Settings()
-    # Confined roots: the production default is [/] (OpenClaw-like).
+    # Confined roots: the production default is [/].
     executor_settings.security.allowed_roots = []
     executor_settings.security.high_risk_requires_approval = False
     events = EventBus()
@@ -142,9 +142,15 @@ def test_registration_and_typed_specs():
     assert specs["config_sources"].permissions == ["config:read"]
     assert set(specs["config_validate"].permissions) == {"config:read", "config:validate"}
     assert registry.validate("config_get", {"key": "server.port"}) == []
-    assert registry.validate("config_get", {})
+    # key is no longer schema-required: it has aliases (path/name) resolved in the
+    # handler, so a bare call reaches the handler and fails with an actionable
+    # ValueError instead of a generic missing-field schema error.
+    assert registry.validate("config_get", {}) == []
+    assert registry.validate("config_get", {"path": "server.port"}) == []
+    assert registry.validate("config_get", {"name": "server.port"}) == []
     assert registry.validate("config_get", {"key": "server.port", "extra": 1})
     assert registry.validate("config_sources", {"key_prefix": "server"}) == []
+    assert registry.validate("config_sources", {"prefix": "server"}) == []
     assert registry.validate("config_validate", {"data": {"app_name": "X"}}) == []
     assert registry.validate("config_validate", {"config_path": 42})
 
@@ -180,6 +186,7 @@ async def test_config_get_reads_real_effective_values_and_sources(env):
     assert missing.success is True, missing.error
     assert missing.output["found"] is False
     assert missing.output["value"] is None and missing.output["source"] is None
+    assert missing.output["path_error"] is not None
 
     explicit = await run(env, "config_get", {"key": "server.port", "config_path": str(env[1])})
     assert explicit.success is True, explicit.error
@@ -189,6 +196,84 @@ async def test_config_get_reads_real_effective_values_and_sources(env):
     rows = await tool_rows("config_get")
     assert len(rows) == 10
     assert all(row["decision"] == "allowed" and row["success"] == 1 for row in rows)
+
+
+async def test_config_get_accepts_argument_aliases(env):
+    canonical = await run(env, "config_get", {"key": "server.port"})
+    assert canonical.success is True, canonical.error
+    for alias in ("path", "name"):
+        result = await run(env, "config_get", {alias: "server.port"})
+        assert result.success is True, (alias, result.error)
+        assert result.output["key"] == "server.port"
+        assert result.output["value"] == canonical.output["value"] == 9911
+        assert result.output["source"] == "file"
+
+    via_file_alias = await run(env, "config_get", {"key": "server.port", "config_file": str(env[1])})
+    assert via_file_alias.success is True, via_file_alias.error
+    assert via_file_alias.output["config_path"] == str(env[1])
+    assert via_file_alias.output["value"] == 9911
+
+
+async def test_config_get_canonical_wins_when_alias_supplied_together(env):
+    # key (canonical) is server.port; path (alias) points somewhere else.
+    result = await run(env, "config_get", {"key": "server.port", "path": "app_name"})
+    assert result.success is True, result.error
+    assert result.output["key"] == "server.port"
+    assert result.output["value"] == 9911
+
+    # Same precedence for the file path: config_path beats config_file.
+    result = await run(
+        env, "config_get",
+        {"key": "server.port", "config_path": str(env[1]), "config_file": "does-not-exist.yaml"},
+    )
+    assert result.success is True, result.error
+    assert result.output["config_path"] == str(env[1])
+
+    # default is only used when the key is absent; canonical default wins.
+    absent = await run(env, "config_get", {"key": "no.such.key", "default": "D", "fallback": "F"})
+    assert absent.success is True, absent.error
+    assert absent.output["found"] is False
+    assert absent.output["value"] == "D"
+
+
+async def test_config_get_missing_path_reports_where_it_stopped(env):
+    result = await run(env, "config_get", {"key": "server.nope.deeper"})
+    assert result.success is True, result.error
+    out = result.output
+    assert out["found"] is False
+    message = out["path_error"]
+    assert "server.nope.deeper" in message  # attempted path
+    assert "'server'" in message  # deepest segment that resolved
+    assert "port" in message and "host" in message  # available children at that point
+
+    # A key that resolves to a real leaf has no path error.
+    leaf = await run(env, "config_get", {"key": "server.port"})
+    assert leaf.output["path_error"] is None
+
+
+async def test_config_get_malformed_path_is_distinct(env):
+    result = await run(env, "config_get", {"key": "server..port"})
+    assert result.success is True, result.error
+    message = result.output["path_error"]
+    assert "malformed" in message
+    assert "server..port" in message
+    assert result.output["found"] is False
+
+    # A path walking through a scalar is not "malformed" but "not found", and
+    # reports the scalar node it stopped at.
+    through_scalar = await run(env, "config_get", {"key": "server.port.child"})
+    assert through_scalar.success is True, through_scalar.error
+    assert "not found" in through_scalar.output["path_error"]
+    assert "'server.port'" in through_scalar.output["path_error"]
+
+
+async def test_config_sources_accepts_prefix_aliases(env):
+    canonical = await run(env, "config_sources", {"key_prefix": "server"})
+    for alias in ("prefix", "key"):
+        result = await run(env, "config_sources", {alias: "server"})
+        assert result.success is True, (alias, result.error)
+        assert result.output["count"] == canonical.output["count"] == 4
+        assert set(result.output["sources"]) == set(canonical.output["sources"])
 
 
 async def test_config_get_falls_back_to_settings_load_without_service(env):
@@ -377,15 +462,17 @@ async def test_config_validate_reports_bad_yaml(env):
 
 
 async def test_invalid_arguments_never_reach_handler(env):
+    # key is optional in the schema now (it has aliases), so a bare config_get
+    # reaches the handler and fails there with an actionable message.
     missing_key = await run(env, "config_get", {})
     assert missing_key.success is False
-    assert missing_key.decision == "invalid_arguments"
+    assert missing_key.decision == "error"
     assert "key" in (missing_key.error or "")
     extra = await run(env, "config_sources", {"unknown": 1})
     assert extra.decision == "invalid_arguments"
     assert "unknown" in (extra.error or "")
     rows = await tool_rows("config_get")
-    assert rows[0]["decision"] == "invalid_arguments" and rows[0]["success"] == 0
+    assert rows[0]["decision"] == "error" and rows[0]["success"] == 0
 
 
 async def test_config_path_outside_allowed_roots_is_denied(env, tmp_path):

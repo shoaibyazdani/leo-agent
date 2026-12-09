@@ -170,8 +170,10 @@ def _config_roots(ctx: Mapping[str, Any]) -> list[Path]:
 
 
 def _config_path(args: Mapping[str, Any], ctx: Mapping[str, Any] | None = None) -> Path:
-    explicit = args.get("config_path")
-    if isinstance(explicit, str) and explicit.strip():
+    # ``config_file`` is an accepted alias for the file path; ``path`` is NOT,
+    # because config_get uses ``path`` for the dotted YAML key.
+    explicit = _alias_value(args, "config_path", ("config_file",))
+    if explicit is not None:
         candidate = Path(explicit).expanduser()
     else:
         candidate = Path(os.getenv("LEO_CONFIG", "leo.yaml")).expanduser()
@@ -319,6 +321,97 @@ def _lookup(rows: list[dict[str, Any]], key: str) -> dict[str, Any] | None:
     return next((row for row in rows if row["key"] == key), None)
 
 
+# --------------------------------------------------------------------------- argument aliases
+
+# Common names a model reaches for instead of the canonical field. Aliases are
+# normalized inside the tool handlers (the terminal/shell tools do the same for
+# timeout/max_bytes), so the registry, executor, secret preflight and arguments
+# digest all keep seeing exactly the arguments the model sent.
+_KEY_ALIASES: tuple[str, ...] = ("key", "path", "name")
+
+
+def _alias_value(args: Mapping[str, Any], canonical: str, aliases: tuple[str, ...]) -> Any:
+    """Return the canonical value, preferring it over any alias.
+
+    When the canonical field is present it always wins; an alias supplied
+    alongside it is ignored rather than silently overriding it. ``None`` means
+    nothing was supplied under any of the names.
+    """
+    for name in (canonical, *aliases):
+        value = args.get(name)
+        if isinstance(value, str) and value.strip():
+            return value
+    return None
+
+
+def _normalized_key(args: Mapping[str, Any]) -> str | None:
+    return _alias_value(args, "key", _KEY_ALIASES[1:])
+
+
+def _resolve_dotted(document: Any, key: str) -> tuple[bool, list[str], Any]:
+    """Walk ``key`` through ``document``.
+
+    Returns ``(resolved, resolved_segments, node)`` where ``node`` is the deepest
+    value reached. ``resolved`` is true only when every segment matched.
+    """
+    node = document
+    resolved: list[str] = []
+    for segment in key.split("."):
+        if isinstance(node, Mapping) and segment in node:
+            node = node[segment]
+            resolved.append(segment)
+        else:
+            return False, resolved, node
+    return True, resolved, node
+
+
+def _path_document(settings: Any) -> Any:
+    """Nested mapping of the effective settings, for resolving dotted paths.
+
+    ``_flatten`` yields dotted leaf keys ("server.port") which cannot be walked
+    segment by segment; the nested dump preserves the real mapping nodes so a
+    missing path can report the deepest resolved segment and its children.
+    """
+    return settings.model_dump() if isinstance(settings, BaseModel) else settings
+
+
+def _available_children(node: Any) -> list[str]:
+    if isinstance(node, Mapping):
+        return sorted(str(child) for child in node)
+    if isinstance(node, (list, tuple)):
+        return [f"[{index}]" for index in range(len(node))]
+    return []
+
+
+def _path_error(key: str, document: Any) -> str | None:
+    """Actionable message for a key that does not resolve, or ``None`` if it does.
+
+    Distinguishes a malformed path (empty segments) from a path that is merely
+    absent, and always reports the attempted path, the deepest segment that
+    resolved, and the child keys available at that point.
+    """
+    segments = key.split(".")
+    if any(not segment.strip() for segment in segments):
+        return (
+            f"malformed config path {key!r}: empty segment; expected a dotted key "
+            f"like 'server.port'"
+        )
+    resolved, resolved_segments, node = _resolve_dotted(document, key)
+    if resolved:
+        return None
+    attempted = ".".join(resolved_segments) or "(root)"
+    children = _available_children(node)
+    if not resolved_segments:
+        detail = "the config root is not a mapping"
+    elif children:
+        detail = f"available keys at {attempted!r}: {', '.join(children)}"
+    elif isinstance(node, (list, tuple)):
+        detail = f"{attempted!r} is a list with {len(node)} item(s); index it with [n]"
+    else:
+        detail = f"{attempted!r} is a {type(node).__name__} and has no child keys"
+    return f"config path {key!r} not found; resolved {attempted!r}; {detail}"
+
+
 def _structured_error(error: Mapping[str, Any], secrets: tuple[str, ...]) -> dict[str, Any]:
     loc = [part for part in error.get("loc", ()) if part != "__root__"]
     # Messages produced by field validators can echo the rejected input; when
@@ -351,16 +444,24 @@ async def _config_get(args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, An
     path = _config_path(args, ctx)
     settings, origin = _settings(ctx, path)
     secrets = _secret_env_values()
-    key = str(args["key"])
-    row = _lookup(_entries(settings, path, secrets), key)
+    key = _normalized_key(args)
+    if key is None:
+        raise ValueError("config_get requires a dotted key (key, path or name)")
+    rows = _entries(settings, path, secrets)
+    row = _lookup(rows, key)
+    # Resolve against the nested effective settings (real mapping nodes), so a
+    # missing path reports the deepest resolved segment and its children.
+    path_error = _path_error(key, _path_document(settings))
+    default = args.get("default", args.get("fallback"))
     return {
         "status": "ok",
         "key": key,
         "found": row is not None,
-        "value": row["value"] if row else None,
+        "value": row["value"] if row else default,
         "source": row["source"] if row else None,
         "env_var": row["env_var"] if row else None,
         "derived": bool(row["derived"]) if row else False,
+        "path_error": path_error,
         "config_path": _redact_text(str(path), secrets),
         "settings_from": origin,
     }
@@ -371,8 +472,8 @@ async def _config_sources(args: dict[str, Any], ctx: dict[str, Any]) -> dict[str
     settings, origin = _settings(ctx, path)
     secrets = _secret_env_values()
     rows = _entries(settings, path, secrets)
-    prefix = args.get("key_prefix")
-    if isinstance(prefix, str) and prefix:
+    prefix = _alias_value(args, "key_prefix", ("prefix", "key"))
+    if prefix:
         rows = [row for row in rows if row["key"] == prefix or row["key"].startswith(prefix + ".")]
     counts = {name: sum(row["source"] == name for row in rows) for name in ("default", "file", "env")}
     return {
@@ -462,7 +563,15 @@ async def _config_validate(args: dict[str, Any], ctx: dict[str, Any]) -> dict[st
 _PATH_PROPERTY: dict[str, Any] = {
     "type": "string",
     "minLength": 1,
-    "description": "Config file path; defaults to LEO_CONFIG or ./leo.yaml.",
+    "description": (
+        "Config file path; defaults to LEO_CONFIG or ./leo.yaml. "
+        "Alias: config_file."
+    ),
+}
+_CONFIG_FILE_ALIAS: dict[str, Any] = {
+    "type": "string",
+    "minLength": 1,
+    "description": "Alias for config_path.",
 }
 
 _SPECS: tuple[tuple[ToolSpec, Any], ...] = (
@@ -473,7 +582,11 @@ _SPECS: tuple[tuple[ToolSpec, Any], ...] = (
                 "Read one effective configuration value by dotted key from the injected "
                 "settings service or the real Settings.load() path. Reports whether the "
                 "value came from defaults, the YAML file or an environment override; "
-                "secret-like values are redacted."
+                "secret-like values are redacted. A missing path returns path_error with "
+                "the attempted path, the deepest segment that resolved and the keys "
+                "available there. Aliases: key|path|name for the dotted key, "
+                "default|fallback for a value when the key is absent, config_file for "
+                "config_path."
             ),
             category="config",
             risk=RiskLevel.LOW,
@@ -486,11 +599,27 @@ _SPECS: tuple[tuple[ToolSpec, Any], ...] = (
                     "key": {
                         "type": "string",
                         "minLength": 1,
-                        "description": "Dotted leaf key, e.g. server.port.",
+                        "description": "Dotted leaf key, e.g. server.port. Alias: path or name.",
+                    },
+                    "path": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Alias for key (the dotted YAML path).",
+                    },
+                    "name": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Alias for key.",
+                    },
+                    "default": {
+                        "description": "Value returned when the key is absent. Alias: fallback.",
+                    },
+                    "fallback": {
+                        "description": "Alias for default.",
                     },
                     "config_path": _PATH_PROPERTY,
+                    "config_file": _CONFIG_FILE_ALIAS,
                 },
-                "required": ["key"],
                 "additionalProperties": False,
             },
         ),
@@ -502,7 +631,8 @@ _SPECS: tuple[tuple[ToolSpec, Any], ...] = (
             description=(
                 "List effective configuration keys with their provenance (default/file/env), "
                 "real redacted values and the responsible environment-variable NAME. "
-                "Optionally filter by key_prefix. Never emits credential values."
+                "Optionally filter by key_prefix (alias: prefix or key). Never emits "
+                "credential values."
             ),
             category="config",
             risk=RiskLevel.LOW,
@@ -517,7 +647,18 @@ _SPECS: tuple[tuple[ToolSpec, Any], ...] = (
                         "minLength": 1,
                         "description": "Only report this key and its dotted descendants.",
                     },
+                    "prefix": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Alias for key_prefix.",
+                    },
+                    "key": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Alias for key_prefix.",
+                    },
                     "config_path": _PATH_PROPERTY,
+                    "config_file": _CONFIG_FILE_ALIAS,
                 },
                 "additionalProperties": False,
             },
@@ -542,6 +683,7 @@ _SPECS: tuple[tuple[ToolSpec, Any], ...] = (
                 "type": "object",
                 "properties": {
                     "config_path": _PATH_PROPERTY,
+                    "config_file": _CONFIG_FILE_ALIAS,
                     "data": {
                         "type": "object",
                         "description": "Candidate config mapping; validates without env overrides.",
