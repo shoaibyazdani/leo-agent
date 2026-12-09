@@ -17,8 +17,8 @@ from typing import Any
 from .. import db
 from ..config import Settings
 from ..contracts import (
-    Decision, RiskLevel, RiskReason, current_turn_context, new_id,
-    surface_capabilities,
+    Decision, RiskLevel, RiskReason, current_turn_context, is_internal_principal,
+    new_id, surface_capabilities,
 )
 from ..logging import get_logger
 from ..events import Event, EventBus
@@ -31,6 +31,7 @@ from .approval_cards import (
     KIND_SCHEDULE_EDIT,
     ScheduleResolution,
     at_or_after,
+    batch_digest,
     card_fits_surface,
     card_from_row,
     choice_labels_for,
@@ -39,6 +40,7 @@ from .approval_cards import (
     is_schedule_kind,
     kind_config,
     normalize_choice,
+    parse_include,
     parse_instant,
     proposal_digest_matches,
 )
@@ -687,6 +689,13 @@ class PermissionManagerImpl:
         deadline = self._approval_deadline(row)
         if deadline is None or self._now() < deadline:
             return False
+        # A schedule card owns a proposal reservation: expire it through the
+        # schedule path so the proposal leaves ``pending`` (and releases its
+        # name) in the same durable step instead of stranding it forever.
+        if is_schedule_kind(row["kind"]):
+            self._cancel_expiry(approval_id)
+            expired = await self._expire_schedule_card(str(approval_id))
+            return str(getattr(expired, "status", "")) == "expired"
         now = self._now_iso()
         async with db.transaction() as conn:
             cursor = await conn.execute(
@@ -1170,14 +1179,19 @@ class PermissionManagerImpl:
         expires_at: str | None = None,
         shown_first_run: str | None = None,
         timeout_seconds: float | None = None,
+        tier: str | None = None,
+        tier_reason: str | None = None,
+        jobs: Iterable[Any] | None = None,
     ) -> Any:
         """Persist one pending schedule consent card.
 
-        No schedule row is written here. The only write is the durable
-        approval row (plus its audit entry); Phase 5 commits the proposal after
-        a human chooses, inside :meth:`resolve_schedule_card`'s transaction.
+        ``jobs`` turns it into a batched card: every job keeps its own proposal
+        id and digest, and the card digest binds the ordered list. No schedule
+        row is written here. The only write is the durable approval row (plus
+        its audit entry); Phase 5 commits each kept proposal after a human
+        chooses, inside :meth:`resolve_schedule_card`'s transaction.
         """
-        from .approval_cards import ApprovalCard  # local import: keep module load light
+        from .approval_cards import ApprovalCard, ScheduleJob  # local import: keep module load light
 
         if not is_schedule_kind(kind):
             raise ValueError(f"not a schedule card kind: {kind!r}")
@@ -1214,6 +1228,10 @@ class PermissionManagerImpl:
             expiry = min(expiry, explicit_expiry)
         approval_id = new_id("apr")
         requester = str(requested_by or actor or "schedule").strip() or "schedule"
+        job_rows = [
+            item if isinstance(item, ScheduleJob) else ScheduleJob.model_validate(item)
+            for item in (jobs or ())
+        ]
         card = ApprovalCard(
             protocol_version=APPROVAL_CARD_PROTOCOL_VERSION,
             approval_id=approval_id,
@@ -1226,6 +1244,7 @@ class PermissionManagerImpl:
             choice_labels=labels,
             deny_only=bool(deny_only),
             card_revision=max(1, int(card_revision)),
+            jobs=job_rows,
             proposal_digest=digest,
             schedule_id=schedule_id,
             config_revision=config_revision,
@@ -1237,6 +1256,8 @@ class PermissionManagerImpl:
             run_id=run_id,
             tool_call_id=tool_call_id,
             origin=origin,
+            origin_target=origin_target,
+            origin_thread_id=origin_thread_id,
             requested_by=requester,
         )
         metadata = {
@@ -1252,7 +1273,12 @@ class PermissionManagerImpl:
             "conversation_id": conversation_id,
             "run_id": run_id,
             "tool_call_id": tool_call_id,
+            "jobs": [job.model_dump(mode="json") for job in job_rows],
         }
+        if tier:
+            metadata["tier"] = tier
+        if tier_reason:
+            metadata["tier_reason"] = tier_reason
         await db.execute(
             "INSERT INTO approvals(id,created_at,status,actor,action,resource,risk,"
             "reason,requested_by,metadata,kind,protocol_version,proposal_id,digest,"
@@ -1279,7 +1305,16 @@ class PermissionManagerImpl:
                 risk=RiskLevel.HIGH, requires_approval=True,
                 approval_id=approval_id,
             ),
-            metadata={"proposal_id": proposal_id, "digest": digest, "kind": kind},
+            metadata={"proposal_id": proposal_id, "digest": digest, "kind": kind,
+                      **({"tier": tier} if tier else {}),
+                      **({"tier_reason": tier_reason} if tier_reason else {})},
+        )
+        # The card is durable even when the current surface cannot present it:
+        # arm its expiry so a proposal reservation cannot outlive the card.
+        # The effective deadline is the card's own expires_at (min of the
+        # timeout, the first run and any explicit bound), not the raw timeout.
+        self._schedule_expiry(
+            approval_id, max(1.0, (expiry - now).total_seconds())
         )
         if self.events:
             await self.events.emit("approval.requested", **card.event_payload())
@@ -1460,28 +1495,41 @@ class PermissionManagerImpl:
         self, approval_id: str, *, stale: bool = False,
         decline_override: str | None = None,
     ) -> Any:
-        row = await self._schedule_row(approval_id)
-        card = card_from_row(row)
-        if card.status != "pending":
-            return card
-        config = kind_config(card.kind)
-        outcome = config.stale_outcome if stale else config.timeout_outcome
-        decline = decline_override or (
-            DECLINE_MESSAGES["stale_create"]
-            if stale and card.kind == KIND_SCHEDULE_CREATE
-            else DECLINE_MESSAGES["stale_edit"]
-            if stale
-            else DECLINE_MESSAGES["timeout"]
-        )
-        now = self._now_iso()
-        await db.execute(
-            "UPDATE approvals SET status='expired', answered_at=?, "
-            "metadata=json_set(COALESCE(metadata,'{}'),'$.resolved_by',?,"
-            "'$.outcome',?,'$.decline_message',?) "
-            "WHERE id=? AND status='pending'",
-            (now, "system:expiry", outcome, decline, approval_id),
-        )
-        await self._settle_schedule_proposal(row, "expired")
+        # The whole read-check-write runs in one write transaction (reentrant
+        # when a resolver already owns one), so a concurrent human decision
+        # can neither commit between the read and the update nor be relabeled
+        # by a late expiry that wrote nothing.
+        lost_race = False
+        async with db.transaction():
+            row = await self._schedule_row(approval_id)
+            card = card_from_row(row)
+            if card.status != "pending":
+                return card
+            config = kind_config(card.kind)
+            outcome = config.stale_outcome if stale else config.timeout_outcome
+            decline = decline_override or (
+                DECLINE_MESSAGES["stale_create"]
+                if stale and card.kind == KIND_SCHEDULE_CREATE
+                else DECLINE_MESSAGES["stale_edit"]
+                if stale
+                else DECLINE_MESSAGES["timeout"]
+            )
+            now = self._now_iso()
+            updated = await db.execute(
+                "UPDATE approvals SET status='expired', answered_at=?, "
+                "metadata=json_set(COALESCE(metadata,'{}'),'$.resolved_by',?,"
+                "'$.outcome',?,'$.decline_message',?) "
+                "WHERE id=? AND status='pending'",
+                (now, "system:expiry", outcome, decline, approval_id),
+            )
+            if int(updated.rowcount or 0) == 1:
+                await self._settle_schedule_proposal(row, "expired")
+            else:
+                # A concurrent resolver won: never settle, audit or announce
+                # an expiry that did not set the terminal state.
+                lost_race = True
+        if lost_race:
+            return await self.get_schedule_card(approval_id)
         risk = RiskLevel(str(row["risk"]))
         await self._audit(
             "system:expiry", str(row["action"]), row["resource"], risk,
@@ -1503,6 +1551,17 @@ class PermissionManagerImpl:
             await self.events.emit(
                 "schedule.expired", approval_id=approval_id, kind=expired.kind,
                 outcome=outcome,
+            )
+            # The notifier subscribes to approval.expired (the command path);
+            # a schedule expiry must announce itself on the same topic.
+            await self.events.emit(
+                "approval.expired",
+                approval_id=approval_id,
+                action=str(row["action"]),
+                resource=row["resource"],
+                risk=str(row["risk"]),
+                kind=expired.kind,
+                reason=outcome,
             )
         return expired
 
@@ -1533,6 +1592,7 @@ class PermissionManagerImpl:
         confirm_proposal_digest: str | None,
         deny_reason: str | None = None,
         commit: Callable[..., Awaitable[Any]] | None = None,
+        include: Sequence[int] | None = None,
     ) -> ScheduleResolution:
         """Atomically decide one schedule card.
 
@@ -1540,6 +1600,10 @@ class PermissionManagerImpl:
         optional schedule commit share one write transaction. Any failure —
         wrong choice, stale digest, expired/stale/shown state, commit error —
         leaves the approval pending and writes no grant or schedule.
+
+        On a batched card, ``include`` names the 1-based jobs to keep. An
+        allow without it is refused: an absent or empty selection is never
+        read as "all". Each kept job commits through its own proposal digest.
         """
         committer = commit if commit is not None else self._schedule_committer
         async with db.transaction() as conn:
@@ -1561,6 +1625,17 @@ class PermissionManagerImpl:
                 raise ValueError(f"approval already {status}")
             card = card_from_row(row)
             self._assert_resolver_not_requester(card, resolver)
+            try:
+                stored_metadata = json.loads(row["metadata"] or "{}")
+            except (TypeError, ValueError):
+                stored_metadata = {}
+            if not isinstance(stored_metadata, dict):
+                stored_metadata = {}
+            tier_metadata = {
+                key: stored_metadata[key]
+                for key in ("tier", "tier_reason")
+                if stored_metadata.get(key)
+            }
             if not proposal_digest_matches(row, confirm_proposal_digest):
                 raise ValueError("proposal digest mismatch")
             if card.proposal_digest and str(row["digest"]) != str(card.proposal_digest):
@@ -1609,8 +1684,20 @@ class PermissionManagerImpl:
                 raise ValueError(f"choice {canonical!r} is not offered on this card")
             config = kind_config(card.kind)
             now_text = now.isoformat()
+            kept: list[int] | None = None
+            if card.jobs and canonical != "deny":
+                kept = await self._validate_batch_include(approval_id, card, include)
             if canonical == "deny":
                 reason = _bounded_deny_reason(deny_reason) or "denied by operator"
+                # Settle first so the outcome counts what actually happened:
+                # a job already created elsewhere is not "not created".
+                settled = await self._settle_schedule_proposal(row, "denied")
+                deny_outcome = config.deny_outcome
+                if card.jobs:
+                    not_created = len(card.jobs) - int(settled.get("created", 0))
+                    deny_outcome = (
+                        f"denied \u2014 {not_created} jobs were not created"
+                    )
                 await conn.execute(
                     "UPDATE approvals SET status='denied', answered_at=?, "
                     "deny_reason=?, metadata=json_set(COALESCE(metadata,'{}'),"
@@ -1618,7 +1705,7 @@ class PermissionManagerImpl:
                     "'$.decline_message',?) WHERE id=? AND status='pending'",
                     (
                         now_text, reason, str(resolver), canonical,
-                        config.deny_outcome, DECLINE_MESSAGES["denied"], approval_id,
+                        deny_outcome, DECLINE_MESSAGES["denied"], approval_id,
                     ),
                 )
                 await self._audit(
@@ -1632,9 +1719,9 @@ class PermissionManagerImpl:
                     metadata={
                         "approval_id": approval_id, "resolver": str(resolver),
                         "choice": canonical, "kind": card.kind,
+                        **tier_metadata,
                     },
                 )
-                await self._settle_schedule_proposal(row, "denied")
                 resolved = await self.get_schedule_card(approval_id)
                 if self.events and resolved is not None:
                     await self.events.emit(
@@ -1653,7 +1740,7 @@ class PermissionManagerImpl:
                 return ScheduleResolution(
                     approval_id=approval_id, kind=card.kind, status="denied",
                     allowed=False, reason=f"schedule consent denied: {reason}",
-                    choice=canonical, outcome=config.deny_outcome,
+                    choice=canonical, outcome=deny_outcome,
                     decline_message=DECLINE_MESSAGES["denied"],
                 )
 
@@ -1667,15 +1754,41 @@ class PermissionManagerImpl:
                 # Must run inside this transaction; a failure rolls the
                 # approval update, grant and audit back together.
                 try:
-                    commit_result = await committer(
-                        card=card, choice=canonical, resolver=str(resolver)
-                    )
+                    commit_kwargs: dict[str, Any] = {
+                        "card": card, "choice": canonical, "resolver": str(resolver),
+                    }
+                    if kept is not None:
+                        # Only a batched card names a selection; a single-job
+                        # card keeps the exact committer call older callers use.
+                        commit_kwargs["include"] = kept
+                    commit_result = await committer(**commit_kwargs)
                 except ValueError as exc:
                     # A CAS loss/removal discovered at commit time is an expired
                     # edit, never an exception with a pending card. A row that
                     # is now paused/disabled gets its own honest decline instead
                     # of being blamed on a passed run time.
                     code = getattr(exc, "code", "")
+                    if card.kind == KIND_SCHEDULE_CREATE and code == "duplicate_name":
+                        # The name was squatted after the card was reserved:
+                        # end the card honestly instead of leaving the human's
+                        # approval pending forever. The just-inserted grant (if
+                        # any) must not survive a create that never committed.
+                        if grant_id:
+                            await db.execute(
+                                "DELETE FROM approval_grants WHERE id=?", (grant_id,)
+                            )
+                            grant_id = None
+                        decline = DECLINE_MESSAGES["duplicate_name"]
+                        expired = await self._expire_schedule_card(
+                            approval_id, decline_override=decline
+                        )
+                        return ScheduleResolution(
+                            approval_id=approval_id, kind=expired.kind,
+                            status="expired", allowed=False,
+                            reason=str(exc) or str(expired.outcome or "expired"),
+                            outcome=expired.outcome,
+                            decline_message=decline,
+                        )
                     if (
                         card.kind != KIND_SCHEDULE_EDIT
                         or code not in {"stale_update", "unknown_schedule", "disabled_update"}
@@ -1701,16 +1814,23 @@ class PermissionManagerImpl:
                 if isinstance(commit_result, Mapping)
                 else None
             ) or card.schedule_id
+            allow_outcome = config.allow_outcome
+            if card.jobs:
+                allow_outcome = f"created {len(kept or [])} of {len(card.jobs)} jobs"
             await conn.execute(
                 "UPDATE approvals SET status='approved', answered_at=?, "
                 "metadata=json_set(COALESCE(metadata,'{}'),'$.resolved_by',?,"
                 "'$.choice',?,'$.outcome',?,'$.grant_id',?,"
                 "'$.schedule_id',?) WHERE id=? AND status='pending'",
                 (
-                    now_text, str(resolver), canonical, config.allow_outcome,
+                    now_text, str(resolver), canonical, allow_outcome,
                     grant_id, committed_schedule, approval_id,
                 ),
             )
+            if card.jobs:
+                await self._close_batch_card_jobs(
+                    conn, card, kept=list(kept or [])
+                )
             await self._audit(
                 str(resolver), str(row["action"]), row["resource"],
                 RiskLevel(str(row["risk"])),
@@ -1722,6 +1842,7 @@ class PermissionManagerImpl:
                     "approval_id": approval_id, "resolver": str(resolver),
                     "choice": canonical, "kind": card.kind,
                     "grant_id": grant_id, "schedule_id": committed_schedule,
+                    **tier_metadata,
                 },
             )
             resolved = await self.get_schedule_card(approval_id)
@@ -1743,10 +1864,94 @@ class PermissionManagerImpl:
             return ScheduleResolution(
                 approval_id=approval_id, kind=card.kind, status="approved",
                 allowed=True, reason=f"schedule consent approved: {canonical}",
-                choice=canonical, outcome=config.allow_outcome,
+                choice=canonical, outcome=allow_outcome,
                 grant_id=grant_id, schedule_id=committed_schedule,
                 commit_result=commit_result,
             )
+
+    async def _validate_batch_include(
+        self, approval_id: str, card: Any, include: Sequence[int] | None
+    ) -> list[int]:
+        """Validate an allow's ``include`` against this card's own job rows.
+
+        The card digest binds the ordered job list, and every kept job's own
+        digest is checked against its durable proposal. A list from another
+        card can address neither: indices are card-local and a job already
+        bound to another pending card is refused.
+        """
+        kept = parse_include(include, card.jobs)
+        if not kept:
+            raise ValueError("no jobs were selected; deny the card instead")
+        if batch_digest(card.jobs) != str(card.proposal_digest or ""):
+            raise ValueError("the card's job list does not match its digest")
+        for job in card.jobs:
+            if int(job.index) not in kept:
+                continue
+            proposal_id = str(job.proposal_id or "")
+            if not proposal_id:
+                raise ValueError(f"job {job.index} has no durable proposal")
+            proposal = await db.fetchone(
+                "SELECT digest,status FROM schedule_proposals WHERE id=?",
+                (proposal_id,),
+            )
+            if proposal is None:
+                raise ValueError(f"job {job.index} has no durable proposal")
+            if str(proposal["status"]) != "pending":
+                raise ValueError(f"job {job.index} is already resolved")
+            if not hmac.compare_digest(
+                str(proposal["digest"] or ""), str(job.proposal_digest or "")
+            ):
+                raise ValueError(f"job {job.index} does not match its reserved proposal")
+            other = await db.fetchone(
+                "SELECT a.id FROM approvals a, json_each(a.card, '$.jobs') j "
+                "WHERE a.id<>? AND a.status='pending' AND json_valid(a.card) "
+                "AND json_extract(j.value, '$.proposal_id')=? LIMIT 1",
+                (approval_id, proposal_id),
+            )
+            if other is not None:
+                raise ValueError(f"job {job.index} is bound to another pending card")
+        return kept
+
+    async def _close_batch_card_jobs(
+        self, conn: Any, card: Any, *, kept: Sequence[int]
+    ) -> None:
+        """Record each job's terminal state on the frozen card after an allow."""
+        kept_set = {int(item) for item in kept}
+        rows = []
+        for job in card.jobs:
+            status = job.status
+            if int(job.index) in kept_set:
+                proposal = await conn.execute(
+                    "SELECT status FROM schedule_proposals WHERE id=?",
+                    (str(job.proposal_id or ""),),
+                )
+                stored = await proposal.fetchone()
+                status = (
+                    "approved"
+                    if stored is not None and str(stored["status"]) == "committed"
+                    else "left_out"
+                )
+            elif status == "pending":
+                # A job may have been answered elsewhere while this card
+                # waited; never relabel it as left out when it was resolved.
+                proposal = await conn.execute(
+                    "SELECT status FROM schedule_proposals WHERE id=?",
+                    (str(job.proposal_id or ""),),
+                )
+                stored = await proposal.fetchone()
+                resolved = str(stored["status"]) if stored is not None else ""
+                status = (
+                    "approved" if resolved == "committed"
+                    else "expired" if resolved == "expired"
+                    # Denied here means unchecked: "left out" is the honest word.
+                    else "left_out"
+                )
+            rows.append(job.model_copy(update={"status": status}))
+        updated = card.model_copy(update={"jobs": rows})
+        await conn.execute(
+            "UPDATE approvals SET card=? WHERE id=?",
+            (json.dumps(updated.model_dump(mode="json"), ensure_ascii=False), card.approval_id),
+        )
 
     async def _insert_schedule_create_grant(
         self, card: Any, *, canonical: str, granted_by: str
@@ -1949,12 +2154,12 @@ class PermissionManagerImpl:
 
     async def resolve_approval(self, approval_id: str, approved: bool, resolver: str = "user") -> Decision:
         resolver_name = str(resolver).strip()
+        row = await db.fetchone("SELECT * FROM approvals WHERE id=?", (approval_id,))
+        if not row:
+            raise KeyError(f"unknown approval: {approval_id}")
         if resolver_name.startswith("chat:"):
             # No self-approval, independently of any ToolSpec or channel scope:
             # a chat actor is the requesting principal, never the human gate.
-            row = await db.fetchone("SELECT action,resource,risk FROM approvals WHERE id=?", (approval_id,))
-            if not row:
-                raise KeyError(f"unknown approval: {approval_id}")
             risk = RiskLevel(row["risk"])
             decision = Decision(
                 allowed=False, reason="chat actors cannot resolve approvals",
@@ -1966,6 +2171,29 @@ class PermissionManagerImpl:
                           "denied_reason": "self_approval"},
             )
             raise PermissionError(decision.reason)
+
+        if is_schedule_kind(row["kind"]):
+            # One decision path for schedule cards: the boolean maps to the
+            # least-authority choice, the digest is the durable card's own,
+            # and the consent flow commits/denies the reserved proposal.
+            # An internal agent principal acts for the system, never for the
+            # human gate, so it cannot decide a schedule card.
+            if is_internal_principal(resolver_name):
+                raise PermissionError(
+                    "internal agent principals cannot resolve schedule cards"
+                )
+            resolution = await self.resolve_schedule_card(
+                approval_id,
+                choice="once" if approved else "deny",
+                resolver=resolver_name,
+                confirm_proposal_digest=str(row["digest"] or "") or None,
+            )
+            return Decision(
+                allowed=bool(resolution.allowed),
+                reason=str(resolution.reason or resolution.status),
+                risk=RiskLevel(str(row["risk"])),
+                approval_id=approval_id,
+            )
 
         # The status check, the status change and the audit row used to live on
         # different connections, so a replay could resolve twice or leave an
@@ -2065,7 +2293,8 @@ class PermissionManagerImpl:
             params.append(source_name)
         params.append(min(limit, 5000))
         rows = await db.fetchall(
-            f"SELECT id,created_at,actor,action,resource,risk FROM approvals "
+            f"SELECT id,created_at,actor,action,resource,risk,kind,proposal_id "
+            f"FROM approvals "
             f"WHERE {where} ORDER BY created_at LIMIT ?",
             tuple(params),
         )
@@ -2092,6 +2321,10 @@ class PermissionManagerImpl:
                 if cursor.rowcount != 1:
                     continue  # resolved concurrently; leave the row alone
                 expired.append(row["id"])
+                if is_schedule_kind(row.get("kind")):
+                    # The same durable step must release the proposal's name
+                    # reservation, or the generic sweep strands it.
+                    await self._settle_schedule_proposal(row, "expired")
                 risk = RiskLevel(row["risk"])
                 await self._audit(
                     resolver_name, row["action"], row["resource"], risk,
@@ -2135,20 +2368,83 @@ class PermissionManagerImpl:
         """
         await self._audit(actor, action, resource, risk, decision, metadata)
 
-    async def _settle_schedule_proposal(self, row: Any, status: str) -> None:
-        """Release a proposal reservation after a deny/timeout.
+    async def _settle_schedule_proposal(
+        self, row: Any, status: str
+    ) -> dict[str, int]:
+        """Release every proposal reservation after a deny/timeout.
 
         A pending proposal holds an active schedule name through a partial
         unique index. When a human denies or lets the card expire, the proposal
         must leave ``pending`` in the same durable step or that name stays
-        blocked forever.
+        blocked forever. A batched card settles each of its own job proposals,
+        and the frozen card records each job's real terminal state: a row that
+        was already resolved elsewhere keeps that answer.
+
+        Returns counts of the proposal rows this call settled and the jobs it
+        found already created, so the caller can describe what actually
+        happened instead of assuming every listed job was refused.
         """
         keys = row.keys() if hasattr(row, "keys") else ()
         proposal_id = row["proposal_id"] if "proposal_id" in keys else None
-        if not proposal_id:
-            return
-        await db.execute(
-            "UPDATE schedule_proposals SET status=?, updated_at=? "
-            "WHERE id=? AND status='pending'",
-            (str(status), self._now_iso(), str(proposal_id)),
-        )
+        ids: list[str] = [str(proposal_id)] if proposal_id else []
+        stored: Any = None
+        if "card" in keys:
+            raw_card = row["card"]
+            if isinstance(raw_card, dict):
+                stored = raw_card
+            elif isinstance(raw_card, str) and raw_card.strip():
+                try:
+                    stored = json.loads(raw_card)
+                except (TypeError, ValueError):
+                    stored = None
+        jobs = stored.get("jobs") if isinstance(stored, dict) else None
+        if isinstance(jobs, list):
+            for item in jobs:
+                if not isinstance(item, dict):
+                    continue
+                job_proposal = str(item.get("proposal_id") or "")
+                if job_proposal:
+                    ids.append(job_proposal)
+        settled = 0
+        for candidate in dict.fromkeys(ids):
+            cursor = await db.execute(
+                "UPDATE schedule_proposals SET status=?, updated_at=? "
+                "WHERE id=? AND status='pending'",
+                (str(status), self._now_iso(), str(candidate)),
+            )
+            settled += max(0, int(cursor.rowcount or 0))
+        created = 0
+        if isinstance(jobs, list) and isinstance(stored, dict):
+            changed = False
+            for item in jobs:
+                if not isinstance(item, dict):
+                    continue
+                durable_status = ""
+                job_proposal = str(item.get("proposal_id") or "")
+                if job_proposal:
+                    durable = await db.fetchone(
+                        "SELECT status FROM schedule_proposals WHERE id=?",
+                        (job_proposal,),
+                    )
+                    durable_status = (
+                        str(durable["status"]) if durable is not None else ""
+                    )
+                if durable_status == "committed":
+                    created += 1
+                if str(item.get("status") or "pending") != "pending":
+                    continue
+                if durable_status == "committed":
+                    item["status"] = "approved"
+                elif durable_status == "expired":
+                    item["status"] = "expired"
+                elif durable_status == "denied":
+                    item["status"] = "denied"
+                else:
+                    item["status"] = str(status)
+                changed = True
+            if changed:
+                await db.execute(
+                    "UPDATE approvals SET card=? WHERE id=?",
+                    (json.dumps(stored, ensure_ascii=False), row["id"]),
+                )
+        return {"settled": settled, "created": created}

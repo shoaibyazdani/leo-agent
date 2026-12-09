@@ -24,6 +24,7 @@ from .engine import (
     WATCHED_TOPICS,
     classify_failure,
 )
+from .watchdog import ResourceAlert, ResourceSample, ResourceWatchdog, thread_stacks
 
 __all__ = [
     "ACTION_APPLY",
@@ -37,6 +38,10 @@ __all__ = [
     "HealingDenied",
     "Remediation",
     "RollbackSnapshot",
+    "ResourceAlert",
+    "ResourceSample",
+    "ResourceWatchdog",
     "SelfHealingEngine",
     "classify_failure",
+    "thread_stacks",
 ]

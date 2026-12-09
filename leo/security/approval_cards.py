@@ -16,6 +16,7 @@ wording stays LEO-native.
 from __future__ import annotations
 
 import contextvars
+import hashlib
 import hmac
 import json
 from collections.abc import Awaitable, Callable, Mapping, Sequence
@@ -89,6 +90,10 @@ DECLINE_MESSAGES: dict[str, str] = {
     "disabled_edit": (
         "The schedule is now paused or disabled; nothing was saved. Resume it from "
         "an operator turn and offer the change again if it is still wanted."
+    ),
+    "duplicate_name": (
+        "The schedule name was taken before the card was answered; nothing was "
+        "saved. Offer the job again under another name if it is still wanted."
     ),
 }
 
@@ -314,6 +319,70 @@ def format_first_run(value: Any, timezone_name: str | None = None) -> str | None
     return moment.strftime("%a %b %d %H:%M UTC")
 
 
+class ScheduleJob(BaseModel):
+    """One job on a batched schedule card.
+
+    ``index`` is 1-based and is the only thing an answer's ``include`` names.
+    Each job keeps its own proposal id and digest, so a batched card batches
+    the presentation, never the authorization: every kept job commits through
+    its own argument-bound, single-use proposal.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    index: int
+    name: str
+    proposal_id: str | None = None
+    proposal_digest: str = ""
+    schedule_id: str | None = None
+    summary: str = ""
+    status: str = "pending"
+
+
+def batch_digest(jobs: Sequence[ScheduleJob]) -> str:
+    """The card-level digest that binds one answer to this exact job list."""
+    payload = [
+        {
+            "index": int(job.index),
+            "proposal_id": str(job.proposal_id or ""),
+            "proposal_digest": str(job.proposal_digest or ""),
+        }
+        for job in jobs
+    ]
+    return hmac.new(
+        b"leo.schedule.batch.v1",
+        json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
+
+
+def parse_include(value: Any, jobs: Sequence[ScheduleJob]) -> list[int]:
+    """Validate an answer's ``include`` against the card's own job rows.
+
+    Returns sorted 1-based indices. An empty list is a real answer ("keep
+    none") and is returned as ``[]``; the resolver refuses it for an allow.
+    ``None`` is not accepted here: a batched allow must name its jobs, because
+    treating an absent selection as "all" is exactly the Hermes review bug.
+    Out-of-range, duplicated, boolean and non-integer entries are refused, so
+    a list from another card cannot address this one.
+    """
+    if value is None:
+        raise ValueError("a batched schedule card's allow must name its include jobs")
+    if isinstance(value, (str, bytes)) or not isinstance(value, (list, tuple)):
+        raise ValueError("include must be a list of 1-based job numbers")
+    known = {int(job.index) for job in jobs}
+    parsed: list[int] = []
+    for item in value:
+        if isinstance(item, bool) or not isinstance(item, int):
+            raise ValueError("include entries must be integers")
+        if item not in known:
+            raise ValueError(f"job {item} is not on this card")
+        if item in parsed:
+            raise ValueError(f"job {item} is listed twice")
+        parsed.append(int(item))
+    return sorted(parsed)
+
+
 def _gist(prompt: str, limit: int = 90) -> str:
     """One short clause describing what a job does.
 
@@ -391,7 +460,7 @@ class ScheduleBodySpec:
     failure_delivery: str | None = None
 
 
-def render_schedule_body(spec: ScheduleBodySpec) -> str:
+def render_schedule_body(spec: ScheduleBodySpec, *, closing: bool = True) -> str:
     """Render the create-card body as short human lines (never truncated here).
 
     One fact per line, defaults omitted: a person approving a job needs to
@@ -400,6 +469,9 @@ def render_schedule_body(spec: ScheduleBodySpec) -> str:
     they stay out of the text; anything non-default still shows. The body
     is stored verbatim on the card. Surface size limits may later make a
     card deny-only, but the stored text is always the full text.
+
+    ``closing=False`` drops the final "Nothing is created until you allow it."
+    line for a batched card that says it once for the whole card.
     """
     lines: list[str] = []
 
@@ -482,7 +554,8 @@ def render_schedule_body(spec: ScheduleBodySpec) -> str:
         lines.extend(f"{item}." for item in extras)
 
     # The one sentence that answers "what happens if I tap Allow?".
-    lines.append("Nothing is created until you allow it.")
+    if closing:
+        lines.append("Nothing is created until you allow it.")
     return "\n".join(line for line in lines if line.strip())
 
 
@@ -589,6 +662,9 @@ class ScheduleCardView(BaseModel):
     choices: list[ScheduleChoice] = Field(default_factory=list)
     deny_only: bool = False
     card_revision: int = 1
+    # A batched schedule card lists every job of one tool round here. Empty on
+    # an older single-job card, which keeps resolving exactly as before.
+    jobs: list[ScheduleJob] = Field(default_factory=list)
     proposal_digest: str | None = None
     schedule_id: str | None = None
     config_revision: int | None = None
@@ -634,6 +710,8 @@ class ApprovalCard(BaseModel):
     choice_labels: list[str] = Field(default_factory=list)
     deny_only: bool = False
     card_revision: int = 1
+    # Batched schedule jobs (see :class:`ScheduleJob`); absent on older cards.
+    jobs: list[ScheduleJob] = Field(default_factory=list)
     proposal_digest: str | None = None
     schedule_id: str | None = None
     config_revision: int | None = None
@@ -649,6 +727,11 @@ class ApprovalCard(BaseModel):
     run_id: str | None = None
     tool_call_id: str | None = None
     origin: str | None = None
+    # Where the request came from. ``origin`` is only the channel name; these
+    # address the chat and forum topic the consent card belongs in, so routing
+    # survives the trip from the durable row to the approval event.
+    origin_target: str | None = None
+    origin_thread_id: str | None = None
     requested_by: str | None = None
     resolver: str | None = None
     decision: str | None = None
@@ -675,6 +758,7 @@ class ApprovalCard(BaseModel):
             choices=choices,
             deny_only=self.deny_only,
             card_revision=self.card_revision,
+            jobs=list(self.jobs),
             proposal_digest=self.proposal_digest,
             schedule_id=self.schedule_id,
             config_revision=self.config_revision,
@@ -714,6 +798,7 @@ class ApprovalCard(BaseModel):
             "choice_labels": list(self.choice_labels),
             "deny_only": self.deny_only,
             "card_revision": self.card_revision,
+            "jobs": [job.model_dump(mode="json") for job in self.jobs],
             "proposal_digest": self.proposal_digest,
             "schedule_id": self.schedule_id,
             "config_revision": self.config_revision,
@@ -727,6 +812,12 @@ class ApprovalCard(BaseModel):
             "run_id": self.run_id,
             "tool_call_id": self.tool_call_id,
             "origin": self.origin,
+            # The notifier routes on ``origin_channel`` (the command approval
+            # path emits the same key). Keeping ``origin`` for compatibility
+            # means a card event can be read by both old and new callers.
+            "origin_channel": self.origin,
+            "origin_target": self.origin_target,
+            "origin_thread_id": self.origin_thread_id,
             "requested_by": self.requested_by,
         }
 
@@ -752,6 +843,12 @@ def schedule_terminal_text(
     reason = _model_deny_reason(card.deny_reason)
     if reason:
         lines.append(f"reason: {reason}")
+    if card.jobs:
+        # One card can carry several jobs; say what happened to each one.
+        lines.append("")
+        lines.extend(
+            f"{job.index}. {job.name} \u2014 {job.status}" for job in card.jobs
+        )
     lines += ["", f"{verdict} · {card.outcome or status}"]
     if grant_label:
         lines.append(grant_label)
@@ -1039,6 +1136,14 @@ def card_from_row(row: Any) -> ApprovalCard:
             merged["outcome"] = acknowledged["outcome"]
         if acknowledged.get("schedule_id"):
             merged["schedule_id"] = acknowledged["schedule_id"]
+        # Older cards stored the routing address only in row metadata; new
+        # cards carry it in the frozen body too. Either way the projection
+        # must know the chat and topic, or delivery falls back to the
+        # operator channel.
+        if acknowledged.get("origin_target") and not merged.get("origin_target"):
+            merged["origin_target"] = acknowledged["origin_target"]
+        if acknowledged.get("origin_thread_id") and not merged.get("origin_thread_id"):
+            merged["origin_thread_id"] = acknowledged["origin_thread_id"]
     return ApprovalCard.model_validate(merged)
 
 
@@ -1158,6 +1263,7 @@ class ApprovalService:
         resolver: str,
         confirm_proposal_digest: str | None,
         deny_reason: str | None = None,
+        include: Sequence[int] | None = None,
     ) -> ScheduleResolution:
         return await self.permissions.resolve_schedule_card(
             approval_id,
@@ -1165,6 +1271,7 @@ class ApprovalService:
             resolver=resolver,
             confirm_proposal_digest=confirm_proposal_digest,
             deny_reason=deny_reason,
+            include=include,
             commit=self._committer,
         )
 
@@ -1210,8 +1317,10 @@ __all__ = [
     "ScheduleBodySpec",
     "ScheduleCardView",
     "ScheduleChoice",
+    "ScheduleJob",
     "ScheduleResolution",
     "at_or_after",
+    "batch_digest",
     "MAX_CARD_PAGES",
     "card_fits_surface",
     "card_from_row",
@@ -1234,6 +1343,7 @@ __all__ = [
     "kind_config",
     "mark_card_deny_only",
     "normalize_choice",
+    "parse_include",
     "parse_instant",
     "project_cards",
     "proposal_digest_matches",

@@ -21,8 +21,9 @@ from ..contracts import (
     ChatMessage, MemoryCategory, MemoryKind, MemoryRecord, MemoryScope,
     ModelRequest, RiskLevel, SURFACE_CAPABILITIES, StreamChunk,
     SurfaceCapabilities, ToolCall,
-    TurnContext, current_turn_context, new_id, reset_turn_context,
-    set_turn_context, surface_capabilities, turn_context, utcnow,
+    TurnContext, current_turn_context, is_internal_principal, new_id,
+    reset_turn_context, set_turn_context, surface_capabilities, turn_context,
+    utcnow,
 )
 from ..events import Event, EventBus
 from ..integrations.attachments import AttachmentStore
@@ -58,6 +59,7 @@ from ..schedules.execution import (
 )
 from ..schedules.service import ScheduleService
 from ..schedules.store import ScheduleStore
+from ..schedules.batch import schedule_round_tags
 from ..task_discipline import (
     assess_action_request,
     assigned_task_block,
@@ -172,18 +174,22 @@ _PROACTIVE_SCHEDULE_GUIDANCE = (
     "A job is shown for approval before it is saved where a card can be "
     "shown: when the tool result carries a card, say nothing further about "
     "the pending job — the card already states the job, the time, and that "
-    "nothing is created unless answered. Where no card can be shown, the "
-    "job saves at once: say plainly that it was saved. When the tool "
+    "nothing is created unless answered. Where no card can be shown, only a "
+    "simple read-only job the user asked for in this turn saves at once: say "
+    "plainly that it was saved. Anything else stays pending. When the tool "
     "result says approval_required without a card, describe the job as "
     "pending until the human answers. Never retry after a decline."
 )
-# A live create grant changes the truth the model must narrate: there is no
-# card to wait for. It never widens what may be scheduled.
+# A live create grant changes the truth the model must narrate: a simple
+# read-only job the user asked for has no card to wait for. It never widens
+# what may be scheduled: a job that acts outward still goes through approval.
 _GRANTED_SCHEDULE_GUIDANCE = (
     "SCHEDULING: This conversation has a live allowance for new schedules, so "
-    "schedule_create saves immediately without showing a card. Call "
+    "a simple read-only job the user asked for can save immediately without "
+    "showing a card; anything that acts outward or was not asked for still "
+    "needs approval. Call "
     "schedule_list first to see what already exists, create only a concrete "
-    "user-authorized moment, and say plainly that the job was saved. The "
+    "user-authorized moment, and say plainly when the job was saved. The "
     "time the user states is the event time: keep it exact in the prompt, "
     "never move it. Set the schedule to the moment the help is needed — an "
     "appointment gets a heads-up with enough lead time to get there (the "
@@ -202,6 +208,12 @@ _GRANTED_SCHEDULE_GUIDANCE = (
 # keeps that parent's tool authority. "schedule" is a real delegated source.
 _UNATTENDED_TURN_SOURCES = frozenset({
     "scheduled", "schedule", "unattended", "agent",
+})
+# Sources whose turn text is the operator's own message. Generated prompts
+# (scheduled runs, goal continuations, agent delegations) are never recorded
+# as a user request.
+_USER_REQUEST_SOURCES = frozenset({
+    "chat", "gateway", "api", "cli", "web", "tui", "operator",
 })
 # Sources a standing-goal judge may run for. Scheduled, agent and unattended
 # turns are excluded: no human is there to steer the goal, and an automated
@@ -356,6 +368,7 @@ class LeoApp:
         self._gateway_task: asyncio.Task[Any] | None = None
         self._outbox_sweep_task: asyncio.Task[Any] | None = None
         self._inbound_task: asyncio.Task[Any] | None = None
+        self._resource_guard_task: asyncio.Task[Any] | None = None
         self._heartbeat_tasks: set[asyncio.Task[Any]] = set()
         # Goal continuations are ordinary turns started in the background; they
         # are tracked so shutdown cancels them instead of leaving orphan turns.
@@ -1086,6 +1099,24 @@ class LeoApp:
             }
         )
         pinned_provider, pinned_model = self._operator_pinned_target()
+        # MCP is a capability, not a name: any registered MCP tool (category
+        # ``mcp`` or an ``mcp_`` registry name) and every configured server
+        # forces a schedule job to T3, whatever the server is called. Resolved
+        # lazily: MCP servers register their tools after this wiring runs.
+        def _mcp_tool_names() -> list[str]:
+            return sorted(
+                {
+                    str(spec.name)
+                    for spec in self.registry.list_specs()
+                    if str(getattr(spec, "category", "")) == "mcp"
+                    or str(getattr(spec, "name", "")).startswith("mcp_")
+                }
+            )
+
+        mcp_config = getattr(self.settings, "mcp", None)
+        mcp_servers = sorted(
+            str(name) for name in (getattr(mcp_config, "servers", None) or {})
+        )
 
         self.schedule_service = ScheduleService(
             store=self.schedule_store,
@@ -1102,6 +1133,8 @@ class LeoApp:
             pinned_model=pinned_model,
             skills=self.skills,
             adapters=getattr(getattr(self, "gateway", None), "adapters", None),
+            mcp_tools=_mcp_tool_names,
+            mcp_servers=mcp_servers,
         )
         self.permissions.set_schedule_committer(self.schedule_service.commit)
         self.schedule_execution = ScheduleExecution(
@@ -1153,6 +1186,20 @@ class LeoApp:
             )
         if inbound and (self._inbound_task is None or self._inbound_task.done()):
             self._inbound_task = asyncio.create_task(self._inbound_loop(), name="leo-gateway-inbound")
+        guard_config = getattr(self.settings, "resource_guard", None)
+        if (
+            guard_config is not None
+            and guard_config.enabled
+            and (self._resource_guard_task is None or self._resource_guard_task.done())
+        ):
+            # Local import: the guard is optional monitoring, not part of the
+            # core app import cycle.
+            from ..selfheal.watchdog import ResourceWatchdog
+
+            self._resource_guard_task = asyncio.create_task(
+                ResourceWatchdog(guard_config, emit=self.events.emit).run(),
+                name="leo-resource-guard",
+            )
 
     async def _outbox_sweeper(self) -> None:
         """Requeue rows a dead consumer left in ``processing``.
@@ -1280,8 +1327,8 @@ class LeoApp:
     async def shutdown(self) -> None:
         background = (
             self._gateway_task, self._outbox_sweep_task, self._inbound_task,
-            self._scheduler_task, *tuple(self._heartbeat_tasks),
-            *tuple(self._goal_tasks),
+            self._scheduler_task, self._resource_guard_task,
+            *tuple(self._heartbeat_tasks), *tuple(self._goal_tasks),
         )
         for task in background:
             if task is None:
@@ -1300,6 +1347,7 @@ class LeoApp:
         self._outbox_sweep_task = None
         self._inbound_task = None
         self._scheduler_task = None
+        self._resource_guard_task = None
         self._heartbeat_tasks.clear()
         self._goal_tasks.clear()
         self._detach_self_evolution()
@@ -1308,6 +1356,11 @@ class LeoApp:
                 await self.review.drain()
             except Exception as exc:  # noqa: BLE001 - shutdown must not fail
                 _LOG.debug("review drain failed", extra={"error": str(exc)})
+        # Release idle SQLite connections and their worker threads before exit.
+        try:
+            await db.close_pool()
+        except Exception as exc:  # noqa: BLE001 - shutdown must not fail
+            _LOG.debug("database pool close failed", extra={"error": str(exc)})
         await self.events.emit("app.shutdown")
 
     # ---- background worker/delivery handlers --------------------------------
@@ -2163,6 +2216,7 @@ class LeoApp:
         persist_user: bool,
         persisted_user_row_id: int | None,
         reporter: ProgressReporter,
+        user_request_text: str | None = None,
     ) -> dict[str, Any]:
         """Consume ``ask_stream`` for a chat turn and return the final payload.
 
@@ -2186,6 +2240,7 @@ class LeoApp:
                 persist_user=persist_user,
                 persisted_user_row_id=persisted_user_row_id,
                 progress=reporter,
+                user_request_text=user_request_text,
             ):
                 kind = event.get("type")
                 if kind == "run.started":
@@ -2284,6 +2339,9 @@ class LeoApp:
             "conversation_id": payload.get("conversation_id"),
             "attachments": payload.get("attachments") or None,
             "turn": turn,
+            # The quoted reply context below is model-facing context, not the
+            # user's own request: record only what the user actually sent.
+            "user_request_text": text,
             # Without a usable ingress row id there is nothing to reuse, so the
             # turn must write its own user row rather than losing the message.
             "persist_user": ingress_row_id is None,
@@ -4974,6 +5032,25 @@ class LeoApp:
         return turn.model_copy(update=updates) if updates else turn
 
     @staticmethod
+    def _record_user_request(turn: TurnContext, text: str) -> TurnContext:
+        """Attach the operator's own message to a live user turn.
+
+        Provenance, not authority: the text is what the entry point received.
+        Generated prompts (scheduled runs, goal continuations, subagent
+        delegations) are excluded by source and by internal principal, and
+        consumers still require a live user principal before treating it as
+        "the user asked".
+        """
+        source = str(getattr(turn, "source", "") or "").strip().lower()
+        if (
+            not str(text or "").strip()
+            or source not in _USER_REQUEST_SOURCES
+            or is_internal_principal(getattr(turn, "principal", None))
+        ):
+            return turn
+        return turn.model_copy(update={"user_request": str(text)})
+
+    @staticmethod
     def _legacy_origin_snapshot(
         turn: TurnContext, *, subject: str | None, channel: str
     ) -> dict[str, str]:
@@ -5086,6 +5163,7 @@ class LeoApp:
         reply_to: str | None = None,
         persist_user: bool = True,
         persisted_user_row_id: int | None = None,
+        user_request_text: str | None = None,
     ) -> dict[str, Any]:
         """Run one blocking turn.
 
@@ -5093,6 +5171,9 @@ class LeoApp:
         inbound row (gateway ingress): the turn reuses that row instead of
         storing the same text a second time. ``persisted_user_row_id`` is the
         existing row id, kept for compaction's pending-row exclusion.
+        ``user_request_text`` overrides what is recorded as the operator's own
+        message when the model-facing text carries extra context (a quoted
+        reply) that is not the user's request.
         """
         await self.initialize()
         text = self._redact(text)
@@ -5100,6 +5181,9 @@ class LeoApp:
         turn = self._resolve_turn_context(
             turn, channel=channel, subject=subject,
             conversation_id=conversation_id,
+        )
+        turn = self._record_user_request(
+            turn, user_request_text if user_request_text is not None else text
         )
         token = set_turn_context(turn)
         outcome_token = set_schedule_outcomes(ScheduleOutcomeRegistry())
@@ -5559,7 +5643,10 @@ class LeoApp:
                 )
                 new_executions = 0
                 round_duplicates = 0
-                for raw_call in await self._safe_calls_before_wait(calls):
+                round_calls = await self._safe_calls_before_wait(calls)
+                round_ids = [new_id("call") for _ in round_calls]
+                schedule_rounds = schedule_round_tags(round_calls, round_ids)
+                for position, raw_call in enumerate(round_calls):
                     name = str(raw_call.get("name") or raw_call.get("function", {}).get("name", ""))
                     arguments = raw_call.get("arguments") or raw_call.get("function", {}).get("arguments", {})
                     if isinstance(arguments, str):
@@ -5586,11 +5673,13 @@ class LeoApp:
                     else:
                         executed_calls.append((name, dict(arguments)))
                         call = ToolCall(
+                            id=round_ids[position],
                             name=name,
                             arguments=arguments,
                             actor=f"chat:{channel}",
                             correlation_id=conversation_id,
                             task_id=conversation_id,
+                            schedule_round=schedule_rounds.get(round_ids[position]),
                             **turn.tool_fields(),
                         )
                         self.progress.tool_started(name, arguments)
@@ -5773,6 +5862,7 @@ class LeoApp:
         persist_user: bool = True,
         persisted_user_row_id: int | None = None,
         progress: ProgressReporter | None = None,
+        user_request_text: str | None = None,
     ) -> AsyncIterator[dict[str, Any]]:
         """Stream a chat turn as typed events.
 
@@ -5793,6 +5883,9 @@ class LeoApp:
         turn = self._resolve_turn_context(
             turn, channel=channel, subject=subject,
             conversation_id=conversation_id,
+        )
+        turn = self._record_user_request(
+            turn, user_request_text if user_request_text is not None else text
         )
         token = set_turn_context(turn)
         outcome_token = set_schedule_outcomes(ScheduleOutcomeRegistry())
@@ -6380,7 +6473,10 @@ class LeoApp:
                 yield ev(type="status", status="tool", count=len(calls))
                 new_executions = 0
                 round_duplicates = 0
-                for raw_call in await self._safe_calls_before_wait(calls):
+                round_calls = await self._safe_calls_before_wait(calls)
+                round_ids = [new_id("call") for _ in round_calls]
+                schedule_rounds = schedule_round_tags(round_calls, round_ids)
+                for position, raw_call in enumerate(round_calls):
                     if run_id in self._cancelled_runs or run_id in self._stop_runs:
                         # The assistant(tool_calls) row is already durable.
                         # Close every call that never ran with an explicit
@@ -6421,8 +6517,10 @@ class LeoApp:
                     else:
                         executed_calls.append((name, dict(arguments)))
                         call = ToolCall(
+                            id=round_ids[position],
                             name=name, arguments=arguments, actor=f"chat:{channel}",
                             correlation_id=conversation_id, task_id=conversation_id,
+                            schedule_round=schedule_rounds.get(round_ids[position]),
                             **turn.tool_fields(),
                         )
                         reporter.tool_started(name, arguments)

@@ -8,6 +8,7 @@ presents a real card on an answerable surface or fails closed with no write.
 from __future__ import annotations
 
 import json
+import uuid
 from datetime import datetime, timezone
 from types import SimpleNamespace
 
@@ -325,36 +326,66 @@ async def test_model_create_on_answerable_surface_presents_one_card(env):
     assert proposal["status"] == "pending" and proposal["active_name"] == "water"
 
 
-async def test_model_create_on_incapable_surface_saves_at_once(env):
-    """Hermes (Teknium PR #158289): where no card can be shown, the job
-    saves at once, audited."""
+async def test_model_create_on_incapable_surface_leaves_the_proposal_pending(env):
+    """No card can be shown and the job is not T1: nothing saves, and the
+    durable proposal stays pending instead of being silently committed."""
     created = await run(env, "schedule_create", {
         "name": "cli-job", "schedule": "1h", "prompt": "Check.",
     }, turn=_chat_turn("cli"))
     assert created.success, created.error
     out = created.output
-    assert out["status"] == "created"
-    assert out["approval_id"] is None and out["card"] is None
-    assert await db.fetchone("SELECT id FROM schedules WHERE name='cli-job'") is not None
-    assert await db.fetchall("SELECT id FROM approvals") == []
+    assert out["status"] == "approval_required"
+    assert out["applied"] is False and out["scheduled"] is False
+    assert out["card"] is None
+    # The approval row exists even though this surface cannot present it: it is
+    # the deciding surface a capable surface can present later, and its timeout
+    # releases the reserved name.
+    assert out["approval_id"] is not None
+    assert await db.fetchone("SELECT id FROM schedules WHERE name='cli-job'") is None
+    approval = await db.fetchone(
+        "SELECT status, shown_at FROM approvals WHERE proposal_id=?",
+        (out["proposal_id"],),
+    )
+    assert approval is not None and approval["status"] == "pending"
+    assert approval["shown_at"] is None
     proposal = await db.fetchone(
         "SELECT status, active_name FROM schedule_proposals WHERE id=?",
         (out["proposal_id"],),
     )
-    assert proposal["status"] == "committed" and proposal["active_name"] == "cli-job"
+    assert proposal["status"] == "pending" and proposal["active_name"] == "cli-job"
 
 
 async def test_model_delete_requires_an_edit_card(env):
-    created = await run_operator(env, "schedule_create", {
-        "name": "remove-me", "schedule": "1h", "prompt": "x",
-    })
+    asked = _chat_turn("cli").model_copy(
+        update={"user_request": "Please check the queue."}
+    )
+    created = await run(env, "schedule_create", {
+        "name": "remove-me", "schedule": "1h", "prompt": "Check the queue.",
+        "enabled_toolsets": [],
+    }, turn=asked)
     assert created.success, created.error
+    assert created.output["status"] == "created"
     removed = await run(env, "schedule_delete", {"name": "remove-me"}, turn=_chat_turn("web"))
     assert removed.success, removed.error
     assert removed.output["status"] == "approval_required"
     assert removed.output["card"]["kind"] == "schedule_edit"
     assert "remove this schedule" in removed.output["card"]["body"]
     assert await db.fetchone("SELECT id FROM schedules WHERE name='remove-me'") is not None
+
+
+async def test_model_delete_is_denied_for_another_owners_schedule(env):
+    created = await run_operator(env, "schedule_create", {
+        "name": "owned-elsewhere", "schedule": "1h", "prompt": "x",
+    })
+    assert created.success, created.error
+    removed = await run(
+        env, "schedule_delete", {"name": "owned-elsewhere"}, turn=_chat_turn("web")
+    )
+    assert removed.success is False
+    assert "belongs to" in removed.error
+    assert await db.fetchone(
+        "SELECT id FROM schedules WHERE name='owned-elsewhere'"
+    ) is not None
 
 
 # --------------------------------------------------------------------------- fields
@@ -480,3 +511,89 @@ async def test_missing_services_never_fake_success(env):
     ))
     assert fallback.success, fallback.error
     assert await db.fetchone("SELECT id FROM schedules WHERE name='via-register'") is not None
+
+
+async def test_a_round_of_creates_reaches_the_service_as_one_card(env):
+    """The round scope travels ToolCall -> executor ctx -> ScheduleService.
+
+    Two schedule_create calls in one model round share one card; each keeps
+    its own proposal and the answer must still name the jobs it keeps.
+    """
+    from leo.schedules.batch import schedule_round_tags
+
+    calls = [
+        {
+            "id": "call-round-1", "name": "schedule_create",
+            "arguments": {"name": "round-a", "schedule": "in 2h", "prompt": "A"},
+        },
+        {
+            "id": "call-round-2", "name": "schedule_create",
+            "arguments": {"name": "round-b", "schedule": "in 3h", "prompt": "B"},
+        },
+    ]
+    tags = schedule_round_tags(calls, [str(call["id"]) for call in calls])
+    assert tags
+    results = []
+    with turn_context(_chat_turn("tui")):
+        for call in calls:
+            results.append(await env.executor.execute(ToolCall(
+                id=call["id"], name=call["name"], arguments=call["arguments"],
+                actor="chat:web", schedule_round=tags[call["id"]],
+            )))
+    assert all(item.success for item in results), [item.error for item in results]
+    cards = [
+        item.output["card"] for item in results if isinstance(item.output, dict)
+    ]
+    assert len({card["approval_id"] for card in cards}) == 1
+    assert len(cards[0]["jobs"]) == 2
+    assert len(await db.fetchall("SELECT id FROM approvals")) == 1
+    assert len(await db.fetchall("SELECT id FROM schedule_proposals")) == 2
+
+
+async def test_a_round_sibling_with_a_secret_is_refused_by_its_own_preflight(env):
+    """Batching never reserves a sibling its own executor preflight refuses.
+
+    The first create reserves the round; the leaky sibling is refused when its
+    own call runs and must have been left off the card and out of storage.
+    """
+    from leo.schedules.batch import schedule_round_tags
+
+    secret = "sk-" + uuid.uuid4().hex
+    calls = [
+        {
+            "id": "call-round-1", "name": "schedule_create",
+            "arguments": {"name": "round-a", "schedule": "in 2h", "prompt": "A"},
+        },
+        {
+            "id": "call-round-2", "name": "schedule_create",
+            "arguments": {
+                "name": "round-leaky", "schedule": "in 3h", "prompt": "B",
+                "enabled_toolsets": [secret],
+            },
+        },
+        {
+            "id": "call-round-3", "name": "schedule_create",
+            "arguments": {"name": "round-c", "schedule": "in 4h", "prompt": "C"},
+        },
+    ]
+    tags = schedule_round_tags(calls, [str(call["id"]) for call in calls])
+    results = []
+    with turn_context(_chat_turn("tui")):
+        for call in calls:
+            results.append(await env.executor.execute(ToolCall(
+                id=call["id"], name=call["name"], arguments=call["arguments"],
+                actor="chat:web", schedule_round=tags[call["id"]],
+            )))
+    assert results[0].success
+    assert results[1].success is False
+    assert results[1].decision == "denied"
+    assert "secret preflight" in (results[1].error or "")
+    assert results[2].success
+
+    card = results[0].output["card"]
+    assert [job["name"] for job in card["jobs"]] == ["round-a", "round-c"]
+    proposals = await db.fetchall("SELECT request_key, spec FROM schedule_proposals")
+    assert {row["request_key"] for row in proposals} == {
+        "call-round-1", "call-round-3",
+    }
+    assert all(secret not in str(row["spec"]) for row in proposals)

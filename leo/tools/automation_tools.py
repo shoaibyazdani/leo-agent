@@ -286,6 +286,7 @@ async def _create(args: dict[str, Any], ctx: dict[str, Any], registered: Any) ->
             request_key=request_key or ctx.get("call_id"),
             tool_call_id=ctx.get("call_id"),
             run_id=ctx.get("correlation_id"),
+            round_scope=ctx.get("schedule_round"),
         )
     except (ScheduleServiceError, ScheduleCompileError, ValueError, KeyError) as exc:
         _fail(exc, "create", name=str(payload.get("name") or "") or None)

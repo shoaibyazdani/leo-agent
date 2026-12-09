@@ -17,6 +17,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
+from .channels import remote_branch
+
 # git(*args, cwd=root) -> (returncode, stdout-or-stderr). Matches the helper in
 # leo.commands.builtins so tests can inject the same fake for both layers.
 GitRunner = Callable[..., tuple[int, str]]
@@ -51,6 +53,9 @@ class UpdateTarget:
     changed_files: tuple[str, ...] = ()
     deps_moved: bool = False
     remote_ref: str = "origin"
+    # Set when the move follows a named release channel (stable/dev/extended/
+    # explicit ref) instead of the checked-out branch's own upstream.
+    channel: str | None = None
 
     @property
     def head_short(self) -> str:
@@ -60,10 +65,17 @@ class UpdateTarget:
     def target_short(self) -> str:
         return self.target[:7]
 
+    @property
+    def label(self) -> str:
+        """Human name of what is being moved to: branch, plus channel if any."""
+        return f"{self.branch} (channel {self.channel})" if self.channel else self.branch
+
     def as_data(self) -> dict[str, Any]:
         return {
             "root": str(self.root),
             "branch": self.branch,
+            "channel": self.channel,
+            "ref": self.remote_ref,
             "behind": self.behind,
             "head": self.head_short,
             "target": self.target_short,
@@ -71,11 +83,24 @@ class UpdateTarget:
         }
 
 
-def plan_update(root: Path, git: GitRunner) -> UpdateTarget:
+def plan_update(
+    root: Path,
+    git: GitRunner,
+    *,
+    target_ref: str | None = None,
+    channel: str | None = None,
+    offline: bool = False,
+) -> UpdateTarget:
     """Resolve and validate the move, or raise :class:`UpdateRefused`.
 
     Read-only: it fetches (which updates remote-tracking refs, not the working
     tree) and inspects, but never merges, resets or checks out.
+
+    ``target_ref`` pins the move to a ref the channel layer already resolved
+    and verified, instead of the checked-out branch's upstream; ``channel`` is
+    carried into the report so a receipt can explain which promise was
+    followed. ``offline`` skips the fetch (the last fetched state is judged),
+    never the ancestry or working-tree checks.
     """
     root = Path(root)
     if not (root / ".git").exists():
@@ -108,21 +133,39 @@ def plan_update(root: Path, git: GitRunner) -> UpdateTarget:
             },
         )
 
-    # Fetch is also the remote check: a missing/unreachable origin fails here.
-    code, out = git("fetch", "--quiet", "origin", branch, cwd=root)
-    if code != 0:
-        raise UpdateRefused(
-            f"Cannot reach the remote: {out[:160]}",
-            data={"root": str(root), "branch": branch},
-        )
+    if target_ref is None:
+        # Fetch is also the remote check: a missing/unreachable origin fails here.
+        code, out = git("fetch", "--quiet", "origin", branch, cwd=root)
+        if code != 0:
+            raise UpdateRefused(
+                f"Cannot reach the remote: {out[:160]}",
+                data={"root": str(root), "branch": branch},
+            )
+        remote_ref = f"origin/{branch}"
+    else:
+        remote_ref = str(target_ref).strip()
+        if not remote_ref:
+            raise UpdateRefused(
+                "Empty target ref - nothing to update to.",
+                data={"root": str(root), "branch": branch, "channel": channel},
+            )
+        # Only a remote-tracking ref needs the network; a local tag or branch
+        # is already whatever it is, and offline never fetches at all.
+        fetch_branch = remote_branch(remote_ref)
+        if fetch_branch and not offline:
+            code, out = git("fetch", "--quiet", "origin", fetch_branch, cwd=root)
+            if code != 0:
+                raise UpdateRefused(
+                    f"Cannot reach the remote: {out[:160]}",
+                    data={"root": str(root), "branch": branch, "ref": remote_ref},
+                )
 
-    remote_ref = f"origin/{branch}"
     code, target = git("rev-parse", remote_ref, cwd=root)
     target = target.strip()
     if code != 0 or not target:
         raise UpdateRefused(
             f"Cannot resolve {remote_ref}: {target[:160] or 'unknown ref'}",
-            data={"root": str(root), "branch": branch},
+            data={"root": str(root), "branch": branch, "ref": remote_ref},
         )
 
     code, head = git("rev-parse", "HEAD", cwd=root)
@@ -139,11 +182,11 @@ def plan_update(root: Path, git: GitRunner) -> UpdateTarget:
     except ValueError:
         raise UpdateRefused(
             f"Cannot compare with {remote_ref}: {behind_raw[:160]}",
-            data={"root": str(root), "branch": branch},
+            data={"root": str(root), "branch": branch, "ref": remote_ref},
         ) from None
 
     # The fast-forward check: target must contain HEAD. Exit 1 means it does
-    # not - the histories diverged, or origin is older than what we run.
+    # not - the histories diverged, or the target is older than what we run.
     code, out = git("merge-base", "--is-ancestor", "HEAD", remote_ref, cwd=root)
     if code == 1:
         if behind == 0:
@@ -158,13 +201,14 @@ def plan_update(root: Path, git: GitRunner) -> UpdateTarget:
                 "your local history. Nothing was changed; rebase or reset manually."
             )
         raise UpdateRefused(reason, data={
-            "root": str(root), "branch": branch, "behind": behind,
+            "root": str(root), "branch": branch, "ref": remote_ref,
+            "channel": channel, "behind": behind,
             "head": head[:7], "target": target[:7], "diverged": behind > 0,
         })
     if code != 0:
         raise UpdateRefused(
             f"Cannot compare HEAD with {remote_ref}: {out[:160]}",
-            data={"root": str(root), "branch": branch},
+            data={"root": str(root), "branch": branch, "ref": remote_ref},
         )
 
     commits: tuple[str, ...] = ()
@@ -179,5 +223,5 @@ def plan_update(root: Path, git: GitRunner) -> UpdateTarget:
     return UpdateTarget(
         root=root, branch=branch, head=head, target=target, behind=behind,
         commits=commits, changed_files=changed_files, deps_moved=deps_moved,
-        remote_ref=remote_ref,
+        remote_ref=remote_ref, channel=channel,
     )

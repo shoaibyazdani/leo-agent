@@ -60,6 +60,78 @@ async def test_chat_executes_tool_then_answers() -> None:
     await app.shutdown()
 
 
+class _TwoScheduleCreatesRouter:
+    """One round proposes two jobs, then the model answers."""
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    async def complete(self, request) -> ModelResponse:
+        self.calls += 1
+        if self.calls == 1:
+            return ModelResponse(
+                content="",
+                model="fake-tools",
+                provider="fake",
+                tool_calls=[
+                    {
+                        "id": "s1", "name": "schedule_create",
+                        "arguments": {
+                            "name": "trip-pack", "schedule": "in 2h",
+                            "prompt": "Pack for the trip.",
+                        },
+                    },
+                    {
+                        "id": "s2", "name": "schedule_create",
+                        "arguments": {
+                            "name": "trip-taxi", "schedule": "in 3h",
+                            "prompt": "Leave for the airport.",
+                        },
+                    },
+                ],
+                usage=Usage(input_tokens=10, output_tokens=2),
+            )
+        return ModelResponse(
+            content="Both reminders are waiting for your approval.",
+            model="fake-tools",
+            provider="fake",
+            usage=Usage(input_tokens=20, output_tokens=5),
+        )
+
+
+async def test_one_tool_round_of_schedule_creates_shows_one_card() -> None:
+    """The round scope is bound by the chat tool loop itself."""
+    import json
+
+    from leo import db
+
+    settings = Settings()
+    settings.max_chat_tool_rounds = TEST_ROUNDS
+    settings.models = ModelConfig(
+        default="mock",
+        providers={"mock": ModelProviderConfig(kind="mock", model="mock-1")},
+    )
+    app = LeoApp(settings)
+    await app.initialize()
+    app.router = _TwoScheduleCreatesRouter()
+    await app.ask("Plan my trip", channel="tui")
+
+    approvals = await db.fetchall(
+        "SELECT * FROM approvals WHERE kind='schedule_create'"
+    )
+    assert len(approvals) == 1
+    card = json.loads(approvals[0]["card"])
+    assert [job["name"] for job in card["jobs"]] == ["trip-pack", "trip-taxi"]
+    assert await db.fetchall(
+        "SELECT id FROM schedules WHERE name IN ('trip-pack','trip-taxi')"
+    ) == []
+    proposals = await db.fetchall(
+        "SELECT status FROM schedule_proposals WHERE active_name IN ('trip-pack','trip-taxi')"
+    )
+    assert len(proposals) == 2 and {row["status"] for row in proposals} == {"pending"}
+    await app.shutdown()
+
+
 async def test_chat_stream_marks_real_tool_success_correctly() -> None:
     """A ToolResult serializes `error: null` on success; that must not be read
     as a failure in the `tool.finished` stream event."""

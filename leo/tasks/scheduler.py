@@ -10,7 +10,7 @@ from typing import Any, Mapping
 
 from .. import db
 from ..config import Settings
-from ..contracts import TaskRecord, new_id
+from ..contracts import TaskRecord, TaskStatus, new_id
 from ..events import Event, EventBus
 from ..logging import get_logger
 from ..schedules.clock import Clock, SystemClock
@@ -339,9 +339,29 @@ class Scheduler:
     # ------------------------------------------------------------------
     # Registration
     # ------------------------------------------------------------------
-    async def _register(self, name: str, kind: str, expression: str, objective: str, payload: dict[str, Any] | None) -> dict[str, Any]:
+    async def _register(
+        self,
+        name: str,
+        kind: str,
+        expression: str,
+        objective: str,
+        payload: dict[str, Any] | None,
+        created_by: str | None = None,
+    ) -> dict[str, Any]:
         if not name or not objective:
             raise ValueError("schedule name and objective are required")
+        # A pending schedule proposal already reserves this name through its
+        # own partial unique index. Inserting a schedule here would squat it
+        # and make the human's later approval fail at commit time.
+        reserved = await db.fetchone(
+            "SELECT id FROM schedule_proposals WHERE active_name=? "
+            "AND status IN ('pending','approved') LIMIT 1",
+            (name,),
+        )
+        if reserved is not None:
+            raise ValueError(
+                f"schedule name {name!r} is reserved by a pending approval"
+            )
         stored = dict(payload or {})
         stored["objective"] = objective
         now = self.clock.now()
@@ -351,16 +371,18 @@ class Scheduler:
             schedule_id = new_id("sch")
             await db.execute(
                 """INSERT INTO schedules(id,name,kind,expression,payload,enabled,next_run_at,last_run_at,created_at,
-                                        schedule_type,status,updated_at)
-                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
+                                        schedule_type,status,updated_at,created_by)
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (
                     schedule_id, name, kind, expression, _dump(stored), 1,
                     next_at.isoformat(), None, now.isoformat(), kind, "active",
-                    now.isoformat(),
+                    now.isoformat(), created_by,
                 ),
             )
         else:
             schedule_id = row["id"]
+            # A re-registration keeps the recorded owner: the name's first
+            # creator is the principal removal will compare against.
             await db.execute(
                 """UPDATE schedules SET kind=?,expression=?,payload=?,enabled=1,
                           next_run_at=?,schedule_type=?,status='active',updated_at=?
@@ -373,42 +395,141 @@ class Scheduler:
         return await self.get(name)
 
     async def register_interval(
-        self, name: str, seconds: float, objective: str, payload: dict[str, Any] | None = None
+        self,
+        name: str,
+        seconds: float,
+        objective: str,
+        payload: dict[str, Any] | None = None,
+        created_by: str | None = None,
     ) -> dict[str, Any]:
         seconds = float(seconds)
         if seconds <= 0:
             raise ValueError("interval seconds must be positive")
-        return await self._register(name, "interval", str(seconds), objective, payload)
+        return await self._register(
+            name, "interval", str(seconds), objective, payload, created_by
+        )
 
     async def register_cron(
-        self, name: str, expression: str, objective: str, payload: dict[str, Any] | None = None
+        self,
+        name: str,
+        expression: str,
+        objective: str,
+        payload: dict[str, Any] | None = None,
+        created_by: str | None = None,
     ) -> dict[str, Any]:
         """Register a cron-lite job such as ``*/5 * * * *`` or ``@every 60s``."""
         if every_interval(expression) is not None:
-            return await self._register(name, "interval", expression, objective, payload)
+            return await self._register(
+                name, "interval", expression, objective, payload, created_by
+            )
         parse_cron(expression)  # validate early
-        return await self._register(name, "cron", expression, objective, payload)
+        return await self._register(
+            name, "cron", expression, objective, payload, created_by
+        )
 
     async def register(
-        self, name: str, expression: str | float, objective: str, payload: dict[str, Any] | None = None
+        self,
+        name: str,
+        expression: str | float,
+        objective: str,
+        payload: dict[str, Any] | None = None,
+        created_by: str | None = None,
     ) -> dict[str, Any]:
         """Auto-detect a numeric interval, ``@every`` expression or five-field cron."""
         if isinstance(expression, (int, float)):
-            return await self.register_interval(name, float(expression), objective, payload)
+            return await self.register_interval(
+                name, float(expression), objective, payload, created_by
+            )
         text = str(expression)
         if text.strip().lower().startswith("@every") or every_interval(text) is not None:
-            return await self.register_cron(name, text, objective, payload)
+            return await self.register_cron(name, text, objective, payload, created_by)
         try:
             seconds = float(text)
         except ValueError:
-            return await self.register_cron(name, text, objective, payload)
-        return await self.register_interval(name, seconds, objective, payload)
+            return await self.register_cron(name, text, objective, payload, created_by)
+        return await self.register_interval(name, seconds, objective, payload, created_by)
 
     async def get(self, name: str) -> dict[str, Any]:
         row = await db.fetchone("SELECT * FROM schedules WHERE name=?", (name,))
         if row is None:
             raise KeyError(f"unknown schedule: {name}")
         return _row_to_schedule(row)
+
+    async def retire(
+        self,
+        identifier: str,
+        *,
+        principal: str | None = None,
+        operator: bool = False,
+    ) -> dict[str, Any]:
+        """Tombstone, delete and cancel the pending runs of one schedule.
+
+        Accepts the schedule name or its durable id. The undo line names the
+        id, so a name with spaces or a later rename cannot retarget it. Runs
+        are cancelled in the same transaction as the tombstone/delete: a
+        crash leaves either the schedule with its runs or neither.
+
+        When ``principal`` is supplied, the caller must be the operator, the
+        schedule's recorded owner, or a legacy row with no owner.
+        """
+        ref = str(identifier or "").strip()
+        # Exact id first: a schedule name must never shadow another schedule's
+        # id, or the undo line (which names the id) could retire the wrong row.
+        row = (
+            await db.fetchone("SELECT * FROM schedules WHERE id=?", (ref,))
+            if ref
+            else None
+        )
+        if row is None and ref:
+            row = await db.fetchone(
+                "SELECT * FROM schedules WHERE name=? ORDER BY created_at LIMIT 1",
+                (ref,),
+            )
+        if row is None:
+            raise KeyError(f"unknown schedule: {ref}")
+        if principal is not None:
+            from ..schedules.service import may_remove_schedule
+
+            owner = row["created_by"] if "created_by" in row.keys() else None
+            if not may_remove_schedule(owner, principal=principal, operator=operator):
+                raise PermissionError(
+                    f"schedule {str(row['name'])!r} belongs to {owner}; only its "
+                    "owner or an operator can remove it"
+                )
+        schedule_id = str(row["id"])
+        schedule_name = str(row["name"])
+        cancelled: list[str] = []
+        async with db.transaction():
+            fresh = await db.fetchone(
+                "SELECT * FROM schedules WHERE id=?", (schedule_id,)
+            )
+            if fresh is None:
+                raise KeyError(f"unknown schedule: {ref}")
+            terminal = tuple(sorted(status.value for status in TaskStatus if status.terminal))
+            marks = ",".join("?" for _ in terminal)
+            # Both keyings are in use: current tasks carry schedule_id, legacy
+            # tasks carry only the schedule name. Terminal history is filtered
+            # in SQL so a long-lived schedule does not load its whole history.
+            pending = await db.fetchall(
+                "SELECT id, status FROM tasks "
+                f"WHERE status NOT IN ({marks}) AND ("
+                "json_extract(metadata, '$.schedule_id')=? "
+                "OR json_extract(metadata, '$.schedule')=?)",
+                (*terminal, schedule_id, schedule_name),
+            )
+            for task in pending:
+                try:
+                    await self.engine.cancel(str(task["id"]))
+                except ValueError:
+                    # Raced to a terminal state; nothing left to cancel.
+                    continue
+                cancelled.append(str(task["id"]))
+            await self._retire(fresh, reason="removed by operator")
+        return {
+            "id": schedule_id,
+            "name": str(fresh["name"]),
+            "cancelled_runs": cancelled,
+        }
 
     async def list_schedules(self, enabled_only: bool = False) -> list[dict[str, Any]]:
         sql = "SELECT * FROM schedules"
@@ -1372,4 +1493,6 @@ def _row_to_schedule(row: Mapping[str, Any]) -> dict[str, Any]:
         "next_run_at": row["next_run_at"],
         "last_run_at": row["last_run_at"],
         "created_at": row["created_at"],
+        # Removal ownership (service and /schedule) needs the recorded owner.
+        "created_by": row["created_by"] if "created_by" in row.keys() else None,
     }

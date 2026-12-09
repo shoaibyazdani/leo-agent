@@ -20,6 +20,7 @@ from leo.commands import (
 )
 from leo.commands.registry import CommandStatus
 from leo.config import ModelConfig, ModelProviderConfig, Settings
+from leo.contracts import TurnContext
 from leo.core import LeoApp
 
 
@@ -645,6 +646,78 @@ async def test_schedule_cron_loop_toggle_trigger_and_remove(registry, app):
     assert (await db.fetchone("SELECT name FROM schedules WHERE name='nightly'")) is None
     audit = await db.fetchall("SELECT action FROM audit_log WHERE action LIKE 'slash.schedule%'")
     assert audit
+
+
+async def test_schedule_remove_retires_pending_runs_and_accepts_the_id(registry, app):
+    """The undo line names the durable id; removing it retires queued runs."""
+    added = await call(registry, app, "/schedule add undo-me 3600 check the queue")
+    assert added.status is CommandStatus.OK
+    row = await db.fetchone("SELECT id FROM schedules WHERE name='undo-me'")
+    queued = await app.tasks.create("queued run", metadata={"schedule_id": row["id"]})
+
+    removed = await call(registry, app, f"/schedule remove {row['id']}")
+    assert removed.status is CommandStatus.OK
+    assert removed.data["cancelled_runs"] == [queued.id]
+    assert await db.fetchone("SELECT id FROM schedules WHERE id=?", (row["id"],)) is None
+    assert (await app.tasks.get(queued.id)).status.value == "cancelled"
+
+    missing = await call(registry, app, "/schedule remove sch_does_not_exist")
+    assert missing.status is CommandStatus.ERROR
+
+
+async def test_schedule_remove_requires_ownership_or_operator(registry, app):
+    """A chat caller may not remove someone else's schedule."""
+    added = await call(registry, app, "/schedule add guarded 3600 check the queue")
+    assert added.status is CommandStatus.OK
+    owner = await db.fetchone("SELECT created_by FROM schedules WHERE name='guarded'")
+    assert owner["created_by"] == "local"
+    await db.execute(
+        "UPDATE schedules SET created_by='chat:alice' WHERE name='guarded'"
+    )
+    denied = await call(
+        registry, app, "/schedule remove guarded",
+        principal="chat:bob", surface="chat", channel="telegram",
+    )
+    assert denied.status is CommandStatus.ERROR
+    assert "belongs to" in denied.message
+    assert await db.fetchone("SELECT id FROM schedules WHERE name='guarded'") is not None
+
+    allowed = await call(
+        registry, app, "/schedule remove guarded",
+        principal="chat:alice", surface="chat", channel="telegram",
+    )
+    assert allowed.status is CommandStatus.OK
+    assert await db.fetchone("SELECT id FROM schedules WHERE name='guarded'") is None
+
+    # The migration's legacy sentinel is not an ownership claim.
+    await call(registry, app, "/schedule add legacy-row 3600 check")
+    await db.execute(
+        "UPDATE schedules SET created_by='legacy' WHERE name='legacy-row'"
+    )
+    legacy = await call(
+        registry, app, "/schedule remove legacy-row",
+        principal="chat:bob", surface="chat", channel="telegram",
+    )
+    assert legacy.status is CommandStatus.OK
+
+
+async def test_schedule_add_refuses_a_name_reserved_by_a_pending_proposal(registry, app):
+    """A pending consent card owns its name; /schedule add must not squat it."""
+    turn = TurnContext(
+        principal="chat:web", channel="cli", conversation_id="conv-commands",
+        surface="cli", origin="cli", source="chat",
+    )
+    reserved = await app.schedule_service.create(
+        {"name": "reserved-slash", "schedule": "1h", "prompt": "Check."},
+        actor="chat:web", turn=turn,
+    )
+    assert reserved["status"] == "approval_required"
+    added = await call(registry, app, "/schedule add reserved-slash 3600 check")
+    assert added.status is CommandStatus.ERROR
+    assert "reserved" in added.message
+    assert await db.fetchone(
+        "SELECT id FROM schedules WHERE name='reserved-slash'"
+    ) is None
 
 
 async def test_stop_cancels_a_live_run_truthfully(registry, app):

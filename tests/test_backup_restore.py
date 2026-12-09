@@ -60,6 +60,10 @@ async def test_restore_returns_the_counts_an_operator_needs(tmp_path) -> None:
     )
     con.commit()
     con.close()
+    # A restore replaces the database file, so no connection may still hold it
+    # open. Production restores happen with LEO stopped; in this test the
+    # seeded pool is the only holder, so release it first.
+    await db.close_pool()
     result = restore_backup(path, str(created["path"]), force=True)
     assert result["integrity"] == "ok"
     assert result["counts"]["conversations"] == 3

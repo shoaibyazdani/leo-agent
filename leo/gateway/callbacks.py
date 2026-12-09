@@ -107,6 +107,62 @@ def approval_senders(settings: Any, channel: str) -> list[str]:
     return [part.strip() for part in raw.replace(";", ",").split(",") if part.strip()]
 
 
+# A schedule card carries the full job body, so the channel allowlist (which
+# answers "who may talk to LEO here") is not enough to decide it: every group
+# member who may chat would read and tap the job. The requester identity is a
+# trusted sender id; the operator is the configured notify target on the same
+# channel. Values starting with these prefixes name a surface or process, not a
+# person who can tap.
+_NON_PERSON_PREFIXES = ("chat:", "operator:", "system:")
+
+
+def _operator_identity(settings: Any, channel: str) -> str:
+    """The operator's own sender identity on this channel, when configured."""
+    notify = getattr(getattr(settings, "security", None), "notify", None)
+    if str(getattr(notify, "channel", "") or "").strip() != str(channel):
+        return ""
+    return str(getattr(notify, "target", "") or "").strip()
+
+
+def _schedule_tap_refusal(
+    row: Any, *, settings: Any, channel: str, sender_id: str, chat_id: str,
+) -> str | None:
+    """Why this sender may not decide this schedule card here, or None.
+
+    Routing is only safe when the decision follows the address: the tap must
+    come back from the chat the card was sent to (``origin_target``), and only
+    the person who proposed the job or the operator may answer it. A tappable
+    group card otherwise lets any allowlisted member approve a job it never
+    asked for.
+    """
+    try:
+        metadata = json.loads(row["metadata"] or "{}")
+    except (TypeError, ValueError):
+        metadata = {}
+    if not isinstance(metadata, Mapping):
+        metadata = {}
+    origin_target = str(metadata.get("origin_target") or "").strip()
+    if origin_target and str(chat_id or "").strip() != origin_target:
+        return "This card can only be decided in the chat it was sent to"
+    requester = str(row["requested_by"] or "").strip()
+    if not requester or requester.lower().startswith(_NON_PERSON_PREFIXES):
+        # No person to bind to (an operator/chat-actor card): the operator
+        # identity, when configured, still narrows the tap set.
+        allowed = {
+            identity for identity in (_operator_identity(settings, channel),) if identity
+        }
+    else:
+        allowed = {requester}
+        operator = _operator_identity(settings, channel)
+        if operator:
+            allowed.add(operator)
+    if not allowed:
+        return None
+    if str(sender_id or "").strip().lower() not in {item.lower() for item in allowed}:
+        return "Only the person who asked for this job can decide it"
+    return None
+
+
 async def resolve_tap_id(parsed: Mapping[str, str]) -> str | None:
     """Turn a button payload into a real approval id.
 
@@ -259,6 +315,16 @@ async def handle_tap(
     actor = f"{channel}-button:{sender_id}"
 
     if is_schedule_kind(row["kind"]):
+        refused = _schedule_tap_refusal(
+            row, settings=settings, channel=channel,
+            sender_id=sender_id, chat_id=chat_id,
+        )
+        if refused:
+            await reply(refused)
+            _LOG.info("schedule tap refused", extra={
+                "channel": channel, "approval_id": approval_id,
+                "sender_id": sender_id, "reason": refused})
+            return {"ok": False, "reason": refused}
         return await _resolve_schedule_tap(
             approval_id, parsed=parsed, row=row, actor=actor,
             channel=channel, sender_id=sender_id, thread_id=thread_id,
@@ -419,6 +485,18 @@ async def _resolve_schedule_tap(
     if choice is None:
         await reply("That choice is not offered on this card")
         return {"ok": False, "reason": "invalid choice"}
+    # Messaging keyboards have no per-job checkboxes: an Allow tap on a
+    # batched card names every job the card still lists, explicitly. An
+    # empty selection is refused rather than read as "all".
+    include = None
+    if card.jobs and choice != "deny":
+        include = [
+            int(job.index) for job in card.jobs
+            if str(job.status or "pending") == "pending"
+        ]
+        if not include:
+            await reply("No jobs are left to decide on this card")
+            return {"ok": False, "reason": "no pending jobs"}
     try:
         resolution = await permissions.resolve_schedule_card(
             approval_id,
@@ -430,6 +508,7 @@ async def _resolve_schedule_tap(
             deny_reason=(
                 "no reason supplied" if choice == "deny" else None
             ),
+            include=include,
         )
     except PermissionError as exc:
         await reply(str(exc))

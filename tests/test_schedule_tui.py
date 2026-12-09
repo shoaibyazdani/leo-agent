@@ -142,6 +142,59 @@ async def test_always_choice_and_wrong_choice_are_both_bounded() -> None:
     assert grant["subject_type"] == "profile"
 
 
+@pytest.mark.asyncio
+async def test_tui_approve_names_the_batched_jobs_to_keep() -> None:
+    """The CLI never defaults a batched allow to every job."""
+    from leo.security.approval_cards import ScheduleJob, batch_digest
+
+    permissions, bus, _ = await _card()
+    jobs = [ScheduleJob(index=index, name=f"job-{index}") for index in (1, 2, 3)]
+    card = await permissions.create_schedule_card(
+        kind="schedule_create",
+        body="three jobs",
+        proposal_digest=batch_digest(jobs),
+        jobs=jobs,
+        requested_by="chat:web",
+        conversation_id="conv-tui",
+    )
+    console, stream = _console()
+    tui = tui_mod.ChatTUI(_App(permissions, bus), console=console)
+    captured: dict = {}
+
+    async def fake_resolve(
+        approval_id, *, approved, choice, deny_reason=None, include=None
+    ):
+        captured.update({
+            "approval_id": approval_id, "approved": approved,
+            "choice": choice, "deny_reason": deny_reason, "include": include,
+        })
+        return {"success": True, "status": "approved", "outcome": "created"}
+
+    tui._resolve_schedule_card_tui = fake_resolve  # type: ignore[method-assign]
+
+    # An allow without a selection is never read as "all".
+    assert await tui.run_command("approve", [card.approval_id, "once"]) is True
+    assert captured == {}
+    assert "name the ones to keep" in stream.getvalue()
+
+    assert await tui.run_command("approve", [card.approval_id, "once", "1,3"]) is True
+    assert captured["include"] == [1, 3]
+
+    captured.clear()
+    assert await tui.run_command("approve", [card.approval_id, "once", "all"]) is True
+    assert captured["include"] == [1, 2, 3]
+
+    captured.clear()
+    assert await tui.run_command("approve", [card.approval_id, "once", "x"]) is True
+    assert captured == {}
+
+    assert await tui.run_command("deny", [card.approval_id, "not", "now"]) is True
+    assert captured == {
+        "approval_id": card.approval_id, "approved": False,
+        "choice": "deny", "deny_reason": "not now", "include": None,
+    }
+
+
 def test_tui_paginates_long_bodies_without_losing_text() -> None:
     body = "line of approval text\n" * 600
     from leo.security.approval_cards import ApprovalCard

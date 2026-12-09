@@ -604,9 +604,9 @@
     const node = document.createElement('div');
     node.className = 'chat-approval-card';
     node.dataset.approvalId = card.approval_id || '';
-    const onChoice = async (view, choice) => {
+    const onChoice = async (view, choice, include) => {
       try {
-        const result = await window.LEO_APPROVALS.acknowledgeThenResolve(view, choice);
+        const result = await window.LEO_APPROVALS.acknowledgeThenResolve(view, choice, include);
         if (result?.card) window.LEO_APPROVALS.renderTerminal(node, result.card, result.status || 'approved');
         window.dispatchEvent(new CustomEvent('leo:data'));
       } catch (error) { toast(`Approval failed: ${error.message}`, 'danger'); }

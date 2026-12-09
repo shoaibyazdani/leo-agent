@@ -21,7 +21,12 @@ from leo.security.approval_buttons import (
     build_schedule_keyboard,
     parse_callback_data,
 )
-from leo.security.approval_cards import KIND_SCHEDULE_CREATE, KIND_SCHEDULE_EDIT
+from leo.security.approval_cards import (
+    KIND_SCHEDULE_CREATE,
+    KIND_SCHEDULE_EDIT,
+    ScheduleJob,
+    ScheduleResolution,
+)
 from leo.security.permissions import PermissionManagerImpl
 
 OWNER = "100000001"
@@ -68,7 +73,8 @@ async def env():
 
 async def _card(
     env, *, kind: str = KIND_SCHEDULE_CREATE, digest: str = "tap-digest",
-    present: bool = True,
+    present: bool = True, requested_by: str = "chat:web",
+    origin_target: str | None = None, origin_thread_id: str | None = None,
 ):
     body = BODY if kind == KIND_SCHEDULE_CREATE else (
         'Change "Water": prompt: water -> tea.'
@@ -77,8 +83,10 @@ async def _card(
         kind=kind,
         body=body,
         proposal_digest=digest,
-        requested_by="chat:web",
+        requested_by=requested_by,
         conversation_id="conv-a",
+        origin_target=origin_target,
+        origin_thread_id=origin_thread_id,
     )
     if present:
         await env.permissions.present_schedule_card(
@@ -192,6 +200,52 @@ async def test_a_stranger_cannot_tap_a_schedule_card(env) -> None:
     assert env.adapter.edits == []
 
 
+async def test_a_member_who_did_not_ask_cannot_tap_even_if_allowlisted(env) -> None:
+    """A channel allowlist is membership, not consent to someone else's job."""
+    card = await _card(env, requested_by=OWNER)
+
+    result = await handle_tap(
+        "telegram", _tap(card, "once", sender=STRANGER), settings=env.settings,
+        permissions=env.permissions, adapters=env.adapters,
+        allowed=[OWNER, STRANGER],
+    )
+
+    assert result["ok"] is False
+    assert result["reason"] == "Only the person who asked for this job can decide it"
+    row = await db.fetchone(
+        "SELECT status FROM approvals WHERE id=?", (card.approval_id,)
+    )
+    assert row["status"] == "pending"
+
+
+async def test_the_requester_can_tap_their_own_card(env) -> None:
+    card = await _card(env, requested_by=OWNER)
+
+    result = await handle_tap(
+        "telegram", _tap(card, "once"), settings=env.settings,
+        permissions=env.permissions, adapters=env.adapters, allowed=[OWNER],
+    )
+
+    assert result["ok"] is True and result["choice"] == "once"
+
+
+async def test_a_card_can_only_be_tapped_in_the_chat_it_was_sent_to(env) -> None:
+    """Routing the card into a group must not make it portable to another chat."""
+    card = await _card(env, requested_by=OWNER, origin_target="-100999")
+
+    result = await handle_tap(
+        "telegram", _tap(card, "once"), settings=env.settings,
+        permissions=env.permissions, adapters=env.adapters, allowed=[OWNER],
+    )
+
+    assert result["ok"] is False
+    assert result["reason"] == "This card can only be decided in the chat it was sent to"
+    row = await db.fetchone(
+        "SELECT status FROM approvals WHERE id=?", (card.approval_id,)
+    )
+    assert row["status"] == "pending"
+
+
 async def test_an_unpresented_schedule_card_refuses_the_tap(env) -> None:
     card = await _card(env, present=False)
 
@@ -285,3 +339,60 @@ async def test_telegram_deny_tap_records_the_explicit_no_reason_sentinel(env, ki
     # Never NULL (which would look like a lost reason) and never a fabricated
     # human explanation: the sentinel is the accepted durable record.
     assert row["deny_reason"] == "no reason supplied"
+
+
+# --------------------------------------------------------------- batched cards
+
+
+async def _batch_card(env, statuses=("pending", "pending")):
+    jobs = [
+        ScheduleJob(index=index, name=f"job-{index}", status=status)
+        for index, status in enumerate(statuses, 1)
+    ]
+    card = await env.permissions.create_schedule_card(
+        kind=KIND_SCHEDULE_CREATE,
+        body="Two jobs are waiting for one decision.",
+        proposal_digest="batch-digest",
+        requested_by="chat:web",
+        conversation_id="conv-a",
+        jobs=jobs,
+    )
+    await env.permissions.present_schedule_card(card.approval_id, surface="telegram")
+    return card
+
+
+async def test_a_batch_allow_tap_names_every_pending_job(env, monkeypatch) -> None:
+    """A messaging Allow has no checkboxes, so it names all shown jobs explicitly.
+
+    It never relies on an absent selection meaning "all".
+    """
+    captured: dict = {}
+
+    async def spy(approval_id, **kwargs):
+        captured.update(kwargs)
+        return ScheduleResolution(
+            approval_id=approval_id, kind=KIND_SCHEDULE_CREATE,
+            status="approved", allowed=True, reason="spy", choice="once",
+        )
+
+    monkeypatch.setattr(env.permissions, "resolve_schedule_card", spy)
+    card = await _batch_card(env)
+    result = await handle_tap(
+        "telegram", _tap(card, "once"), settings=env.settings,
+        permissions=env.permissions, adapters=env.adapters, allowed=[OWNER],
+    )
+    assert result["ok"] is True
+    assert captured["include"] == [1, 2]
+
+
+async def test_a_batch_allow_tap_with_no_pending_jobs_is_refused(env) -> None:
+    card = await _batch_card(env, statuses=("left_out", "approved"))
+    result = await handle_tap(
+        "telegram", _tap(card, "once"), settings=env.settings,
+        permissions=env.permissions, adapters=env.adapters, allowed=[OWNER],
+    )
+    assert result["ok"] is False
+    row = await db.fetchone(
+        "SELECT status FROM approvals WHERE id=?", (card.approval_id,)
+    )
+    assert row["status"] == "pending"

@@ -320,7 +320,9 @@ async def test_create_uses_one_canonical_card_and_no_double_gate(env) -> None:
     assert resolved.status == "approved" and resolved.schedule_id
     row = await db.fetchone("SELECT * FROM schedules WHERE name='hourly'")
     assert row is not None and row["expression"] == "60"
-    assert row["created_by"] == AGENT_ID
+    # Ownership follows the turn principal (what removal compares), not the
+    # specialist's tool-layer actor string.
+    assert row["created_by"] == "chat:web"
     assert_verifiable_evidence(result)
 
 

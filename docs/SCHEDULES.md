@@ -105,6 +105,13 @@ can be resolved, and expires at the earlier of the approval timeout and the
 first run it displayed. Grants never cover edits, lifecycle actions, future
 tools or workspace trust; chat actors cannot resolve their own cards.
 
+A model turn that proposes several jobs in one tool round shows one batched
+card instead of one card per job: `jobs[]` lists each job with a 1-based index,
+and an allow must name the kept jobs (`include`). An absent or empty selection
+is refused — it never means "all". Batching is presentation only: every job
+keeps its own proposal digest and commits through its own single-use proposal.
+A job already resolved is not shown again on a later card.
+
 Telegram inline buttons carry a choice and a card locator only, so a deny tap
 records the explicit sentinel `no reason supplied` in the approval row (shown
 to the model as `no reason given` with a placeholder marker). That gap is
@@ -112,23 +119,75 @@ accepted: no interactive ask-for-reason flow is implemented on Telegram. Real
 free-text reasons are captured on web, TUI and API only: a web prompt, TUI's
 `/deny <id> [reason]`, or the API's `deny_reason` field.
 
-LEO follows the source project's no-card rule (Hermes, Teknium PR #158289):
-where no card can be shown, a model create or semantic edit saves at once,
-audited as `no-card save` / `no-card edit`, and a removal happens at once,
-audited as `no-card removal` — there is no approval wait and no durable
-proposal to resolve later. The model is not told to create jobs unasked on
-those surfaces, so the save only happens for a job the conversation actually
-asked for. A pending proposal replayed on a surface with no card still
-returns `approval_required` — the save-at-once rule applies to fresh creates
-and edits, not to a proposal the human has not answered. Trusted direct operator scheduling (create/patch/delete over HTTP,
-operator CLI, dashboard) stays unasked but audited as
-`api:<authenticated-principal>` or `operator:<surface>`.
+LEO follows the source project's no-card rule (Hermes, Teknium PR #158289)
+only for jobs that are safe without a card: where no card can be shown, a
+`T1` model create saves at once, audited as `no-card save`, a semantic edit
+that does not raise the job's tier saves at once, audited as `no-card edit`,
+and a removal happens at once, audited as `no-card removal`. A `T2`/`T3`
+create or a tier-raising edit on such a surface is never saved: the durable
+proposal and its approval row stay pending (`approval_required`) for an
+operator decision on a capable surface (for example `/approvals` in the TUI
+can present and decide the card later), and the model is told nothing was
+created. The approval row is what keeps the reservation from blocking the
+name forever: its timeout expires the proposal too. YOLO/approvals-off is not
+an authorization and does not change this; an explicit operator action or a
+live create grant still can. A pending proposal replayed on a surface with no
+card still returns `approval_required` - the save-at-once rule applies to
+fresh creates and edits, not to a proposal the human has not answered.
+Trusted direct operator scheduling (create/patch/delete over HTTP, operator
+CLI, dashboard) stays unasked but audited as `api:<authenticated-principal>`
+or `operator:<surface>`.
 
 A live schedule create grant still makes `schedule_create` save immediately
 with no card, in interactive turns only — it is what skips the card on an
-answerable surface. It never covers edits, scheduled, unattended or
-delegated-agent turns. Prompts are reworded while a grant is live so the
-model does not describe an immediate save as pending approval.
+answerable surface. It only covers a `T1` job: a grant is one capability, not
+a standing tier waiver, so a `T2`/`T3` create with a grant still gets its own
+card (or stays pending where none can be shown). It never covers edits,
+scheduled, unattended or delegated-agent turns. Prompts are reworded while a
+grant is live so the model does not describe an immediate save as pending
+approval.
+
+Each create is also given a capability tier, computed from the validated
+record (never from model text) and recorded with its reason in the consent or
+creation audit row:
+
+- `T1` the user asked for it in this turn: the entry point recorded the
+  operator's own message, that message carries a scheduling-intent cue and is
+  not negated or a bare question, the job's own words appear in it as one
+  contiguous phrase, the job is bounded to read-only tools (or no tools),
+  delivers only to this chat / local history / the owner's home channel, and
+  has no script, monitor or model pin. A pinned job is never T1.
+- `T2` the model suggested it: notify-only, but unasked, not approved by a
+  review, or pinned to a model.
+- `T3` it acts outward: another destination (thread-aware - another thread in
+  the same chat counts), a script or monitor (a monitor script runs before
+  every occurrence; a monitor URL is network egress), MCP tools under any
+  server name, or tools beyond the read-only allowlist. An inherited tool
+  scope is not bounded to read-only, so it is T3 too.
+
+`http_get`/`http_json`/`http_json_paths` are not read-only here: a fetch is
+network egress, and in an unattended scheduled run nobody reviews each URL.
+A monitor URL is T3 for the same reason. The model-facing web/search tools
+stay read-only because their surface is the designed read-only one.
+
+The tier (and a per-dimension capability fingerprint) is stored with the
+schedule at create/update, so an edit is compared with the consent that was
+actually given, not with a tier recomputed under today's turn. A row that
+predates this record is compared conservatively: its known structural
+dimensions are read from the row, and delivery is treated as local so an
+unknown destination can never hide a raise.
+
+Removal (`/schedule remove` and the service delete path) is limited to the
+trusted operator, or to the caller who owns the schedule (`created_by` equals
+the caller principal). A legacy row with no recorded owner, or the
+migration's `legacy` sentinel, stays removable by anyone, because no
+ownership claim exists to violate; anything else is denied.
+
+The tier explains the decision; it never widens authority. A card-free save
+also returns a structured `tell_user` undo line naming the durable schedule id
+(`/schedule remove <id>`, which tombstones the job and cancels its pending
+runs). The line is built from the outcome, never parsed out of tool output, so
+untrusted text cannot plant an undo affordance.
 
 ## Delivery grammar
 
