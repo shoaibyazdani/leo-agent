@@ -505,6 +505,17 @@ class ChatStreamRequest(BaseModel):
         return value
 
 
+class SteerRequest(BaseModel):
+    """An operator correction for the turn running in a conversation."""
+
+    content: str = Field(min_length=1, max_length=8000)
+
+    @field_validator("content")
+    @classmethod
+    def _check_content(cls, value: str) -> str:
+        return _validated_text(value, "content")
+
+
 class TaskRequest(BaseModel):
     objective: str
     plan: list[str] | None = None
@@ -868,6 +879,46 @@ async def stop_conversation(conversation_id: str) -> dict[str, Any]:
     """
     stopping = await get_app().request_turn_stop(conversation_id, requested_by="dashboard:stop")
     return {"stopping": bool(stopping), "conversation_id": conversation_id}
+
+
+# -- mid-turn steering ------------------------------------------------------
+# A correction is durable, not a second chat turn: the running turn claims it
+# atomically at its next model boundary, so the live request and its tool
+# results are never touched from this route.
+@api.post("/conversations/{conversation_id}/steer", status_code=202)
+async def steer_conversation(
+    request: Request, conversation_id: str, req: SteerRequest
+) -> dict[str, Any]:
+    """Queue an operator correction for the turn running in this conversation."""
+    from ..gateway.steer import enqueue_steer
+
+    if not await db.fetchone("SELECT 1 FROM conversations WHERE id=?", (conversation_id,)):
+        raise HTTPException(404, "conversation not found")
+    if not req.content.strip():
+        raise HTTPException(400, "empty steer")
+    principal = str(getattr(request.state, "principal", "local") or "local")
+    steer_id = await enqueue_steer(
+        conversation_id,
+        req.content,
+        metadata={"source": "api", "principal": principal},
+    )
+    return {"steer_id": steer_id}
+
+
+@api.get("/conversations/{conversation_id}/steers")
+async def list_conversation_steers(
+    request: Request, conversation_id: str, limit: int = 20
+) -> dict[str, Any]:
+    """Recent steers for one conversation, newest first."""
+    from ..gateway.steer import list_steers
+
+    if not await db.fetchone("SELECT 1 FROM conversations WHERE id=?", (conversation_id,)):
+        raise HTTPException(404, "conversation not found")
+    bounded = max(1, min(int(limit), 100))
+    steers = await list_steers(conversation_id, limit=bounded)
+    return sanitize_message_payload(
+        {"conversation_id": conversation_id, "steers": steers}, request
+    )
 
 
 @api.get("/conversations")
