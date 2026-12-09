@@ -167,6 +167,13 @@ inference gateway above, keyed by `ANTHROPIC_AUTH_TOKEN`) and `opencode-zen`
 (the separate OpenAI-compatible pay-as-you-go endpoint at
 `https://opencode.ai/zen/v1`, keyed by `OPENCODE_ZEN_API_KEY`). They are
 different product paths; pick the preset that matches the service you mean.
+For `opencode-go`, the wizard mints `LEO_OPENCODE_SESSION` once and keeps it in
+the private env file when it is not already set, so a fresh install has the
+session header the gateway requires; the value stays out of `leo.yaml`.
+Re-running setup keeps transport fields the preset does not model (headers,
+context window, costs, timeouts) for the primary, fallback and vision slots.
+The advanced model menus list the entire live catalog (the selector windows
+long lists) and let you pick several fallbacks.
 
 ## Agent persona
 
