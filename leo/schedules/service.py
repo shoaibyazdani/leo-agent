@@ -610,6 +610,8 @@ class ScheduleService:
             spec=with_commit_meta(result.spec, result, actor=actor),
             principal=principal,
             origin=self._origin(turn, actor),
+            origin_target=self._origin_target(turn),
+            origin_thread_id=self._origin_thread(turn),
             conversation_id=self._conversation(turn),
             run_id=run_id,
             tool_call_id=tool_call_id,
@@ -758,6 +760,8 @@ class ScheduleService:
             spec=spec,
             principal=principal,
             origin=self._origin(turn, actor),
+            origin_target=self._origin_target(turn),
+            origin_thread_id=self._origin_thread(turn),
             conversation_id=self._conversation(turn),
             run_id=run_id,
             tool_call_id=tool_call_id,
@@ -1651,8 +1655,11 @@ class ScheduleService:
 
     @staticmethod
     def _origin(turn: TurnContext | None, actor: str) -> str | None:
+        # The channel the request came in on, never the actor string: the
+        # notifier looks the adapter up by this name ("telegram"), and
+        # "gateway:telegram" is not an adapter.
         if turn is not None:
-            return turn.origin or turn.channel or None
+            return turn.channel or turn.origin or None
         return None
 
     @staticmethod
