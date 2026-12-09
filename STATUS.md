@@ -69,10 +69,18 @@ narrative changelog.
   Home/End, Enter, Esc/q; windowed for long lists; a numbered prompt when
   stdin/stdout is not a TTY) for setup mode, provider preset, model, fallback,
   vision and channel choices, while secrets keep the hidden free-text prompt.
-  Presets include OpenCode Go (`opencode-go`, LEO's inference gateway) and
-  OpenCode Zen (`opencode-zen`, the separate OpenAI-compatible pay-as-you-go
-  surface), with `opencode`/`go` resolving to `opencode-go`; a setup re-run
-  preserves transport details a preset does not model.
+  A lone ESC no longer blocks: the selector reads the raw fd with a short
+  timeout and parses complete CSI/SS3 sequences (Home/End ending in `~`
+  included), consumes unknown sequences, keeps type-ahead and maps Ctrl-D to
+  cancel. Redraws account for the prompt line, and provider or
+  model text is stripped of C0/C1 controls before rendering. The advanced
+  model menus offer the whole catalog (the selector windows it), repeat the
+  fallback picker, and compare the vision skip option exactly. Presets include
+  OpenCode Go (`opencode-go`, LEO's inference gateway) and OpenCode Zen
+  (`opencode-zen`, the separate OpenAI-compatible pay-as-you-go surface), with
+  `opencode`/`go` resolving to `opencode-go`; `LEO_OPENCODE_SESSION` is minted
+  once and kept in the private env file, and a setup re-run preserves transport
+  details a preset does not model for the primary, fallback and vision slots.
 - `/update` follows a release channel (`stable` = `origin/main`, `dev` = the
   checked-out branch, `extended` = newest stable tag, or an explicit verified
   ref): the bare command reports channel/ref, behind/ahead and incoming
