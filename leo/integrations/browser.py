@@ -10,6 +10,30 @@ calls, but it is never reported as a live browser (``record()`` returns the
 Browser sessions (current URL, title and bounded history) and browser profile
 directories are scoped per actor and persisted under the operator's profile
 root, so two actors cannot share cookies or session state.
+
+Operator take-over / release contract (dashboard)
+-------------------------------------------------
+One in-process registry (``browser_sessions``) tracks the active session for
+LEO's single-user process: ``active``, ``id``, ``url``, ``controlled_by``
+(``"agent"`` or ``"operator"``) and ``updated_at``. The dashboard uses:
+
+* ``GET /browser/session`` -> ``{active, id, url, controlled_by, updated_at}``
+  (all keys are always present; ``id``/``url``/``updated_at`` are ``null`` and
+  ``controlled_by`` is ``"agent"`` when nothing is active).
+* ``POST /browser/session/takeover`` -> pauses agent actions and returns the
+  same shape; ``404`` when no session is active.
+* ``POST /browser/session/release`` -> returns control to the agent and
+  returns the same shape; ``404`` when no session is active.
+* ``GET /browser/session/screenshot`` -> ``image/png`` bytes from the active
+  session; ``404`` when no session is active.
+
+While ``controlled_by`` is ``"operator"`` every agent-initiated browser action
+is refused with :class:`BrowserControlError`
+(``code="browser_operator_controlled"``) before it reaches the page. The
+operator's own screenshot keeps working. Takeover and release are audited as
+``browser.takeover`` and ``browser.release`` through the permission manager's
+existing audit seam. The switch is a single locked state transition inside the
+process; the registry is not durable state.
 """
 
 from __future__ import annotations
@@ -23,13 +47,14 @@ import json
 import math
 import os
 import socket
+import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping
 from urllib.parse import urlsplit, urlparse
 
-from ..contracts import IntegrationRecord, PermissionManager, RiskLevel
+from ..contracts import Decision, IntegrationRecord, PermissionManager, RiskLevel, new_id
 from ..tools.builtins import is_public_ip
 
 # Resolution seam for tests; the operator resolves each DNS name exactly
@@ -103,6 +128,32 @@ class BrowserPermissionError(BrowserError):
     """Browser operation was denied by policy."""
 
 
+class BrowserControlError(BrowserError):
+    """An agent browser action was refused because an operator holds control.
+
+    The attributes are the structured contract a UI or tool result can render
+    without parsing the message: ``code``, ``action`` and ``controlled_by``.
+    """
+
+    code = "browser_operator_controlled"
+
+    def __init__(self, action: str, *, controlled_by: str = "operator") -> None:
+        self.action = str(action)
+        self.controlled_by = str(controlled_by)
+        super().__init__(
+            f"{self.action} refused: browser control is held by the operator; "
+            "release control before the agent can act"
+        )
+
+    def as_dict(self) -> dict[str, str]:
+        return {
+            "code": self.code,
+            "action": self.action,
+            "controlled_by": self.controlled_by,
+            "message": str(self),
+        }
+
+
 PLAYWRIGHT_HINT = (
     "Playwright is not installed. Install it with `pip install playwright` and "
     "`playwright install chromium`, or inject a FakeBrowserPage backend."
@@ -127,6 +178,117 @@ def _actor_scope_id(actor: str) -> str:
 def _resolve_within(path: str | Path, base: Path) -> Path:
     candidate = Path(path).expanduser()
     return candidate if candidate.is_absolute() else base / candidate
+
+
+class BrowserSessionRegistry:
+    """One active browser session and who controls it, for this process only.
+
+    LEO is single-user: there is at most one active browser session at a time.
+    The registry is deliberately in-memory (not durable): a restart starts
+    fresh, and the operator/agent switch is a single locked assignment so it is
+    atomic with respect to other threads or event-loop tasks.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._operator: Any = None
+        self._session_id: str | None = None
+        self._url: str | None = None
+        self._controlled_by = "agent"
+        self._updated_at: str | None = None
+
+    def _snapshot_locked(self) -> dict[str, Any]:
+        active = self._operator is not None
+        return {
+            "active": active,
+            "id": self._session_id if active else None,
+            "url": self._url if active else None,
+            "controlled_by": self._controlled_by if active else "agent",
+            "updated_at": self._updated_at if active else None,
+        }
+
+    def snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            return self._snapshot_locked()
+
+    def attach(self, operator: Any, url: str | None = None) -> dict[str, Any]:
+        """Make ``operator`` the active session (last used wins).
+
+        An operator take-over survives a session replacement: control is only
+        cleared by an explicit release (or when the session is deactivated on
+        close). That keeps every agent-facing actor blocked until the human
+        hands control back.
+        """
+        session_id = str(getattr(operator, "session_id", "") or id(operator))
+        with self._lock:
+            self._operator = operator
+            self._session_id = session_id
+            if url is not None:
+                self._url = _clip(url, _MAX_URL)
+            self._updated_at = _now()
+            return self._snapshot_locked()
+
+    def update_url(self, operator: Any, url: str | None) -> None:
+        if url is None:
+            return
+        with self._lock:
+            if self._operator is not operator:
+                return
+            self._url = _clip(url, _MAX_URL)
+            self._updated_at = _now()
+
+    def deactivate(self, operator: Any = None) -> None:
+        with self._lock:
+            if operator is not None and self._operator is not operator:
+                return
+            self._operator = None
+            self._session_id = None
+            self._url = None
+            self._controlled_by = "agent"
+            self._updated_at = None
+
+    def active_operator(self) -> Any:
+        with self._lock:
+            return self._operator
+
+    def operator_controlled(self) -> bool:
+        with self._lock:
+            return self._operator is not None and self._controlled_by == "operator"
+
+    def takeover(self, operator: Any = None) -> dict[str, Any] | None:
+        """Atomically hand control to the operator; None when nothing is active."""
+        with self._lock:
+            if self._operator is None:
+                return None
+            if operator is not None and self._operator is not operator:
+                return None
+            self._controlled_by = "operator"
+            self._updated_at = _now()
+            return self._snapshot_locked()
+
+    def release(self, operator: Any = None) -> dict[str, Any] | None:
+        """Atomically return control to the agent; None when nothing is active."""
+        with self._lock:
+            if self._operator is None:
+                return None
+            if operator is not None and self._operator is not operator:
+                return None
+            self._controlled_by = "agent"
+            self._updated_at = _now()
+            return self._snapshot_locked()
+
+    def reset(self) -> None:
+        """Drop the active session (test isolation and process teardown)."""
+        with self._lock:
+            self._operator = None
+            self._session_id = None
+            self._url = None
+            self._controlled_by = "agent"
+            self._updated_at = None
+
+
+# The single in-process registry shared by browser tools and the HTTP surface.
+browser_sessions = BrowserSessionRegistry()
 
 
 class PlaywrightBrowserBackend:
@@ -651,6 +813,9 @@ class BrowserOperator:
             # Wire event hooks up front: native dialogs can fire before the
             # first operator call reaches the backend.
             self._wire_backend(backend)
+        # One id per operator instance; the registry keeps at most one active.
+        self.session_id = new_id("brw")
+        browser_sessions.attach(self, url=self._session.get("url"))
 
     # ---------------------------------------------------------------- session state
 
@@ -687,6 +852,7 @@ class BrowserOperator:
             self._session["title"] = _clip(title)
         self._session["updated_at"] = _now()
         self._session["actor"] = self.actor
+        browser_sessions.update_url(self, self._session.get("url"))
         try:
             self.scope_dir.mkdir(parents=True, exist_ok=True)
             temp = self.session_path.with_suffix(".json.tmp")
@@ -767,7 +933,69 @@ class BrowserOperator:
                 except Exception:
                     pass
 
+    # ------------------------------------------------------- operator control
+
+    def _require_agent_control(self, action: str) -> None:
+        """Refuse an agent action while a human holds the browser.
+
+        Checked synchronously at the top of every agent-facing method and again
+        at the backend choke point, so a takeover that lands while an earlier
+        await is in flight still cannot start a navigation or click.
+        """
+        if browser_sessions.operator_controlled():
+            raise BrowserControlError(action, controlled_by="operator")
+
+    async def _audit_control(self, action: str, snapshot: dict[str, Any]) -> None:
+        """Record takeover/release on the existing audit trail.
+
+        ``PermissionManagerImpl.record_audit`` is the public seam for direct
+        operator writes (the same one schedules use). A minimal fake manager in
+        a test may not implement it; fall back to ``authorize`` so every
+        implementation still sees the event.
+        """
+        metadata = {
+            "session_id": snapshot.get("id"),
+            "url": snapshot.get("url"),
+            "controlled_by": snapshot.get("controlled_by"),
+        }
+        decision = Decision(
+            allowed=True,
+            reason=f"operator {action.rsplit('.', 1)[-1]}",
+            risk=RiskLevel.LOW,
+        )
+        recorder = getattr(self.permissions, "record_audit", None)
+        if callable(recorder):
+            await recorder(
+                self.actor, action, snapshot.get("id"), RiskLevel.LOW, decision,
+                metadata=metadata,
+            )
+            return
+        await self.permissions.authorize(
+            self.actor, action, snapshot.get("id"), RiskLevel.LOW, **metadata
+        )
+
+    async def takeover(self) -> dict[str, Any]:
+        """Pause agent actions and hand the same page to the operator."""
+        snapshot = browser_sessions.takeover(self)
+        if snapshot is None:
+            raise BrowserError("no active browser session to take over")
+        await self._audit_control("browser.takeover", snapshot)
+        return snapshot
+
+    async def release(self) -> dict[str, Any]:
+        """Return control to the agent after an operator take-over."""
+        snapshot = browser_sessions.release(self)
+        if snapshot is None:
+            raise BrowserError("no active browser session to release")
+        await self._audit_control("browser.release", snapshot)
+        return snapshot
+
     async def _call(self, method: str, *args: Any, **kwargs: Any) -> Any:
+        self._require_agent_control(f"browser.{method}")
+        return await self._call_backend(method, *args, **kwargs)
+
+    async def _call_backend(self, method: str, *args: Any, **kwargs: Any) -> Any:
+        """Backend call without the agent-control gate (operator actions only)."""
         backend = await self._get_backend()
         try:
             return await asyncio.wait_for(
@@ -1168,6 +1396,7 @@ class BrowserOperator:
     # ---------------------------------------------------------------- navigation / DOM
 
     async def navigate(self, url: str, *, wait_until: str = "domcontentloaded", allow_private: bool = False) -> str:
+        self._require_agent_control("browser.navigate")
         await self._check_url_resolved(url, allow_private)
         await self._authorize("browser.navigate", RiskLevel.LOW, url=str(url))
         # A lazy live backend does not exist until _call() below launches it,
@@ -1182,6 +1411,8 @@ class BrowserOperator:
             final_url = str(
                 await self._call("navigate", str(url), wait_until=wait_until, timeout=self.timeout)
             )
+        except BrowserControlError:
+            raise
         except Exception as exc:
             # A blocked redirect makes Chromium fail the navigation; that is
             # still a policy denial, not a generic browser failure.
@@ -1304,6 +1535,7 @@ class BrowserOperator:
         return final_url
 
     async def extract_text(self, selector: str = "body") -> str:
+        self._require_agent_control("browser.extract_text")
         selector = self._check_selector(selector)
         await self._authorize("browser.extract_text", RiskLevel.LOW, selector=selector)
         await self._ensure_current_url_allowed("browser.extract_text")
@@ -1320,10 +1552,13 @@ class BrowserOperator:
         a live page. Data from the page is bounded; simulated backends are
         explicitly labelled so their text is never mistaken for a live flow.
         """
+        self._require_agent_control("browser.snapshot")
         await self._authorize("browser.snapshot", RiskLevel.LOW)
         await self._ensure_current_url_allowed("browser.snapshot")
         try:
             raw = await self._call("snapshot", timeout=self.timeout)
+        except BrowserControlError:
+            raise
         except BrowserError:
             # Backends without DOM support still yield a truthful text-only
             # snapshot, explicitly flagged as simulated metadata.
@@ -1368,6 +1603,19 @@ class BrowserOperator:
         return result
 
     async def screenshot(self, path: str | Path | None = None) -> bytes:
+        self._require_agent_control("browser.screenshot")
+        return await self._capture_screenshot(path)
+
+    async def operator_screenshot(self, path: str | Path | None = None) -> bytes:
+        """Capture the page for the operator, even while it holds control.
+
+        This is the existing screenshot path minus the agent-control gate: the
+        human driving the browser still needs to see (and the dashboard still
+        needs to stream) the page they took over.
+        """
+        return await self._capture_screenshot(path)
+
+    async def _capture_screenshot(self, path: str | Path | None = None) -> bytes:
         target = self._check_path(path) if path is not None else None
         await self._authorize(
             "browser.screenshot", RiskLevel.MEDIUM, resource=str(target) if target else None
@@ -1377,7 +1625,9 @@ class BrowserOperator:
             # The Playwright backend writes directly to this path, so its
             # parent directory must exist before the backend is called.
             target.parent.mkdir(parents=True, exist_ok=True)
-        data = await self._call("screenshot", str(target) if target else None, timeout=self.timeout)
+        data = await self._call_backend(
+            "screenshot", str(target) if target else None, timeout=self.timeout
+        )
         await self._ensure_current_url_allowed("browser.screenshot")
         raw = bytes(data)
         if target is not None:
@@ -1385,6 +1635,7 @@ class BrowserOperator:
         return raw
 
     async def click(self, selector: str) -> None:
+        self._require_agent_control("browser.click")
         selector = self._check_selector(selector)
         await self._authorize("browser.click", RiskLevel.MEDIUM, selector=selector)
         await self._ensure_current_url_allowed("browser.click")
@@ -1395,6 +1646,7 @@ class BrowserOperator:
         await self._ensure_current_url_allowed("browser.click")
 
     async def fill(self, selector: str, value: str) -> None:
+        self._require_agent_control("browser.fill")
         selector = self._check_selector(selector)
         if not isinstance(value, str):
             raise ValueError("value must be a string")
@@ -1413,6 +1665,7 @@ class BrowserOperator:
         symlink pointing outside the workspace cannot smuggle a host file into
         the browser.
         """
+        self._require_agent_control("browser.upload")
         selector = self._check_selector(selector)
         target = self._check_path(path)
         try:
@@ -1507,6 +1760,7 @@ class BrowserOperator:
         ``action="prompt"`` is an alias for accept-with-text. The response is
         permission-gated like any other browser write action.
         """
+        self._require_agent_control("browser.dialog_respond")
         if action not in {"accept", "dismiss", "prompt"}:
             raise ValueError("action must be accept, dismiss or prompt")
         if action == "prompt" and not isinstance(text, str):
@@ -1523,6 +1777,7 @@ class BrowserOperator:
         future = self._dialog_futures.get(str(dialog_id))
         if future is None or future.done():
             raise BrowserError(f"dialog is not awaiting a response: {dialog_id}")
+        self._require_agent_control("browser.dialog_respond")
         future.set_result((action, text))
         return dict(entry)
 
@@ -1556,6 +1811,7 @@ class BrowserOperator:
         return [dict(event) for event in self._download_events]
 
     async def download(self, url: str, path: str | Path, *, allow_private: bool = False) -> Path:
+        self._require_agent_control("browser.download")
         await self._check_url_resolved(url, allow_private)
         target = self._check_path(path)
         await self._authorize("browser.download", RiskLevel.MEDIUM, resource=str(target), url=str(url))
@@ -1579,6 +1835,7 @@ class BrowserOperator:
             if not future.done():
                 future.cancel()
         self._dialog_futures.clear()
+        browser_sessions.deactivate(self)
 
     # ---------------------------------------------------------------- honest status
 
@@ -1666,6 +1923,7 @@ class BrowserOperator:
 
 
 __all__ = [
-    "BrowserError", "BrowserPermissionError", "BrowserOperator", "DIALOG_POLICIES",
-    "FakeBrowserPage", "PLAYWRIGHT_HINT", "PlaywrightBrowserBackend",
+    "BrowserControlError", "BrowserError", "BrowserOperator", "BrowserPermissionError",
+    "BrowserSessionRegistry", "DIALOG_POLICIES", "FakeBrowserPage", "PLAYWRIGHT_HINT",
+    "PlaywrightBrowserBackend", "browser_sessions",
 ]

@@ -3141,3 +3141,60 @@ if _static.exists():
     @api.get("/agent-activity/live")
     async def agent_activity_live() -> FileResponse:
         return FileResponse(_static / "agents-live.html")
+
+
+# --- Browser operator take-over / release (P11) -----------------------------
+# Append-only block for the browser take-over change. The in-process registry
+# lives in leo.integrations.browser; these routes are a thin operator surface
+# over it. The dashboard contract (endpoints and every field) is documented in
+# that module's docstring.
+
+from fastapi.responses import Response as _BrowserPNGResponse  # noqa: E402
+
+from ..integrations import browser as _browser_integration  # noqa: E402
+
+
+def _active_browser_operator() -> Any:
+    operator = _browser_integration.browser_sessions.active_operator()
+    if operator is None:
+        raise HTTPException(404, "no active browser session")
+    return operator
+
+
+@api.get("/browser/session")
+async def browser_session() -> dict[str, Any]:
+    """Active browser session and who controls it (agent or operator)."""
+    return _browser_integration.browser_sessions.snapshot()
+
+
+@api.post("/browser/session/takeover")
+async def browser_session_takeover(request: Request) -> dict[str, Any]:
+    """Pause agent browser actions and hand the page to the operator."""
+    _require_decision_origin(request)
+    operator = _active_browser_operator()
+    try:
+        return await operator.takeover()
+    except _browser_integration.BrowserError as exc:
+        raise HTTPException(409, str(exc)) from exc
+
+
+@api.post("/browser/session/release")
+async def browser_session_release(request: Request) -> dict[str, Any]:
+    """Return browser control to the agent."""
+    _require_decision_origin(request)
+    operator = _active_browser_operator()
+    try:
+        return await operator.release()
+    except _browser_integration.BrowserError as exc:
+        raise HTTPException(409, str(exc)) from exc
+
+
+@api.get("/browser/session/screenshot")
+async def browser_session_screenshot() -> Any:
+    """PNG of the current page, readable by the operator during take-over."""
+    operator = _active_browser_operator()
+    try:
+        data = await operator.operator_screenshot()
+    except _browser_integration.BrowserError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    return _BrowserPNGResponse(content=data, media_type="image/png")
