@@ -410,13 +410,22 @@ class Scheduler:
             raise KeyError(f"unknown schedule: {name}")
         return _row_to_schedule(row)
 
-    async def retire(self, identifier: str) -> dict[str, Any]:
+    async def retire(
+        self,
+        identifier: str,
+        *,
+        principal: str | None = None,
+        operator: bool = False,
+    ) -> dict[str, Any]:
         """Tombstone, delete and cancel the pending runs of one schedule.
 
         Accepts the schedule name or its durable id. The undo line names the
         id, so a name with spaces or a later rename cannot retarget it. Runs
         are cancelled in the same transaction as the tombstone/delete: a
         crash leaves either the schedule with its runs or neither.
+
+        When ``principal`` is supplied, the caller must be the operator, the
+        schedule's recorded owner, or a legacy row with no owner.
         """
         ref = str(identifier or "").strip()
         # Exact id first: a schedule name must never shadow another schedule's
@@ -433,6 +442,15 @@ class Scheduler:
             )
         if row is None:
             raise KeyError(f"unknown schedule: {ref}")
+        if principal is not None:
+            from ..schedules.service import may_remove_schedule
+
+            owner = row["created_by"] if "created_by" in row.keys() else None
+            if not may_remove_schedule(owner, principal=principal, operator=operator):
+                raise PermissionError(
+                    f"schedule {str(row['name'])!r} belongs to {owner}; only its "
+                    "owner or an operator can remove it"
+                )
         schedule_id = str(row["id"])
         schedule_name = str(row["name"])
         cancelled: list[str] = []
@@ -442,18 +460,19 @@ class Scheduler:
             )
             if fresh is None:
                 raise KeyError(f"unknown schedule: {ref}")
-            terminal = {status.value for status in TaskStatus if status.terminal}
+            terminal = tuple(sorted(status.value for status in TaskStatus if status.terminal))
+            marks = ",".join("?" for _ in terminal)
             # Both keyings are in use: current tasks carry schedule_id, legacy
-            # tasks carry only the schedule name.
+            # tasks carry only the schedule name. Terminal history is filtered
+            # in SQL so a long-lived schedule does not load its whole history.
             pending = await db.fetchall(
                 "SELECT id, status FROM tasks "
-                "WHERE json_extract(metadata, '$.schedule_id')=? "
-                "OR json_extract(metadata, '$.schedule')=?",
-                (schedule_id, schedule_name),
+                f"WHERE status NOT IN ({marks}) AND ("
+                "json_extract(metadata, '$.schedule_id')=? "
+                "OR json_extract(metadata, '$.schedule')=?)",
+                (*terminal, schedule_id, schedule_name),
             )
             for task in pending:
-                if str(task["status"]) in terminal:
-                    continue
                 try:
                     await self.engine.cancel(str(task["id"]))
                 except ValueError:
@@ -1429,4 +1448,6 @@ def _row_to_schedule(row: Mapping[str, Any]) -> dict[str, Any]:
         "next_run_at": row["next_run_at"],
         "last_run_at": row["last_run_at"],
         "created_at": row["created_at"],
+        # Removal ownership (service and /schedule) needs the recorded owner.
+        "created_by": row["created_by"] if "created_by" in row.keys() else None,
     }

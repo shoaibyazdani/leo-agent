@@ -3118,7 +3118,9 @@ async def schedule_command(ctx: CommandContext) -> CommandResult:
     if sub in ("remove", "delete", "rm"):
         name = _schedule_name(ctx)
         try:
-            retired = await scheduler.retire(name)
+            retired = await scheduler.retire(
+                name, principal=ctx.principal, operator=_operator(ctx)
+            )
         except KeyError as exc:
             raise ValueError(str(exc).strip("'\"")) from exc
         await _audit(

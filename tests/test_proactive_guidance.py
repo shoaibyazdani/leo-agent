@@ -299,7 +299,7 @@ async def test_live_create_grant_rewords_guidance_instead_of_promising_a_card(tm
             part for part in prompt.split("\n\n") if part.startswith(GUIDANCE_START)
         )
         lowered = line.lower()
-        assert "saves immediately without showing a card" in lowered
+        assert "can save immediately without showing a card" in lowered
         assert "user-authorized" in lowered
         assert "pending until the human answers" not in lowered
 

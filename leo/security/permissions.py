@@ -687,6 +687,13 @@ class PermissionManagerImpl:
         deadline = self._approval_deadline(row)
         if deadline is None or self._now() < deadline:
             return False
+        # A schedule card owns a proposal reservation: expire it through the
+        # schedule path so the proposal leaves ``pending`` (and releases its
+        # name) in the same durable step instead of stranding it forever.
+        if is_schedule_kind(row["kind"]):
+            self._cancel_expiry(approval_id)
+            expired = await self._expire_schedule_card(str(approval_id))
+            return str(getattr(expired, "status", "")) == "expired"
         now = self._now_iso()
         async with db.transaction() as conn:
             cursor = await conn.execute(
@@ -1284,6 +1291,9 @@ class PermissionManagerImpl:
                       **({"tier": tier} if tier else {}),
                       **({"tier_reason": tier_reason} if tier_reason else {})},
         )
+        # The card is durable even when the current surface cannot present it:
+        # arm its expiry so a proposal reservation cannot outlive the card.
+        self._schedule_expiry(approval_id, timeout)
         if self.events:
             await self.events.emit("approval.requested", **card.event_payload())
         return card

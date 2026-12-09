@@ -113,25 +113,32 @@ free-text reasons are captured on web, TUI and API only: a web prompt, TUI's
 `/deny <id> [reason]`, or the API's `deny_reason` field.
 
 LEO follows the source project's no-card rule (Hermes, Teknium PR #158289)
-for jobs that are safe without a card: where no card can be shown, a `T1`
-model create saves at once, audited as `no-card save`, a semantic edit saves
-at once, audited as `no-card edit`, and a removal happens at once, audited as
-`no-card removal`. A `T2`/`T3` create on such a surface is never saved: the
-durable proposal stays pending (`approval_required`) for an operator decision
-and the model is told nothing was created. YOLO/approvals-off is not an
-authorization and does not change this; an explicit operator action or a live
-create grant still can. A pending proposal replayed on a surface with no card
-still returns `approval_required` - the save-at-once rule applies to fresh
-creates and edits, not to a proposal the human has not answered. Trusted
-direct operator scheduling (create/patch/delete over HTTP, operator CLI,
-dashboard) stays unasked but audited as `api:<authenticated-principal>` or
-`operator:<surface>`.
+only for jobs that are safe without a card: where no card can be shown, a
+`T1` model create saves at once, audited as `no-card save`, a semantic edit
+that does not raise the job's tier saves at once, audited as `no-card edit`,
+and a removal happens at once, audited as `no-card removal`. A `T2`/`T3`
+create or a tier-raising edit on such a surface is never saved: the durable
+proposal and its approval row stay pending (`approval_required`) for an
+operator decision on a capable surface (for example `/approvals` in the TUI
+can present and decide the card later), and the model is told nothing was
+created. The approval row is what keeps the reservation from blocking the
+name forever: its timeout expires the proposal too. YOLO/approvals-off is not
+an authorization and does not change this; an explicit operator action or a
+live create grant still can. A pending proposal replayed on a surface with no
+card still returns `approval_required` - the save-at-once rule applies to
+fresh creates and edits, not to a proposal the human has not answered.
+Trusted direct operator scheduling (create/patch/delete over HTTP, operator
+CLI, dashboard) stays unasked but audited as `api:<authenticated-principal>`
+or `operator:<surface>`.
 
 A live schedule create grant still makes `schedule_create` save immediately
 with no card, in interactive turns only — it is what skips the card on an
-answerable surface. It never covers edits, scheduled, unattended or
-delegated-agent turns. Prompts are reworded while a grant is live so the
-model does not describe an immediate save as pending approval.
+answerable surface. It only covers a `T1` job: a grant is one capability, not
+a standing tier waiver, so a `T2`/`T3` create with a grant still gets its own
+card (or stays pending where none can be shown). It never covers edits,
+scheduled, unattended or delegated-agent turns. Prompts are reworded while a
+grant is live so the model does not describe an immediate save as pending
+approval.
 
 Each create is also given a capability tier, computed from the validated
 record (never from model text) and recorded with its reason in the consent or
@@ -150,6 +157,17 @@ creation audit row:
   every occurrence; a monitor URL is network egress), MCP tools under any
   server name, or tools beyond the read-only allowlist. An inherited tool
   scope is not bounded to read-only, so it is T3 too.
+
+`http_get`/`http_json` stay in the read-only allowlist: they are one
+model-driven read answered in this chat. A monitor URL is different and T3
+because the scheduler drives the fetch unattended before every occurrence,
+with no model turn deciding each request.
+
+Removal (`/schedule remove` and the service delete path) is limited to the
+trusted operator, or to the caller who owns the schedule (`created_by` equals
+the caller principal). A legacy row with no recorded owner stays removable by
+anyone, because no ownership claim exists to violate; anything else is
+denied.
 
 The tier explains the decision; it never widens authority. A card-free save
 also returns a structured `tell_user` undo line naming the durable schedule id

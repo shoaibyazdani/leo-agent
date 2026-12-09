@@ -173,18 +173,22 @@ _PROACTIVE_SCHEDULE_GUIDANCE = (
     "A job is shown for approval before it is saved where a card can be "
     "shown: when the tool result carries a card, say nothing further about "
     "the pending job — the card already states the job, the time, and that "
-    "nothing is created unless answered. Where no card can be shown, the "
-    "job saves at once: say plainly that it was saved. When the tool "
+    "nothing is created unless answered. Where no card can be shown, only a "
+    "simple read-only job the user asked for in this turn saves at once: say "
+    "plainly that it was saved. Anything else stays pending. When the tool "
     "result says approval_required without a card, describe the job as "
     "pending until the human answers. Never retry after a decline."
 )
-# A live create grant changes the truth the model must narrate: there is no
-# card to wait for. It never widens what may be scheduled.
+# A live create grant changes the truth the model must narrate: a simple
+# read-only job the user asked for has no card to wait for. It never widens
+# what may be scheduled: a job that acts outward still goes through approval.
 _GRANTED_SCHEDULE_GUIDANCE = (
     "SCHEDULING: This conversation has a live allowance for new schedules, so "
-    "schedule_create saves immediately without showing a card. Call "
+    "a simple read-only job the user asked for can save immediately without "
+    "showing a card; anything that acts outward or was not asked for still "
+    "needs approval. Call "
     "schedule_list first to see what already exists, create only a concrete "
-    "user-authorized moment, and say plainly that the job was saved. The "
+    "user-authorized moment, and say plainly when the job was saved. The "
     "time the user states is the event time: keep it exact in the prompt, "
     "never move it. Set the schedule to the moment the help is needed — an "
     "appointment gets a heads-up with enough lead time to get there (the "

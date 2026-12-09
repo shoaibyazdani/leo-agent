@@ -8,13 +8,16 @@ Three authority paths exist, in priority order:
 
 1. Trusted operator direct (``operator:cli``, authenticated ``operator:api`` and
    same-origin ``operator:dashboard``): commit immediately, unasked, audited.
-2. A live schedule-create grant: commit a *create* without a card. Grants never
-   cover edits, removal, run, cancel or future tools.
-3. Model-initiated create/edit/remove: reserve a durable proposal and either
-   present a full card on an answerable surface, or — where no card can be
-   shown (Hermes, Teknium PR #158289) — save at once, audited, with no
-   approval wait. The model is not told to create jobs unasked on those
-   surfaces, so the save only happens for a job the conversation asked for.
+2. A live schedule-create grant: commit a *T1* create without a card. A grant
+   never covers edits, removal, run, cancel, future tools, or a T2/T3 job -
+   one grant cannot authorize a whole tier for its lifetime.
+3. Model-initiated create/edit/remove: reserve a durable proposal (and its
+   approval row) and either present a full card on an answerable surface or
+   leave it pending for a capable surface to present later. Where no card can
+   be shown (Hermes, Teknium PR #158289) a T1 create or a non-raising edit may
+   save at once, audited; a T2/T3 create and an edit that raises the job's
+   tier never do. Removal is additionally limited to the operator, the
+   schedule's owner, or a legacy row with no recorded owner.
 
 The service never opens a second database authority and never writes a parallel
 schedule store.
@@ -56,7 +59,13 @@ from ..security.permissions import arguments_digest
 from ..naming import display_name
 from .clock import Clock, SystemClock
 from .compiler import CompileResult, ScheduleCompileError, ScheduleCompiler
-from .delivery import DeliveryContext, Origin, delivery_context_from_settings
+from .delivery import (
+    DeliveryContext,
+    DeliveryPlan,
+    DeliveryRoute,
+    Origin,
+    delivery_context_from_settings,
+)
 from .domain import (
     DeliveryTarget,
     ScheduleProposal,
@@ -78,7 +87,7 @@ from .proposals import (
     with_commit_meta,
 )
 from .store import ScheduleStore
-from .tiers import T1, JobTier, job_tier, origin_identity
+from .tiers import T1, T2, T3, JobTier, job_tier, origin_identity
 
 _OPERATOR_PREFIX = "operator"
 # A turn with nobody watching cannot accept a silent, grant-backed schedule
@@ -112,6 +121,31 @@ class ScheduleServiceError(ValueError):
 
 def _fail(code: str, message: str, *, field: str | None = None) -> ScheduleServiceError:
     return ScheduleServiceError(code, message, field=field)
+
+
+# Higher tier, more consent. Unknown values fail closed as the highest.
+_TIER_RANK = {T1: 1, T2: 2, T3: 3}
+
+
+def _tier_rank(tier: Any) -> int:
+    return _TIER_RANK.get(str(tier or ""), len(_TIER_RANK))
+
+
+def may_remove_schedule(
+    created_by: Any, *, principal: Any, operator: bool
+) -> bool:
+    """Conservative removal policy shared by the service and ``/schedule``.
+
+    An operator may always remove. Otherwise the caller must be the recorded
+    owner; a legacy row with no owner is allowed because no ownership claim
+    exists to violate. Anything else is denied.
+    """
+    if operator:
+        return True
+    owner = str(created_by or "").strip()
+    if not owner:
+        return True
+    return owner == str(principal or "").strip()
 
 
 # One durable approval is one capability. Both the schedule service and the
@@ -508,8 +542,15 @@ class ScheduleService:
         model_saved_without_card = False
         async with db.transaction():
             stored = await self._create_proposal(proposal)
-            grant_authorized = not self._unattended_turn(turn) and await self._has_create_grant(
-                principal, turn, actor=actor
+            # A create grant is a T1 capability: it is issued from a card for
+            # a job the user asked for, and it must never cover a job that acts
+            # outward or that nobody asked for in this turn. A T2/T3 create
+            # still needs its own card (or stays pending where none can be
+            # shown), so one grant cannot authorize a whole tier.
+            grant_authorized = (
+                tier.tier == T1
+                and not self._unattended_turn(turn)
+                and await self._has_create_grant(principal, turn, actor=actor)
             )
             if is_operator or grant_authorized:
                 await self._commit_create(stored, actor=actor)
@@ -560,13 +601,18 @@ class ScheduleService:
                 model_saved_without_card = True
             else:
                 # No card can be shown and the job is not T1: it may act
-                # outward or nobody asked for it in this turn. Leaving the
-                # durable proposal pending is the only honest outcome - it can
-                # still be decided on a capable surface, and the model is told
-                # nothing was created. Never a silent commit.
+                # outward or nobody asked for it in this turn. Keep the durable
+                # proposal *and* its approval row: the row is the deciding
+                # surface a capable surface (/approvals) can present later, and
+                # its timeout releases the reserved name. It is never presented
+                # here, and the model is told nothing was created.
+                pending_card = await self._create_create_card(
+                    stored, result, actor, tier
+                )
                 outcome = self._outcome(
                     stored, "approval_required", result.spec.name, result
                 )
+                outcome.approval_id = pending_card.approval_id
         if model_saved_without_card:
             # A save nobody saw a card for must be reversible in one step. The
             # hint is structured outcome data, never scanned out of tool output,
@@ -656,6 +702,14 @@ class ScheduleService:
             base_revision=view.config_revision,
         )
         changes = changes_between(base_spec, result.spec)
+        # The edited record's tier, compared with the stored job's tier: an
+        # edit that raises capability (a script, a monitor, another
+        # destination, a wider tool scope) needs the same consent as a create
+        # of that job. Tiers never lower authority, so a non-raising edit keeps
+        # the no-card path.
+        tier = self._job_tier(result, turn)
+        base_tier = self._job_tier_for_spec(base_spec, turn)
+        raises_tier = _tier_rank(tier.tier) > _tier_rank(base_tier.tier)
         outcome: ScheduleOutcome
         extra: dict[str, Any] = {"changes": changes}
         card = None
@@ -672,6 +726,7 @@ class ScheduleService:
                         "schedule_id": stored.schedule_id,
                         "name": result.spec.name,
                         "changes": changes,
+                        **tier.as_metadata(),
                     },
                 )
                 outcome = self._outcome(stored, "updated", result.spec.name, result)
@@ -682,9 +737,21 @@ class ScheduleService:
                 outcome = self._outcome(
                     stored, "approval_required", result.spec.name, result
                 )
+            elif raises_tier:
+                # No card can be shown and this edit widens what the job can
+                # do. Keep the proposal and its approval row pending for a
+                # capable surface; never save a raised tier unasked.
+                pending_card = await self._create_edit_card(
+                    stored, result, actor, changes, schedule_id=view.id
+                )
+                outcome = self._outcome(
+                    stored, "approval_required", result.spec.name, result
+                )
+                outcome.approval_id = pending_card.approval_id
             else:
-                # Hermes (Teknium PR #158289): where no card can be shown,
-                # the edit saves at once, audited — no approval wait.
+                # Hermes (Teknium PR #158289): where no card can be shown and
+                # the edit does not raise the tier, it saves at once, audited
+                # - no approval wait.
                 await self._commit_update(stored)
                 await self.store.update_proposal(stored.id, status="committed")
                 await self._audit(
@@ -694,6 +761,7 @@ class ScheduleService:
                         "schedule_id": stored.schedule_id,
                         "name": result.spec.name,
                         "changes": changes,
+                        **tier.as_metadata(),
                     },
                 )
                 outcome = self._outcome(stored, "updated", result.spec.name, result)
@@ -736,6 +804,15 @@ class ScheduleService:
                     field="authorization",
                 )
         view = await self._resolve_view(schedule_id=schedule_id, name=name)
+        if not may_remove_schedule(
+            view.created_by, principal=principal, operator=is_operator
+        ):
+            raise _fail(
+                "not_owner",
+                f"Schedule {view.name!r} belongs to {view.created_by}; only its "
+                "owner or an operator can remove it.",
+                field="name",
+            )
         if (
             expected_config_revision is not None
             and int(expected_config_revision) != int(view.config_revision)
@@ -1309,6 +1386,19 @@ class ScheduleService:
                 "The schedule changed after this edit was proposed.",
                 field="config_revision",
             )
+        if current.name != spec.name:
+            # Legacy queued tasks carry only ``$.schedule`` (the name). Keep
+            # them linked across a rename so a later removal still cancels
+            # them; current tasks are already keyed by the durable id.
+            terminal = tuple(sorted(status.value for status in TaskStatus if status.terminal))
+            marks = ",".join("?" for _ in terminal)
+            await db.execute(
+                "UPDATE tasks SET metadata=json_set(metadata,'$.schedule',?) "
+                "WHERE json_extract(metadata,'$.schedule_id') IS NULL "
+                f"AND status NOT IN ({marks}) "
+                "AND json_extract(metadata,'$.schedule')=?",
+                (spec.name, *terminal, current.name),
+            )
         if self.events is not None:
             await self.events.emit(
                 "schedule.updated",
@@ -1354,17 +1444,18 @@ class ScheduleService:
         # Removing the definition must also stop what it already queued: a run
         # created before the removal would otherwise execute afterwards. Both
         # keyings are in use - current tasks carry schedule_id, legacy tasks
-        # carry only the schedule name.
-        terminal = {status.value for status in TaskStatus if status.terminal}
+        # carry only the schedule name. Terminal history is filtered in SQL so
+        # a long-lived schedule does not load its whole task history.
+        terminal = tuple(sorted(status.value for status in TaskStatus if status.terminal))
+        marks = ",".join("?" for _ in terminal)
         pending = await db.fetchall(
             "SELECT id, status FROM tasks WHERE "
+            f"status NOT IN ({marks}) AND ("
             "json_extract(metadata, '$.schedule_id')=? "
-            "OR json_extract(metadata, '$.schedule')=?",
-            (schedule_id, current.name),
+            "OR json_extract(metadata, '$.schedule')=?)",
+            (*terminal, schedule_id, current.name),
         )
         for task in pending:
-            if str(task["status"]) in terminal:
-                continue
             try:
                 await self.engine.cancel(str(task["id"]))
             except ValueError:
@@ -1751,11 +1842,18 @@ class ScheduleService:
         source = str(turn.source or "").strip().lower()
         if source not in {"chat", "gateway", "api", "cli", "web", "tui", "operator"}:
             return False
-        internal = ("agent", "automation", "scheduler", "worker", "system")
+        # Match whole principal namespaces ("agent:", "automation:") rather
+        # than bare prefixes, so an ordinary principal named e.g. "agentic"
+        # is not mistaken for an internal one.
+        internal_names = frozenset(
+            {"agent", "automation", "scheduler", "worker", "system"}
+        )
+        internal_prefixes = tuple(f"{name}:" for name in internal_names)
         principal = str(turn.principal or "").strip().lower()
         actor_text = str(actor or "").strip().lower()
-        if principal.startswith(internal) or actor_text.startswith(internal):
-            return False
+        for identity in (principal, actor_text):
+            if identity in internal_names or identity.startswith(internal_prefixes):
+                return False
         return True
 
     async def _claim_live_run_authorization(
@@ -1862,17 +1960,62 @@ class ScheduleService:
     # ------------------------------------------------------------------
     def _job_tier(self, result: CompileResult, turn: TurnContext | None) -> JobTier:
         """The capability tier of one validated create, for cards and audit."""
+        return self._job_tier_for_spec(
+            result.spec,
+            turn,
+            delivery_plan=result.delivery_plan,
+            failure_delivery_plan=result.failure_delivery_plan,
+        )
 
+    def _job_tier_for_spec(
+        self,
+        spec: ScheduleSpec,
+        turn: TurnContext | None,
+        *,
+        delivery_plan: DeliveryPlan | None = None,
+        failure_delivery_plan: DeliveryPlan | None = None,
+    ) -> JobTier:
         def roster(value: Any) -> Any:
             return (value() if callable(value) else value) or ()
 
         return job_tier(
-            result.spec,
-            delivery_plan=result.delivery_plan,
-            failure_delivery_plan=result.failure_delivery_plan,
+            spec,
+            delivery_plan=(
+                delivery_plan
+                if delivery_plan is not None
+                else self._stored_delivery_plan(spec.delivery)
+            ),
+            failure_delivery_plan=(
+                failure_delivery_plan
+                if failure_delivery_plan is not None
+                else self._stored_delivery_plan(spec.failure_delivery)
+            ),
             turn=turn,
             mcp_tools=roster(self.mcp_tools),
             mcp_servers=roster(self.mcp_servers),
+        )
+
+    @staticmethod
+    def _stored_delivery_plan(targets: Sequence[DeliveryTarget]) -> DeliveryPlan:
+        """A plan for an already-persisted spec: its own targets, no resolution.
+
+        The stored row keeps targets but not the provenance that resolved them
+        ("home" is indistinguishable from any other target), so a target that
+        is not the current origin reads as another destination. That errs
+        toward a higher base tier, never toward calling a real destination
+        local.
+        """
+        routes = tuple(
+            DeliveryRoute(
+                target=target,
+                token="",
+                audience=str(target.platform or target.kind or "local"),
+                resolved_from="stored",
+            )
+            for target in targets
+        )
+        return DeliveryPlan(
+            raw="stored", lane="result", routes=routes, local_only=not routes
         )
 
     def _outcome(
@@ -1970,4 +2113,4 @@ class ScheduleService:
         return loaded if isinstance(loaded, dict) else {}
 
 
-__all__ = ["ScheduleService", "ScheduleServiceError", "ScheduleCompileError"]
+__all__ = ["ScheduleService", "ScheduleServiceError", "ScheduleCompileError", "may_remove_schedule"]

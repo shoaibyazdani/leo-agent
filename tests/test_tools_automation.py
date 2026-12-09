@@ -335,9 +335,18 @@ async def test_model_create_on_incapable_surface_leaves_the_proposal_pending(env
     out = created.output
     assert out["status"] == "approval_required"
     assert out["applied"] is False and out["scheduled"] is False
-    assert out["approval_id"] is None and out["card"] is None
+    assert out["card"] is None
+    # The approval row exists even though this surface cannot present it: it is
+    # the deciding surface a capable surface can present later, and its timeout
+    # releases the reserved name.
+    assert out["approval_id"] is not None
     assert await db.fetchone("SELECT id FROM schedules WHERE name='cli-job'") is None
-    assert await db.fetchall("SELECT id FROM approvals") == []
+    approval = await db.fetchone(
+        "SELECT status, shown_at FROM approvals WHERE proposal_id=?",
+        (out["proposal_id"],),
+    )
+    assert approval is not None and approval["status"] == "pending"
+    assert approval["shown_at"] is None
     proposal = await db.fetchone(
         "SELECT status, active_name FROM schedule_proposals WHERE id=?",
         (out["proposal_id"],),
@@ -346,16 +355,36 @@ async def test_model_create_on_incapable_surface_leaves_the_proposal_pending(env
 
 
 async def test_model_delete_requires_an_edit_card(env):
-    created = await run_operator(env, "schedule_create", {
-        "name": "remove-me", "schedule": "1h", "prompt": "x",
-    })
+    asked = _chat_turn("cli").model_copy(
+        update={"user_request": "Please check the queue."}
+    )
+    created = await run(env, "schedule_create", {
+        "name": "remove-me", "schedule": "1h", "prompt": "Check the queue.",
+        "enabled_toolsets": [],
+    }, turn=asked)
     assert created.success, created.error
+    assert created.output["status"] == "created"
     removed = await run(env, "schedule_delete", {"name": "remove-me"}, turn=_chat_turn("web"))
     assert removed.success, removed.error
     assert removed.output["status"] == "approval_required"
     assert removed.output["card"]["kind"] == "schedule_edit"
     assert "remove this schedule" in removed.output["card"]["body"]
     assert await db.fetchone("SELECT id FROM schedules WHERE name='remove-me'") is not None
+
+
+async def test_model_delete_is_denied_for_another_owners_schedule(env):
+    created = await run_operator(env, "schedule_create", {
+        "name": "owned-elsewhere", "schedule": "1h", "prompt": "x",
+    })
+    assert created.success, created.error
+    removed = await run(
+        env, "schedule_delete", {"name": "owned-elsewhere"}, turn=_chat_turn("web")
+    )
+    assert removed.success is False
+    assert "belongs to" in removed.error
+    assert await db.fetchone(
+        "SELECT id FROM schedules WHERE name='owned-elsewhere'"
+    ) is not None
 
 
 # --------------------------------------------------------------------------- fields

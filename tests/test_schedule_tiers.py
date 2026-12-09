@@ -351,6 +351,31 @@ def test_a_statement_without_a_scheduling_cue_never_grounds_the_job() -> None:
     ) is False
 
 
+def test_a_bare_at_or_in_is_not_a_scheduling_cue() -> None:
+    """Prepositions alone are not intent: only a real time expression counts."""
+    assert user_asked_for_job(
+        _origin_turn(request="Water the plants at your desk."), _spec()
+    ) is False
+    assert user_asked_for_job(
+        _origin_turn(request="Water the plants in the study."), _spec()
+    ) is False
+    # A concrete time expression is a cue.
+    assert user_asked_for_job(
+        _origin_turn(request="Water the plants at 5pm."), _spec()
+    ) is True
+    assert user_asked_for_job(
+        _origin_turn(request="Water the plants in 10 minutes."), _spec()
+    ) is True
+
+
+def test_the_model_chosen_name_never_grounds_the_job() -> None:
+    """Only the prompt is the job's content; a name is the model's label."""
+    assert user_asked_for_job(
+        _origin_turn(request="Please water the plants."),
+        _spec(prompt=""),
+    ) is False
+
+
 def test_a_reordered_bag_of_words_never_grounds_the_job() -> None:
     """Contiguous phrasing: words picked from different sentences are not a
     request for this job."""

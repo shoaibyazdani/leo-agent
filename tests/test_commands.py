@@ -664,6 +664,29 @@ async def test_schedule_remove_retires_pending_runs_and_accepts_the_id(registry,
     assert missing.status is CommandStatus.ERROR
 
 
+async def test_schedule_remove_requires_ownership_or_operator(registry, app):
+    """A chat caller may not remove someone else's schedule."""
+    added = await call(registry, app, "/schedule add guarded 3600 check the queue")
+    assert added.status is CommandStatus.OK
+    await db.execute(
+        "UPDATE schedules SET created_by='chat:alice' WHERE name='guarded'"
+    )
+    denied = await call(
+        registry, app, "/schedule remove guarded",
+        principal="chat:bob", surface="chat", channel="telegram",
+    )
+    assert denied.status is CommandStatus.ERROR
+    assert "belongs to" in denied.message
+    assert await db.fetchone("SELECT id FROM schedules WHERE name='guarded'") is not None
+
+    allowed = await call(
+        registry, app, "/schedule remove guarded",
+        principal="chat:alice", surface="chat", channel="telegram",
+    )
+    assert allowed.status is CommandStatus.OK
+    assert await db.fetchone("SELECT id FROM schedules WHERE name='guarded'") is None
+
+
 async def test_stop_cancels_a_live_run_truthfully(registry, app):
     app._start_run("run-test", "conv-commands")
     result = await call(registry, app, "/stop run-test")

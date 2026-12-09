@@ -33,6 +33,11 @@ T3 = "T3"
 # the read-only surface named by the design (web, search, vision, transcript
 # search) in LEO's own vocabulary. MCP entries are never read-only here, even
 # when a server is named like one of these.
+#
+# ``http_get``/``http_json`` are one model-driven read, answered in this chat.
+# A monitor URL is deliberately *not* read-only (see ``job_tier``): the
+# scheduler fetches it unattended before every occurrence, with no model turn
+# deciding each request.
 READ_ONLY_TOOLSETS = frozenset(
     {
         "research",
@@ -68,10 +73,24 @@ _STOP_WORDS = frozenset(
 
 # A message can schedule something only if it reads like a request to do so.
 # "The plants need water" is a statement, not an instruction to act later.
-_SCHEDULING_CUE = re.compile(
-    r"\b(?:please|remind|schedule|recurring|repeat|every|each|daily|weekly|"
-    r"hourly|monthly|yearly|annually|cron|at|after|before|in|once|later|"
-    r"tomorrow|today|tonight|check|watch|monitor|notify|alert)\b",
+# A bare "at"/"in" is not a cue ("look at the plants", "interested in plants"):
+# a time word only counts as part of a real time expression ("at 5", "in 10
+# minutes", "tomorrow", "5pm").
+_REQUEST_CUE = re.compile(
+    r"\b(?:please|remind|schedule|set up|create|check|watch|monitor|notify|"
+    r"alert|keep an eye)\b",
+    re.IGNORECASE,
+)
+_RECURRENCE_CUE = re.compile(
+    r"\b(?:every|each|daily|weekly|hourly|monthly|yearly|annually|recurring|"
+    r"repeat|cron)\b",
+    re.IGNORECASE,
+)
+_TIME_EXPRESSION = re.compile(
+    r"\b(?:at|after|before|in|on)\s+\d|"  # at 5, in 10 minutes
+    r"\b\d{1,2}(?::\d{2})?\s*(?:am|pm)\b|"  # 5pm, 10:30 am
+    r"\b(?:tomorrow|today|tonight|later|once|noon|midnight)\b|"
+    r"\b(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b",
     re.IGNORECASE,
 )
 # A negated message is not a request for the job it names: "Don't water the
@@ -120,11 +139,12 @@ def _contains_contiguous(haystack: list[str], needle: list[str]) -> bool:
 
 
 def _job_phrase(spec: ScheduleSpec) -> list[str]:
-    """The job's own content as one ordered phrase."""
-    phrase = _ordered_tokens(spec.prompt)
-    if phrase:
-        return phrase
-    return _ordered_tokens(str(spec.name or "").replace("-", " ").replace("_", " "))
+    """The job's own content as one ordered phrase.
+
+    Only the prompt counts. The name is the model's label, so falling back to
+    it would let a model-chosen name ground a job the user never described.
+    """
+    return _ordered_tokens(spec.prompt)
 
 
 def user_asked_for_job(turn: TurnContext | None, spec: ScheduleSpec) -> bool:
@@ -156,7 +176,11 @@ def user_asked_for_job(turn: TurnContext | None, spec: ScheduleSpec) -> bool:
         return False
     if "?" in request and not _REQUESTIVE.search(request):
         return False
-    if not _SCHEDULING_CUE.search(request):
+    if not (
+        _REQUEST_CUE.search(request)
+        or _RECURRENCE_CUE.search(request)
+        or _TIME_EXPRESSION.search(request)
+    ):
         return False
     wanted = _job_phrase(spec)
     if not wanted:
