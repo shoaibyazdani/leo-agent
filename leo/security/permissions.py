@@ -17,8 +17,8 @@ from typing import Any
 from .. import db
 from ..config import Settings
 from ..contracts import (
-    Decision, RiskLevel, RiskReason, current_turn_context, new_id,
-    surface_capabilities,
+    Decision, RiskLevel, RiskReason, current_turn_context, is_internal_principal,
+    new_id, surface_capabilities,
 )
 from ..logging import get_logger
 from ..events import Event, EventBus
@@ -689,6 +689,13 @@ class PermissionManagerImpl:
         deadline = self._approval_deadline(row)
         if deadline is None or self._now() < deadline:
             return False
+        # A schedule card owns a proposal reservation: expire it through the
+        # schedule path so the proposal leaves ``pending`` (and releases its
+        # name) in the same durable step instead of stranding it forever.
+        if is_schedule_kind(row["kind"]):
+            self._cancel_expiry(approval_id)
+            expired = await self._expire_schedule_card(str(approval_id))
+            return str(getattr(expired, "status", "")) == "expired"
         now = self._now_iso()
         async with db.transaction() as conn:
             cursor = await conn.execute(
@@ -1170,6 +1177,8 @@ class PermissionManagerImpl:
         expires_at: str | None = None,
         shown_first_run: str | None = None,
         timeout_seconds: float | None = None,
+        tier: str | None = None,
+        tier_reason: str | None = None,
         jobs: Iterable[Any] | None = None,
     ) -> Any:
         """Persist one pending schedule consent card.
@@ -1259,6 +1268,10 @@ class PermissionManagerImpl:
             "tool_call_id": tool_call_id,
             "jobs": [job.model_dump(mode="json") for job in job_rows],
         }
+        if tier:
+            metadata["tier"] = tier
+        if tier_reason:
+            metadata["tier_reason"] = tier_reason
         await db.execute(
             "INSERT INTO approvals(id,created_at,status,actor,action,resource,risk,"
             "reason,requested_by,metadata,kind,protocol_version,proposal_id,digest,"
@@ -1285,7 +1298,16 @@ class PermissionManagerImpl:
                 risk=RiskLevel.HIGH, requires_approval=True,
                 approval_id=approval_id,
             ),
-            metadata={"proposal_id": proposal_id, "digest": digest, "kind": kind},
+            metadata={"proposal_id": proposal_id, "digest": digest, "kind": kind,
+                      **({"tier": tier} if tier else {}),
+                      **({"tier_reason": tier_reason} if tier_reason else {})},
+        )
+        # The card is durable even when the current surface cannot present it:
+        # arm its expiry so a proposal reservation cannot outlive the card.
+        # The effective deadline is the card's own expires_at (min of the
+        # timeout, the first run and any explicit bound), not the raw timeout.
+        self._schedule_expiry(
+            approval_id, max(1.0, (expiry - now).total_seconds())
         )
         if self.events:
             await self.events.emit("approval.requested", **card.event_payload())
@@ -1523,6 +1545,17 @@ class PermissionManagerImpl:
                 "schedule.expired", approval_id=approval_id, kind=expired.kind,
                 outcome=outcome,
             )
+            # The notifier subscribes to approval.expired (the command path);
+            # a schedule expiry must announce itself on the same topic.
+            await self.events.emit(
+                "approval.expired",
+                approval_id=approval_id,
+                action=str(row["action"]),
+                resource=row["resource"],
+                risk=str(row["risk"]),
+                kind=expired.kind,
+                reason=outcome,
+            )
         return expired
 
     @staticmethod
@@ -1585,6 +1618,17 @@ class PermissionManagerImpl:
                 raise ValueError(f"approval already {status}")
             card = card_from_row(row)
             self._assert_resolver_not_requester(card, resolver)
+            try:
+                stored_metadata = json.loads(row["metadata"] or "{}")
+            except (TypeError, ValueError):
+                stored_metadata = {}
+            if not isinstance(stored_metadata, dict):
+                stored_metadata = {}
+            tier_metadata = {
+                key: stored_metadata[key]
+                for key in ("tier", "tier_reason")
+                if stored_metadata.get(key)
+            }
             if not proposal_digest_matches(row, confirm_proposal_digest):
                 raise ValueError("proposal digest mismatch")
             if card.proposal_digest and str(row["digest"]) != str(card.proposal_digest):
@@ -1668,6 +1712,7 @@ class PermissionManagerImpl:
                     metadata={
                         "approval_id": approval_id, "resolver": str(resolver),
                         "choice": canonical, "kind": card.kind,
+                        **tier_metadata,
                     },
                 )
                 resolved = await self.get_schedule_card(approval_id)
@@ -1716,6 +1761,27 @@ class PermissionManagerImpl:
                     # is now paused/disabled gets its own honest decline instead
                     # of being blamed on a passed run time.
                     code = getattr(exc, "code", "")
+                    if card.kind == KIND_SCHEDULE_CREATE and code == "duplicate_name":
+                        # The name was squatted after the card was reserved:
+                        # end the card honestly instead of leaving the human's
+                        # approval pending forever. The just-inserted grant (if
+                        # any) must not survive a create that never committed.
+                        if grant_id:
+                            await db.execute(
+                                "DELETE FROM approval_grants WHERE id=?", (grant_id,)
+                            )
+                            grant_id = None
+                        decline = DECLINE_MESSAGES["duplicate_name"]
+                        expired = await self._expire_schedule_card(
+                            approval_id, decline_override=decline
+                        )
+                        return ScheduleResolution(
+                            approval_id=approval_id, kind=expired.kind,
+                            status="expired", allowed=False,
+                            reason=str(exc) or str(expired.outcome or "expired"),
+                            outcome=expired.outcome,
+                            decline_message=decline,
+                        )
                     if (
                         card.kind != KIND_SCHEDULE_EDIT
                         or code not in {"stale_update", "unknown_schedule", "disabled_update"}
@@ -1769,6 +1835,7 @@ class PermissionManagerImpl:
                     "approval_id": approval_id, "resolver": str(resolver),
                     "choice": canonical, "kind": card.kind,
                     "grant_id": grant_id, "schedule_id": committed_schedule,
+                    **tier_metadata,
                 },
             )
             resolved = await self.get_schedule_card(approval_id)
@@ -2080,12 +2147,12 @@ class PermissionManagerImpl:
 
     async def resolve_approval(self, approval_id: str, approved: bool, resolver: str = "user") -> Decision:
         resolver_name = str(resolver).strip()
+        row = await db.fetchone("SELECT * FROM approvals WHERE id=?", (approval_id,))
+        if not row:
+            raise KeyError(f"unknown approval: {approval_id}")
         if resolver_name.startswith("chat:"):
             # No self-approval, independently of any ToolSpec or channel scope:
             # a chat actor is the requesting principal, never the human gate.
-            row = await db.fetchone("SELECT action,resource,risk FROM approvals WHERE id=?", (approval_id,))
-            if not row:
-                raise KeyError(f"unknown approval: {approval_id}")
             risk = RiskLevel(row["risk"])
             decision = Decision(
                 allowed=False, reason="chat actors cannot resolve approvals",
@@ -2097,6 +2164,29 @@ class PermissionManagerImpl:
                           "denied_reason": "self_approval"},
             )
             raise PermissionError(decision.reason)
+
+        if is_schedule_kind(row["kind"]):
+            # One decision path for schedule cards: the boolean maps to the
+            # least-authority choice, the digest is the durable card's own,
+            # and the consent flow commits/denies the reserved proposal.
+            # An internal agent principal acts for the system, never for the
+            # human gate, so it cannot decide a schedule card.
+            if is_internal_principal(resolver_name):
+                raise PermissionError(
+                    "internal agent principals cannot resolve schedule cards"
+                )
+            resolution = await self.resolve_schedule_card(
+                approval_id,
+                choice="once" if approved else "deny",
+                resolver=resolver_name,
+                confirm_proposal_digest=str(row["digest"] or "") or None,
+            )
+            return Decision(
+                allowed=bool(resolution.allowed),
+                reason=str(resolution.reason or resolution.status),
+                risk=RiskLevel(str(row["risk"])),
+                approval_id=approval_id,
+            )
 
         # The status check, the status change and the audit row used to live on
         # different connections, so a replay could resolve twice or leave an
@@ -2196,7 +2286,8 @@ class PermissionManagerImpl:
             params.append(source_name)
         params.append(min(limit, 5000))
         rows = await db.fetchall(
-            f"SELECT id,created_at,actor,action,resource,risk FROM approvals "
+            f"SELECT id,created_at,actor,action,resource,risk,kind,proposal_id "
+            f"FROM approvals "
             f"WHERE {where} ORDER BY created_at LIMIT ?",
             tuple(params),
         )
@@ -2223,6 +2314,10 @@ class PermissionManagerImpl:
                 if cursor.rowcount != 1:
                     continue  # resolved concurrently; leave the row alone
                 expired.append(row["id"])
+                if is_schedule_kind(row.get("kind")):
+                    # The same durable step must release the proposal's name
+                    # reservation, or the generic sweep strands it.
+                    await self._settle_schedule_proposal(row, "expired")
                 risk = RiskLevel(row["risk"])
                 await self._audit(
                     resolver_name, row["action"], row["resource"], risk,

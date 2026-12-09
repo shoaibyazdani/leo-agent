@@ -3090,7 +3090,9 @@ async def schedule_command(ctx: CommandContext) -> CommandResult:
         objective = ctx.rest(3).strip()
         if not objective:
             raise ValueError("usage: /schedule add <name> <seconds> <objective>")
-        created = await scheduler.register_interval(name, float(seconds), objective)
+        created = await scheduler.register_interval(
+            name, float(seconds), objective, created_by=ctx.principal
+        )
         await _audit(ctx, "slash.schedule.add", name, "interval schedule created via slash")
         return _summary(ctx, "schedule", f"Created interval schedule {name}", {"schedule": created})
     if sub == "cron":
@@ -3099,7 +3101,9 @@ async def schedule_command(ctx: CommandContext) -> CommandResult:
         objective = ctx.rest(3).strip()
         if not objective:
             raise ValueError("usage: /schedule cron <name> <expression> <objective>")
-        created = await scheduler.register_cron(name, expression, objective)
+        created = await scheduler.register_cron(
+            name, expression, objective, created_by=ctx.principal
+        )
         await _audit(ctx, "slash.schedule.add", name, "cron schedule created via slash")
         return _summary(ctx, "schedule", f"Created cron schedule {name}", {"schedule": created})
     if sub in ("enable", "disable", "pause", "resume"):
@@ -3117,13 +3121,30 @@ async def schedule_command(ctx: CommandContext) -> CommandResult:
                         {"tasks": [_dump(task) for task in created]})
     if sub in ("remove", "delete", "rm"):
         name = _schedule_name(ctx)
-        await scheduler.get(name)  # verify before mutating, same as the API
-        async with db.transaction() as conn:
-            await conn.execute("DELETE FROM schedules WHERE name=?", (name,))
-        await _audit(ctx, "slash.schedule.delete", name, "schedule removed via slash",
-                     risk=RiskLevel.MEDIUM, metadata={"name": name})
-        await _emit(ctx.app, "schedule.deleted", name=name)
-        return _summary(ctx, "schedule", f"Removed schedule {name}", {"deleted": name})
+        try:
+            retired = await scheduler.retire(
+                name, principal=ctx.principal, operator=_operator(ctx)
+            )
+        except KeyError as exc:
+            raise ValueError(str(exc).strip("'\"")) from exc
+        await _audit(
+            ctx, "slash.schedule.delete", name, "schedule removed via slash",
+            risk=RiskLevel.MEDIUM,
+            metadata={
+                "name": name,
+                "schedule_id": retired.get("id"),
+                "cancelled_runs": list(retired.get("cancelled_runs") or []),
+            },
+        )
+        await _emit(
+            ctx.app, "schedule.deleted", name=name,
+            cancelled_runs=len(retired.get("cancelled_runs") or []),
+        )
+        return _summary(
+            ctx, "schedule",
+            f"Removed schedule {name} and retired its pending runs",
+            {"deleted": name, **retired},
+        )
     raise ValueError(f"unknown /schedule subcommand {sub!r}; try list, add, cron, enable, disable, run, remove")
 
 
@@ -3164,7 +3185,9 @@ async def loop_command(ctx: CommandContext) -> CommandResult:
     prompt = " ".join(prompt_tokens).strip()
     if not prompt:
         raise ValueError("usage: /loop <seconds> <prompt> --name <schedule>")
-    created = await scheduler.register_interval(str(name), float(seconds), prompt)
+    created = await scheduler.register_interval(
+        str(name), float(seconds), prompt, created_by=ctx.principal
+    )
     await _audit(ctx, "slash.loop.add", str(name), "recurring objective scheduled via slash")
     return _summary(
         ctx, "loop",

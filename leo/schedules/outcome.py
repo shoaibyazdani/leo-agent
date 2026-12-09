@@ -158,6 +158,10 @@ class ScheduleOutcome:
     # approval row at resolution time, so it is never taken from model output.
     deny_reason: str | None = None
     detail: dict[str, Any] = field(default_factory=dict)
+    # True only when a card was actually presented to a capable surface.
+    # An approval id alone is not proof: a card-less proposal is durable but
+    # invisible, so it must never silence the model's answer.
+    card_shown: bool = False
 
     @property
     def successful(self) -> bool:
@@ -290,6 +294,9 @@ async def resolve_outcome_truth(outcome: ScheduleOutcome) -> ScheduleOutcome:
         message=outcome.message,
         deny_reason=deny_reason,
         detail=dict(outcome.detail),
+        # Presentation is a fact about the card, not about its later status:
+        # rebuilding the outcome must not make an unseen card look shown.
+        card_shown=outcome.card_shown,
     )
 
 
@@ -327,6 +334,27 @@ def summary_line(outcome: ScheduleOutcome) -> str:
         if reason:
             line += f" (reason: {reason})"
     return line
+
+
+def undo_hint(outcome: ScheduleOutcome) -> str | None:
+    """One-step undo line for a save that showed no card.
+
+    Returns None unless the outcome is a durable, successful save with a
+    stable schedule id - the line must never appear for a job that was not
+    actually saved. It is built from the structured outcome, never parsed out
+    of tool output, so untrusted text cannot forge it.
+    """
+    if not isinstance(outcome, ScheduleOutcome):
+        # Only a structured outcome can carry an undo affordance. Arbitrary
+        # text (tool output, a fetched page) is never parsed for one.
+        return None
+    if outcome.status != "created" or not outcome.schedule_id or not outcome.name:
+        return None
+    when = f" ({outcome.message})" if outcome.message else ""
+    return (
+        f'Scheduled "{outcome.name}"{when}. '
+        f"Undo: /schedule remove {outcome.schedule_id}"
+    )
 
 
 def truthful_summary(outcomes: list[ScheduleOutcome]) -> str:
@@ -368,19 +396,19 @@ def enforce_truthful_answer(content: str, outcomes: list[ScheduleOutcome]) -> st
     replaced by the per-outcome store summary.
 
     Exception: when every unfinished outcome is a card already shown to the
-    human (approval_required/pending with an approval id), the card IS the
+    human (approval_required/pending with ``card_shown``), the card IS the
     message — it states the job, the time, and that nothing is created unless
     answered — so the answer is silenced instead of replaced. The gateway
     sends nothing for an empty answer, the durable record still holds the
     pending state, and a false success claim is still swallowed, never shown.
-    When no card was shown (no approval id), the proposal is invisible
-    without text, so the store summary still speaks for it.
+    When no card was shown (an approval row may exist for a later surface),
+    the proposal is invisible without text, so the store summary speaks.
     """
     bad = [item for item in outcomes if not item.successful]
     if not bad:
         return content
     if all(
-        item.status in ("approval_required", "pending") and item.approval_id
+        item.status in ("approval_required", "pending") and item.card_shown
         for item in bad
     ):
         return ""
@@ -406,4 +434,5 @@ __all__ = [
     "set_schedule_outcomes",
     "summary_line",
     "truthful_summary",
+    "undo_hint",
 ]

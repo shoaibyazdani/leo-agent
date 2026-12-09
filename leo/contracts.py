@@ -290,6 +290,32 @@ def surface_capabilities(surface: str | None) -> SurfaceCapabilities:
     return SURFACE_CAPABILITIES.get(key, INCAPABLE_SURFACE)
 
 
+# Principals that act for the system, not the operator. Their turns carry
+# generated text even when the transport reports a live source (a goal
+# continuation re-enters through the ordinary chat machinery), so they are
+# never the operator's own request.
+INTERNAL_PRINCIPAL_PREFIXES = (
+    "agent", "automation", "scheduler", "worker", "system", "goal",
+    "scheduled", "subagent",
+)
+
+
+def is_internal_principal(principal: str | None) -> bool:
+    """True for a system/delegated principal, never a live human one.
+
+    A namespace matches exactly (``agent``) or with its separator
+    (``agent:automation``); a human principal named ``agentic`` is not
+    internal just because it shares a prefix.
+    """
+    text = str(principal or "").strip().lower()
+    if not text:
+        return False
+    return any(
+        text == prefix or text.startswith(f"{prefix}:")
+        for prefix in INTERNAL_PRINCIPAL_PREFIXES
+    )
+
+
 class TurnContext(BaseModel):
     """Trusted, task-local facts about one turn.
 
@@ -317,6 +343,12 @@ class TurnContext(BaseModel):
     origin: str | None = None
     # Provenance class: chat/api/gateway/agent/operator/scheduled/unattended.
     source: str = "chat"
+    # The operator's own message for this turn, when a live user turn has one.
+    # Filled only at an entry point that received it (never from model output,
+    # tool results or fetched pages). Generated prompts - goals, schedules,
+    # subagent delegations - leave it None, so it can never make a job look
+    # user-requested.
+    user_request: str | None = None
 
     @model_validator(mode="before")
     @classmethod

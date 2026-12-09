@@ -373,6 +373,20 @@ class ApprovalNotifier:
         self._sent += 1
 
     # -- handler -----------------------------------------------------------
+    async def _card_presented(self, approval_id: str) -> bool:
+        """True only when a full card reached a capable surface (shown_at)."""
+        if not approval_id:
+            return False
+        from .. import db  # local import: the notifier loads before db
+
+        try:
+            row = await db.fetchone(
+                "SELECT shown_at FROM approvals WHERE id=?", (approval_id,)
+            )
+        except Exception:  # noqa: BLE001 - a lookup must not stop a notification
+            return False
+        return row is not None and bool(row["shown_at"])
+
     async def _still_actionable(self, approval_id: str) -> bool:
         """True only while the approval is pending and inside its own timeout.
 
@@ -575,7 +589,17 @@ class ApprovalNotifier:
                 payload, operator_channel, operator_target
             )
         answerable = self._answerable(channel)
-        text = self._message(payload, channel=channel)
+        if is_schedule_kind(kind):
+            # A schedule decision is only valid once the full card reached a
+            # capable surface (shown_at). An announcement of a card that was
+            # never presented must carry no decision buttons: taps would be
+            # refused by the resolver anyway.
+            answerable = answerable and await self._card_presented(
+                str(payload.get("approval_id") or "")
+            )
+            text = self._schedule_message(payload, answerable=answerable)
+        else:
+            text = self._message(payload, channel=channel)
         try:
             adapter = self.gateway._adapter(channel)  # noqa: SLF001 - same package
             action = str(payload.get("action") or "")

@@ -142,6 +142,8 @@ async def test_oversized_card_is_deny_only_and_full_text_stays_durable(monkeypat
         kind="schedule_create", body=body, proposal_digest="digest-long",
         requested_by="chat:web", conversation_id="conv-1",
     )
+    # Decision buttons are only offered for a card that reached a surface.
+    await permissions.present_schedule_card(card.approval_id, surface="telegram")
     row = await db.fetchone("SELECT * FROM approvals WHERE id=?", (card.approval_id,))
     assert row is not None
 
@@ -193,6 +195,8 @@ async def test_short_card_is_literal_plain_text_with_every_choice(monkeypatch) -
         kind="schedule_create", body=body, proposal_digest="digest-short",
         requested_by="chat:web", conversation_id="conv-2",
     )
+    # Decision buttons are only offered for a card that reached a surface.
+    await permissions.present_schedule_card(card.approval_id, surface="telegram")
 
     class Adapter:
         def __init__(self):

@@ -21,8 +21,9 @@ from ..contracts import (
     ChatMessage, MemoryCategory, MemoryKind, MemoryRecord, MemoryScope,
     ModelRequest, RiskLevel, SURFACE_CAPABILITIES, StreamChunk,
     SurfaceCapabilities, ToolCall,
-    TurnContext, current_turn_context, new_id, reset_turn_context,
-    set_turn_context, surface_capabilities, turn_context, utcnow,
+    TurnContext, current_turn_context, is_internal_principal, new_id,
+    reset_turn_context, set_turn_context, surface_capabilities, turn_context,
+    utcnow,
 )
 from ..events import Event, EventBus
 from ..integrations.attachments import AttachmentStore
@@ -173,18 +174,22 @@ _PROACTIVE_SCHEDULE_GUIDANCE = (
     "A job is shown for approval before it is saved where a card can be "
     "shown: when the tool result carries a card, say nothing further about "
     "the pending job — the card already states the job, the time, and that "
-    "nothing is created unless answered. Where no card can be shown, the "
-    "job saves at once: say plainly that it was saved. When the tool "
+    "nothing is created unless answered. Where no card can be shown, only a "
+    "simple read-only job the user asked for in this turn saves at once: say "
+    "plainly that it was saved. Anything else stays pending. When the tool "
     "result says approval_required without a card, describe the job as "
     "pending until the human answers. Never retry after a decline."
 )
-# A live create grant changes the truth the model must narrate: there is no
-# card to wait for. It never widens what may be scheduled.
+# A live create grant changes the truth the model must narrate: a simple
+# read-only job the user asked for has no card to wait for. It never widens
+# what may be scheduled: a job that acts outward still goes through approval.
 _GRANTED_SCHEDULE_GUIDANCE = (
     "SCHEDULING: This conversation has a live allowance for new schedules, so "
-    "schedule_create saves immediately without showing a card. Call "
+    "a simple read-only job the user asked for can save immediately without "
+    "showing a card; anything that acts outward or was not asked for still "
+    "needs approval. Call "
     "schedule_list first to see what already exists, create only a concrete "
-    "user-authorized moment, and say plainly that the job was saved. The "
+    "user-authorized moment, and say plainly when the job was saved. The "
     "time the user states is the event time: keep it exact in the prompt, "
     "never move it. Set the schedule to the moment the help is needed — an "
     "appointment gets a heads-up with enough lead time to get there (the "
@@ -203,6 +208,12 @@ _GRANTED_SCHEDULE_GUIDANCE = (
 # keeps that parent's tool authority. "schedule" is a real delegated source.
 _UNATTENDED_TURN_SOURCES = frozenset({
     "scheduled", "schedule", "unattended", "agent",
+})
+# Sources whose turn text is the operator's own message. Generated prompts
+# (scheduled runs, goal continuations, agent delegations) are never recorded
+# as a user request.
+_USER_REQUEST_SOURCES = frozenset({
+    "chat", "gateway", "api", "cli", "web", "tui", "operator",
 })
 # Sources a standing-goal judge may run for. Scheduled, agent and unattended
 # turns are excluded: no human is there to steer the goal, and an automated
@@ -1088,6 +1099,24 @@ class LeoApp:
             }
         )
         pinned_provider, pinned_model = self._operator_pinned_target()
+        # MCP is a capability, not a name: any registered MCP tool (category
+        # ``mcp`` or an ``mcp_`` registry name) and every configured server
+        # forces a schedule job to T3, whatever the server is called. Resolved
+        # lazily: MCP servers register their tools after this wiring runs.
+        def _mcp_tool_names() -> list[str]:
+            return sorted(
+                {
+                    str(spec.name)
+                    for spec in self.registry.list_specs()
+                    if str(getattr(spec, "category", "")) == "mcp"
+                    or str(getattr(spec, "name", "")).startswith("mcp_")
+                }
+            )
+
+        mcp_config = getattr(self.settings, "mcp", None)
+        mcp_servers = sorted(
+            str(name) for name in (getattr(mcp_config, "servers", None) or {})
+        )
 
         self.schedule_service = ScheduleService(
             store=self.schedule_store,
@@ -1104,6 +1133,8 @@ class LeoApp:
             pinned_model=pinned_model,
             skills=self.skills,
             adapters=getattr(getattr(self, "gateway", None), "adapters", None),
+            mcp_tools=_mcp_tool_names,
+            mcp_servers=mcp_servers,
         )
         self.permissions.set_schedule_committer(self.schedule_service.commit)
         self.schedule_execution = ScheduleExecution(
@@ -2185,6 +2216,7 @@ class LeoApp:
         persist_user: bool,
         persisted_user_row_id: int | None,
         reporter: ProgressReporter,
+        user_request_text: str | None = None,
     ) -> dict[str, Any]:
         """Consume ``ask_stream`` for a chat turn and return the final payload.
 
@@ -2208,6 +2240,7 @@ class LeoApp:
                 persist_user=persist_user,
                 persisted_user_row_id=persisted_user_row_id,
                 progress=reporter,
+                user_request_text=user_request_text,
             ):
                 kind = event.get("type")
                 if kind == "run.started":
@@ -2306,6 +2339,9 @@ class LeoApp:
             "conversation_id": payload.get("conversation_id"),
             "attachments": payload.get("attachments") or None,
             "turn": turn,
+            # The quoted reply context below is model-facing context, not the
+            # user's own request: record only what the user actually sent.
+            "user_request_text": text,
             # Without a usable ingress row id there is nothing to reuse, so the
             # turn must write its own user row rather than losing the message.
             "persist_user": ingress_row_id is None,
@@ -4996,6 +5032,25 @@ class LeoApp:
         return turn.model_copy(update=updates) if updates else turn
 
     @staticmethod
+    def _record_user_request(turn: TurnContext, text: str) -> TurnContext:
+        """Attach the operator's own message to a live user turn.
+
+        Provenance, not authority: the text is what the entry point received.
+        Generated prompts (scheduled runs, goal continuations, subagent
+        delegations) are excluded by source and by internal principal, and
+        consumers still require a live user principal before treating it as
+        "the user asked".
+        """
+        source = str(getattr(turn, "source", "") or "").strip().lower()
+        if (
+            not str(text or "").strip()
+            or source not in _USER_REQUEST_SOURCES
+            or is_internal_principal(getattr(turn, "principal", None))
+        ):
+            return turn
+        return turn.model_copy(update={"user_request": str(text)})
+
+    @staticmethod
     def _legacy_origin_snapshot(
         turn: TurnContext, *, subject: str | None, channel: str
     ) -> dict[str, str]:
@@ -5108,6 +5163,7 @@ class LeoApp:
         reply_to: str | None = None,
         persist_user: bool = True,
         persisted_user_row_id: int | None = None,
+        user_request_text: str | None = None,
     ) -> dict[str, Any]:
         """Run one blocking turn.
 
@@ -5115,6 +5171,9 @@ class LeoApp:
         inbound row (gateway ingress): the turn reuses that row instead of
         storing the same text a second time. ``persisted_user_row_id`` is the
         existing row id, kept for compaction's pending-row exclusion.
+        ``user_request_text`` overrides what is recorded as the operator's own
+        message when the model-facing text carries extra context (a quoted
+        reply) that is not the user's request.
         """
         await self.initialize()
         text = self._redact(text)
@@ -5122,6 +5181,9 @@ class LeoApp:
         turn = self._resolve_turn_context(
             turn, channel=channel, subject=subject,
             conversation_id=conversation_id,
+        )
+        turn = self._record_user_request(
+            turn, user_request_text if user_request_text is not None else text
         )
         token = set_turn_context(turn)
         outcome_token = set_schedule_outcomes(ScheduleOutcomeRegistry())
@@ -5800,6 +5862,7 @@ class LeoApp:
         persist_user: bool = True,
         persisted_user_row_id: int | None = None,
         progress: ProgressReporter | None = None,
+        user_request_text: str | None = None,
     ) -> AsyncIterator[dict[str, Any]]:
         """Stream a chat turn as typed events.
 
@@ -5820,6 +5883,9 @@ class LeoApp:
         turn = self._resolve_turn_context(
             turn, channel=channel, subject=subject,
             conversation_id=conversation_id,
+        )
+        turn = self._record_user_request(
+            turn, user_request_text if user_request_text is not None else text
         )
         token = set_turn_context(turn)
         outcome_token = set_schedule_outcomes(ScheduleOutcomeRegistry())

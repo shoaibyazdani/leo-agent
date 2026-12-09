@@ -91,6 +91,10 @@ DECLINE_MESSAGES: dict[str, str] = {
         "The schedule is now paused or disabled; nothing was saved. Resume it from "
         "an operator turn and offer the change again if it is still wanted."
     ),
+    "duplicate_name": (
+        "The schedule name was taken before the card was answered; nothing was "
+        "saved. Offer the job again under another name if it is still wanted."
+    ),
 }
 
 
