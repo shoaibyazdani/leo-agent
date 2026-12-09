@@ -15,6 +15,7 @@ from rich.table import Table
 from ..config import DEFAULT_TURN_CONCURRENCY, MAX_TURN_CONCURRENCY, Settings
 from ..contracts import MemoryCategory, MemoryKind, TaskStatus
 from ..core import LeoApp
+from .prompt import select as select_option
 
 cli = typer.Typer(name="leo", help="LEO autonomous agent platform", no_args_is_help=False)
 task_app = typer.Typer(help="Durable task management")
@@ -41,7 +42,12 @@ _state: dict[str, Any] = {}
 def _model_presets() -> dict[str, Any]:
     from ..models.presets import PRESETS
 
-    return dict(PRESETS)
+    items = dict(PRESETS)
+    # Show the friendly alias next to the canonical provider; _resolve_preset
+    # normalizes it back, so no duplicate provider is written.
+    if "opencode-go" in items:
+        items.setdefault("opencode", items["opencode-go"])
+    return items
 
 
 def _settings() -> Settings:
@@ -279,12 +285,8 @@ def onboard(
     env_values = apply_env_file(env_path)
 
     def choose(label: str, options: tuple[str, ...], default: str) -> str:
-        rendered = "/".join(options)
-        while True:
-            answer = typer.prompt(f"{label} [{rendered}]", default=default).strip().lower()
-            if answer in options:
-                return answer
-            typer.echo(f"choose one of: {rendered}")
+        """Arrow-key menu for enumerated choices (numbered fallback off-TTY)."""
+        return select_option(label, options, default)
 
     requested_mode = "advanced" if advanced else ("quick" if quick else mode)
     if advanced and quick:
@@ -293,9 +295,9 @@ def onboard(
     chosen_mode = requested_mode if yes else choose("Setup mode", ("quick", "advanced"), requested_mode)
     presets_ = _model_presets()
     chosen_provider = provider or (
-        "openrouter" if yes else typer.prompt(
-            f"Provider preset ({', '.join(presets_)})", default="openrouter"
-        )
+        "openrouter"
+        if yes
+        else select_option("Provider preset", tuple(sorted(presets_)), "openrouter")
     )
     chosen_provider = str(chosen_provider).strip().lower()
     template = presets_.get(chosen_provider)
@@ -320,20 +322,18 @@ def onboard(
             kind=str(template.get("kind") or "openai-compatible"),
         )
         if listed.ok and listed.models:
-            for index, item in enumerate(listed.models[:20], start=1):
-                typer.echo(f"  {index:2}. {item}")
-            chosen_model = typer.prompt("Default model id")
-            more = typer.prompt("Fallback model ids (comma-separated; blank for none)", default="")
-            chosen_fallbacks = [x.strip() for x in more.split(",") if x.strip()]
-            chosen_vision = typer.prompt(
-                "Vision model id (blank to use the default)", default=""
-            ) or None
+            catalog = tuple(listed.models[:20])
+            chosen_model = select_option("Default model", catalog, catalog[0])
+            fallback_choice = select_option("Fallback model", ("none", *catalog), "none")
+            chosen_fallbacks = [] if fallback_choice == "none" else [fallback_choice]
+            vision_choice = select_option(
+                "Vision model", ("none (use default)", *catalog), "none (use default)"
+            )
+            chosen_vision = None if vision_choice.startswith("none") else vision_choice
 
     selected_channels = list(channel)
     if not yes and not selected_channels:
-        raw = typer.prompt(
-            "Channels [none/telegram/whatsapp/both]", default="none"
-        ).strip().lower()
+        raw = select_option("Channels", ("none", "telegram", "whatsapp", "both"), "none")
         selected_channels = [] if raw == "none" else [raw]
     owners = {
         "telegram": list(telegram_owner),

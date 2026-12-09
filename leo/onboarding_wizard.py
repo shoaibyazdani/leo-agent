@@ -174,8 +174,13 @@ def _step(name: str, detail: str) -> dict[str, str]:
     return {"step": name, "detail": detail}
 
 
+# Friendly names users type for a preset whose canonical provider name differs.
+_PRESET_ALIASES = {"opencode": "opencode-go", "go": "opencode-go"}
+
+
 def _resolve_preset(preset: str) -> tuple[str, dict[str, Any]]:
     name = (preset or "").strip().lower()
+    name = _PRESET_ALIASES.get(name, name)
     if name not in PRESETS:
         raise ValueError(f"unknown preset {preset!r}; choose one of: {', '.join(sorted(PRESETS))}")
     return name, PRESETS[name]
@@ -418,6 +423,13 @@ def run_wizard(
             name, model, api_key_env=env_name,
             base_url=answers.base_url, capabilities=capabilities,
         )
+        existing_entry = providers.get(name)
+        if isinstance(existing_entry, dict):
+            # Re-running setup must not drop transport details the preset does
+            # not model: gateway headers, context window, costs, timeouts.
+            # (Names avoid shadowing the outer ``key``/``value`` credential.)
+            for field_name, field_value in existing_entry.items():
+                entry.setdefault(field_name, field_value)
         providers[name] = entry
         fallback_names: list[str] = []
         for index, fallback in enumerate(fallbacks, start=1):
