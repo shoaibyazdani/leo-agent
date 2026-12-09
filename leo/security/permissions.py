@@ -479,12 +479,52 @@ class PermissionManagerImpl:
         ):
             allowed, reason, grant_applied = True, "approval grant", True
 
+        # -- action policy: the one integration point ----------------------
+        # Operator policy rows are layered above the risk tiers, the path
+        # floor and the grant lookup. They can tighten a decision, never widen
+        # one: a block is final, an ask forces an approval at any tier, and an
+        # allow/preapprove can never clear HIGH without a verified approval or
+        # a live grant. The precedence contract lives in leo/security/policy.py.
+        policy_asks = False
+        if not violation:
+            from .policy import classify_action, evaluate as evaluate_action_policy
+
+            policy = await evaluate_action_policy(
+                classify_action(action, context),
+                resource,
+                {
+                    "risk": risk,
+                    "settings": self.settings,
+                    "actor": actor,
+                    "action": action,
+                    "grant_action": action,
+                    "arguments_digest": current_digest,
+                    "risk_reason": risk_reason_value,
+                    "grant_covered": grant_applied,
+                    "verified_approval": verified_approval,
+                    "path_violation": violation,
+                    "command": grant_command,
+                    "permissions": self,
+                    "approval_mode": self.settings.security.approval_mode,
+                    "approvals_required": self.settings.security.high_risk_requires_approval,
+                },
+            )
+            if policy.decision == "block":
+                allowed, reason = False, f"action policy: {policy.reason}"
+            elif policy.decision == "ask" and allowed:
+                policy_asks = not verified_approval and not grant_applied
+                if policy_asks:
+                    reason = f"action policy: {policy.reason}"
+            elif policy.grant_id:
+                allowed, grant_applied = True, True
+                reason = f"action policy: {policy.reason}"
+
         # Smart mode asks a cheap model to review an otherwise-uncovered HIGH
         # shell call before a human is bothered. Ordinary interpreters and
         # unclassified dev commands reach it; hardline reasons never do.
         review_answered = False
         if (
-            allowed and not grant_applied and risk is RiskLevel.HIGH
+            allowed and not grant_applied and not policy_asks and risk is RiskLevel.HIGH
             and self.settings.security.high_risk_requires_approval and not verified_approval
             and self.settings.security.approval_mode == "smart"
             and self.settings.security.reviewer_enabled
@@ -506,11 +546,21 @@ class PermissionManagerImpl:
                 review_answered = True
 
         # A grant already answered this request; asking again would queue a
-        # second approval for an action the operator just allowed.
+        # second approval for an action the operator just allowed. An explicit
+        # policy ``ask`` is tighter than the ordinary tier: it still queues one
+        # after an auto-review or a YOLO allow, though never after a verified
+        # approval or a live grant.
         if (
-            allowed and not grant_applied and not review_answered and risk is RiskLevel.HIGH
-            and self.settings.security.high_risk_requires_approval and not verified_approval
-            and self.settings.security.approval_mode != "off"
+            allowed and not verified_approval
+            and (
+                policy_asks
+                or (
+                    not grant_applied and not review_answered
+                    and risk is RiskLevel.HIGH
+                    and self.settings.security.high_risk_requires_approval
+                    and self.settings.security.approval_mode != "off"
+                )
+            )
         ):
             approval_id = new_id("apr")
             metadata = _safe_approval_metadata(context)

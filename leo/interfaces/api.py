@@ -1382,6 +1382,93 @@ async def resolve_approval(approval_id: str, req: ApprovalRequest, request: Requ
     return decision.model_dump(mode="json")
 
 
+# -- operator action policy ------------------------------------------------
+
+
+class PolicyUpdateRequest(BaseModel):
+    decision: str
+    metadata: dict[str, Any] = Field(default_factory=dict)
+    # Optional evidence: the pending (or already approved) proposal a model
+    # created through policy_propose. It is checked against action/resource
+    # and the proposed decision before the row is applied.
+    approval_id: str | None = None
+    reason: str | None = None
+
+
+@api.get("/policies")
+async def list_action_policies() -> dict[str, Any]:
+    """Read every operator policy row plus the validated vocabulary."""
+    from ..security import policy as action_policy
+
+    return {
+        "policies": await action_policy.list_policies(),
+        "action_classes": [
+            {"name": name, "description": text}
+            for name, text in sorted(action_policy.ACTION_CLASSES.items())
+        ],
+        "decisions": list(action_policy.DECISIONS),
+    }
+
+
+@api.put("/policies/{action_class}")
+async def update_action_policy(
+    action_class: str, req: PolicyUpdateRequest, request: Request
+) -> dict[str, Any]:
+    """Apply one operator policy row (audited) -- the only write path.
+
+    A model proposal is never applied on its own: this route is the operator
+    authority, and it optionally verifies and resolves the approval that was
+    created for the proposal.
+    """
+    from ..security import policy as action_policy
+
+    _require_decision_origin(request)
+    principal = str(getattr(request.state, "principal", "") or "")
+    if principal not in ("local", "api-token"):
+        raise HTTPException(403, "action policies require an operator surface")
+    try:
+        cls = action_policy.validate_action_class(action_class)
+        dec = action_policy.validate_decision(req.decision)
+        metadata = action_policy.validate_metadata(req.metadata)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from None
+
+    if req.approval_id:
+        row = await db.fetchone(
+            "SELECT * FROM approvals WHERE id=?", (req.approval_id,)
+        )
+        if row is None:
+            raise HTTPException(404, "approval not found")
+        if str(row["action"]) != "policy.set" or str(row["resource"]) != cls:
+            raise HTTPException(409, "approval does not authorize this policy change")
+        try:
+            proposal = json.loads(row["metadata"] or "{}")
+        except (TypeError, ValueError):
+            proposal = {}
+        if not isinstance(proposal, dict) or str(
+            proposal.get("policy_decision") or ""
+        ) != dec:
+            raise HTTPException(
+                409, "approval proposal does not match the requested decision"
+            )
+        status = str(row["status"])
+        if status == "pending":
+            try:
+                await get_app().permissions.resolve_approval(
+                    req.approval_id, True, f"operator:{principal}"
+                )
+            except (KeyError, ValueError, PermissionError) as exc:
+                raise HTTPException(409, str(exc)) from None
+        elif status != "approved":
+            raise HTTPException(
+                409, f"approval is {status}, not pending or approved"
+            )
+
+    return await action_policy.set_policy(
+        cls, dec, actor=f"api:{principal}", metadata=metadata,
+        reason=str(req.reason or ""),
+    )
+
 
 @api.post("/operator/tools/{name}/execute")
 async def execute_operator_tool(
