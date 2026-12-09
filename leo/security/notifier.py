@@ -370,7 +370,10 @@ class ApprovalNotifier:
         # A card that never reached the origin (the notifier fell back to the
         # operator DM) must not get an expiry notice there: that chat would be
         # told about a card it never saw. Delivered address and presentation
-        # are the facts, not the proposal's origin.
+        # are the facts, not the proposal's origin. When neither is known the
+        # delivery is unknown, so only the operator is told. (Presented
+        # surface is channel-level: a same-channel different-target case is
+        # not distinguished here; the delivered_target below is target-level.)
         delivered_target = ""
         presented_surface = ""
         if approval_id:
@@ -390,8 +393,7 @@ class ApprovalNotifier:
                     delivered_target = str(metadata.get("delivered_target") or "").strip()
                 presented_surface = str(row["presented_surface"] or "") if row["shown_at"] else ""
         origin_landed = bool(origin_channel and origin_target) and (
-            not delivered_target
-            or delivered_target == origin_target
+            delivered_target == origin_target
             or (presented_surface and presented_surface == origin_channel)
         )
         destinations: list[tuple[str, str, str | None]] = []
@@ -605,6 +607,15 @@ class ApprovalNotifier:
         ]
         return "\n".join(lines)
 
+    def _schedule_origin_notice(self, payload: dict[str, Any]) -> str:
+        """A non-decision line for a chat that cannot carry the consent card."""
+        approval_id = str(payload.get("approval_id") or "?")
+        return "\n".join([
+            "⏰ A schedule job is waiting for consent.",
+            f"id: {approval_id}",
+            "This chat cannot decide it. Open it in the LEO app or TUI.",
+        ])
+
     def _destination_for(
         self, payload: dict[str, Any], operator_channel: str, operator_target: str,
     ) -> tuple[str, str, tuple[str, str, str] | None]:
@@ -651,6 +662,7 @@ class ApprovalNotifier:
                 "channel": operator_channel, "approval_id": payload.get("approval_id")})
             return
         kind = str(payload.get("kind") or KIND_COMMAND)
+        is_schedule = is_schedule_kind(kind)
         # Every kind routes the same way now: the chat the work started in
         # when it can carry a decision, else the operator channel. Schedule
         # cards used to be pinned to the operator target, so a job proposed
@@ -678,6 +690,16 @@ class ApprovalNotifier:
             channel, target, origin_notice = self._destination_for(
                 payload, operator_channel, operator_target
             )
+            if is_schedule and origin_notice is not None:
+                # A schedule decision needs the frozen card and the shared
+                # requester/operator binding. WhatsApp's plain-text approval
+                # and Approve/Deny poll have no such binding, so the origin
+                # gets an informational line only — never a vote invitation.
+                notice_channel, notice_target, _ignored = origin_notice
+                origin_notice = (
+                    notice_channel, notice_target,
+                    self._schedule_origin_notice(payload),
+                )
         # A forum thread belongs to the origin chat. Sending it with an
         # operator-DM destination makes Telegram reject the message with
         # "message thread not found", which used to drop the announcement
@@ -843,6 +865,31 @@ class ApprovalNotifier:
                 str(payload.get("approval_id") or ""),
                 delivered_channel, delivered_target,
             )
+        if (
+            is_schedule
+            and not answerable
+            and delivered_channel is not None
+            and (delivered_channel, delivered_target)
+            != (operator_channel, operator_target)
+        ):
+            # A buttonless copy in the origin is not a decision surface. Base
+            # always told the operator a schedule card was waiting; keep that
+            # announcement when the origin copy cannot be acted on.
+            try:
+                operator_adapter = self.gateway._adapter(operator_channel)  # noqa: SLF001
+                await self._send_notice(
+                    operator_adapter, operator_target, text, None,
+                    plain=(operator_channel == "telegram"), thread_id=None,
+                )
+            except Exception as exc:  # noqa: BLE001 - best effort, card already sent
+                _LOG.warning(
+                    "schedule operator announcement failed",
+                    extra={
+                        "channel": operator_channel,
+                        "approval_id": payload.get("approval_id"),
+                        "error": str(exc),
+                    },
+                )
         if origin_notice is not None:
             # The card is delivered; the origin notice is best-effort and must
             # never turn a delivered card into a failed notification.
@@ -860,12 +907,12 @@ class ApprovalNotifier:
                     },
                 )
             else:
-                # WhatsApp has no buttons, but a poll is tappable on a
-                # personal account: the operator taps Approve or Deny
-                # instead of typing APPROVE <id>. The poll message id is
-                # recorded in the approval's metadata so the serve loop can
-                # map a vote back to the approval it decides.
-                if notice_channel == "whatsapp_web":
+                # A WhatsApp origin cannot render a button card, but the
+                # Approved/Deny poll is a decision surface with no
+                # requester/operator binding. Schedule consent must never use
+                # it: the frozen card and the shared tap rule are the only
+                # safe decision path.
+                if notice_channel == "whatsapp_web" and not is_schedule:
                     await self._send_approval_poll(
                         notice_adapter, notice_target, payload,
                     )

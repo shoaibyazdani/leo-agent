@@ -33,6 +33,7 @@ from ..security.approval_cards import (
     card_from_row,
     is_schedule_kind,
     normalize_choice,
+    schedule_decider_refusal,
     schedule_terminal_text,
 )
 from ..security.permissions import _command_pattern, metadata_trustable
@@ -108,83 +109,21 @@ def approval_senders(settings: Any, channel: str) -> list[str]:
 
 
 # A schedule card carries the full job body, so the channel allowlist (which
-# answers "who may talk to LEO here") is not enough to decide it: every group
-# member who may chat would read and tap the job. The requester identity is a
-# trusted sender id; the operator is the configured notify target on the same
-# channel. Bare sentinels and ``kind:`` prefixes name a surface or process, not
-# a person who can tap.
-_NON_PERSON_NAMES = frozenset({
-    "chat", "gateway", "scheduled", "operator", "system",
-    "agent", "automation", "worker", "subagent",
-})
-_NON_PERSON_PREFIXES = tuple(f"{name}:" for name in _NON_PERSON_NAMES)
-
-
-def _is_person_principal(value: Any) -> bool:
-    """True when *value* names a human sender, not a surface/process token."""
-    text = str(value or "").strip().lower()
-    if not text or text in _NON_PERSON_NAMES:
-        return False
-    return not text.startswith(_NON_PERSON_PREFIXES)
-
-
-def _operator_identity(settings: Any, channel: str) -> str:
-    """The operator's own sender identity on this channel, when configured."""
-    notify = getattr(getattr(settings, "security", None), "notify", None)
-    if not getattr(notify, "enabled", False):
-        # A stale target left behind after notifications were disabled must not
-        # confer operator tap authority.
-        return ""
-    if str(getattr(notify, "channel", "") or "").strip() != str(channel):
-        return ""
-    return str(getattr(notify, "target", "") or "").strip()
-
-
+# answers "who may talk to LEO here") is not enough to decide it. The shared
+# check binds the decision to the delivered chat and to the requester or the
+# operator; buttons and WhatsApp votes use exactly the same rule.
 def _schedule_tap_refusal(
     row: Any, *, settings: Any, channel: str, sender_id: str, chat_id: str,
 ) -> str | None:
-    """Why this sender may not decide this schedule card here, or None.
-
-    The tap must come back from a chat that actually received the card: the
-    origin chat, or the operator chat the notifier fell back to when the
-    origin could not be reached. Only the person who proposed the job or the
-    operator may answer it; the operator is exempt from the chat check because
-    a fallback/replay card legitimately lands in their DM. Anything without a
-    person requester or a configured operator identity fails closed, so a
-    channel allowlist alone can never decide someone else's job.
-    """
-    try:
-        metadata = json.loads(row["metadata"] or "{}")
-    except (TypeError, ValueError):
-        metadata = {}
-    if not isinstance(metadata, Mapping):
-        metadata = {}
-    sender = str(sender_id or "").strip().lower()
-    operator = _operator_identity(settings, channel).lower()
-    if operator and sender == operator:
-        return None
-    origin_target = str(metadata.get("origin_target") or "").strip()
-    delivered_target = str(metadata.get("delivered_target") or "").strip()
-    delivered_chats = {item for item in (origin_target, delivered_target) if item}
-    if not delivered_chats:
-        # A legacy row with no address cannot be bound to a chat. Deciding it
-        # from whichever allowlisted chat happens to hold the card would let a
-        # forwarded card be approved anywhere, so only the operator may.
-        return "Only the operator can decide this card"
-    if str(chat_id or "").strip() not in delivered_chats:
-        return "This card can only be decided in the chat it was sent to"
-    requester = str(row["requested_by"] or "").strip()
-    if not _is_person_principal(requester):
-        # No human to bind to (an operator/chat-actor card). The operator is
-        # the only allowed tapper; with no operator identity configured, fail
-        # closed rather than letting the channel allowlist decide.
-        return "Only the operator can decide this card"
-    allowed = {requester.lower()}
-    if operator:
-        allowed.add(operator)
-    if sender not in allowed:
-        return "Only the person who asked for this job can decide it"
-    return None
+    """Why this sender may not decide this schedule card here, or None."""
+    return schedule_decider_refusal(
+        requested_by=row["requested_by"],
+        metadata=row["metadata"],
+        settings=settings,
+        channel=channel,
+        sender=sender_id,
+        chats=(chat_id,),
+    )
 
 
 async def resolve_tap_id(parsed: Mapping[str, str]) -> str | None:
