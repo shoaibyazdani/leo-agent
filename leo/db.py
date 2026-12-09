@@ -505,6 +505,20 @@ CREATE INDEX IF NOT EXISTS idx_metrics_name_ts ON metrics(name, ts);
 CREATE TABLE IF NOT EXISTS kv (
   key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL
 );
+
+-- Ideas inbox (leo/ideas): proactive suggestions generated from read-only
+-- context. The operator decides, so status is durable and metadata carries
+-- dismissal preferences and snooze deadlines. Added idempotently for every
+-- existing database by the IF NOT EXISTS forms below.
+CREATE TABLE IF NOT EXISTS ideas (
+  id TEXT PRIMARY KEY, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+  origin TEXT NOT NULL, title TEXT NOT NULL, pitch TEXT NOT NULL,
+  prompt TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'new',
+  recurrence TEXT, conversation_id TEXT,
+  metadata TEXT NOT NULL DEFAULT '{}'
+);
+CREATE INDEX IF NOT EXISTS idx_ideas_status ON ideas(status, created_at);
+CREATE INDEX IF NOT EXISTS idx_ideas_origin ON ideas(origin, created_at);
 """
 
 # Execute schema statements one at a time instead of via ``executescript``.

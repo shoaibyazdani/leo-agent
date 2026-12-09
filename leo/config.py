@@ -1031,6 +1031,19 @@ class GoalsConfig(BaseModel):
     transcript_chars: int = Field(default=6_000, ge=500, le=50_000)
 
 
+class IdeasConfig(BaseModel):
+    """Bounds for the proactive Ideas inbox.
+
+    Generation is opt-in only in the sense that nothing runs on its own: a
+    pass needs an operator or scheduled trigger. ``max_open`` is the hard
+    ceiling on actionable ideas, so the inbox can never become an infinite
+    feed; accepting, dismissing or snoozing frees capacity.
+    """
+
+    enabled: bool = True
+    max_open: int = Field(default=20, ge=1, le=200)
+
+
 class Settings(BaseModel):
     app_name: str = "LEO"
     environment: str = "local"
@@ -1045,6 +1058,7 @@ class Settings(BaseModel):
     streaming: StreamingConfig = Field(default_factory=StreamingConfig)
     web_search: WebSearchConfig = Field(default_factory=WebSearchConfig)
     goals: GoalsConfig = Field(default_factory=GoalsConfig)
+    ideas: IdeasConfig = Field(default_factory=IdeasConfig)
     learning: LearningConfig = Field(default_factory=LearningConfig)
     memory: MemoryConfig = Field(default_factory=MemoryConfig)
     replay_pruning: ReplayPruningConfig = Field(default_factory=ReplayPruningConfig)
