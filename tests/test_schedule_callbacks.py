@@ -207,7 +207,7 @@ async def test_a_stranger_cannot_tap_a_schedule_card(env) -> None:
 
 async def test_a_member_who_did_not_ask_cannot_tap_even_if_allowlisted(env) -> None:
     """A channel allowlist is membership, not consent to someone else's job."""
-    card = await _card(env, requested_by=OWNER)
+    card = await _card(env, requested_by=OWNER, origin_target=OWNER)
 
     result = await handle_tap(
         "telegram", _tap(card, "once", sender=STRANGER), settings=env.settings,
@@ -221,6 +221,41 @@ async def test_a_member_who_did_not_ask_cannot_tap_even_if_allowlisted(env) -> N
         "SELECT status FROM approvals WHERE id=?", (card.approval_id,)
     )
     assert row["status"] == "pending"
+
+
+async def test_a_legacy_row_without_an_address_is_operator_only(env) -> None:
+    """A targetless card can be decided by the operator, never by a chat holder."""
+    card = await _card(env, requested_by=STRANGER)
+
+    result = await handle_tap(
+        "telegram", _tap(card, "once", sender=STRANGER), settings=env.settings,
+        permissions=env.permissions, adapters=env.adapters,
+        allowed=[OWNER, STRANGER],
+    )
+
+    assert result["ok"] is False
+    assert result["reason"] == "Only the operator can decide this card"
+
+
+async def test_a_disabled_notify_target_confers_no_operator_authority(env) -> None:
+    """A stale target left behind after disable must not make its owner an operator."""
+    card = await _card(env, requested_by="chat:web", origin_target=OWNER)
+    disabled = Settings()
+    disabled.security.notify.enabled = False
+    disabled.security.notify.channel = "telegram"
+    disabled.security.notify.target = OWNER
+    disabled.channels = ChannelsConfig(
+        policies={"telegram": {"mode": "allowlist", "allow": [OWNER]}}
+    )
+
+    result = await handle_tap(
+        "telegram", _tap(card, "once"), settings=disabled,
+        permissions=env.permissions, adapters=env.adapters,
+        allowed=[OWNER],
+    )
+
+    assert result["ok"] is False
+    assert result["reason"] == "Only the operator can decide this card"
 
 
 async def test_the_requester_can_tap_their_own_card(env) -> None:

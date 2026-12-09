@@ -131,6 +131,10 @@ def _is_person_principal(value: Any) -> bool:
 def _operator_identity(settings: Any, channel: str) -> str:
     """The operator's own sender identity on this channel, when configured."""
     notify = getattr(getattr(settings, "security", None), "notify", None)
+    if not getattr(notify, "enabled", False):
+        # A stale target left behind after notifications were disabled must not
+        # confer operator tap authority.
+        return ""
     if str(getattr(notify, "channel", "") or "").strip() != str(channel):
         return ""
     return str(getattr(notify, "target", "") or "").strip()
@@ -162,7 +166,12 @@ def _schedule_tap_refusal(
     origin_target = str(metadata.get("origin_target") or "").strip()
     delivered_target = str(metadata.get("delivered_target") or "").strip()
     delivered_chats = {item for item in (origin_target, delivered_target) if item}
-    if delivered_chats and str(chat_id or "").strip() not in delivered_chats:
+    if not delivered_chats:
+        # A legacy row with no address cannot be bound to a chat. Deciding it
+        # from whichever allowlisted chat happens to hold the card would let a
+        # forwarded card be approved anywhere, so only the operator may.
+        return "Only the operator can decide this card"
+    if str(chat_id or "").strip() not in delivered_chats:
         return "This card can only be decided in the chat it was sent to"
     requester = str(row["requested_by"] or "").strip()
     if not _is_person_principal(requester):

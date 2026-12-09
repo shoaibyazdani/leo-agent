@@ -1039,6 +1039,40 @@ async def test_expired_notice_reaches_the_origin_chat_and_the_operator(monkeypat
 
 
 @pytest.mark.asyncio
+async def test_expiry_skips_an_origin_the_card_never_reached(monkeypatch) -> None:
+    """A fallback card only landed in the operator DM; don't tell the group."""
+    from leo import db
+
+    monkeypatch.setenv("LEO_DB_PATH", str(db.get_db_path()))
+    bus = EventBus(persist=False)
+    telegram = KeyboardAdapter()
+    whatsapp = KeyboardAdapter()
+    gateway = OriginGateway({"telegram": telegram, "whatsapp_web": whatsapp}, bus)
+    notifier = ApprovalNotifier(gateway, _settings(), events=bus)
+    assert notifier.start() is True
+
+    await _pending_approval("apr_exp_fallback", action="tool:shell")
+    await db.execute(
+        "UPDATE approvals SET metadata=? WHERE id=?",
+        (json.dumps({"delivered_target": "525083981"}), "apr_exp_fallback"),
+    )
+    await bus.emit(
+        "approval.expired",
+        approval_id="apr_exp_fallback",
+        action="tool:shell",
+        resource="/root/workspace",
+        risk="high",
+        origin_channel="telegram",
+        origin_target="-100123456",
+        origin_thread_id="61",
+    )
+
+    assert [target for target, _text in telegram.sent] == ["525083981"]
+    assert telegram.threads == [None]
+    assert whatsapp.sent == []
+
+
+@pytest.mark.asyncio
 async def test_failed_origin_delivery_falls_back_to_the_operator(monkeypatch) -> None:
     """A bot that lost the group must still reach the operator, not nobody."""
     from leo import db

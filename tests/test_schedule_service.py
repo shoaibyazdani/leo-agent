@@ -204,8 +204,10 @@ async def test_a_live_group_turn_announces_to_the_operator_not_the_origin(env, m
 
     assert out["status"] == "approval_required"
     assert presented == [(out["card"]["approval_id"], "telegram")]
-    # Exactly one notifier message, to the operator — never a duplicate group copy.
+    # Exactly one notifier message, to the operator — never a duplicate group copy,
+    # and never the group's forum thread (Telegram rejects a foreign thread).
     assert [target for target, _text in adapter.sent] == ["525083981"]
+    assert adapter.threads == [None]
     row = await db.fetchone(
         "SELECT metadata, shown_at FROM approvals WHERE id=?",
         (out["card"]["approval_id"],),
@@ -215,8 +217,8 @@ async def test_a_live_group_turn_announces_to_the_operator_not_the_origin(env, m
     assert metadata["delivered_target"] == "525083981"
 
 
-async def test_a_live_private_chat_announces_to_itself_once(env, monkeypatch):
-    """When the origin is the operator's own chat, the flow card is the only copy."""
+async def test_a_live_private_chat_announces_without_a_foreign_thread(env, monkeypatch):
+    """Origin == operator chat: still announce, but never with a foreign thread."""
     from leo.security.approval_cards import presenting_cards_via
 
     adapter = _RecordingAdapter()
@@ -229,11 +231,14 @@ async def test_a_live_private_chat_announces_to_itself_once(env, monkeypatch):
         out = await env.service.create(
             {"name": "water", "schedule": "every day at 8am", "prompt": "Drink water."},
             actor="525083981",
-            turn=_telegram_turn(target="525083981", thread_id=None),
+            turn=_telegram_turn(target="525083981", thread_id="61"),
         )
 
     assert out["status"] == "approval_required"
-    assert adapter.sent == [], "the flow card is the only message in that chat"
+    # The presenter may fail; the announcement must still go out, and a thread
+    # that belongs to no group topic must not be attached to the DM.
+    assert [target for target, _text in adapter.sent] == ["525083981"]
+    assert adapter.threads == [None]
 
 
 async def test_incapable_surface_leaves_a_t3_job_pending(env):

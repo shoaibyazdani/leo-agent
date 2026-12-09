@@ -353,6 +353,10 @@ class ApprovalNotifier:
 
     async def _on_expired(self, event: Event) -> None:
         """Announce a timed-out card; this handler never resolves anything."""
+        import json
+
+        from .. import db  # local import: the notifier is imported before db
+
         resolved = self._resolved()
         if resolved is None:
             return
@@ -362,17 +366,43 @@ class ApprovalNotifier:
         origin_channel = str(payload.get("origin_channel") or "").strip()
         origin_target = str(payload.get("origin_target") or "").strip()
         origin_thread = str(payload.get("origin_thread_id") or "") or None
+        approval_id = str(payload.get("approval_id") or "")
+        # A card that never reached the origin (the notifier fell back to the
+        # operator DM) must not get an expiry notice there: that chat would be
+        # told about a card it never saw. Delivered address and presentation
+        # are the facts, not the proposal's origin.
+        delivered_target = ""
+        presented_surface = ""
+        if approval_id:
+            try:
+                row = await db.fetchone(
+                    "SELECT metadata, shown_at, presented_surface FROM approvals WHERE id=?",
+                    (approval_id,),
+                )
+            except Exception:  # noqa: BLE001 - a lookup must not stop the notice
+                row = None
+            if row is not None:
+                try:
+                    metadata = json.loads(row["metadata"] or "{}")
+                except (TypeError, ValueError):
+                    metadata = {}
+                if isinstance(metadata, Mapping):
+                    delivered_target = str(metadata.get("delivered_target") or "").strip()
+                presented_surface = str(row["presented_surface"] or "") if row["shown_at"] else ""
+        origin_landed = bool(origin_channel and origin_target) and (
+            not delivered_target
+            or delivered_target == origin_target
+            or (presented_surface and presented_surface == origin_channel)
+        )
         destinations: list[tuple[str, str, str | None]] = []
-        if origin_channel and origin_target:
+        if origin_landed:
             # The chat that saw the ask should also see that it lapsed, even
-            # when it cannot carry buttons. Sending only to the operator left
-            # the originating conversation waiting for a card that was gone.
+            # when it cannot carry buttons.
             destinations.append((origin_channel, origin_target, origin_thread))
         if (operator_channel, operator_target) not in {
             (item[0], item[1]) for item in destinations
         }:
             destinations.append((operator_channel, operator_target, None))
-        sent = False
         for channel, target, thread_id in destinations:
             try:
                 adapter = self.gateway._adapter(channel)  # noqa: SLF001 - same package
@@ -380,7 +410,7 @@ class ApprovalNotifier:
                     adapter, target, text, None,
                     plain=(channel == "telegram"), thread_id=thread_id,
                 )
-                sent = True
+                self._sent += 1
             except Exception as exc:  # noqa: BLE001 - an announcement must never break a turn
                 self._failed += 1
                 _LOG.warning("approval expiry notice failed", extra={
@@ -388,8 +418,6 @@ class ApprovalNotifier:
                     "approval_id": payload.get("approval_id"),
                     "error": str(exc),
                 })
-        if sent:
-            self._sent += 1
 
     # -- handler -----------------------------------------------------------
     async def _card_presented(self, approval_id: str) -> bool:
@@ -636,19 +664,32 @@ class ApprovalNotifier:
             and origin_target
             and self._answerable(origin_channel)
         )
+        announcement_to_operator = False
         if flow_presents:
             # The live turn's flow presenter already sends the full tappable
             # card to the origin chat. A second, buttonless copy there would
-            # bury the operator's announcement, so this event only announces
-            # to the operator (and is skipped when the origin is that chat).
-            if (origin_channel, origin_target) == (operator_channel, operator_target):
-                self._skipped += 1
-                return
+            # bury the operator's announcement, so this event announces to the
+            # operator instead. It still announces even when the origin is the
+            # operator's own chat: a presenter failure must never leave the
+            # job silent everywhere.
             channel, target, origin_notice = operator_channel, operator_target, None
+            announcement_to_operator = True
         else:
             channel, target, origin_notice = self._destination_for(
                 payload, operator_channel, operator_target
             )
+        # A forum thread belongs to the origin chat. Sending it with an
+        # operator-DM destination makes Telegram reject the message with
+        # "message thread not found", which used to drop the announcement
+        # entirely. Only carry the thread when the destination IS the origin.
+        destination_thread = None
+        if (
+            not announcement_to_operator
+            and origin_target
+            and str(channel) == origin_channel
+            and str(target) == origin_target
+        ):
+            destination_thread = str(payload.get("origin_thread_id") or "") or None
         answerable = self._answerable(channel)
         if is_schedule_kind(kind):
             # A schedule decision is only valid once the full card reached a
@@ -736,7 +777,7 @@ class ApprovalNotifier:
                 # Markdown interpretation of a classifier reason, and the
                 # lossless splitter for a long one.
                 plain=(channel == "telegram"),
-                thread_id=str(payload.get("origin_thread_id") or "") or None,
+                thread_id=destination_thread,
             )
             delivered_channel, delivered_target = channel, target
         except Exception as exc:  # noqa: BLE001 - never break the requesting call
