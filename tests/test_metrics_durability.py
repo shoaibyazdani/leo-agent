@@ -244,3 +244,114 @@ async def test_windowed_queries_use_the_timestamp_indexes(seeded_metrics) -> Non
     )
     detail = " ".join(str(row["detail"]) for row in plan)
     assert "USING INDEX" in detail
+
+
+# -- /metrics keyset pagination cursors ---------------------------------------
+
+async def _metrics_app():
+    """A bare app: metrics() only touches the db module and its own settings."""
+    from leo.config import Settings
+    from leo.core import LeoApp
+
+    app = LeoApp.__new__(LeoApp)
+    app.settings = Settings()
+    return app
+
+
+async def test_metrics_first_page_and_next_cursor() -> None:
+    for index in range(5):
+        await _seed_metric(f"m{index}", f"2026-01-01T00:00:0{index + 1}+00:00")
+    app = await _metrics_app()
+    first = await app.metrics(limit=2)
+    # Newest-first, bounded by limit, with a cursor because more rows remain.
+    assert [m["name"] for m in first["metrics"]] == ["m4", "m3"]
+    assert first["next_cursors"]["metrics"]
+    assert len(first["metrics"]) == 2
+
+
+async def test_metrics_next_page_walks_to_the_end() -> None:
+    for index in range(5):
+        await _seed_metric(f"m{index}", f"2026-01-01T00:00:0{index + 1}+00:00")
+    app = await _metrics_app()
+    seen: list[str] = []
+    cursor = None
+    pages = 0
+    while True:
+        report = await app.metrics(limit=2, cursors={"metrics": cursor})
+        seen.extend(m["name"] for m in report["metrics"])
+        pages += 1
+        cursor = report["next_cursors"]["metrics"]
+        if cursor is None:
+            break
+    assert pages == 3
+    assert seen == ["m4", "m3", "m2", "m1", "m0"]  # each row exactly once
+    # End of data: the last page is short and its cursor is null.
+    assert len(report["metrics"]) == 1 and report["next_cursors"]["metrics"] is None
+
+
+async def test_metrics_end_of_data_has_no_cursor() -> None:
+    await _seed_metric("only", "2026-01-01T00:00:01+00:00")
+    app = await _metrics_app()
+    report = await app.metrics(limit=10)
+    assert [m["name"] for m in report["metrics"]] == ["only"]
+    assert report["next_cursors"]["metrics"] is None
+
+
+async def test_metrics_invalid_cursor_is_a_value_error() -> None:
+    app = await _metrics_app()
+    with pytest.raises(ValueError, match="malformed metrics cursor"):
+        await app.metrics(cursors={"metrics": "not-a-cursor"})
+    # A cursor for one section must not be accepted by another.
+    good = app.encode_metrics_cursor("metrics", "2026-01-01T00:00:01+00:00", 1)
+    with pytest.raises(ValueError, match="not 'tool_calls'"):
+        await app.metrics(cursors={"tool_calls": good})
+    # An unknown section is rejected, not ignored.
+    with pytest.raises(ValueError, match="unknown metrics section"):
+        await app.metrics(cursors={"nope": good})
+
+
+async def test_metrics_limit_is_clamped_and_validated() -> None:
+    app = await _metrics_app()
+    report = await app.metrics(limit=999_999)
+    assert report["window"]["limit"] == app._METRICS_MAX_LIMIT
+    with pytest.raises(ValueError, match="limit must be >= 1"):
+        await app.metrics(limit=0)
+    with pytest.raises(ValueError, match="limit must be an integer"):
+        await app.metrics(limit="lots")  # type: ignore[arg-type]
+
+
+async def test_metrics_cursor_is_stable_with_equal_timestamps() -> None:
+    moment = "2026-01-01T00:00:01+00:00"
+    for index in range(4):
+        await _seed_metric(f"tie{index}", moment)
+    app = await _metrics_app()
+    first = await app.metrics(limit=2)
+    assert [m["name"] for m in first["metrics"]] == ["tie3", "tie2"]  # id DESC
+    second = await app.metrics(limit=2, cursors={"metrics": first["next_cursors"]["metrics"]})
+    assert [m["name"] for m in second["metrics"]] == ["tie1", "tie0"]
+    assert second["next_cursors"]["metrics"] is None
+
+
+async def test_metrics_api_pages_with_cursors(offline_app) -> None:
+    from httpx import ASGITransport, AsyncClient
+
+    from leo.interfaces.api import api as app_api
+
+    for index in range(3):
+        await _seed_metric(f"m{index}", f"2026-01-01T00:00:0{index + 1}+00:00")
+    transport = ASGITransport(app=app_api)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        first = await client.get("/metrics", params={"limit": 2})
+        assert first.status_code == 200
+        body = first.json()
+        assert len(body["metrics"]) == 2 and body["next_cursors"]["metrics"]
+        second = await client.get(
+            "/metrics",
+            params={"limit": 2, "cursor_metrics": body["next_cursors"]["metrics"]},
+        )
+        assert second.status_code == 200
+        assert [m["name"] for m in second.json()["metrics"]] == ["m0"]
+        assert second.json()["next_cursors"]["metrics"] is None
+        bad = await client.get("/metrics", params={"cursor": "not-a-cursor"})
+        assert bad.status_code == 400
+        assert "metrics cursor" in bad.text

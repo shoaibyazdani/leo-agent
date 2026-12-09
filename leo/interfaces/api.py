@@ -1871,14 +1871,28 @@ async def metrics(
     after: str | None = None,
     before: str | None = None,
     limit: int = 500,
+    cursor: str | None = None,
+    cursor_metrics: str | None = None,
+    cursor_model_usage: str | None = None,
+    cursor_tool_calls: str | None = None,
 ) -> dict[str, Any]:
-    """Durable metrics with optional keyset windowing (``?after=``/``?before=``).
+    """Durable metrics with optional keyset windowing and pagination cursors.
 
-    The bounds are exclusive ISO-8601 timestamps applied to each section's own
-    timestamp column; a bad one is a 400, not a silently ignored filter.
+    ``after``/``before`` are exclusive ISO-8601 bounds. ``cursor`` applies to
+    every section; ``cursor_<section>`` overrides it for one section. Each
+    section's ``next_cursors`` entry in the response is an opaque token for
+    the following page, or null once that section is exhausted. A bad bound or
+    cursor is a 400, never a silently ignored filter or a full scan.
     """
+    cursors = {
+        "metrics": cursor_metrics or cursor,
+        "model_usage": cursor_model_usage or cursor,
+        "tool_calls": cursor_tool_calls or cursor,
+    }
     try:
-        return await get_app().metrics(after=after, before=before, limit=limit)
+        return await get_app().metrics(
+            after=after, before=before, limit=limit, cursors=cursors
+        )
     except ValueError as exc:
         raise HTTPException(400, str(exc))
 

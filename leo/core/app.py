@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import binascii
 import json
 import math
 import os
@@ -7130,14 +7131,73 @@ class LeoApp:
                 report["tool_counters"] = counters.snapshot()
         return report
 
+    # Each metrics section is an append-only time series ordered newest-first
+    # by ``(timestamp, id)``; ``id`` is the table's monotonic rowid and breaks
+    # ties between rows written in the same instant. A cursor carries the
+    # section's last ``(timestamp, id)`` key, so the next page is a pure
+    # keyset seek (no OFFSET) that stays correct even as rows are inserted.
+    _METRICS_SECTIONS: dict[str, tuple[str, str, str]] = {
+        "metrics": ("metrics", "ts", "id"),
+        "model_usage": ("model_usage", "ts", "id"),
+        "tool_calls": ("tool_calls", "created_at", "rowid"),
+    }
+    _METRICS_DEFAULT_LIMIT = 500
+    _METRICS_MAX_LIMIT = 5000
+    _METRICS_CURSOR_VERSION = 1
+
+    @classmethod
+    def encode_metrics_cursor(cls, section: str, ts: str, seq: int) -> str:
+        """Encode one section's ``(timestamp, id)`` keyset as an opaque token.
+
+        The section name is inside the token so a cursor from one series is
+        rejected for another instead of silently seeking to a meaningless key.
+        """
+        raw = json.dumps(
+            {"v": cls._METRICS_CURSOR_VERSION, "s": section, "t": ts, "i": int(seq)},
+            separators=(",", ":"),
+            sort_keys=True,
+        ).encode("utf-8")
+        return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+    @classmethod
+    def decode_metrics_cursor(cls, cursor: str, section: str) -> tuple[str, int]:
+        """Decode a cursor for *section*, raising ``ValueError`` when it is not one.
+
+        Malformed, foreign, version-mismatched and wrong-section tokens all
+        fail loudly: a cursor must never degrade into an unbounded full scan.
+        """
+        if not isinstance(cursor, str) or not cursor or len(cursor) > 512:
+            raise ValueError("malformed metrics cursor")
+        try:
+            padded = cursor + "=" * (-len(cursor) % 4)
+            raw = base64.b64decode(padded, altchars=b"-_", validate=True)
+            value = json.loads(raw.decode("utf-8"))
+        except (binascii.Error, UnicodeDecodeError, json.JSONDecodeError, TypeError) as exc:
+            raise ValueError("malformed metrics cursor") from exc
+        if not isinstance(value, dict) or set(value) != {"v", "s", "t", "i"}:
+            raise ValueError("malformed metrics cursor")
+        if value["v"] != cls._METRICS_CURSOR_VERSION:
+            raise ValueError("unsupported metrics cursor version")
+        if value["s"] != section:
+            raise ValueError(
+                f"metrics cursor is for section {value['s']!r}, not {section!r}"
+            )
+        ts, seq = value["t"], value["i"]
+        if not isinstance(ts, str) or not ts:
+            raise ValueError("malformed metrics cursor")
+        if not isinstance(seq, int) or isinstance(seq, bool) or seq <= 0:
+            raise ValueError("malformed metrics cursor")
+        return ts, seq
+
     async def metrics(
         self,
         *,
         after: str | None = None,
         before: str | None = None,
         limit: int = 500,
+        cursors: Mapping[str, str | None] | None = None,
     ) -> dict[str, Any]:
-        """Durable metrics slices with optional keyset windowing.
+        """Durable metrics slices with optional keyset windowing and cursors.
 
         ``after``/``before`` are exclusive ISO-8601 bounds — any offset or the
         ``Z`` form is accepted; bounds are compared as parsed instants, not
@@ -7147,7 +7207,24 @@ class LeoApp:
         newest-``limit`` snapshot. The bounds are validated here and
         ValueError propagates so the API layer answers 400 instead of
         silently ignoring a typo.
+
+        ``cursors`` maps a section name (``metrics``, ``model_usage``,
+        ``tool_calls``) to the opaque ``next_cursor`` a previous call returned
+        for that section. Each section pages independently newest-first; the
+        response's ``next_cursors`` carries ``None`` for every section that has
+        reached the end of its data. A cursor that is malformed, from another
+        section or from an unknown section raises ValueError.
         """
+        if cursors is not None and not isinstance(cursors, Mapping):
+            raise ValueError("cursors must be a mapping of section name to cursor")
+        requested = {k: v for k, v in (cursors or {}).items() if v is not None}
+        unknown = sorted(set(requested) - set(self._METRICS_SECTIONS))
+        if unknown:
+            raise ValueError(f"unknown metrics section(s): {', '.join(unknown)}")
+        keysets = {
+            section: self.decode_metrics_cursor(token, section)
+            for section, token in requested.items()
+        }
         normalized: dict[str, str] = {}
         for name, bound in (("after", after), ("before", before)):
             if bound is None:
@@ -7171,9 +7248,15 @@ class LeoApp:
             # '.000000' would sort an exact-second stored row ('...02+00:00')
             # before an equal-instant upper bound and wrongly include it.
             normalized[name] = parsed.astimezone(UTC).isoformat()
-        limit = max(1, min(int(limit), 5000))
+        try:
+            limit = int(limit)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("limit must be an integer") from exc
+        if limit < 1:
+            raise ValueError("limit must be >= 1")
+        limit = min(limit, self._METRICS_MAX_LIMIT)
 
-        def window(column: str) -> tuple[str, list[Any]]:
+        def window(column: str, id_column: str, section: str) -> tuple[str, list[Any]]:
             # Plain predicates on the bare column so idx_usage_ts and
             # idx_tool_calls_created stay usable — wrapping the column in
             # julianday() turned every windowed /metrics request into a scan
@@ -7184,36 +7267,64 @@ class LeoApp:
                 if bound is not None:
                     clauses.append(f"{column} {op} ?")
                     params.append(bound)
+            keyset = keysets.get(section)
+            if keyset is not None:
+                # Same totality as the ORDER BY below: strictly older rows, or
+                # an equal timestamp with a smaller id. No OFFSET anywhere.
+                clauses.append(
+                    f"({column} < ? OR ({column} = ? AND {id_column} < ?))"
+                )
+                params.extend([keyset[0], keyset[0], keyset[1]])
             return (" AND " + " AND ".join(clauses) if clauses else ""), params
 
-        m_where, m_params = window("ts")
-        u_where, u_params = window("ts")
-        c_where, c_params = window("created_at")
+        m_where, m_params = window("ts", "id", "metrics")
+        u_where, u_params = window("ts", "id", "model_usage")
+        c_where, c_params = window("created_at", "rowid", "tool_calls")
+        # Fetch one extra row per section: its presence is what proves there is
+        # another page, so the last page returns a null next cursor.
+        probe = limit + 1
         rows = await db.fetchall(
-            f"SELECT name, value, labels, ts FROM metrics WHERE 1=1{m_where} "
-            f"ORDER BY ts DESC LIMIT ?",
-            [*m_params, limit],
+            f"SELECT id AS seq, name, value, labels, ts FROM metrics WHERE 1=1{m_where} "
+            f"ORDER BY ts DESC, id DESC LIMIT ?",
+            [*m_params, probe],
         )
         usage = await db.fetchall(
-            f"SELECT provider, model, input_tokens, output_tokens, cost, "
+            f"SELECT id AS seq, provider, model, input_tokens, output_tokens, cost, "
             f"latency_ms, success, ts FROM model_usage WHERE 1=1{u_where} "
-            f"ORDER BY ts DESC LIMIT ?",
-            [*u_params, limit],
+            f"ORDER BY ts DESC, id DESC LIMIT ?",
+            [*u_params, probe],
         )
         tool_calls = await db.fetchall(
-            f"SELECT tool, risk, decision, success, duration_ms, created_at "
+            f"SELECT rowid AS seq, tool, risk, decision, success, duration_ms, created_at "
             f"FROM tool_calls WHERE 1=1{c_where} "
-            f"ORDER BY created_at DESC LIMIT ?",
-            [*c_params, limit],
+            f"ORDER BY created_at DESC, rowid DESC LIMIT ?",
+            [*c_params, probe],
         )
         # Durable per-tool totals across restarts. Read from SQLite (not the
         # in-memory cache) so a second worker's calls are included; the raw
         # rows above are the per-call audit trail and stay windowed.
         tool_counter_totals = await durable_tool_counters()
+        next_cursors: dict[str, str | None] = {}
+        sections: dict[str, list[dict[str, Any]]] = {}
+        for section, result in (
+            ("metrics", rows), ("model_usage", usage), ("tool_calls", tool_calls)
+        ):
+            has_more = len(result) > limit
+            page = result[:limit]
+            sections[section] = [
+                {k: v for k, v in dict(row).items() if k != "seq"} for row in page
+            ]
+            if has_more and page:
+                last = page[-1]
+                ts = str(last["ts"] if section != "tool_calls" else last["created_at"])
+                next_cursors[section] = self.encode_metrics_cursor(
+                    section, ts, int(last["seq"])
+                )
+            else:
+                next_cursors[section] = None
         return {
-            "metrics": [dict(r) for r in rows],
-            "model_usage": [dict(r) for r in usage],
-            "tool_calls": [dict(r) for r in tool_calls],
+            **sections,
             "tool_counters": tool_counter_totals,
+            "next_cursors": next_cursors,
             "window": {"after": after, "before": before, "limit": limit},
         }
