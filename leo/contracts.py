@@ -350,12 +350,10 @@ class TurnContext(BaseModel):
     origin: str | None = None
     # Provenance class: chat/api/gateway/agent/operator/scheduled/unattended.
     source: str = "chat"
-    # Trusted nesting depth of the turn: 0 for a turn the human started, 1 for
-    # a subagent it spawned, 2 for that subagent's child. It is set by the agent
-    # engine when it delegates and is copied onto every ToolCall through
-    # tool_fields() (see ``ToolCall.agent_depth``); a request body or tool
-    # argument can never set it.
-    agent_depth: int = 0
+    # Delegation depth is NOT a turn field: the engine records it on the
+    # ToolCall it builds (see ``ToolCall.agent_depth``), keyed off the agent's
+    # own context depth. tool_fields() deliberately does not carry it, so a
+    # call built here cannot claim a depth it was not given.
     # The operator's own message for this turn, when a live user turn has one.
     # Filled only at an entry point that received it (never from model output,
     # tool results or fetched pages). Generated prompts - goals, schedules,
@@ -390,9 +388,6 @@ class TurnContext(BaseModel):
             "conversation_id": self.conversation_id,
             "thread_id": self.thread_id,
             "capabilities": self.capabilities.model_dump(mode="json"),
-            # Trusted delegation depth, so a tool sees the same value whether
-            # it reads the call or the turn.
-            "agent_depth": max(0, int(self.agent_depth or 0)),
         }
 
 
