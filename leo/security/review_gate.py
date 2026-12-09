@@ -491,9 +491,23 @@ class PreActionReview:
         if not callable(evaluate):
             return None
         payload = {
+            # The real policy layer (leo/security/policy.py) takes
+            # (action_class, resource, context); classify first so the review
+            # and the permission manager always agree on the class.
+            "action_class": self._action_class(module, f"tool:{request.tool}", request),
+            "resource": request.resource,
+            "context": {
+                "risk": request.risk,
+                "settings": self.settings,
+                "actor": request.actor,
+                "action": f"tool:{request.tool}",
+                "grant_action": f"tool:{request.tool}",
+                "source": request.source,
+                "task_id": request.task_id,
+            },
+            # Legacy aliases kept for a policy layer with a different shape.
             "action": f"tool:{request.tool}",
             "tool": request.tool,
-            "resource": request.resource,
             "risk": request.risk,
             "arguments": dict(request.arguments),
             "actor": request.actor,
@@ -515,6 +529,17 @@ class PreActionReview:
                 "ask", "action policy could not be evaluated; human approval required"
             )
         return self._policy_outcome(outcome)
+
+    @staticmethod
+    def _action_class(module: Any, action: str, request: ReviewRequest) -> str:
+        """Use the policy layer's own classifier when it has one."""
+        classify = getattr(module, "classify_action", None)
+        if callable(classify):
+            try:
+                return str(classify(action, {"resource": request.resource}))
+            except Exception:  # noqa: BLE001 - fall back to the raw action name
+                pass
+        return action
 
     @staticmethod
     def _bind_policy_call(
@@ -571,6 +596,10 @@ class PreActionReview:
             )
             reason = getattr(outcome, "reason", None)
         normalised = _normalise_verdict(verdict)
+        if str(getattr(verdict, "value", verdict) or "").strip().lower() == "default":
+            # No policy row for this class: the ordinary tier decides, so the
+            # review has no objection to add.
+            return None
         if normalised is None:
             return _static(
                 "ask",
