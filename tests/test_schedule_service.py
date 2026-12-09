@@ -1704,7 +1704,9 @@ async def test_a_url_monitor_cannot_become_a_script_monitor_without_a_card(env, 
     stored = json.loads(row["config"])
     assert (stored.get("execution") or {}).get("monitor") == "https://example.com/feed"
     consent = stored.get("consent") or {}
-    assert (consent.get("fingerprint") or {}).get("monitor") == "url"
+    assert (consent.get("fingerprint") or {}).get("monitor") == (
+        "url:https://example.com/feed"
+    )
 
 
 async def test_a_non_raising_edit_is_isolated_from_todays_origin(env):
@@ -1761,6 +1763,60 @@ async def test_a_squatted_name_ends_the_approved_card_honestly(env):
     assert proposal["status"] == "expired"
     # The grant inserted before the failed commit does not survive it.
     assert await db.fetchall("SELECT id FROM approval_grants") == []
+
+
+async def test_a_preexisting_grant_survives_a_duplicate_name_decline(env):
+    """A squatted create must not destroy a grant the human earned earlier."""
+    first = await env.service.create(
+        {"name": "granted", "schedule": "1h", "prompt": "a"},
+        actor="chat:web", turn=_chat("tui"),
+    )
+    resolved = await _resolve(
+        env, first["approval_id"], choice="session",
+        digest=first["card"]["proposal_digest"],
+    )
+    assert resolved.grant_id
+    earned = resolved.grant_id
+
+    second = await env.service.create(
+        {"name": "squat-grant", "schedule": "1h", "prompt": "Check."},
+        actor="chat:web", turn=_chat("tui"),
+    )
+    await db.execute(
+        "INSERT INTO schedules(id,name,kind,expression,payload,enabled,next_run_at,"
+        "created_at,status) VALUES(?,?,?,?,?,?,?,?,?)",
+        (
+            "squatter-grant", "squat-grant", "interval", "3600", "{}", 1,
+            NOW.isoformat(), NOW.isoformat(), "active",
+        ),
+    )
+    declined = await _resolve(
+        env, second["approval_id"], choice="session",
+        digest=second["card"]["proposal_digest"],
+    )
+    assert declined.status == "expired"
+    assert declined.decline_message == DECLINE_MESSAGES["duplicate_name"]
+    # The pre-existing grant was reused, not created by this call: keep it.
+    assert await db.fetchone(
+        "SELECT id FROM approval_grants WHERE id=?", (earned,)
+    ) is not None
+
+
+async def test_a_rename_collision_ends_the_edit_card_honestly(env):
+    await _create_operator(env, name="alpha", schedule="1h", prompt="a")
+    pending = await env.service.update(
+        name="alpha", arguments={"name": "beta"},
+        actor="chat:web", turn=_chat("tui"),
+    )
+    assert pending["card"] is not None
+    await _create_operator(env, name="beta", schedule="1h", prompt="b")
+    resolved = await _resolve(
+        env, pending["approval_id"], choice="once",
+        digest=pending["card"]["proposal_digest"],
+    )
+    assert resolved.status == "expired" and resolved.allowed is False
+    assert resolved.decline_message == DECLINE_MESSAGES["duplicate_name"]
+    assert await db.fetchone("SELECT id FROM schedules WHERE name='alpha'") is not None
 
 
 async def test_an_internal_agent_principal_cannot_resolve_a_schedule_card(env):
