@@ -236,7 +236,12 @@ Details and evidence: deep research synthesis.
   databases or hosts: run one scheduler per database. Run `/schedule status`
   to see the current holder.
 - Recovery never replays workers by design; interrupted tasks become READY or
-  BLOCKED for explicit continuation.
+  BLOCKED for explicit continuation. `leo task blocked` (and `/tasks blocked`,
+  `task_blocked`) lists them with reason, last error, attempts and age, and
+  `leo task continue <id> --reason ...` (and `/tasks continue`, `task_continue`)
+  resumes one with a new worker run, recording the actor and reason on the task
+  and in `audit_log`. Continuation refuses active or terminal tasks and needs a
+  registered worker; nothing is replayed implicitly.
 - No Docker available, so OS-level sandboxing is not used; path/permission
   checks and audit logs are the enforcement boundary.
 - Research findings on upstream ecosystems are timestamped 2026-11-18 and can

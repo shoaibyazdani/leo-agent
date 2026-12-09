@@ -1307,6 +1307,17 @@ class DurableTaskEngine:
             "metadata": dict(task.metadata),
         }
 
+    async def resolve_worker(self, task_id: str, worker: Worker | None = None) -> Worker | None:
+        """Return the worker that would run ``task_id``, or None if none is registered.
+
+        Read-only: resolving never claims or dispatches the task. Explicit
+        continuation uses it so a worker is only chosen, never started, here.
+        """
+        if worker is not None:
+            return worker
+        task = await self._load(task_id)
+        return self._resolve_worker(task)
+
     def _resolve_worker(self, task: TaskRecord) -> Worker | None:
         candidates: list[str] = []
         if task.owner_agent:
@@ -1720,3 +1731,131 @@ class DurableTaskEngine:
         if recovered:
             self._log.info("recovered stranded tasks", extra={"count": len(recovered), "source": source})
         return recovered
+
+    # ------------------------------------------------------------------
+    # Explicit continuation of recovered (BLOCKED/READY) tasks
+    # ------------------------------------------------------------------
+    #: Statuses an operator may continue by hand. Anything active is already
+    #: running and anything terminal is absorbing; neither is continuable.
+    _CONTINUABLE = frozenset({TaskStatus.BLOCKED, TaskStatus.READY})
+
+    @staticmethod
+    def _age_seconds(task: TaskRecord, now: datetime | None = None) -> float | None:
+        basis = _parse_timestamp(task.updated_at) or _parse_timestamp(task.created_at)
+        if basis is None:
+            return None
+        return max(0.0, ((now or datetime.now(timezone.utc)) - basis).total_seconds())
+
+    async def blocked_tasks(self, limit: int = 100) -> list[dict[str, Any]]:
+        """Project BLOCKED/READY tasks for an operator deciding what to continue.
+
+        Read-only: this never moves a task or starts a worker. Each entry carries
+        the recovery reason, the last recorded error, the attempt count and the
+        age since the row last changed.
+        """
+        if limit <= 0:
+            return []
+        rows = await db.fetchall(
+            "SELECT * FROM tasks WHERE status IN ('blocked','ready') "
+            "ORDER BY updated_at ASC, created_at ASC LIMIT ?",
+            (limit,),
+        )
+        now = datetime.now(timezone.utc)
+        entries: list[dict[str, Any]] = []
+        for row in rows:
+            task = await self._reconcile(_row_to_task(row))
+            metadata = task.metadata or {}
+            entries.append(
+                {
+                    "task_id": task.id,
+                    "objective": task.objective,
+                    "status": task.status.value,
+                    "reason": metadata.get("recovery_reason")
+                    or metadata.get("blocked_reason")
+                    or "",
+                    "last_error": metadata.get("last_error")
+                    or (task.errors[-1] if task.errors else None),
+                    "attempts": task.retry_count,
+                    "error_count": len(task.errors),
+                    "age_seconds": self._age_seconds(task, now),
+                    "owner_agent": task.owner_agent,
+                    "updated_at": task.updated_at,
+                }
+            )
+        return entries
+
+    async def continue_task(
+        self,
+        task_id: str,
+        *,
+        actor: str,
+        reason: str,
+        worker: Worker | None = None,
+    ) -> TaskRecord:
+        """Explicitly resume a BLOCKED/READY task with a new worker run.
+
+        This is the only path that turns a recovered task back into work, and it
+        is never taken implicitly: the caller names the actor and the reason,
+        both are recorded durably on the task row (metadata + history) and in
+        ``audit_log``, and the worker runs through the normal atomic claim.
+
+        Continuation requires a worker. ``worker=None`` resolves the registered
+        worker for the task; if none is registered the call refuses instead of
+        silently leaving the task READY (never an implicit dispatch). Active
+        (RUNNING/WAITING/VERIFYING/...) and terminal tasks are refused.
+        """
+        actor = str(actor or "").strip()
+        reason = str(reason or "").strip()
+        if not actor:
+            raise ValueError("continuation requires an actor")
+        if not reason:
+            raise ValueError("continuation requires a reason")
+        task = await self._load(task_id)
+        if task.status.terminal:
+            raise ValueError(f"cannot continue terminal task: {task.status.value}")
+        if task.cancellation_requested:
+            raise ValueError("cannot continue a task whose cancellation was requested")
+        if task.status not in self._CONTINUABLE:
+            raise ValueError(
+                f"cannot continue active task: {task.status.value}; "
+                "only blocked/ready tasks are continuable"
+            )
+        resolved = worker if worker is not None else self._resolve_worker(task)
+        if resolved is None:
+            raise ValueError(
+                "no worker registered for this task; register one or pass worker explicitly"
+            )
+        previous = task.status.value
+        record = {
+            "at": utcnow(),
+            "actor": actor,
+            "reason": reason,
+            "from_status": previous,
+        }
+        metadata = dict(task.metadata)
+        continuation = metadata.get("continuation")
+        metadata["continuation"] = (
+            [*continuation, record] if isinstance(continuation, list) else [record]
+        )
+        metadata["continued_by"] = actor
+        metadata["continued_at"] = record["at"]
+        metadata["continuation_reason"] = reason
+        task.metadata = metadata
+        _history(task, "continued", actor=actor, reason=reason, **{"from": previous})
+        await self._save(task)
+        await self._emit("task.continued", task, actor=actor, reason=reason, from_status=previous)
+        await db.execute(
+            "INSERT INTO audit_log(ts,actor,action,resource,risk,decision,reason,metadata) "
+            "VALUES(?,?,?,?,?,?,?,?)",
+            (
+                record["at"],
+                actor,
+                "task.continue",
+                task.id,
+                "medium",
+                "allowed",
+                reason[:500],
+                _dumps({"from_status": previous, "objective": task.objective})[:2000],
+            ),
+        )
+        return await self.run(task_id, resolved)

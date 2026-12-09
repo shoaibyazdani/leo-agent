@@ -804,6 +804,32 @@ def task_cancel(task_id: str) -> None:
     show({"cancelled": cancelled})
 
 
+@task_app.command("blocked")
+def task_blocked(limit: int = 100) -> None:
+    """List BLOCKED/READY tasks with reason, last error, attempts and age."""
+    show(run(lambda: ready().tasks.blocked_tasks(limit=limit)))
+
+
+@task_app.command("continue")
+def task_continue(task_id: str, reason: str = typer.Option(..., "--reason", help="why this task is resumed")) -> None:
+    """Explicitly resume a BLOCKED/READY task with a new worker run."""
+    async def _continue() -> dict:
+        tasks = ready().tasks
+        worker = await tasks.resolve_worker(task_id)
+        if worker is None:
+            raise RuntimeError(
+                f"no worker registered for task {task_id}; continuation never replays implicitly"
+            )
+        task = await tasks.continue_task(
+            task_id, actor="operator:cli", reason=reason, worker=worker
+        )
+        return task.model_dump(mode="json")
+
+    with _handle_errors("task continue"):
+        result = run(_continue)
+    show(result)
+
+
 @skill_app.command("list")
 def skill_list() -> None:
     skills = run(lambda: ready().skills.list())

@@ -2778,7 +2778,32 @@ async def tasks_command(ctx: CommandContext) -> CommandResult:
         await _audit(ctx, "slash.tasks.run", task_id, "task run via slash")
         return _summary(ctx, "tasks", f"Task {task_id}: {finished.status.value}",
                         {"task": _dump(finished)})
-    raise ValueError(f"unknown /tasks subcommand {sub!r}; try list, create, status, cancel, run")
+    if sub in ("blocked", "ready", "needs-attention"):
+        limit = _token_limit(ctx)
+        entries = await tasks.blocked_tasks(limit=limit)
+        return _summary(
+            ctx, "tasks", f"{len(entries)} blocked/ready tasks", {"tasks": entries, "limit": limit}
+        )
+    if sub in ("continue", "resume", "retry"):
+        task_id = ctx.require(1, "task id")
+        reason = (ctx.option("--reason") or "").strip()
+        if not reason:
+            raise ValueError("usage: /tasks continue <id> --reason <why>")
+        worker = await tasks.resolve_worker(task_id)
+        if worker is None:
+            return CommandResult.unsupported(
+                "tasks", f"No worker registered for task {task_id}; continuation never replays implicitly."
+            )
+        finished = await tasks.continue_task(task_id, actor=ctx.actor, reason=reason, worker=worker)
+        await _audit(
+            ctx, "slash.tasks.continue", task_id, reason,
+            risk=RiskLevel.MEDIUM, metadata={"status": finished.status.value},
+        )
+        return _summary(ctx, "tasks", f"Task {task_id}: {finished.status.value}",
+                        {"task": _dump(finished)})
+    raise ValueError(
+        f"unknown /tasks subcommand {sub!r}; try list, blocked, create, status, cancel, run, continue"
+    )
 
 
 async def goal_command(ctx: CommandContext) -> CommandResult:
@@ -3765,7 +3790,7 @@ def register_builtins(registry: CommandRegistry | None = None) -> CommandRegistr
     # -- tasks, agents, tools ------------------------------------------------
     registry.register(_spec(
         "tasks", "List, create, inspect, cancel or run durable tasks",
-        tasks_command, aliases=("task",), args_hint="[list|create <objective>|status <id>|cancel <id>|run <id>]",
+        tasks_command, aliases=("task",), args_hint="[list|blocked|create <objective>|status <id>|cancel <id>|run <id>|continue <id> --reason <why>]",
         category="tasks",
     ))
     registry.register(_spec(

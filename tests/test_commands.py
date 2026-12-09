@@ -473,6 +473,38 @@ async def test_tasks_lifecycle_is_durable(registry, app):
     assert bad_status.status is CommandStatus.ERROR
 
 
+async def test_tasks_blocked_lists_and_continue_requires_reason(registry, app):
+    created = await call(registry, app, "/tasks create stranded work")
+    task_id = created.data["task"]["id"]
+    # Put the row where recovery would leave an interrupted task.
+    from leo.contracts import TaskStatus
+
+    await app.tasks.transition(task_id, TaskStatus.READY)
+    await app.tasks.transition(task_id, TaskStatus.BLOCKED, note="needs a decision")
+
+    blocked = await call(registry, app, "/tasks blocked")
+    assert blocked.status is CommandStatus.OK
+    entry = next(item for item in blocked.data["tasks"] if item["task_id"] == task_id)
+    assert entry["status"] == "blocked"
+    assert entry["attempts"] == 0
+    assert entry["age_seconds"] is not None
+
+    # Continuation is explicit: a reason is mandatory, and the slash record is audited.
+    without_reason = await call(registry, app, f"/tasks continue {task_id}")
+    assert without_reason.status is CommandStatus.ERROR
+    continued = await call(
+        registry, app, f'/tasks continue {task_id} --reason "operator verified side effects"'
+    )
+    assert continued.status is CommandStatus.OK
+    row = await db.fetchone("SELECT status, metadata FROM tasks WHERE id=?", (task_id,))
+    assert row["status"] != "blocked"
+    assert "operator verified side effects" in row["metadata"]
+    audit = await db.fetchone(
+        "SELECT actor FROM audit_log WHERE action='slash.tasks.continue' AND resource=?", (task_id,)
+    )
+    assert audit is not None
+
+
 async def test_agents_list_status_and_unknown_delegate(registry, app):
     listed = await call(registry, app, "/agents list")
     assert listed.status is CommandStatus.OK and listed.data["agents"]
