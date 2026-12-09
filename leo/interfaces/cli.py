@@ -43,10 +43,11 @@ def _model_presets() -> dict[str, Any]:
     from ..models.presets import PRESETS
 
     items = dict(PRESETS)
-    # Show the friendly alias next to the canonical provider; _resolve_preset
-    # normalizes it back, so no duplicate provider is written.
+    # Show the friendly aliases next to the canonical provider; _resolve_preset
+    # normalizes them back, so no duplicate provider is written.
     if "opencode-go" in items:
         items.setdefault("opencode", items["opencode-go"])
+        items.setdefault("go", items["opencode-go"])
     return items
 
 
@@ -317,19 +318,34 @@ def onboard(
     chosen_fallbacks = list(fallback)
     chosen_vision = vision_model
     if not yes and chosen_mode == "advanced" and not chosen_model:
+        headers = dict(template.get("extra_headers") or {})
+        for header, var_name in (template.get("extra_header_env") or {}).items():
+            header_value = os.getenv(var_name) or env_values.get(var_name)
+            if header_value:
+                headers[header] = header_value
         listed = fetch_catalog(
             str(template.get("base_url") or ""), api_key=secret,
             kind=str(template.get("kind") or "openai-compatible"),
+            extra_headers=headers or None,
         )
         if listed.ok and listed.models:
-            catalog = tuple(listed.models[:20])
+            # The whole catalog is offered (the selector windows long lists);
+            # slicing it here silently hid every model after the first 20.
+            catalog = tuple(listed.models)
             chosen_model = select_option("Default model", catalog, catalog[0])
-            fallback_choice = select_option("Fallback model", ("none", *catalog), "none")
-            chosen_fallbacks = [] if fallback_choice == "none" else [fallback_choice]
-            vision_choice = select_option(
-                "Vision model", ("none (use default)", *catalog), "none (use default)"
-            )
-            chosen_vision = None if vision_choice.startswith("none") else vision_choice
+            remaining = [item for item in catalog if item not in chosen_fallbacks]
+            while remaining:
+                fallback_choice = select_option(
+                    "Fallback model (done to finish)", ("done", *remaining), "done"
+                )
+                if fallback_choice == "done":
+                    break
+                chosen_fallbacks.append(fallback_choice)
+                remaining.remove(fallback_choice)
+            no_vision = "none (use default)"
+            vision_choice = select_option("Vision model", (no_vision, *catalog), no_vision)
+            # Compare the sentinel exactly: a model id may start with "none".
+            chosen_vision = None if vision_choice == no_vision else vision_choice
 
     selected_channels = list(channel)
     if not yes and not selected_channels:

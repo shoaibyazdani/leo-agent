@@ -173,6 +173,7 @@ def probe_provider(
     client: Any | None = None,
     sleep: Callable[[float], Any] | None = None,
     backoff: Sequence[float] | None = None,
+    extra_headers: dict[str, str] | None = None,
 ) -> ProbeResult:
     """Validate a key with one cheap catalog GET; never send a chat request.
 
@@ -189,7 +190,7 @@ def probe_provider(
     # an authentication rejection from the provider itself.
     result = fetch_catalog(
         base_url, api_key=api_key, kind=kind, timeout=timeout,
-        client=client, sleep=sleep,
+        client=client, sleep=sleep, extra_headers=extra_headers,
         backoff=PROBE_RATE_LIMIT_BACKOFF if backoff is None else backoff,
     )
     if not result.ok:

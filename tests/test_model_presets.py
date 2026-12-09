@@ -50,6 +50,14 @@ def test_opencode_is_a_friendly_alias_for_opencode_go() -> None:
     assert template is PRESETS["opencode-go"]
 
 
+def test_friendly_preset_aliases_are_listed_in_the_menu() -> None:
+    from leo.interfaces.cli import _model_presets
+
+    items = _model_presets()
+    assert items["opencode"] is items["opencode-go"]
+    assert items["go"] is items["opencode-go"]
+
+
 def test_build_entry_requires_model_and_valid_env_name() -> None:
     with pytest.raises(ValueError, match="model id is required"):
         build_provider_entry("openrouter", "  ")

@@ -13,6 +13,8 @@ import sys
 from collections.abc import Sequence
 
 _MAX_VISIBLE = 12
+# A lone ESC is a complete keypress; wait briefly for the rest of a sequence.
+_ESCAPE_TIMEOUT = 0.05
 
 
 def interactive() -> bool:
@@ -23,6 +25,9 @@ def interactive() -> bool:
         return False
 
 
+_WINDOWS_OLD_MODE: list[int] = []
+
+
 def _enable_windows_vt() -> bool:
     """Turn on ANSI escape processing for the Windows console, once."""
     if os.name != "nt":
@@ -31,13 +36,105 @@ def _enable_windows_vt() -> bool:
         import ctypes
 
         kernel32 = ctypes.windll.kernel32
+        kernel32.GetStdHandle.argtypes = [ctypes.c_uint32]
+        kernel32.GetStdHandle.restype = ctypes.c_void_p
         handle = kernel32.GetStdHandle(-11)  # STD_OUTPUT_HANDLE
         mode = ctypes.c_uint32()
-        if not kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
+        if not kernel32.GetConsoleMode(ctypes.c_void_p(handle), ctypes.byref(mode)):
             return False
-        return bool(kernel32.SetConsoleMode(handle, mode.value | 0x0004))
+        if not kernel32.SetConsoleMode(
+            ctypes.c_void_p(handle), mode.value | 0x0004
+        ):
+            return False
+        _WINDOWS_OLD_MODE.append(int(mode.value))
+        return True
     except Exception:  # noqa: BLE001 - no console, fall back to numbered input
         return False
+
+
+def _restore_windows_vt() -> None:
+    """Put the console mode back so the shell keeps its own escape handling."""
+    if os.name != "nt" or not _WINDOWS_OLD_MODE:
+        return
+    try:
+        import ctypes
+
+        kernel32 = ctypes.windll.kernel32
+        kernel32.GetStdHandle.argtypes = [ctypes.c_uint32]
+        kernel32.GetStdHandle.restype = ctypes.c_void_p
+        handle = kernel32.GetStdHandle(-11)
+        kernel32.SetConsoleMode(ctypes.c_void_p(handle), _WINDOWS_OLD_MODE.pop())
+    except Exception:  # noqa: BLE001 - best effort on the way out
+        _WINDOWS_OLD_MODE.clear()
+
+
+def _parse_escape_sequence(sequence: str) -> str:
+    """Map the bytes after ESC to a logical key name.
+
+    Terminals send CSI (``ESC [ A``) or, in application-cursor mode, SS3
+    (``ESC O A``). Home/End also arrive as ``ESC [ 1 ~`` / ``ESC [ 4 ~`` (or
+    7~/8~). An empty sequence is a lone ESC (cancel); unknown complete
+    sequences are consumed and ignored rather than cancelling the menu.
+    """
+    if not sequence:
+        return "escape"
+    if sequence.startswith("O"):
+        sequence = "[" + sequence[1:]
+    return {
+        "[A": "up", "[B": "down", "[C": "right", "[D": "left",
+        "[H": "home", "[F": "end",
+        "[1~": "home", "[7~": "home", "[4~": "end", "[8~": "end",
+    }.get(sequence, "")
+
+
+def _read_char(fd: int) -> str:
+    """Read one character straight from the fd (no buffer read-ahead)."""
+    raw = os.read(fd, 1)
+    if not raw:
+        return ""
+    lead = raw[0]
+    if lead < 0x80:
+        return raw.decode("ascii")
+    length = (
+        2 if lead >> 5 == 0b110
+        else 3 if lead >> 4 == 0b1110
+        else 4 if lead >> 3 == 0b11110
+        else 1
+    )
+    if length > 1:
+        import select
+
+        ready, _, _ = select.select([fd], [], [], _ESCAPE_TIMEOUT)
+        if ready:
+            raw += os.read(fd, length - 1)
+    return raw.decode("utf-8", errors="replace")
+
+
+def _read_escape_sequence(fd: int) -> str:
+    """Read the rest of an escape sequence; returns '' for a lone ESC.
+
+    Reads the raw fd, not sys.stdin: the text wrapper may already have
+    buffered the sequence, which would make select() report "no more input"
+    and turn every arrow key into a lone ESC.
+    """
+    import select
+
+    chars: list[str] = []
+    while len(chars) < 32:
+        ready, _, _ = select.select([fd], [], [], _ESCAPE_TIMEOUT)
+        if not ready:
+            break
+        char = _read_char(fd)
+        if not char:
+            break
+        chars.append(char)
+        if chars[0] not in ("[", "O"):
+            break
+        if chars[0] == "O" and len(chars) >= 2:
+            break
+        if chars[0] == "[" and len(chars) >= 2 and "@" <= chars[-1] <= "~":
+            break
+    return "".join(chars)
 
 
 def _read_key() -> str:
@@ -57,6 +154,8 @@ def _read_key() -> str:
             return "escape"
         if char == "\x03":
             raise KeyboardInterrupt
+        if char == "\x04":
+            return "escape"
         return char
 
     import termios
@@ -65,28 +164,37 @@ def _read_key() -> str:
     fd = sys.stdin.fileno()
     old = termios.tcgetattr(fd)
     try:
-        tty.setraw(fd)
-        char = sys.stdin.read(1)
+        # TCSANOW keeps type-ahead; TCSAFLUSH would drop keys typed while the
+        # previous menu render was still painting.
+        tty.setraw(fd, termios.TCSANOW)
+        char = _read_char(fd)
         if char == "\x1b":
-            sequence = sys.stdin.read(2)
-            return {
-                "[A": "up", "[B": "down", "[C": "right", "[D": "left",
-                "[H": "home", "[F": "end",
-            }.get(sequence, "escape")
+            return _parse_escape_sequence(_read_escape_sequence(fd))
         if char in ("\r", "\n"):
             return "enter"
         if char == "\x03":
             raise KeyboardInterrupt
+        if char == "\x04":
+            return "escape"
         return char
     finally:
         termios.tcsetattr(fd, termios.TCSADRAIN, old)
 
 
+def _printable(text: str) -> str:
+    """Drop C0/C1 control characters so provider text cannot drive the terminal."""
+    return "".join(
+        char
+        for char in str(text)
+        if ord(char) >= 0x20 and ord(char) != 0x7F and not 0x80 <= ord(char) <= 0x9F
+    )
+
+
 def _numbered(prompt: str, options: Sequence[str], index: int) -> str:
     """Fallback for non-interactive terminals: type a number or the value."""
-    print(prompt)
+    print(_printable(prompt))
     for number, option in enumerate(options, start=1):
-        print(f"  {number}. {option}")
+        print(f"  {number}. {_printable(option)}")
     while True:
         try:
             answer = input(f"Select 1-{len(options)} [{index + 1}]: ").strip()
@@ -128,17 +236,18 @@ def select(
     def render(first: bool) -> None:
         start, end = bounds()
         if not first:
-            sys.stdout.write(f"\x1b[{size}A")
+            # Every render writes the prompt line plus one line per item.
+            sys.stdout.write(f"\x1b[{size + 1}A")
         scroll = (" ↑" if start > 0 else "") + (" ↓" if end < len(items) else "")
-        sys.stdout.write(f"\r\x1b[2K{prompt}{scroll}\n")
+        sys.stdout.write(f"\r\x1b[2K{_printable(prompt)}{scroll}\n")
         for absolute in range(start, end):
             pointer = "❯" if absolute == index else " "
             marker = " (default)" if absolute == index and items[absolute] == default else ""
-            sys.stdout.write(f"\r\x1b[2K  {pointer} {items[absolute]}{marker}\n")
+            sys.stdout.write(f"\r\x1b[2K  {pointer} {_printable(items[absolute])}{marker}\n")
         sys.stdout.flush()
 
-    render(first=True)
     try:
+        render(first=True)
         while True:
             key = _read_key()
             if key in ("up", "k"):
@@ -159,10 +268,13 @@ def select(
                 continue
             render(first=False)
     finally:
+        _restore_windows_vt()
         # Erase the menu (prompt + items) and leave the choice as one line.
         sys.stdout.write(f"\x1b[{size + 1}A")
         for _ in range(size + 1):
             sys.stdout.write("\r\x1b[2K\n")
-        sys.stdout.write(f"\x1b[{size + 1}A\r\x1b[2K{prompt}: {items[index]}\n")
+        sys.stdout.write(
+            f"\x1b[{size + 1}A\r\x1b[2K{_printable(prompt)}: {_printable(items[index])}\n"
+        )
         sys.stdout.flush()
     return items[index]
