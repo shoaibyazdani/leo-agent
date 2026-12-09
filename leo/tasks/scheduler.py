@@ -350,6 +350,18 @@ class Scheduler:
     ) -> dict[str, Any]:
         if not name or not objective:
             raise ValueError("schedule name and objective are required")
+        # A pending schedule proposal already reserves this name through its
+        # own partial unique index. Inserting a schedule here would squat it
+        # and make the human's later approval fail at commit time.
+        reserved = await db.fetchone(
+            "SELECT id FROM schedule_proposals WHERE active_name=? "
+            "AND status IN ('pending','approved') LIMIT 1",
+            (name,),
+        )
+        if reserved is not None:
+            raise ValueError(
+                f"schedule name {name!r} is reserved by a pending approval"
+            )
         stored = dict(payload or {})
         stored["objective"] = objective
         now = self.clock.now()

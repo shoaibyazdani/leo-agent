@@ -692,18 +692,6 @@ class ScheduleService:
             )
             return self._finish(outcome)
 
-        proposal = build_update_proposal(
-            spec=with_commit_meta(result.spec, result, actor=actor),
-            principal=principal,
-            origin=self._origin(turn, actor),
-            conversation_id=self._conversation(turn),
-            run_id=run_id,
-            tool_call_id=tool_call_id,
-            request_key=request_key,
-            digest=result.proposal_digest,
-            schedule_id=view.id,
-            base_revision=view.config_revision,
-        )
         changes = changes_between(base_spec, result.spec)
         # The edited record's capability, compared with the consent recorded on
         # the durable row (not a tier recomputed under today's turn). A stored

@@ -1686,6 +1686,99 @@ async def test_an_edit_judges_the_recorded_consent_not_todays_origin(env):
     assert not execution.get("monitor")
 
 
+async def test_a_url_monitor_cannot_become_a_script_monitor_without_a_card(env, tmp_path):
+    """A monitor script is a subprocess with OS privileges, not an HTTP fetch."""
+    script = tmp_path / "mon.sh"
+    script.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    await _create_operator(
+        env, name="url-watch", schedule="1h", prompt="a",
+        monitor="https://example.com/feed",
+    )
+    out = await env.service.update(
+        name="url-watch", arguments={"monitor": str(script)},
+        actor="chat:web", turn=_chat("cli"),
+    )
+    assert out["status"] == "approval_required"
+    assert out["card"] is None
+    row = await db.fetchone("SELECT config FROM schedules WHERE name='url-watch'")
+    stored = json.loads(row["config"])
+    assert (stored.get("execution") or {}).get("monitor") == "https://example.com/feed"
+    consent = stored.get("consent") or {}
+    assert (consent.get("fingerprint") or {}).get("monitor") == "url"
+
+
+async def test_a_non_raising_edit_is_isolated_from_todays_origin(env):
+    """Delivery is compared as stored identities, not against today's origin."""
+    created = await env.service.create(
+        {"name": "remote", "schedule": "1h", "prompt": "a"},
+        actor="operator:cli",
+        turn=TurnContext(
+            principal="operator:cli", channel="telegram", surface="telegram",
+            conversation_id="tg-1", origin="telegram", source="operator",
+        ),
+    )
+    assert created["status"] == "created"
+    # The stored delivery (Telegram) is not this CLI turn's origin, but the
+    # edit changes only the prompt, so nothing was raised.
+    out = await env.service.update(
+        name="remote", arguments={"prompt": "b"},
+        actor="chat:web", turn=_chat("cli"),
+    )
+    assert out["status"] == "updated"
+    assert out["card"] is None
+
+
+async def test_a_squatted_name_ends_the_approved_card_honestly(env):
+    """A create card whose name was taken at commit time is not left pending."""
+    out = await env.service.create(
+        {"name": "squat", "schedule": "1h", "prompt": "Check."},
+        actor="chat:web", turn=_chat("tui"),
+    )
+    assert out["card"] is not None
+    # Another writer takes the name after the proposal reserved it (a direct
+    # row write, as the reservation check in Scheduler._register would refuse).
+    await db.execute(
+        "INSERT INTO schedules(id,name,kind,expression,payload,enabled,next_run_at,"
+        "created_at,status) VALUES(?,?,?,?,?,?,?,?,?)",
+        (
+            "squatter", "squat", "interval", "3600", "{}", 1,
+            NOW.isoformat(), NOW.isoformat(), "active",
+        ),
+    )
+    resolved = await _resolve(
+        env, out["approval_id"], choice="session",
+        digest=out["card"]["proposal_digest"],
+    )
+    assert resolved.status == "expired" and resolved.allowed is False
+    assert resolved.decline_message == DECLINE_MESSAGES["duplicate_name"]
+    approval = await db.fetchone(
+        "SELECT status FROM approvals WHERE id=?", (out["approval_id"],)
+    )
+    proposal = await db.fetchone(
+        "SELECT status FROM schedule_proposals WHERE id=?", (out["proposal_id"],)
+    )
+    assert approval["status"] == "expired"
+    assert proposal["status"] == "expired"
+    # The grant inserted before the failed commit does not survive it.
+    assert await db.fetchall("SELECT id FROM approval_grants") == []
+
+
+async def test_an_internal_agent_principal_cannot_resolve_a_schedule_card(env):
+    out = await env.service.create(
+        {"name": "agent-card", "schedule": "1h", "prompt": "Check."},
+        actor="chat:web", turn=_chat("tui"),
+    )
+    assert out["card"] is not None
+    with pytest.raises(PermissionError, match="internal agent"):
+        await env.permissions.resolve_approval(
+            out["approval_id"], True, resolver="agent:automation"
+        )
+    approval = await db.fetchone(
+        "SELECT status FROM approvals WHERE id=?", (out["approval_id"],)
+    )
+    assert approval["status"] == "pending"
+
+
 async def test_a_t3_job_gaining_a_monitor_still_needs_a_card(env):
     """Same tier is not the same capability: T3 -> T3 is compared by dimension."""
     await _create_operator(env, name="t3-job", schedule="1h", prompt="a")

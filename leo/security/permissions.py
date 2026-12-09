@@ -17,8 +17,8 @@ from typing import Any
 from .. import db
 from ..config import Settings
 from ..contracts import (
-    Decision, RiskLevel, RiskReason, current_turn_context, new_id,
-    surface_capabilities,
+    Decision, RiskLevel, RiskReason, current_turn_context, is_internal_principal,
+    new_id, surface_capabilities,
 )
 from ..logging import get_logger
 from ..events import Event, EventBus
@@ -1723,6 +1723,27 @@ class PermissionManagerImpl:
                     # is now paused/disabled gets its own honest decline instead
                     # of being blamed on a passed run time.
                     code = getattr(exc, "code", "")
+                    if card.kind == KIND_SCHEDULE_CREATE and code == "duplicate_name":
+                        # The name was squatted after the card was reserved:
+                        # end the card honestly instead of leaving the human's
+                        # approval pending forever. The just-inserted grant (if
+                        # any) must not survive a create that never committed.
+                        if grant_id:
+                            await db.execute(
+                                "DELETE FROM approval_grants WHERE id=?", (grant_id,)
+                            )
+                            grant_id = None
+                        decline = DECLINE_MESSAGES["duplicate_name"]
+                        expired = await self._expire_schedule_card(
+                            approval_id, decline_override=decline
+                        )
+                        return ScheduleResolution(
+                            approval_id=approval_id, kind=expired.kind,
+                            status="expired", allowed=False,
+                            reason=str(exc) or str(expired.outcome or "expired"),
+                            outcome=expired.outcome,
+                            decline_message=decline,
+                        )
                     if (
                         card.kind != KIND_SCHEDULE_EDIT
                         or code not in {"stale_update", "unknown_schedule", "disabled_update"}
@@ -2019,6 +2040,12 @@ class PermissionManagerImpl:
             # One decision path for schedule cards: the boolean maps to the
             # least-authority choice, the digest is the durable card's own,
             # and the consent flow commits/denies the reserved proposal.
+            # An internal agent principal acts for the system, never for the
+            # human gate, so it cannot decide a schedule card.
+            if is_internal_principal(resolver_name):
+                raise PermissionError(
+                    "internal agent principals cannot resolve schedule cards"
+                )
             resolution = await self.resolve_schedule_card(
                 approval_id,
                 choice="once" if approved else "deny",

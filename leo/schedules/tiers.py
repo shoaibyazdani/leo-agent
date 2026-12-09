@@ -352,7 +352,10 @@ def capability_fingerprint(
     elif monitor.startswith(("http://", "https://")):
         monitor_kind = "url"
     else:
-        monitor_kind = "script"
+        # A monitor script is a subprocess with LEO's OS privileges - a
+        # different capability class than an HTTP fetch, and its path is part
+        # of what was consented to.
+        monitor_kind = f"script:{monitor}"
     tools_reason = _tools_tier(
         spec,
         mcp_tools=mcp_tool_names,
@@ -367,8 +370,9 @@ def capability_fingerprint(
         tools = "inherited"
     else:
         tools = "write"
+    script = str(execution.script or "").strip()
     return {
-        "script": "yes" if execution.script else "no",
+        "script": f"script:{script}" if script else "none",
         "no_agent": "yes" if execution.no_agent else "no",
         "monitor": monitor_kind,
         "delivery": _delivery_key(spec.delivery),
@@ -382,12 +386,16 @@ def capability_fingerprint(
 # as the most capable (fail closed); an unknown base value is the least
 # capable (err low, never high).
 _CAPABILITY_RANK: dict[str, dict[str, int]] = {
-    "script": {"no": 0, "yes": 1},
     "no_agent": {"no": 0, "yes": 1},
-    "monitor": {"none": 0, "script": 1, "url": 1},
-    "tools": {"read_only": 0, "inherited": 1, "write": 1, "mcp": 2},
+    # An inherited scope is the agent's whole toolset (MCP included), so it is
+    # ranked above an explicit write-capable list.
+    "tools": {"read_only": 0, "write": 1, "inherited": 2, "mcp": 3},
     "pin": {"no": 0, "yes": 1},
 }
+# Source dimensions compare by value: any change to a different non-none
+# source (url -> script, script:a -> script:b) raises; dropping to none does
+# not.
+_SOURCE_DIMENSIONS = frozenset({"script", "monitor"})
 # Delivery lanes compare as identity sets: adding a destination raises, an
 # unchanged or narrower lane does not.
 _DELIVERY_DIMENSIONS = frozenset({"delivery", "failure_delivery"})
@@ -410,6 +418,11 @@ def fingerprint_raises(
         after = _delivery_identities(after_all.get(key))
         before = _delivery_identities(before_all.get(key))
         if not after.issubset(before):
+            return True
+    for key in _SOURCE_DIMENSIONS:
+        before = str(before_all.get(key) or "none")
+        after = str(after_all.get(key) or "none")
+        if after != before and after != "none":
             return True
     for key, ranks in _CAPABILITY_RANK.items():
         before = ranks.get(str(before_all.get(key) or ""), 0)

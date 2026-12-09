@@ -294,6 +294,9 @@ async def resolve_outcome_truth(outcome: ScheduleOutcome) -> ScheduleOutcome:
         message=outcome.message,
         deny_reason=deny_reason,
         detail=dict(outcome.detail),
+        # Presentation is a fact about the card, not about its later status:
+        # rebuilding the outcome must not make an unseen card look shown.
+        card_shown=outcome.card_shown,
     )
 
 

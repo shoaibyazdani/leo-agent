@@ -20,6 +20,7 @@ from leo.commands import (
 )
 from leo.commands.registry import CommandStatus
 from leo.config import ModelConfig, ModelProviderConfig, Settings
+from leo.contracts import TurnContext
 from leo.core import LeoApp
 
 
@@ -698,6 +699,25 @@ async def test_schedule_remove_requires_ownership_or_operator(registry, app):
         principal="chat:bob", surface="chat", channel="telegram",
     )
     assert legacy.status is CommandStatus.OK
+
+
+async def test_schedule_add_refuses_a_name_reserved_by_a_pending_proposal(registry, app):
+    """A pending consent card owns its name; /schedule add must not squat it."""
+    turn = TurnContext(
+        principal="chat:web", channel="cli", conversation_id="conv-commands",
+        surface="cli", origin="cli", source="chat",
+    )
+    reserved = await app.schedule_service.create(
+        {"name": "reserved-slash", "schedule": "1h", "prompt": "Check."},
+        actor="chat:web", turn=turn,
+    )
+    assert reserved["status"] == "approval_required"
+    added = await call(registry, app, "/schedule add reserved-slash 3600 check")
+    assert added.status is CommandStatus.ERROR
+    assert "reserved" in added.message
+    assert await db.fetchone(
+        "SELECT id FROM schedules WHERE name='reserved-slash'"
+    ) is None
 
 
 async def test_stop_cancels_a_live_run_truthfully(registry, app):
