@@ -183,9 +183,26 @@ def breakdown_from_turn(
     # reliable match. Content equality is the fallback: the turn's ask keeps
     # its exact text, while compaction summaries and tool results do not.
     ask_content = user_message.content if user_message is not None else None
+    # The app inserts the same system text as a message; match it by content
+    # because the optimizer may have deep-copied it.
+    system_message = next(
+        (
+            message
+            for message in messages
+            if message.role == "system" and message.content == system_prompt
+        ),
+        None,
+    )
     for message in messages:
         if message.role == "system" and message.name == "memory":
             memory_text += message.content + "\n"
+        elif message.role == "system":
+            # The turn's system prompt is already passed as ``system_prompt``
+            # (and the app repeats it in ``messages``); counting it again in
+            # history would double it. Compaction summaries are also
+            # role="system"; they are not the prompt, so they stay in history.
+            if message is not system_message:
+                history.append(message)
         elif not seen_user and message.role == "user" and (
             user_message is None
             or message is user_message
@@ -421,7 +438,12 @@ class ContextBreakdownStore:
         return summary
 
     async def prune(self, *, keep: int = 5000) -> int:
-        """Keep the newest ``keep`` rows; returns how many were deleted."""
+        """Keep the newest ``keep`` rows; returns how many were deleted.
+
+        Called by ``LeoApp.state_retention`` (bounded by
+        ``storage.context_breakdown_rows``) so this table cannot grow without
+        limit.
+        """
         cursor = await db.execute(
             "DELETE FROM context_breakdowns WHERE id NOT IN "
             "(SELECT id FROM context_breakdowns ORDER BY id DESC LIMIT ?)",

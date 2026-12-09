@@ -112,6 +112,41 @@ def test_breakdown_from_turn_attributes_memory_and_skills_once() -> None:
     assert payload["total"] >= payload["parts"]["memory"] + payload["parts"]["skills_index"]
 
 
+def test_system_message_is_counted_once_not_twice() -> None:
+    """The app passes the system text as both system_prompt and a message."""
+    system = "You are LEO. " * 40
+    ask = ChatMessage(role="user", content="hello there")
+    messages = [
+        ChatMessage(role="user", content="earlier"),
+        ChatMessage(role="system", content=system),
+        ask,
+    ]
+    payload = breakdown_from_turn(
+        system_prompt=system, tools=[], messages=messages, user_message=ask
+    ).payload()
+    # The system prompt appears exactly once, in its own part.
+    assert payload["parts"]["system_prompt"] == math.ceil(len(system) / 4)
+    assert payload["parts"]["history"] == math.ceil(len("earlier") / 4)
+    unique_chars = len(system) + len("earlier") + len(ask.content)
+    assert payload["total_chars"] == unique_chars
+    assert payload["total"] == sum(payload["parts"].values())
+
+
+def test_compaction_summary_stays_in_history() -> None:
+    system = "You are LEO."
+    summary = ChatMessage(
+        role="system",
+        content="Conversation summary (durable compaction; older turns omitted):\n"
+        "Original objective (preserved verbatim):\nfix the bug",
+    )
+    payload = breakdown_from_turn(
+        system_prompt=system, tools=[], messages=[summary, ChatMessage(role="user", content="go")]
+    ).payload()
+    # A summary is not the system prompt: it belongs to history, not dropped.
+    assert payload["parts"]["history"] == math.ceil(len(summary.content) / 4)
+    assert payload["parts"]["system_prompt"] == math.ceil(len(system) / 4)
+
+
 def test_breakdown_from_turn_handles_no_memory_and_no_user_marker() -> None:
     value = breakdown_from_turn(
         system_prompt="sys",
