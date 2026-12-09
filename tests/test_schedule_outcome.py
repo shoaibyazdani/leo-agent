@@ -55,7 +55,7 @@ def test_a_shown_card_silences_the_answer() -> None:
     outcomes = [
         ScheduleOutcome(
             operation="create", status="approval_required", name="Water",
-            approval_id="apr-1",
+            approval_id="apr-1", card_shown=True,
         )
     ]
     answer = "The Water schedule is waiting for your approval; nothing was created yet."
@@ -66,7 +66,7 @@ def test_false_success_claim_with_a_shown_card_is_silenced() -> None:
     outcomes = [
         ScheduleOutcome(
             operation="create", status="approval_required", name="Water",
-            approval_id="apr-1",
+            approval_id="apr-1", card_shown=True,
         )
     ]
     assert enforce_truthful_answer("Done — I created the Water schedule.", outcomes) == ""
@@ -86,11 +86,24 @@ def test_pending_without_a_card_still_gets_the_summary() -> None:
     assert "Water" in answer
 
 
+def test_an_approval_id_without_presentation_still_gets_the_summary() -> None:
+    """A durable row for a later surface is not a card the human has seen."""
+    outcomes = [
+        ScheduleOutcome(
+            operation="create", status="approval_required", name="Water",
+            approval_id="apr-1", proposal_id="prop-1",
+        )
+    ]
+    answer = enforce_truthful_answer("Here is the schedule I made for you.", outcomes)
+    assert "not created yet" in answer
+    assert "Water" in answer
+
+
 def test_mixed_pending_and_denied_outcomes_still_get_the_summary() -> None:
     outcomes = [
         ScheduleOutcome(
             operation="create", status="approval_required", name="Water",
-            approval_id="apr-1",
+            approval_id="apr-1", card_shown=True,
         ),
         ScheduleOutcome(operation="create", status="denied", name="Tea"),
     ]

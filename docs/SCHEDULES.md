@@ -158,16 +158,23 @@ creation audit row:
   server name, or tools beyond the read-only allowlist. An inherited tool
   scope is not bounded to read-only, so it is T3 too.
 
-`http_get`/`http_json` stay in the read-only allowlist: they are one
-model-driven read answered in this chat. A monitor URL is different and T3
-because the scheduler drives the fetch unattended before every occurrence,
-with no model turn deciding each request.
+`http_get`/`http_json`/`http_json_paths` are not read-only here: a fetch is
+network egress, and in an unattended scheduled run nobody reviews each URL.
+A monitor URL is T3 for the same reason. The model-facing web/search tools
+stay read-only because their surface is the designed read-only one.
+
+The tier (and a per-dimension capability fingerprint) is stored with the
+schedule at create/update, so an edit is compared with the consent that was
+actually given, not with a tier recomputed under today's turn. A row that
+predates this record is compared conservatively: its known structural
+dimensions are read from the row, and delivery is treated as local so an
+unknown destination can never hide a raise.
 
 Removal (`/schedule remove` and the service delete path) is limited to the
 trusted operator, or to the caller who owns the schedule (`created_by` equals
-the caller principal). A legacy row with no recorded owner stays removable by
-anyone, because no ownership claim exists to violate; anything else is
-denied.
+the caller principal). A legacy row with no recorded owner, or the
+migration's `legacy` sentinel, stays removable by anyone, because no
+ownership claim exists to violate; anything else is denied.
 
 The tier explains the decision; it never widens authority. A card-free save
 also returns a structured `tell_user` undo line naming the durable schedule id

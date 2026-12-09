@@ -668,6 +668,8 @@ async def test_schedule_remove_requires_ownership_or_operator(registry, app):
     """A chat caller may not remove someone else's schedule."""
     added = await call(registry, app, "/schedule add guarded 3600 check the queue")
     assert added.status is CommandStatus.OK
+    owner = await db.fetchone("SELECT created_by FROM schedules WHERE name='guarded'")
+    assert owner["created_by"] == "local"
     await db.execute(
         "UPDATE schedules SET created_by='chat:alice' WHERE name='guarded'"
     )
@@ -685,6 +687,17 @@ async def test_schedule_remove_requires_ownership_or_operator(registry, app):
     )
     assert allowed.status is CommandStatus.OK
     assert await db.fetchone("SELECT id FROM schedules WHERE name='guarded'") is None
+
+    # The migration's legacy sentinel is not an ownership claim.
+    await call(registry, app, "/schedule add legacy-row 3600 check")
+    await db.execute(
+        "UPDATE schedules SET created_by='legacy' WHERE name='legacy-row'"
+    )
+    legacy = await call(
+        registry, app, "/schedule remove legacy-row",
+        principal="chat:bob", surface="chat", channel="telegram",
+    )
+    assert legacy.status is CommandStatus.OK
 
 
 async def test_stop_cancels_a_live_run_truthfully(registry, app):

@@ -296,9 +296,19 @@ INTERNAL_PRINCIPAL_PREFIXES = (
 
 
 def is_internal_principal(principal: str | None) -> bool:
-    """True for a system/delegated principal, never a live human one."""
+    """True for a system/delegated principal, never a live human one.
+
+    A namespace matches exactly (``agent``) or with its separator
+    (``agent:automation``); a human principal named ``agentic`` is not
+    internal just because it shares a prefix.
+    """
     text = str(principal or "").strip().lower()
-    return text.startswith(INTERNAL_PRINCIPAL_PREFIXES)
+    if not text:
+        return False
+    return any(
+        text == prefix or text.startswith(f"{prefix}:")
+        for prefix in INTERNAL_PRINCIPAL_PREFIXES
+    )
 
 
 class TurnContext(BaseModel):

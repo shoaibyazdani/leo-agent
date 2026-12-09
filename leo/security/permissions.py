@@ -1293,7 +1293,11 @@ class PermissionManagerImpl:
         )
         # The card is durable even when the current surface cannot present it:
         # arm its expiry so a proposal reservation cannot outlive the card.
-        self._schedule_expiry(approval_id, timeout)
+        # The effective deadline is the card's own expires_at (min of the
+        # timeout, the first run and any explicit bound), not the raw timeout.
+        self._schedule_expiry(
+            approval_id, max(1.0, (expiry - now).total_seconds())
+        )
         if self.events:
             await self.events.emit("approval.requested", **card.event_payload())
         return card
@@ -1487,14 +1491,21 @@ class PermissionManagerImpl:
             else DECLINE_MESSAGES["timeout"]
         )
         now = self._now_iso()
-        await db.execute(
-            "UPDATE approvals SET status='expired', answered_at=?, "
-            "metadata=json_set(COALESCE(metadata,'{}'),'$.resolved_by',?,"
-            "'$.outcome',?,'$.decline_message',?) "
-            "WHERE id=? AND status='pending'",
-            (now, "system:expiry", outcome, decline, approval_id),
-        )
-        await self._settle_schedule_proposal(row, "expired")
+        # One durable step: the approval and the proposal reservation it owns
+        # either both leave ``pending`` or neither does. Reentrant as a
+        # savepoint when the resolver already holds a transaction.
+        async with db.transaction():
+            cursor = await db.execute(
+                "UPDATE approvals SET status='expired', answered_at=?, "
+                "metadata=json_set(COALESCE(metadata,'{}'),'$.resolved_by',?,"
+                "'$.outcome',?,'$.decline_message',?) "
+                "WHERE id=? AND status='pending'",
+                (now, "system:expiry", outcome, decline, approval_id),
+            )
+            if int(getattr(cursor, "rowcount", 0) or 0) < 1:
+                # Raced with a real decision: it already settled itself.
+                return await self.get_schedule_card(approval_id)
+            await self._settle_schedule_proposal(row, "expired")
         risk = RiskLevel(str(row["risk"]))
         await self._audit(
             "system:expiry", str(row["action"]), row["resource"], risk,
@@ -1516,6 +1527,17 @@ class PermissionManagerImpl:
             await self.events.emit(
                 "schedule.expired", approval_id=approval_id, kind=expired.kind,
                 outcome=outcome,
+            )
+            # The notifier subscribes to approval.expired (the command path);
+            # a schedule expiry must announce itself on the same topic.
+            await self.events.emit(
+                "approval.expired",
+                approval_id=approval_id,
+                action=str(row["action"]),
+                resource=row["resource"],
+                risk=str(row["risk"]),
+                kind=expired.kind,
+                reason=outcome,
             )
         return expired
 
@@ -1975,12 +1997,12 @@ class PermissionManagerImpl:
 
     async def resolve_approval(self, approval_id: str, approved: bool, resolver: str = "user") -> Decision:
         resolver_name = str(resolver).strip()
+        row = await db.fetchone("SELECT * FROM approvals WHERE id=?", (approval_id,))
+        if not row:
+            raise KeyError(f"unknown approval: {approval_id}")
         if resolver_name.startswith("chat:"):
             # No self-approval, independently of any ToolSpec or channel scope:
             # a chat actor is the requesting principal, never the human gate.
-            row = await db.fetchone("SELECT action,resource,risk FROM approvals WHERE id=?", (approval_id,))
-            if not row:
-                raise KeyError(f"unknown approval: {approval_id}")
             risk = RiskLevel(row["risk"])
             decision = Decision(
                 allowed=False, reason="chat actors cannot resolve approvals",
@@ -1992,6 +2014,23 @@ class PermissionManagerImpl:
                           "denied_reason": "self_approval"},
             )
             raise PermissionError(decision.reason)
+
+        if is_schedule_kind(row["kind"]):
+            # One decision path for schedule cards: the boolean maps to the
+            # least-authority choice, the digest is the durable card's own,
+            # and the consent flow commits/denies the reserved proposal.
+            resolution = await self.resolve_schedule_card(
+                approval_id,
+                choice="once" if approved else "deny",
+                resolver=resolver_name,
+                confirm_proposal_digest=str(row["digest"] or "") or None,
+            )
+            return Decision(
+                allowed=bool(resolution.allowed),
+                reason=str(resolution.reason or resolution.status),
+                risk=RiskLevel(str(row["risk"])),
+                approval_id=approval_id,
+            )
 
         # The status check, the status change and the audit row used to live on
         # different connections, so a replay could resolve twice or leave an
@@ -2091,7 +2130,8 @@ class PermissionManagerImpl:
             params.append(source_name)
         params.append(min(limit, 5000))
         rows = await db.fetchall(
-            f"SELECT id,created_at,actor,action,resource,risk FROM approvals "
+            f"SELECT id,created_at,actor,action,resource,risk,kind,proposal_id "
+            f"FROM approvals "
             f"WHERE {where} ORDER BY created_at LIMIT ?",
             tuple(params),
         )
@@ -2118,6 +2158,10 @@ class PermissionManagerImpl:
                 if cursor.rowcount != 1:
                     continue  # resolved concurrently; leave the row alone
                 expired.append(row["id"])
+                if is_schedule_kind(row.get("kind")):
+                    # The same durable step must release the proposal's name
+                    # reservation, or the generic sweep strands it.
+                    await self._settle_schedule_proposal(row, "expired")
                 risk = RiskLevel(row["risk"])
                 await self._audit(
                     resolver_name, row["action"], row["resource"], risk,

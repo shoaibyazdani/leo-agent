@@ -17,11 +17,11 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from typing import Any, Iterable
+from typing import Any, Iterable, Mapping
 
 from ..contracts import TurnContext, is_internal_principal
 from .delivery import DeliveryPlan
-from .domain import ScheduleSpec
+from .domain import DeliveryTarget, ScheduleSpec
 
 T1 = "T1"
 T2 = "T2"
@@ -34,19 +34,15 @@ T3 = "T3"
 # search) in LEO's own vocabulary. MCP entries are never read-only here, even
 # when a server is named like one of these.
 #
-# ``http_get``/``http_json`` are one model-driven read, answered in this chat.
-# A monitor URL is deliberately *not* read-only (see ``job_tier``): the
-# scheduler fetches it unattended before every occurrence, with no model turn
-# deciding each request.
+# ``http_get``/``http_json``/``http_json_paths`` are deliberately absent: a
+# fetch is network egress, and in an unattended scheduled run nobody reviews
+# each URL. A monitor URL is equally T3 for the same reason.
 READ_ONLY_TOOLSETS = frozenset(
     {
         "research",
         "search",
         "vision",
         "web_search",
-        "http_get",
-        "http_json",
-        "http_json_paths",
         "conversation_search",
         "search_all",
         "search_recent_events",
@@ -319,12 +315,120 @@ def job_tier(
     return JobTier(T2, "nobody asked for it in this turn")
 
 
+def _delivery_key(targets: Iterable[DeliveryTarget]) -> str:
+    """Stable identity set of a delivery lane, independent of today's origin."""
+    identities = sorted(
+        ":".join(part or "" for part in target.identity()) for target in targets
+    )
+    return "local" if not identities else "external:" + "|".join(identities)
+
+
+def capability_fingerprint(
+    spec: ScheduleSpec,
+    *,
+    mcp_tools: Iterable[str] = (),
+    mcp_servers: Iterable[str] = (),
+    read_only_toolsets: Iterable[str] = READ_ONLY_TOOLSETS,
+) -> dict[str, str]:
+    """One comparable value per capability dimension of a job.
+
+    ``job_tier`` answers "how much consent"; a single tier is a maximum, so a
+    T3 job that gains a *different* T3 capability (a URL monitor on an
+    already-outward job) would otherwise look unchanged. The fingerprint keeps
+    the dimensions so an edit can be compared against the consent that was
+    actually recorded, not against a tier recomputed under today's turn.
+
+    Delivery is the stored target identity set, not a plan resolved against
+    the current turn: an unchanged lane must compare equal even when the edit
+    comes from another chat.
+    """
+    mcp_tool_names = frozenset(str(item).lower() for item in mcp_tools)
+    mcp_server_names = frozenset(str(item).lower() for item in mcp_servers)
+    read_only = frozenset(str(item).lower() for item in read_only_toolsets)
+    execution = spec.execution
+    monitor = str(execution.monitor or "").strip().lower()
+    if not monitor:
+        monitor_kind = "none"
+    elif monitor.startswith(("http://", "https://")):
+        monitor_kind = "url"
+    else:
+        monitor_kind = "script"
+    tools_reason = _tools_tier(
+        spec,
+        mcp_tools=mcp_tool_names,
+        mcp_servers=mcp_server_names,
+        read_only_toolsets=read_only,
+    )
+    if tools_reason == "uses MCP tools":
+        tools = "mcp"
+    elif tools_reason is None:
+        tools = "read_only"
+    elif "inherits" in tools_reason:
+        tools = "inherited"
+    else:
+        tools = "write"
+    return {
+        "script": "yes" if execution.script else "no",
+        "no_agent": "yes" if execution.no_agent else "no",
+        "monitor": monitor_kind,
+        "delivery": _delivery_key(spec.delivery),
+        "failure_delivery": _delivery_key(spec.failure_delivery),
+        "tools": tools,
+        "pin": "yes" if (execution.pinned or execution.model or execution.provider) else "no",
+    }
+
+
+# Ordered least to most capable per dimension. An unknown new value is ranked
+# as the most capable (fail closed); an unknown base value is the least
+# capable (err low, never high).
+_CAPABILITY_RANK: dict[str, dict[str, int]] = {
+    "script": {"no": 0, "yes": 1},
+    "no_agent": {"no": 0, "yes": 1},
+    "monitor": {"none": 0, "script": 1, "url": 1},
+    "tools": {"read_only": 0, "inherited": 1, "write": 1, "mcp": 2},
+    "pin": {"no": 0, "yes": 1},
+}
+# Delivery lanes compare as identity sets: adding a destination raises, an
+# unchanged or narrower lane does not.
+_DELIVERY_DIMENSIONS = frozenset({"delivery", "failure_delivery"})
+
+
+def _delivery_identities(value: Any) -> set[str]:
+    text = str(value or "")
+    if not text.startswith("external:"):
+        return set()
+    return {item for item in text[len("external:"):].split("|") if item}
+
+
+def fingerprint_raises(
+    base: Mapping[str, Any] | None, new: Mapping[str, Any] | None
+) -> bool:
+    """True when any capability dimension grew from ``base`` to ``new``."""
+    before_all = base or {}
+    after_all = new or {}
+    for key in _DELIVERY_DIMENSIONS:
+        after = _delivery_identities(after_all.get(key))
+        before = _delivery_identities(before_all.get(key))
+        if not after.issubset(before):
+            return True
+    for key, ranks in _CAPABILITY_RANK.items():
+        before = ranks.get(str(before_all.get(key) or ""), 0)
+        after = ranks.get(
+            str(after_all.get(key) or ""), max(ranks.values(), default=0)
+        )
+        if after > before:
+            return True
+    return False
+
+
 __all__ = [
     "JobTier",
     "READ_ONLY_TOOLSETS",
     "T1",
     "T2",
     "T3",
+    "capability_fingerprint",
+    "fingerprint_raises",
     "job_tier",
     "origin_identity",
     "user_asked_for_job",

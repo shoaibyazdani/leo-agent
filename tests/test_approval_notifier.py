@@ -358,7 +358,9 @@ async def test_schedule_notification_renders_full_body_and_all_choices(monkeypat
         'Schedule "Brief" (every day at 8am, first run Wed Nov 25 08:00 UTC): '
         + "Summarize updates. " * 40
     )
-    _permissions, card = await _schedule_card(body=long_body)
+    permissions, card = await _schedule_card(body=long_body)
+    # Only a card that reached a capable surface may offer decision buttons.
+    await permissions.present_schedule_card(card.approval_id, surface="telegram")
     await bus.emit("approval.requested", **card.event_payload())
 
     assert len(adapter.sent) == 1
@@ -374,7 +376,32 @@ async def test_schedule_notification_renders_full_body_and_all_choices(monkeypat
         "Allow", "Allow for this chat", "Always allow new jobs", "Deny"
     ]
     assert notifier.stats()["notify_only"] is False
-    # Notification is not presentation: the row is still unshown.
+    # The notifier itself never presents; presentation was the schedule flow's.
+    row = await db.fetchone(
+        "SELECT presented_surface FROM approvals WHERE id=?", (card.approval_id,)
+    )
+    assert row["presented_surface"] == "telegram"
+
+
+@pytest.mark.asyncio
+async def test_schedule_notification_of_an_unpresented_card_offers_no_buttons(monkeypatch) -> None:
+    """A tap on a card nobody could have seen would be refused by the resolver."""
+    from leo import db
+
+    monkeypatch.setenv("LEO_DB_PATH", str(db.get_db_path()))
+    bus = EventBus(persist=False)
+    adapter = KeyboardAdapter()
+    notifier = ApprovalNotifier(FakeGateway(adapter, bus), _settings(), events=bus)
+    assert notifier.start() is True
+
+    _permissions, card = await _schedule_card()
+    await bus.emit("approval.requested", **card.event_payload())
+
+    assert len(adapter.sent) == 1
+    text = adapter.sent[0][1]
+    assert card.body in text
+    assert "Notification only" in text
+    assert adapter.markups == [None]
     row = await db.fetchone(
         "SELECT shown_at FROM approvals WHERE id=?", (card.approval_id,)
     )

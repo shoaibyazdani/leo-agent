@@ -299,6 +299,47 @@ def test_a_read_only_toolset_keeps_t1() -> None:
     assert tier.tier == T1
 
 
+def test_http_fetch_tools_are_not_read_only() -> None:
+    """A fetch is egress, exactly like a monitor URL."""
+    for tool in ("http_get", "http_json", "http_json_paths"):
+        tier = job_tier(
+            _spec(execution=ExecutionSpec(enabled_toolsets=[tool])),
+            delivery_plan=_plan(_telegram()),
+            failure_delivery_plan=_plan(_telegram()),
+            turn=_origin_turn(),
+        )
+        assert tier.tier == T3, tool
+
+
+def test_capability_fingerprint_tracks_each_dimension() -> None:
+    from leo.schedules.tiers import capability_fingerprint, fingerprint_raises
+
+    base = capability_fingerprint(_spec())
+    monitored = capability_fingerprint(
+        _spec(execution=ExecutionSpec(
+            enabled_toolsets=[], monitor="https://example.com/feed",
+        ))
+    )
+    assert fingerprint_raises(base, monitored) is True
+    assert fingerprint_raises(monitored, monitored) is False
+
+    here = DeliveryTarget(kind="external", platform="telegram", chat_id="1")
+    there = DeliveryTarget(kind="external", platform="telegram", chat_id="2")
+    one = capability_fingerprint(_spec(delivery=[here]))
+    both = capability_fingerprint(_spec(delivery=[here, there]))
+    assert fingerprint_raises(one, both) is True
+    assert fingerprint_raises(both, one) is False
+
+
+def test_internal_principal_matches_a_namespace_not_a_bare_prefix() -> None:
+    from leo.contracts import is_internal_principal
+
+    assert is_internal_principal("agent:automation") is True
+    assert is_internal_principal("scheduled") is True
+    assert is_internal_principal("agentic") is False
+    assert is_internal_principal("chat:web") is False
+
+
 def test_a_review_that_did_not_approve_keeps_t2() -> None:
     tier = job_tier(
         _spec(),

@@ -59,15 +59,8 @@ from ..security.permissions import arguments_digest
 from ..naming import display_name
 from .clock import Clock, SystemClock
 from .compiler import CompileResult, ScheduleCompileError, ScheduleCompiler
-from .delivery import (
-    DeliveryContext,
-    DeliveryPlan,
-    DeliveryRoute,
-    Origin,
-    delivery_context_from_settings,
-)
+from .delivery import DeliveryContext, Origin, delivery_context_from_settings
 from .domain import (
-    DeliveryTarget,
     ScheduleProposal,
     ScheduleSpec,
     ScheduleView,
@@ -87,7 +80,14 @@ from .proposals import (
     with_commit_meta,
 )
 from .store import ScheduleStore
-from .tiers import T1, T2, T3, JobTier, job_tier, origin_identity
+from .tiers import (
+    T1,
+    JobTier,
+    capability_fingerprint,
+    fingerprint_raises,
+    job_tier,
+    origin_identity,
+)
 
 _OPERATOR_PREFIX = "operator"
 # A turn with nobody watching cannot accept a silent, grant-backed schedule
@@ -123,12 +123,8 @@ def _fail(code: str, message: str, *, field: str | None = None) -> ScheduleServi
     return ScheduleServiceError(code, message, field=field)
 
 
-# Higher tier, more consent. Unknown values fail closed as the highest.
-_TIER_RANK = {T1: 1, T2: 2, T3: 3}
-
-
-def _tier_rank(tier: Any) -> int:
-    return _TIER_RANK.get(str(tier or ""), len(_TIER_RANK))
+# Higher tier, more consent.
+_CONSENT_KEY = "consent"
 
 
 def may_remove_schedule(
@@ -137,13 +133,14 @@ def may_remove_schedule(
     """Conservative removal policy shared by the service and ``/schedule``.
 
     An operator may always remove. Otherwise the caller must be the recorded
-    owner; a legacy row with no owner is allowed because no ownership claim
-    exists to violate. Anything else is denied.
+    owner; a legacy row (no owner, or the migration's ``legacy`` sentinel) is
+    allowed because no ownership claim exists to violate. Anything else is
+    denied.
     """
     if operator:
         return True
     owner = str(created_by or "").strip()
-    if not owner:
+    if not owner or owner.lower() in {"legacy", "unknown", "none", "null"}:
         return True
     return owner == str(principal or "").strip()
 
@@ -523,9 +520,14 @@ class ScheduleService:
         # The tier is computed from the validated record (after the compiler's
         # own timezone/repeat/skill validation), never from model text.
         tier = self._job_tier(result, turn)
+        fingerprint = self._capability_fingerprint(result)
 
         proposal = build_create_proposal(
-            spec=with_commit_meta(result.spec, result, actor=actor),
+            spec=self._with_consent(
+                with_commit_meta(result.spec, result, actor=actor),
+                tier=tier,
+                fingerprint=fingerprint,
+            ),
             principal=principal,
             origin=self._origin(turn, actor),
             conversation_id=self._conversation(turn),
@@ -622,6 +624,7 @@ class ScheduleService:
             # A transport failure leaves the committed proposal/card pending for
             # another surface instead of rolling back the human's request.
             extra["card"] = (await self._present_card(card, turn)).model_dump(mode="json")
+            outcome.card_shown = True
         # Recording happens only after the transaction committed, so a failed
         # write can never be remembered as a successful schedule outcome.
         return self._finish(outcome, **extra)
@@ -702,14 +705,37 @@ class ScheduleService:
             base_revision=view.config_revision,
         )
         changes = changes_between(base_spec, result.spec)
-        # The edited record's tier, compared with the stored job's tier: an
-        # edit that raises capability (a script, a monitor, another
-        # destination, a wider tool scope) needs the same consent as a create
-        # of that job. Tiers never lower authority, so a non-raising edit keeps
-        # the no-card path.
+        # The edited record's capability, compared with the consent recorded on
+        # the durable row (not a tier recomputed under today's turn). A stored
+        # delivery target that is not today's origin must not make an old T1
+        # job look T3: the persisted fingerprint is the consent that was given.
         tier = self._job_tier(result, turn)
-        base_tier = self._job_tier_for_spec(base_spec, turn)
-        raises_tier = _tier_rank(tier.tier) > _tier_rank(base_tier.tier)
+        fingerprint = self._capability_fingerprint(result)
+        stored_consent = self._stored_consent(view)
+        stored_fingerprint = stored_consent.get("fingerprint")
+        if isinstance(stored_fingerprint, Mapping):
+            base_fingerprint = dict(stored_fingerprint)
+        else:
+            # Legacy row: no consent was recorded. Compute what is knowable
+            # from the spec, but treat delivery as local - err low, never high.
+            base_fingerprint = self._legacy_fingerprint(base_spec)
+        raises_tier = fingerprint_raises(base_fingerprint, fingerprint)
+        proposal = build_update_proposal(
+            spec=self._with_consent(
+                with_commit_meta(result.spec, result, actor=actor),
+                tier=tier,
+                fingerprint=fingerprint,
+            ),
+            principal=principal,
+            origin=self._origin(turn, actor),
+            conversation_id=self._conversation(turn),
+            run_id=run_id,
+            tool_call_id=tool_call_id,
+            request_key=request_key,
+            digest=result.proposal_digest,
+            schedule_id=view.id,
+            base_revision=view.config_revision,
+        )
         outcome: ScheduleOutcome
         extra: dict[str, Any] = {"changes": changes}
         card = None
@@ -732,7 +758,7 @@ class ScheduleService:
                 outcome = self._outcome(stored, "updated", result.spec.name, result)
             elif self._can_answer(turn):
                 card = await self._create_edit_card(
-                    stored, result, actor, changes, schedule_id=view.id
+                    stored, result, actor, changes, schedule_id=view.id, tier=tier
                 )
                 outcome = self._outcome(
                     stored, "approval_required", result.spec.name, result
@@ -742,7 +768,7 @@ class ScheduleService:
                 # do. Keep the proposal and its approval row pending for a
                 # capable surface; never save a raised tier unasked.
                 pending_card = await self._create_edit_card(
-                    stored, result, actor, changes, schedule_id=view.id
+                    stored, result, actor, changes, schedule_id=view.id, tier=tier
                 )
                 outcome = self._outcome(
                     stored, "approval_required", result.spec.name, result
@@ -767,6 +793,7 @@ class ScheduleService:
                 outcome = self._outcome(stored, "updated", result.spec.name, result)
         if card is not None:
             extra["card"] = (await self._present_card(card, turn)).model_dump(mode="json")
+            outcome.card_shown = True
         return self._finish(outcome, **extra)
 
     # ------------------------------------------------------------------
@@ -935,6 +962,7 @@ class ScheduleService:
         await self._settle_live_run_authorization(lease, consumed=effected)
         if card is not None:
             extra["card"] = (await self._present_card(card, turn)).model_dump(mode="json")
+            outcome.card_shown = True
         return self._finish(outcome, **extra)
 
     # ------------------------------------------------------------------
@@ -1292,7 +1320,9 @@ class ScheduleService:
                     spec.execution.grace_minutes,
                     json.dumps(config, default=str, ensure_ascii=False),
                     "paused" if spec.paused else "active",
-                    str(meta.get("actor") or proposal.principal),
+                    # Ownership is the turn principal removal compares
+                    # against, not the tool-layer actor string.
+                    proposal.principal,
                     proposal.origin,
                     proposal.digest,
                     now,
@@ -1342,6 +1372,27 @@ class ScheduleService:
                 "This schedule is disabled or retired; an edit cannot re-enable it.",
                 field="config_revision",
             )
+        # A rename is a new name claim: it must not steal a name an active
+        # schedule or a pending card proposal already owns, or the reserved
+        # card would fail at commit time.
+        if spec.name != current.name:
+            clash = await db.fetchone(
+                "SELECT id FROM schedules WHERE name=? AND id<>? LIMIT 1",
+                (spec.name, schedule_id),
+            )
+            if clash is None:
+                clash = await db.fetchone(
+                    "SELECT id FROM schedule_proposals WHERE active_name=? "
+                    "AND status IN ('pending','approved') AND id<>? LIMIT 1",
+                    (spec.name, proposal.id),
+                )
+            if clash is not None:
+                raise _fail(
+                    "duplicate_name",
+                    f"An active schedule or pending proposal named "
+                    f"{spec.name!r} already exists.",
+                    field="name",
+                )
         # A paused row is not claimable because ``enabled=0``. Keeping its
         # stored instant lets an approved resume continue the same cadence
         # instead of silently re-anchoring to the resume time.
@@ -1389,16 +1440,24 @@ class ScheduleService:
         if current.name != spec.name:
             # Legacy queued tasks carry only ``$.schedule`` (the name). Keep
             # them linked across a rename so a later removal still cancels
-            # them; current tasks are already keyed by the durable id.
-            terminal = tuple(sorted(status.value for status in TaskStatus if status.terminal))
-            marks = ",".join("?" for _ in terminal)
-            await db.execute(
-                "UPDATE tasks SET metadata=json_set(metadata,'$.schedule',?) "
-                "WHERE json_extract(metadata,'$.schedule_id') IS NULL "
-                f"AND status NOT IN ({marks}) "
-                "AND json_extract(metadata,'$.schedule')=?",
-                (spec.name, *terminal, current.name),
+            # them; current tasks are already keyed by the durable id. A
+            # same-named sibling schedule means those tasks cannot be
+            # attributed safely, so they are left untouched rather than
+            # retargeted onto this row.
+            same_named = await db.fetchone(
+                "SELECT id FROM schedules WHERE name=? AND id<>? LIMIT 1",
+                (current.name, schedule_id),
             )
+            if same_named is None:
+                terminal = tuple(sorted(status.value for status in TaskStatus if status.terminal))
+                marks = ",".join("?" for _ in terminal)
+                await db.execute(
+                    "UPDATE tasks SET metadata=json_set(metadata,'$.schedule',?) "
+                    "WHERE json_extract(metadata,'$.schedule_id') IS NULL "
+                    f"AND status NOT IN ({marks}) "
+                    "AND json_extract(metadata,'$.schedule')=?",
+                    (spec.name, *terminal, current.name),
+                )
         if self.events is not None:
             await self.events.emit(
                 "schedule.updated",
@@ -1546,6 +1605,7 @@ class ScheduleService:
         *,
         schedule_id: str,
         config_revision: int | None = None,
+        tier: JobTier | None = None,
     ) -> Any:
         """Persist the edit/remove card inside the caller's transaction."""
         spec = proposal.spec
@@ -1573,6 +1633,8 @@ class ScheduleService:
                 if first_run is not None and spec.expression.kind == "once"
                 else None
             ),
+            tier=tier.tier if tier is not None else None,
+            tier_reason=tier.reason if tier is not None else None,
         )
         return card
 
@@ -1604,6 +1666,7 @@ class ScheduleService:
         name = existing.spec.name
         if existing.status == "pending":
             card_id = await self._pending_card_id(existing.id)
+            shown = False
             if card_id and self._can_answer(turn):
                 try:
                     await self.permissions.present_schedule_card(
@@ -1611,6 +1674,7 @@ class ScheduleService:
                         surface=str(turn.surface or turn.channel or "chat"),
                         capabilities=turn.capabilities,
                     )
+                    shown = True
                 except (KeyError, ValueError, PermissionError):
                     pass
             outcome = ScheduleOutcome(
@@ -1621,6 +1685,7 @@ class ScheduleService:
                 approval_id=card_id,
                 proposal_id=existing.id,
                 message="replayed the already-reserved proposal",
+                card_shown=shown,
             )
             return self._finish(outcome, replayed=True)
         if existing.status == "committed":
@@ -1958,65 +2023,69 @@ class ScheduleService:
     # ------------------------------------------------------------------
     # Result / audit / small helpers
     # ------------------------------------------------------------------
+    def _roster(self, value: Any) -> Any:
+        return (value() if callable(value) else value) or ()
+
     def _job_tier(self, result: CompileResult, turn: TurnContext | None) -> JobTier:
         """The capability tier of one validated create, for cards and audit."""
-        return self._job_tier_for_spec(
+        return job_tier(
             result.spec,
-            turn,
             delivery_plan=result.delivery_plan,
             failure_delivery_plan=result.failure_delivery_plan,
-        )
-
-    def _job_tier_for_spec(
-        self,
-        spec: ScheduleSpec,
-        turn: TurnContext | None,
-        *,
-        delivery_plan: DeliveryPlan | None = None,
-        failure_delivery_plan: DeliveryPlan | None = None,
-    ) -> JobTier:
-        def roster(value: Any) -> Any:
-            return (value() if callable(value) else value) or ()
-
-        return job_tier(
-            spec,
-            delivery_plan=(
-                delivery_plan
-                if delivery_plan is not None
-                else self._stored_delivery_plan(spec.delivery)
-            ),
-            failure_delivery_plan=(
-                failure_delivery_plan
-                if failure_delivery_plan is not None
-                else self._stored_delivery_plan(spec.failure_delivery)
-            ),
             turn=turn,
-            mcp_tools=roster(self.mcp_tools),
-            mcp_servers=roster(self.mcp_servers),
+            mcp_tools=self._roster(self.mcp_tools),
+            mcp_servers=self._roster(self.mcp_servers),
         )
+
+    def _capability_fingerprint(self, result: CompileResult) -> dict[str, str]:
+        """The created/edited job's per-dimension capability record."""
+        return capability_fingerprint(
+            result.spec,
+            mcp_tools=self._roster(self.mcp_tools),
+            mcp_servers=self._roster(self.mcp_servers),
+        )
+
+    def _legacy_fingerprint(self, spec: ScheduleSpec) -> dict[str, str]:
+        """Best-effort base for a row that predates persisted consent.
+
+        Structural dimensions come from the stored spec, but delivery is
+        treated as local: the row may not say where it was consented to
+        deliver, and guessing outward would let a real raise look unchanged.
+        """
+        fingerprint = capability_fingerprint(
+            spec,
+            mcp_tools=self._roster(self.mcp_tools),
+            mcp_servers=self._roster(self.mcp_servers),
+        )
+        fingerprint["delivery"] = "local"
+        fingerprint["failure_delivery"] = "local"
+        return fingerprint
 
     @staticmethod
-    def _stored_delivery_plan(targets: Sequence[DeliveryTarget]) -> DeliveryPlan:
-        """A plan for an already-persisted spec: its own targets, no resolution.
+    def _with_consent(
+        spec: ScheduleSpec,
+        *,
+        tier: JobTier,
+        fingerprint: Mapping[str, Any],
+    ) -> ScheduleSpec:
+        """Carry the consent that was given on the durable row.
 
-        The stored row keeps targets but not the provenance that resolved them
-        ("home" is indistinguishable from any other target), so a target that
-        is not the current origin reads as another destination. That errs
-        toward a higher base tier, never toward calling a real destination
-        local.
+        ``_commit_create``/``_commit_update`` persist the spec config verbatim
+        (minus private commit keys), so a later edit can compare against what
+        the human actually consented to instead of recomputing it.
         """
-        routes = tuple(
-            DeliveryRoute(
-                target=target,
-                token="",
-                audience=str(target.platform or target.kind or "local"),
-                resolved_from="stored",
-            )
-            for target in targets
-        )
-        return DeliveryPlan(
-            raw="stored", lane="result", routes=routes, local_only=not routes
-        )
+        config = dict(spec.config)
+        config[_CONSENT_KEY] = {
+            "tier": tier.tier,
+            "tier_reason": tier.reason,
+            "fingerprint": dict(fingerprint),
+        }
+        return spec.model_copy(update={"config": config})
+
+    @staticmethod
+    def _stored_consent(view: ScheduleView) -> dict[str, Any]:
+        raw = view.config.get(_CONSENT_KEY) if isinstance(view.config, Mapping) else None
+        return dict(raw) if isinstance(raw, Mapping) else {}
 
     def _outcome(
         self,

@@ -339,7 +339,15 @@ class Scheduler:
     # ------------------------------------------------------------------
     # Registration
     # ------------------------------------------------------------------
-    async def _register(self, name: str, kind: str, expression: str, objective: str, payload: dict[str, Any] | None) -> dict[str, Any]:
+    async def _register(
+        self,
+        name: str,
+        kind: str,
+        expression: str,
+        objective: str,
+        payload: dict[str, Any] | None,
+        created_by: str | None = None,
+    ) -> dict[str, Any]:
         if not name or not objective:
             raise ValueError("schedule name and objective are required")
         stored = dict(payload or {})
@@ -351,16 +359,18 @@ class Scheduler:
             schedule_id = new_id("sch")
             await db.execute(
                 """INSERT INTO schedules(id,name,kind,expression,payload,enabled,next_run_at,last_run_at,created_at,
-                                        schedule_type,status,updated_at)
-                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
+                                        schedule_type,status,updated_at,created_by)
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (
                     schedule_id, name, kind, expression, _dump(stored), 1,
                     next_at.isoformat(), None, now.isoformat(), kind, "active",
-                    now.isoformat(),
+                    now.isoformat(), created_by,
                 ),
             )
         else:
             schedule_id = row["id"]
+            # A re-registration keeps the recorded owner: the name's first
+            # creator is the principal removal will compare against.
             await db.execute(
                 """UPDATE schedules SET kind=?,expression=?,payload=?,enabled=1,
                           next_run_at=?,schedule_type=?,status='active',updated_at=?
@@ -373,36 +383,59 @@ class Scheduler:
         return await self.get(name)
 
     async def register_interval(
-        self, name: str, seconds: float, objective: str, payload: dict[str, Any] | None = None
+        self,
+        name: str,
+        seconds: float,
+        objective: str,
+        payload: dict[str, Any] | None = None,
+        created_by: str | None = None,
     ) -> dict[str, Any]:
         seconds = float(seconds)
         if seconds <= 0:
             raise ValueError("interval seconds must be positive")
-        return await self._register(name, "interval", str(seconds), objective, payload)
+        return await self._register(
+            name, "interval", str(seconds), objective, payload, created_by
+        )
 
     async def register_cron(
-        self, name: str, expression: str, objective: str, payload: dict[str, Any] | None = None
+        self,
+        name: str,
+        expression: str,
+        objective: str,
+        payload: dict[str, Any] | None = None,
+        created_by: str | None = None,
     ) -> dict[str, Any]:
         """Register a cron-lite job such as ``*/5 * * * *`` or ``@every 60s``."""
         if every_interval(expression) is not None:
-            return await self._register(name, "interval", expression, objective, payload)
+            return await self._register(
+                name, "interval", expression, objective, payload, created_by
+            )
         parse_cron(expression)  # validate early
-        return await self._register(name, "cron", expression, objective, payload)
+        return await self._register(
+            name, "cron", expression, objective, payload, created_by
+        )
 
     async def register(
-        self, name: str, expression: str | float, objective: str, payload: dict[str, Any] | None = None
+        self,
+        name: str,
+        expression: str | float,
+        objective: str,
+        payload: dict[str, Any] | None = None,
+        created_by: str | None = None,
     ) -> dict[str, Any]:
         """Auto-detect a numeric interval, ``@every`` expression or five-field cron."""
         if isinstance(expression, (int, float)):
-            return await self.register_interval(name, float(expression), objective, payload)
+            return await self.register_interval(
+                name, float(expression), objective, payload, created_by
+            )
         text = str(expression)
         if text.strip().lower().startswith("@every") or every_interval(text) is not None:
-            return await self.register_cron(name, text, objective, payload)
+            return await self.register_cron(name, text, objective, payload, created_by)
         try:
             seconds = float(text)
         except ValueError:
-            return await self.register_cron(name, text, objective, payload)
-        return await self.register_interval(name, seconds, objective, payload)
+            return await self.register_cron(name, text, objective, payload, created_by)
+        return await self.register_interval(name, seconds, objective, payload, created_by)
 
     async def get(self, name: str) -> dict[str, Any]:
         row = await db.fetchone("SELECT * FROM schedules WHERE name=?", (name,))

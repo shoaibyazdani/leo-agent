@@ -158,6 +158,10 @@ class ScheduleOutcome:
     # approval row at resolution time, so it is never taken from model output.
     deny_reason: str | None = None
     detail: dict[str, Any] = field(default_factory=dict)
+    # True only when a card was actually presented to a capable surface.
+    # An approval id alone is not proof: a card-less proposal is durable but
+    # invisible, so it must never silence the model's answer.
+    card_shown: bool = False
 
     @property
     def successful(self) -> bool:
@@ -389,19 +393,19 @@ def enforce_truthful_answer(content: str, outcomes: list[ScheduleOutcome]) -> st
     replaced by the per-outcome store summary.
 
     Exception: when every unfinished outcome is a card already shown to the
-    human (approval_required/pending with an approval id), the card IS the
+    human (approval_required/pending with ``card_shown``), the card IS the
     message — it states the job, the time, and that nothing is created unless
     answered — so the answer is silenced instead of replaced. The gateway
     sends nothing for an empty answer, the durable record still holds the
     pending state, and a false success claim is still swallowed, never shown.
-    When no card was shown (no approval id), the proposal is invisible
-    without text, so the store summary still speaks for it.
+    When no card was shown (an approval row may exist for a later surface),
+    the proposal is invisible without text, so the store summary speaks.
     """
     bad = [item for item in outcomes if not item.successful]
     if not bad:
         return content
     if all(
-        item.status in ("approval_required", "pending") and item.approval_id
+        item.status in ("approval_required", "pending") and item.card_shown
         for item in bad
     ):
         return ""
