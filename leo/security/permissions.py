@@ -1738,8 +1738,9 @@ class PermissionManagerImpl:
                 )
 
             grant_id: str | None = None
+            grant_created = False
             if card.kind == KIND_SCHEDULE_CREATE and canonical in {"session", "always"}:
-                grant_id = await self._insert_schedule_create_grant(
+                grant_id, grant_created = await self._insert_schedule_create_grant(
                     card, canonical=canonical, granted_by=str(resolver)
                 )
             commit_result: Any = None
@@ -1764,9 +1765,10 @@ class PermissionManagerImpl:
                     if card.kind == KIND_SCHEDULE_CREATE and code == "duplicate_name":
                         # The name was squatted after the card was reserved:
                         # end the card honestly instead of leaving the human's
-                        # approval pending forever. The just-inserted grant (if
-                        # any) must not survive a create that never committed.
-                        if grant_id:
+                        # approval pending forever. Only a grant this call
+                        # created may be rolled back: an existing session or
+                        # always grant was earned earlier and must survive.
+                        if grant_id and grant_created:
                             await db.execute(
                                 "DELETE FROM approval_grants WHERE id=?", (grant_id,)
                             )
@@ -1784,16 +1786,23 @@ class PermissionManagerImpl:
                         )
                     if (
                         card.kind != KIND_SCHEDULE_EDIT
-                        or code not in {"stale_update", "unknown_schedule", "disabled_update"}
+                        or code not in {
+                            "stale_update", "unknown_schedule", "disabled_update",
+                            "duplicate_name",
+                        }
                     ):
                         raise
                     decline = (
                         DECLINE_MESSAGES["disabled_edit"]
                         if code == "disabled_update"
+                        else DECLINE_MESSAGES["duplicate_name"]
+                        if code == "duplicate_name"
                         else DECLINE_MESSAGES["stale_edit"]
                     )
                     expired = await self._expire_schedule_card(
-                        approval_id, stale=True, decline_override=decline
+                        approval_id,
+                        stale=code != "duplicate_name",
+                        decline_override=decline,
                     )
                     return ScheduleResolution(
                         approval_id=approval_id, kind=expired.kind,
@@ -1948,8 +1957,12 @@ class PermissionManagerImpl:
 
     async def _insert_schedule_create_grant(
         self, card: Any, *, canonical: str, granted_by: str
-    ) -> str:
+    ) -> tuple[str, bool]:
         """Insert/renew one conversation- or profile-scoped create grant.
+
+        Returns ``(grant_id, created)``. ``created`` is False when an existing
+        live grant was found (and possibly renewed): callers that roll a failed
+        approval back must not delete a grant the human earned earlier.
 
         Edit cards never reach this method: edits have no grant. The action is
         ``schedule:create``, so this row can never satisfy an ordinary tool,
@@ -1986,6 +1999,7 @@ class PermissionManagerImpl:
             "AND revoked_at IS NULL LIMIT 1",
             (principal, subject_type, subject_id, SCHEDULE_CREATE_ACTION),
         )
+        created_row = existing is None
         if existing is not None:
             grant_id = str(existing["id"])
             if str(existing["expires_at"]) < expires:
@@ -2018,7 +2032,7 @@ class PermissionManagerImpl:
                 granted_by=str(granted_by), scope=subject_type,
                 principal=principal, subject_id=subject_id,
             )
-        return grant_id
+        return grant_id, created_row
 
     async def has_live_schedule_create_grant(
         self,

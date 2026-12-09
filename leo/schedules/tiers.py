@@ -346,11 +346,13 @@ def capability_fingerprint(
     mcp_server_names = frozenset(str(item).lower() for item in mcp_servers)
     read_only = frozenset(str(item).lower() for item in read_only_toolsets)
     execution = spec.execution
-    monitor = str(execution.monitor or "").strip().lower()
+    # Case is preserved: a script path is case-sensitive on many filesystems,
+    # and a URL's path can be too. Only the scheme test is case-insensitive.
+    monitor = str(execution.monitor or "").strip()
     if not monitor:
         monitor_kind = "none"
-    elif monitor.startswith(("http://", "https://")):
-        monitor_kind = "url"
+    elif monitor.lower().startswith(("http://", "https://")):
+        monitor_kind = f"url:{monitor}"
     else:
         # A monitor script is a subprocess with LEO's OS privileges - a
         # different capability class than an HTTP fetch, and its path is part
@@ -387,9 +389,9 @@ def capability_fingerprint(
 # capable (err low, never high).
 _CAPABILITY_RANK: dict[str, dict[str, int]] = {
     "no_agent": {"no": 0, "yes": 1},
-    # An inherited scope is the agent's whole toolset (MCP included), so it is
-    # ranked above an explicit write-capable list.
-    "tools": {"read_only": 0, "write": 1, "inherited": 2, "mcp": 3},
+    # An inherited scope is the agent's whole toolset - MCP included - so it
+    # is the widest value, above even an explicit MCP list.
+    "tools": {"read_only": 0, "write": 1, "mcp": 2, "inherited": 3},
     "pin": {"no": 0, "yes": 1},
 }
 # Source dimensions compare by value: any change to a different non-none
