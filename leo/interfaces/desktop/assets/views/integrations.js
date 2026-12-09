@@ -75,7 +75,11 @@ function stateOf(row) {
   if (row.enabled === 0 || row.enabled === false) return { label: 'Disabled', tone: 'neutral' };
   if (status === 'blocked') return { label: 'Not configured', tone: 'warning' };
   if (status === 'error' || status.includes('fail')) return { label: 'Error', tone: 'danger' };
-  if (status.includes('degrad') || verification.includes('degrad') || verification.includes('error')) {
+  if (
+    status.includes('degrad') || verification.includes('degrad') || verification.includes('error')
+    // A protocol/capability mismatch is a real problem, never neutral.
+    || status.includes('mismatch') || verification.includes('mismatch')
+  ) {
     return { label: 'Degraded', tone: 'warning' };
   }
   if (status === 'configured') return { label: 'Enabled', tone: 'success' };
@@ -114,6 +118,8 @@ export async function mount(container) {
 
   const state = { filter: 'all', configured: [], catalog: [], loading: true, error: null };
   let disposed = false;
+  // The dismiss function of the open enable sheet, if any (closed on teardown).
+  let openSheetDismiss = null;
 
   function say(message, tone = 'info') {
     notice.textContent = message;
@@ -307,11 +313,43 @@ export async function mount(container) {
       errorLine,
       el('footer', { class: 'integrations__sheet-foot' }, submit));
     const scrim = el('div', { class: 'sheet-scrim' });
-    const dismiss = () => { sheet.remove(); scrim.remove(); document.removeEventListener('keydown', onKey); };
-    const onKey = (event) => { if (event.key === 'Escape') dismiss(); };
+    // Remember what had focus so dismissing the modal restores it.
+    const restoreFocus = document.activeElement;
+    const dismiss = () => {
+      sheet.remove();
+      scrim.remove();
+      document.removeEventListener('keydown', onKey);
+      openSheetDismiss = null;
+      if (restoreFocus instanceof HTMLElement && restoreFocus.isConnected) restoreFocus.focus();
+    };
+    // Escape closes; Tab is trapped inside the modal so focus never escapes
+    // to the page behind the scrim.
+    const onKey = (event) => {
+      if (event.key === 'Escape') {
+        dismiss();
+        return;
+      }
+      if (event.key !== 'Tab') return;
+      const focusable = sheet.querySelectorAll(
+        'button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [href], [tabindex]:not([tabindex="-1"])',
+      );
+      if (!focusable.length) return;
+      const first = focusable[0];
+      const last = focusable[focusable.length - 1];
+      if (event.shiftKey && document.activeElement === first) {
+        event.preventDefault();
+        last.focus();
+      } else if (!event.shiftKey && document.activeElement === last) {
+        event.preventDefault();
+        first.focus();
+      }
+    };
     close.addEventListener('click', dismiss);
     scrim.addEventListener('click', dismiss);
     document.addEventListener('keydown', onKey);
+    // The view teardown closes the sheet: navigating away must not leave a
+    // modal (and its keydown listener) attached to the body.
+    openSheetDismiss = dismiss;
 
     submit.addEventListener('click', async () => {
       const values = {};
@@ -361,6 +399,7 @@ export async function mount(container) {
 
   return () => {
     disposed = true;
+    if (openSheetDismiss) openSheetDismiss(); // close any open enable sheet
     container.replaceChildren();
   };
 }

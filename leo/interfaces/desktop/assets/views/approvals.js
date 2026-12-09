@@ -345,9 +345,8 @@ export function mount(container) {
       handleResolveError(id, err, () => {
         state.confirmingId = approved ? id : null;
       });
-      // Rebuild the card: the buttons were disabled when the resolve began,
-      // and a failed decision must leave them usable again.
-      render();
+      // The finally below clears busyId and re-renders, which rebuilds the
+      // buttons enabled - no render here, or the card would flash twice.
     } finally {
       if (!alive) return;
       state.busyId = null;

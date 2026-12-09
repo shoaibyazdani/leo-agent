@@ -352,7 +352,7 @@ export function mount(container) {
   function updatePager() {
     olderButton.disabled = !page.next;
     newerButton.disabled = !pageStack.length;
-    pager.hidden = !(page.next || page.prev);
+    pager.hidden = !(page.next || pageStack.length);
   }
 
   function updateSummary() {
@@ -392,9 +392,10 @@ export function mount(container) {
     historyController = new AbortController();
     const { signal } = historyController;
     // The keyset cursors are exclusive bounds, so "newer" pages are only
-    // correct by walking back through the cursors we came from: each page
-    // pushes its own next_cursor for "older" and remembers the current one.
-    const keep = [...stack, cursor];
+    // correct by walking back through the cursors we came from. Only a real
+    // cursor is pushed: the first page has none, and seeding the stack with
+    // null would make the first "Load newer" re-fetch the newest page.
+    const keep = cursor ? [...stack, cursor] : [...stack];
     showHistoryLoading();
     try {
       const payload = await get(historyPath({ cursor, direction }), { signal });

@@ -514,6 +514,23 @@ export function mount(container) {
         // SkillRunRequest is exactly { arguments }.
         const response = await post(`/skills/${encodeURIComponent(name)}/run`, { arguments: args });
         const result = response && 'result' in response ? response.result : response;
+        // A skill blocked on approval is not a failure: the run is waiting for
+        // an operator decision, so point at the approval instead of red text.
+        if (result && result.decision === 'pending' && result.approval_id) {
+          resultHost.replaceChildren(
+            el('h4', { class: 'sk-result__title', text: 'Approval required' }),
+            el('p', { class: 'sk-result__waiting', text: `This skill needs your decision (approval ${result.approval_id}).` }),
+            el('button', {
+              class: 'btn btn--primary',
+              type: 'button',
+              onclick: () => {
+                dismiss();
+                globalThis.location.hash = '#/approvals';
+              },
+            }, 'Review in Approvals'),
+          );
+          return;
+        }
         resultHost.replaceChildren(
           el('h4', { class: 'sk-result__title', text: 'Result' }),
           renderResult(result),

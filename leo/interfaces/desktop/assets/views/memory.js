@@ -68,7 +68,7 @@ function iconSpan(name) {
   return span;
 }
 
-/** "0.72" for a confidence in [0,1]; "—" when absent."""
+/** "0.72" for a confidence in [0,1]; "—" when absent. */
 function formatConfidence(value) {
   const n = Number(value);
   return Number.isFinite(n) ? n.toFixed(2) : '—';
