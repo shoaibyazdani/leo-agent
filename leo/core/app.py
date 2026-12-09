@@ -9,6 +9,7 @@ import json
 import math
 import os
 import re
+import sys
 from collections import deque
 from collections.abc import Iterable, Mapping
 from datetime import UTC, datetime, timedelta
@@ -339,6 +340,9 @@ class LeoApp:
 
     def __init__(self, settings: Settings | None = None, *, announces_boot: bool = True) -> None:
         self.settings = settings or Settings.load()
+        # Platform label used by host-level tools (service control) so a test
+        # can describe a Linux or macOS host without touching sys.platform.
+        self.platform: str = sys.platform
         self.settings.ensure_dirs()
         # Only the process the operator restarted answers restart notices and
         # stamps the boot time. The WhatsApp serve loop builds a LeoApp too, and

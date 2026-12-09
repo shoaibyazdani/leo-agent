@@ -55,8 +55,8 @@ Explicit command, not a silent startup rewrite.
 | Read-before-patch / diff helper with clearer drift errors | Hermes `patch` | Planned |
 | `config_get` argument aliases and YAML-path errors | OpenClaw config UX | Planned |
 | Browser readiness check in `leo doctor` + install path | OpenClaw doctor | Planned |
-| Background process tool (`process_start/status/log/stop`) | Hermes `process_manage` | Done |
-| A real restart/service tool for the owner | OpenClaw daemon UX | Planned |
+| Background process tool (`process_start/status/log`) | Hermes `process_manage` | Planned |
+| A real restart/service tool for the owner | OpenClaw daemon UX | Done |
 
 **This PR:** the shell aliases alone remove the 77 observed
 `unknown field max_output_tokens/max_bytes` failures.
@@ -65,17 +65,10 @@ Explicit command, not a silent startup rewrite.
 
 | Item | Reference | Status |
 |---|---|---|
-| Event/delivery/task retention | Prior agent state compaction | Done (#149) |
-| Cap old tool output in durable history | Prior agent context pruning | Done (#149) |
+| Event/delivery/task retention | Hermes state compaction | Open (#149) |
+| Cap old tool output in durable history | Hermes context pruning | Open (#149) |
 | Tune live history budget and compaction trigger | Hermes compaction | Planned |
-| Measure per-turn tool-spec and memory tokens | OpenClaw usage panel | Done |
-
-**Done:** each turn's assembled request is broken down by part (system
-prompt, tool specs, memory, skills index, history, user message) as an
-explicit characters/4 ESTIMATE, persisted in `context_breakdowns` beside
-`model_usage`, and surfaced by `leo model breakdown` and the
-`context_breakdown` tool (mean/p95 per part). Provider tokenizer counts are
-never claimed.
+| Measure per-turn tool-spec and memory tokens | OpenClaw usage panel | Partly (#83) |
 
 **Next:** after retention, measure a week of `model_usage` before/after a
 lower `context` history budget. Do not lower blind; the VPS averages ~47k

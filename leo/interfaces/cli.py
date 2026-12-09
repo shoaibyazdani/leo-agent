@@ -26,6 +26,7 @@ grants_app = typer.Typer(help="Session and workspace approval grants")
 approval_app.add_typer(grants_app, name="grants")
 model_app = typer.Typer(help="Model providers and usage")
 agent_app = typer.Typer(help="Specialized agents")
+service_app = typer.Typer(help="Inspect and restart the LEO service", no_args_is_help=True)
 whatsapp_app = typer.Typer(help="WhatsApp device linking", no_args_is_help=True)
 cli.add_typer(task_app, name="task")
 cli.add_typer(skill_app, name="skill")
@@ -33,6 +34,7 @@ cli.add_typer(memory_app, name="memory")
 cli.add_typer(approval_app, name="approval")
 cli.add_typer(model_app, name="model")
 cli.add_typer(agent_app, name="agent")
+cli.add_typer(service_app, name="service")
 cli.add_typer(whatsapp_app, name="whatsapp")
 
 console = Console()
@@ -1073,6 +1075,48 @@ def model_breakdown(
 @agent_app.command("list")
 def agent_list() -> None:
     show([a.model_dump(mode="json") for a in run(lambda: ready().agent_registry.list())])
+
+
+@service_app.command("status")
+def service_status_command() -> None:
+    """Report the installed service's state, pid, uptime and version."""
+    from ..service_control import status
+
+    show(status().as_dict())
+
+
+@service_app.command("logs")
+def service_logs_command(
+    lines: int = typer.Argument(100, help="how many lines to tail (bounded)"),
+) -> None:
+    """Tail the service log (journalctl on Linux, LaunchAgent files on macOS)."""
+    from ..service_control import logs
+
+    result = logs(lines)
+    for line in result.get("lines") or []:
+        typer.echo(line)
+    if result.get("error"):
+        typer.echo(f"({result['error']})", err=True)
+
+
+@service_app.command("restart")
+def service_restart_command(
+    yes: bool = typer.Option(False, "--yes", "-y", help="skip the confirmation"),
+) -> None:
+    """Gracefully restart the LEO service (stop, bounded wait, start)."""
+    from ..service_control import restart, status
+
+    if not yes:
+        current = status()
+        typer.confirm(
+            f"Restart {current.name or 'the LEO service'}? "
+            f"(currently {'running, pid ' + str(current.pid) if current.running else 'not running'})",
+            abort=True,
+        )
+    report = restart()
+    show(report)
+    if not report.get("restarted"):
+        raise typer.Exit(1)
 
 
 @whatsapp_app.command("link")

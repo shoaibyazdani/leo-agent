@@ -1285,10 +1285,18 @@ class AgentEngine:
                 if parent_source in {"scheduled", "schedule", "unattended"}
                 else "agent"
             )
+            # Record the real nesting depth on the call. A tool that must not
+            # run from a subagent reads this trusted field instead of inferring
+            # delegation from a principal (which a child inherits unchanged).
+            try:
+                parent_depth = int((context or {}).get("depth", 0) or 0)
+            except (TypeError, ValueError):
+                parent_depth = 0
             nested_provenance = {
                 "source": nested_source,
                 "origin": f"agent:{spec.id}",
                 "principal": getattr(turn, "principal", None) if turn else None,
+                "agent_depth": max(0, parent_depth) + 1,
                 "conversation_id": (
                     getattr(turn, "conversation_id", None) if turn else None
                 ),

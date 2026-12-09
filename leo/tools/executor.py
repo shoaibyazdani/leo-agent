@@ -591,6 +591,10 @@ class ToolExecutorImpl:
             "dry_run": dry_run,
             # Trusted internal proof only; never populated from tool arguments.
             "authorization": getattr(call, "authorization", None),
+            # Trusted nesting depth from the agent engine (0 for a human turn).
+            "agent_depth": int(getattr(call, "agent_depth", 0) or 0),
+            "principal": getattr(call, "principal", None),
+            "source": getattr(call, "source", "") or "",
         }
         workdir = getattr(call, "workdir", None)
         if isinstance(workdir, str) and workdir.strip():

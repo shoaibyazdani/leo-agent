@@ -183,6 +183,11 @@ class ToolCall(BaseRecord):
     # It is set only by an internal execution adapter, never from tool
     # arguments, and every consumer still confines the result to allowed roots.
     workdir: str | None = None
+    # Trusted nesting depth: 0 for a turn the human started, 1+ for a subagent
+    # spawned from it. Set only by the agent engine, never from tool arguments,
+    # so a tool can refuse to run inside delegated work without guessing from
+    # the principal (which a child inherits from its parent).
+    agent_depth: int = 0
     # A pre-verified durable approval id set only by a trusted internal caller
     # (the automation specialist after its own gate). It is never read from
     # model arguments, so it cannot be forged through a tool payload.
