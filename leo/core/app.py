@@ -72,6 +72,7 @@ from ..task_scope import (
     estimate_tool_spec_tokens,
     match_skill,
 )
+from ..tools.counters import durable_summary as durable_tool_counters
 from .stall import is_direct_reply, looks_like_stall
 from .replay_pruning import (
     DEFAULT_CLEAR_AT_RATIO,
@@ -703,6 +704,7 @@ class LeoApp:
         from ..tools import register_all_toolsets
         from ..tools.approval_tools import register_operator
         from ..tools.builtins import register_builtins
+        from ..tools.counters import ToolCounterStore
         from ..tools.executor import ToolExecutorImpl
         from ..tools.registry import ToolRegistry
         from ..memory.store import MemoryStore
@@ -782,8 +784,13 @@ class LeoApp:
             enqueue_continuation=self._enqueue_goal_continuation,
         )
         services["goals"] = self.goals
+        # One counter store for every executor in this process: tool calls made
+        # through the operator surface still count toward the process view,
+        # and each increment upserts the same durable rows.
+        self.tool_counters = ToolCounterStore()
         self.executor = ToolExecutorImpl(
-            self.registry, self.permissions, self.events, self.settings, services=services
+            self.registry, self.permissions, self.events, self.settings,
+            services=services, counters=self.tool_counters,
         )
         services["tools"] = self.executor
         services["executor"] = self.executor
@@ -819,7 +826,7 @@ class LeoApp:
         register_operator(self.operator_registry, services=services)
         self.operator_executor = ToolExecutorImpl(
             self.operator_registry, self.permissions, self.events, self.settings,
-            services=services,
+            services=services, counters=self.tool_counters,
         )
         services["operator_registry"] = self.operator_registry
         services["operator_executor"] = self.operator_executor
@@ -932,6 +939,14 @@ class LeoApp:
                 await self.review.hydrate_stats()
             except Exception as exc:  # noqa: BLE001 - optional module must not block boot
                 _LOG.warning("review stats could not be hydrated", extra={"error": str(exc)})
+
+        # Tool-call counters: load the durable totals once so /metrics reports
+        # the lifetime aggregate, not just this process's calls. Best-effort
+        # like every other telemetry path; a fresh database simply loads zero.
+        try:
+            await self.tool_counters.hydrate()
+        except Exception as exc:  # noqa: BLE001 - counters must not block boot
+            _LOG.warning("tool counters could not be hydrated", extra={"error": str(exc)})
 
         # Runtime enrollment: decrypt stored credentials and merge persisted
         # channel policies before any webhook can arrive.
@@ -7037,6 +7052,12 @@ class LeoApp:
             # Truthful, read-only status: proposals and approvals may exist,
             # but no change is ever applied by this composition root.
             report["self_evolution"] = await self._evolution_health()
+            # Tool-call counters from the in-memory cache: ``durable`` survives
+            # restarts, ``process`` is this process's share since boot. The
+            # authoritative durable read is /metrics (fresh SQL, all workers).
+            counters = getattr(self, "tool_counters", None)
+            if counters is not None:
+                report["tool_counters"] = counters.snapshot()
         return report
 
     async def metrics(
@@ -7115,9 +7136,14 @@ class LeoApp:
             f"ORDER BY created_at DESC LIMIT ?",
             [*c_params, limit],
         )
+        # Durable per-tool totals across restarts. Read from SQLite (not the
+        # in-memory cache) so a second worker's calls are included; the raw
+        # rows above are the per-call audit trail and stay windowed.
+        tool_counter_totals = await durable_tool_counters()
         return {
             "metrics": [dict(r) for r in rows],
             "model_usage": [dict(r) for r in usage],
             "tool_calls": [dict(r) for r in tool_calls],
+            "tool_counters": tool_counter_totals,
             "window": {"after": after, "before": before, "limit": limit},
         }

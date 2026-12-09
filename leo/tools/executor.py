@@ -29,6 +29,7 @@ from ..logging import get_logger
 from ..schedules.scan import redact_secrets, scan_text
 from ..security.permissions import ApprovalRequired, PermissionManagerImpl, arguments_digest
 from ..security.risk_policy import assess_call
+from .counters import ToolCounterStore
 from .registry import ToolRegistration, ToolRegistry, _validate_value
 from .shell_policy import preflight as shell_preflight
 
@@ -247,6 +248,7 @@ class ToolExecutorImpl:
         *,
         timeout_seconds: float = DEFAULT_TOOL_TIMEOUT_SECONDS,
         services: Mapping[str, Any] | None = None,
+        counters: ToolCounterStore | None = None,
     ) -> None:
         self.registry = registry
         self.permissions = permissions
@@ -269,6 +271,12 @@ class ToolExecutorImpl:
         # Quotas live in SQLite (tool_quotas), not in this process: restarts and
         # multiple workers see the same counters. Only actually dispatched
         # calls are charged; invalid, denied and dry-run calls stay free.
+        # Call counters (tool_counters) are separate from quotas: every
+        # recorded call, allowed or refused, is counted durably. Sharing one
+        # store across executors in the same process keeps the process view
+        # complete; the SQL upsert keeps the durable view correct across
+        # processes.
+        self.counters = counters or ToolCounterStore()
 
     QUOTA_WINDOW_SECONDS = 60.0
 
@@ -1194,6 +1202,11 @@ class ToolExecutorImpl:
             )
         except Exception:
             _LOG.exception("failed to persist tool call", extra={"tool": call.name})
+
+        # Aggregate counter beside the per-call audit row. It is bumped for
+        # every recorded outcome (allowed, denied, failed) so it can never
+        # under-report, and a failed write is logged without failing the call.
+        await self.counters.record(call.name, success=success, scope=call.actor)
 
         # One audit row per execution carries the FINAL decision (validated,
         # rate-limited, denied, errored, allowed), not just the pre-flight

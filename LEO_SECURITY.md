@@ -203,9 +203,9 @@ permission enforcement, `extra_header_env` secret scrubbing, and DNS-rebinding
 resistance. Evidence: [LEO_KNOWN_ISSUES.md](LEO_KNOWN_ISSUES.md).
 
 Still-open items are listed in [LEO_KNOWN_ISSUES.md](LEO_KNOWN_ISSUES.md):
-`/events` and `/metrics` lack a keyset-pagination cursor, tool-call counters
-are per-process, memory recall has no per-request opt-out, and per-principal
-scoping is deliberately not implemented. Scheduled scripts remain restricted
-operator-provisioned executables, not a sandbox, and no live Telegram or gateway
+`/events` and `/metrics` lack a keyset-pagination cursor, memory recall has no
+per-request opt-out, and per-principal scoping is deliberately not implemented.
+Scheduled scripts remain restricted operator-provisioned executables, not a
+sandbox, and no live Telegram or gateway
 smoke was performed for this release; both limits are recorded in the schedule
 release receipt.

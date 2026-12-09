@@ -441,6 +441,17 @@ CREATE TABLE IF NOT EXISTS tool_quotas (
   PRIMARY KEY(bucket, window_start)
 );
 
+-- Durable per-tool call counters, one row per tool/actor scope. The executor
+-- upserts them atomically (calls=calls+1) when a call completes or fails, so
+-- /metrics reports totals across restarts instead of a per-process reset.
+-- tool_calls remains the per-call audit trail, and this is its aggregate.
+CREATE TABLE IF NOT EXISTS tool_counters (
+  tool TEXT NOT NULL, scope TEXT NOT NULL DEFAULT 'anonymous',
+  calls INTEGER NOT NULL DEFAULT 0, successes INTEGER NOT NULL DEFAULT 0,
+  failures INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL,
+  PRIMARY KEY(tool, scope)
+);
+
 -- The schedule table stays the one schedule authority. The legacy-compatible
 -- definition is (id, name, kind, expression, payload, enabled, next_run_at,
 -- last_run_at, created_at) while the Phase 1 columns are additive durable state
