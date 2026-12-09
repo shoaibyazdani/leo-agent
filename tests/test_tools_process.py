@@ -8,6 +8,8 @@ subprocesses; nothing is asserted about a fabricated state.
 from __future__ import annotations
 
 import asyncio
+import os
+import signal
 import sys
 from types import SimpleNamespace
 
@@ -254,3 +256,129 @@ async def test_unknown_process_is_an_ordinary_failure(env):
         result = await _run(env, name, {"process_id": "proc-missing"})
         assert not result.success
         assert "unknown process" in (result.error or "")
+
+
+# ---------------------------------------------------------------- descendants
+
+
+def _pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:  # pragma: no cover - exists but not ours
+        return True
+    return True
+
+
+async def _wait_dead(pid: int, timeout: float = 5.0) -> bool:
+    deadline = asyncio.get_running_loop().time() + timeout
+    while _pid_alive(pid):
+        if asyncio.get_running_loop().time() >= deadline:
+            return False
+        await asyncio.sleep(0.05)
+    return True
+
+
+async def test_exit_is_reaped_when_grandchild_holds_stdout(env):
+    # The child prints, spawns a grandchild that inherits stdout and sleeps
+    # well past the test, then exits. EOF never arrives, so the exit must be
+    # reported from the direct child's returncode instead of the pipe.
+    started = await _start(
+        env,
+        f"{sys.executable} -c \"import subprocess, sys; "
+        f"print('child-done', flush=True); "
+        f"g = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)']); "
+        f"print('grandchild=' + str(g.pid), flush=True); sys.exit(0)\"",
+    )
+    process_id = started["process_id"]
+    status = await _settle(env, process_id, timeout=15.0)
+    assert status["exit_code"] == 0
+
+    log = await _run(env, "process_log", {"process_id": process_id})
+    text = "\n".join(log.output["lines"])
+    assert "child-done" in text
+    grandchild_pid = int(text.split("grandchild=")[1].split()[0])
+    handle = process_tools._table().get(process_id)
+    try:
+        assert _pid_alive(grandchild_pid), "grandchild should still be holding stdout"
+        # The reader must finish even though the pipe never reaches EOF; a
+        # pinned reader would keep the process slot "occupied" forever.
+        assert handle is not None and handle.reader is not None
+        await asyncio.wait_for(asyncio.shield(handle.reader), timeout=10.0)
+        assert handle.reader.done()
+        # And the slot is evictable again.
+        assert process_tools._table().reap() >= 1
+    finally:
+        # The reader closed our end of the pipe; the grandchild outlives it.
+        os.kill(grandchild_pid, signal.SIGKILL)
+
+
+async def test_stop_kills_the_whole_process_group(env):
+    # A shell pipeline: the tracked child leads a group containing both the
+    # shell and the long-lived grandchild. Stopping the child alone would
+    # leave the grandchild running.
+    started = await _start(
+        env,
+        f"/bin/sh -c '{sys.executable} -c \"import time; time.sleep(60)\" & "
+        f"echo grandchild=$!; wait'",
+    )
+    process_id = started["process_id"]
+    # Wait until the grandchild pid is in the log.
+    text = ""
+    deadline = asyncio.get_running_loop().time() + 10.0
+    while "grandchild=" not in text:
+        assert asyncio.get_running_loop().time() < deadline
+        await asyncio.sleep(0.05)
+        log = await _run(env, "process_log", {"process_id": process_id})
+        text = "\n".join(log.output["lines"])
+    grandchild_pid = int(text.split("grandchild=")[1].split()[0])
+    assert _pid_alive(grandchild_pid)
+
+    stopped = await _run(env, "process_stop", {"process_id": process_id})
+    assert stopped.success, stopped.error
+    assert stopped.output["stopped"] is True
+    assert stopped.output["signalled"] == "process group"
+    assert await _wait_dead(grandchild_pid), "grandchild survived process_stop"
+
+
+async def test_start_with_missing_executable_is_a_clean_failure(env):
+    result = await _run(
+        env, "process_start",
+        {"command": "definitely-not-a-real-executable-xyz", "cwd": str(env.tmp_path)},
+    )
+    assert not result.success
+    assert "command not found" in (result.error or "")
+    assert "definitely-not-a-real-executable-xyz" in (result.error or "")
+    # No slot is leaked by the failed spawn.
+    status = await _run(env, "process_status", {})
+    assert status.output["count"] == 0
+
+
+async def test_start_and_stop_consume_their_approval(env):
+    # Both mutating process tools are one-shot: one approval, one spawn/kill.
+    from leo.tools.process_tools import _SPECS
+
+    specs = {spec.name: spec for spec, _ in _SPECS}
+    assert specs["process_start"].consume_approval is True
+    assert specs["process_stop"].consume_approval is True
+    assert specs["process_status"].consume_approval is False
+    assert specs["process_log"].consume_approval is False
+
+    target = env.tmp_path / "victim"
+    target.mkdir()
+    arguments = {"command": f"rm -rf {target}", "cwd": str(env.tmp_path)}
+    with pytest.raises(ApprovalRequired) as pending:
+        await _run(env, "process_start", arguments)
+    approval_id = pending.value.approval_id
+    await env.permissions.resolve_approval(approval_id, True, "operator")
+    first = await env.executor.execute(
+        ToolCall(name="process_start", arguments=arguments), approval_id=approval_id
+    )
+    assert first.success, first.error
+    # Replaying the same approval is refused and nothing spawns again.
+    replay = await env.executor.execute(
+        ToolCall(name="process_start", arguments=arguments), approval_id=approval_id
+    )
+    assert not replay.success
+    assert "consumed" in (replay.error or "")

@@ -29,6 +29,7 @@ from __future__ import annotations
 import asyncio
 import os
 import shlex
+import signal
 import time
 from collections import OrderedDict
 from dataclasses import dataclass, field
@@ -50,6 +51,10 @@ MAX_ENV_VARS = 32
 MAX_ENV_VALUE_CHARS = 4096
 MAX_COMMAND_CHARS = 8192
 STOP_GRACE_SECONDS = 3.0
+# After the direct child exits, a grandchild that inherited the output pipe can
+# keep it open forever. The reader gets this long to reach EOF before the pipe
+# is closed underneath it, so the exit is never held hostage by such a holder.
+DRAIN_GRACE_SECONDS = 1.0
 
 # Environment names whose values are secrets regardless of what the caller
 # passes. process_start refuses to accept these through the model tool at all.
@@ -83,6 +88,9 @@ class ProcessHandle:
     log: str = ""
     log_chars: int = 0  # total characters ever written (tail is kept only)
     reader: asyncio.Task[Any] | None = field(default=None, repr=False)
+    # The child's stdout transport, kept so the pipe can be closed after the
+    # child exits even when a grandchild still holds the write end open.
+    transport: Any = field(default=None, repr=False)
 
     def append(self, chunk: str) -> None:
         self.log_chars += len(chunk)
@@ -116,8 +124,12 @@ class ProcessTable:
         handle = self._items.get(key)
         if handle is not None:
             return handle
-        # Accept any unique prefix, like a short session id; an ambiguous
-        # prefix is reported as unknown rather than guessing one process.
+        # Prefix matching is best effort, like a short session id: it only
+        # works while exactly one tracked id starts with the key, and tracked
+        # processes churn, so a prefix that resolves now may become ambiguous
+        # (or point at a different process) later. Callers should keep and use
+        # the full id; an ambiguous prefix is reported as unknown rather than
+        # guessing one process.
         matches = [h for name, h in self._items.items() if name.startswith(key)]
         return matches[0] if len(matches) == 1 else None
 
@@ -220,23 +232,71 @@ def _child_env(extra: Mapping[str, Any] | None) -> tuple[dict[str, str], list[st
     return env, names
 
 
-async def _drain(handle: ProcessHandle) -> None:
-    """Read combined output until EOF, keeping only the bounded tail."""
-    stream = handle.proc.stdout
-    if stream is None:
+def _record_exit(handle: ProcessHandle) -> None:
+    """Mark the handle exited from the direct child's returncode, if observed."""
+    if handle.proc.returncode is not None:
+        handle.exit_code = handle.proc.returncode
+        handle.exited_at = handle.exited_at or time.monotonic()
+
+
+def _retire_output_pipe(handle: ProcessHandle) -> None:
+    """Close the child's stdout transport so a lingering grandchild cannot pin it.
+
+    The read side is ours; closing it feeds EOF to the stream and releases the
+    descriptor even when an orphaned descendant still holds the write end.
+    """
+    transport = handle.transport
+    if transport is None:
         return
     try:
+        transport.close()
+    except Exception:  # noqa: BLE001 - pipe teardown is best effort
+        pass
+
+
+async def _drain(handle: ProcessHandle) -> None:
+    """Copy combined output until the direct child exits, keeping the bounded tail.
+
+    EOF is not the exit signal: a grandchild that inherited stdout can outlive
+    the child and keep the pipe open forever. The direct child's returncode is
+    authoritative. Once it is observed, whatever is already buffered is read,
+    the reader waits at most :data:`DRAIN_GRACE_SECONDS` for more output, and
+    then the pipe is closed underneath it so the slot is never pinned.
+    """
+    stream = handle.proc.stdout
+    if stream is None:
+        try:
+            await handle.proc.wait()
+        except (asyncio.CancelledError, Exception):  # noqa: BLE001
+            pass
+        _record_exit(handle)
+        return
+    read = asyncio.ensure_future(stream.read(4096))
+    try:
         while True:
-            chunk = await stream.read(4096)
+            done, _ = await asyncio.wait(
+                {read}, timeout=DRAIN_GRACE_SECONDS, return_when=asyncio.FIRST_COMPLETED
+            )
+            if not done:
+                # No output for a grace period. Keep waiting only while the
+                # direct child is alive; once it exits, a grandchild holding
+                # the pipe open must not keep this reader blocked.
+                if handle.proc.returncode is None:
+                    continue
+                break
+            chunk = read.result()
             if not chunk:
                 break
             handle.append(chunk.decode("utf-8", errors="replace"))
+            read = asyncio.ensure_future(stream.read(4096))
     except (asyncio.CancelledError, Exception):  # noqa: BLE001 - reader must never crash the loop
         pass
     finally:
-        code = await handle.proc.wait()
-        handle.exit_code = handle.proc.returncode if handle.proc.returncode is not None else code
-        handle.exited_at = handle.exited_at or time.monotonic()
+        read.cancel()
+        # The direct child is the exit signal; never await proc.wait() here,
+        # because that can be delayed by descendants that keep running.
+        _record_exit(handle)
+        _retire_output_pipe(handle)
 
 
 def _view(handle: ProcessHandle) -> dict[str, Any]:
@@ -287,15 +347,30 @@ async def process_start(args: dict[str, Any], ctx: dict[str, Any]) -> Any:
     if refusal:
         raise RuntimeError(refusal)
 
-    proc = await asyncio.create_subprocess_exec(
-        *argv,
-        cwd=str(cwd),
-        env=env,
-        stdin=asyncio.subprocess.DEVNULL,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.STDOUT,
-        start_new_session=True,
-    )
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *argv,
+            cwd=str(cwd),
+            env=env,
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.STDOUT,
+            # Own session/process group, so process_stop can signal every
+            # descendant the command spawns, not just the direct child.
+            start_new_session=True,
+        )
+    except FileNotFoundError as exc:
+        raise FileNotFoundError(
+            f"command not found: {argv[0]!r} (check the executable name or use its full path)"
+        ) from exc
+    except PermissionError as exc:
+        raise PermissionError(
+            f"not permitted to execute {argv[0]!r}: {exc.strerror or exc}"
+        ) from exc
+    except OSError as exc:
+        raise OSError(
+            f"could not start {argv[0]!r}: {exc.strerror or exc}"
+        ) from exc
     handle = ProcessHandle(
         id=new_id("proc"),
         command=command,
@@ -304,6 +379,7 @@ async def process_start(args: dict[str, Any], ctx: dict[str, Any]) -> Any:
         env_names=env_names,
         proc=proc,
         started_at=time.monotonic(),
+        transport=proc._transport.get_pipe_transport(1),
     )
     table.add(handle)
     handle.reader = asyncio.create_task(_drain(handle))
@@ -355,8 +431,30 @@ async def process_log(args: dict[str, Any], ctx: dict[str, Any]) -> Any:
     }
 
 
+def _signal_group(pid: int, sig: int) -> str:
+    """Signal the process group led by ``pid``; fall back to the process alone.
+
+    process_start spawns each child with ``start_new_session=True``, so the
+    child's pid is also its process-group id and signalling the group reaches
+    every descendant the command spawned (a shell pipeline, a server's
+    workers), which signalling the direct child alone would leave running.
+    Returns which target was signalled, for the tool result.
+    """
+    try:
+        os.killpg(os.getpgid(pid), sig)
+        return "process group"
+    except (ProcessLookupError, PermissionError):
+        # The group (or leader) is already gone; fall back to the direct child,
+        # which may still exist if the leader changed groups.
+        try:
+            os.kill(pid, sig)
+            return "process"
+        except ProcessLookupError:
+            return "none"
+
+
 async def process_stop(args: dict[str, Any], ctx: dict[str, Any]) -> Any:
-    """Terminate a tracked process (SIGTERM, then SIGKILL after a grace period)."""
+    """Terminate a tracked process tree (SIGTERM, then SIGKILL after a grace period)."""
     table = _table(ctx)
     handle = table.get(str(args.get("process_id") or ""))
     if handle is None:
@@ -365,19 +463,18 @@ async def process_stop(args: dict[str, Any], ctx: dict[str, Any]) -> Any:
     if not handle.running:
         return {**_view(handle), "stopped": False, "reason": "process already exited"}
     proc = handle.proc
-    try:
-        proc.terminate()
-    except ProcessLookupError:
-        pass
+    pid = proc.pid
+    signalled = _signal_group(pid, signal.SIGTERM)
     try:
         await asyncio.wait_for(proc.wait(), timeout=STOP_GRACE_SECONDS)
         signal_sent = "SIGTERM"
     except asyncio.TimeoutError:
+        _signal_group(pid, signal.SIGKILL)
         try:
-            proc.kill()
-        except ProcessLookupError:
+            await asyncio.wait_for(proc.wait(), timeout=STOP_GRACE_SECONDS)
+        except asyncio.TimeoutError:
+            # An unkillable child (D state) must not hang the tool forever.
             pass
-        await proc.wait()
         signal_sent = "SIGKILL"
     table.refresh()
     if handle.reader is not None:
@@ -385,7 +482,17 @@ async def process_stop(args: dict[str, Any], ctx: dict[str, Any]) -> Any:
             await asyncio.wait_for(handle.reader, timeout=STOP_GRACE_SECONDS)
         except (asyncio.TimeoutError, asyncio.CancelledError):
             handle.reader.cancel()
-    return {**_view(handle), "stopped": True, "signal": signal_sent}
+        # Whatever the reader left buffered is still readable from the stream.
+        if handle.proc.stdout is not None:
+            try:
+                while True:
+                    chunk = await asyncio.wait_for(handle.proc.stdout.read(4096), timeout=1.0)
+                    if not chunk:
+                        break
+                    handle.append(chunk.decode("utf-8", errors="replace"))
+            except (asyncio.TimeoutError, asyncio.CancelledError, Exception):  # noqa: BLE001
+                pass
+    return {**_view(handle), "stopped": True, "signal": signal_sent, "signalled": signalled}
 
 
 def _schema(properties: dict[str, Any], required: tuple[str, ...] = ()) -> dict[str, Any]:
@@ -414,6 +521,9 @@ _SPECS: tuple[tuple[ToolSpec, Any], ...] = (
             category="process",
             risk=RiskLevel.MEDIUM,
             permissions=["process:run"],
+            # Spawning is a one-shot side effect: one approval authorizes one
+            # spawn, so a replayed call cannot start the same command twice.
+            consume_approval=True,
             input_schema=_schema(
                 {
                     "command": {"type": "string", "minLength": 1, "maxLength": MAX_COMMAND_CHARS},
@@ -435,7 +545,8 @@ _SPECS: tuple[tuple[ToolSpec, Any], ...] = (
             name="process_status",
             description=(
                 "Report running/exited state, exit code and uptime for one tracked "
-                "process (prefix ids accepted) or list all tracked processes. "
+                "process (a unique id prefix is accepted best effort; prefer the "
+                "full id) or list all tracked processes. "
                 "Environment values are always redacted."
             ),
             category="process",
@@ -471,12 +582,15 @@ _SPECS: tuple[tuple[ToolSpec, Any], ...] = (
         ToolSpec(
             name="process_stop",
             description=(
-                "Stop one tracked process: SIGTERM, then SIGKILL after a short grace "
-                "period. Reports the final state and signal used."
+                "Stop one tracked process and everything it spawned (its process "
+                "group): SIGTERM, then SIGKILL after a short grace period. Reports "
+                "the final state and signal used."
             ),
             category="process",
             risk=RiskLevel.MEDIUM,
             permissions=["process:run"],
+            # Stopping is also one-shot: one approval, one kill.
+            consume_approval=True,
             input_schema=_schema({"process_id": _PROCESS_ID}, ("process_id",)),
             resource_field="",
         ),
