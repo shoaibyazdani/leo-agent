@@ -183,6 +183,41 @@ async def test_a_round_with_three_creates_shows_one_card(env):
     assert len(proposals) == 3 and {row["status"] for row in proposals} == {"pending"}
 
 
+async def test_a_batched_round_keeps_the_origin_group_and_topic(env):
+    """A multi-job round is announced where the round was proposed.
+
+    The batch card is built by a different path than a single create; the
+    notifier must still receive the origin chat and topic on its event.
+    """
+    seen: list[dict] = []
+
+    def capture(event) -> None:
+        seen.append(dict(event.payload))
+
+    env.events.subscribe("approval.requested", capture)
+    turn = TurnContext(
+        principal="chat:web",
+        channel="telegram",
+        target="-100123456",
+        thread_id="61",
+        conversation_id="conv-a",
+        surface="tui",
+        origin="telegram",
+        source="chat",
+    )
+    results = await _run_round(env, _round_calls(*JOBS), turn=turn)
+    card = results[0]["card"]
+    stored = await env.permissions.get_schedule_card(card["approval_id"])
+    assert stored.origin_target == "-100123456"
+    assert stored.origin_thread_id == "61"
+    payload = next(
+        item for item in seen if item.get("approval_id") == card["approval_id"]
+    )
+    assert payload["origin_channel"] == "telegram"
+    assert payload["origin_target"] == "-100123456"
+    assert payload["origin_thread_id"] == "61"
+
+
 async def test_a_single_create_round_keeps_the_old_card(env):
     calls = _round_calls(JOBS[0])
     assert _tags(calls) == {}

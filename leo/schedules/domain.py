@@ -185,6 +185,11 @@ class ScheduleProposal(CanonicalModel):
     digest: str = ""
     spec: ScheduleSpec
     origin: str | None = None
+    # Where the request came from, so the consent card can be asked in the
+    # chat/topic the user is actually reading. ``origin`` alone is only the
+    # channel name and cannot address a destination.
+    origin_target: str | None = None
+    origin_thread_id: str | None = None
     conversation_id: str | None = None
     run_id: str | None = None
     tool_call_id: str | None = None

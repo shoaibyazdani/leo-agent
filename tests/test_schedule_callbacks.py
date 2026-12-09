@@ -60,6 +60,11 @@ class FakeAdapter:
 async def env():
     settings = Settings()
     settings.security.high_risk_requires_approval = True
+    # The operator identity is what makes a schedule card decidable at all:
+    # the requester (or the operator) taps, never the whole channel allowlist.
+    settings.security.notify.enabled = True
+    settings.security.notify.channel = "telegram"
+    settings.security.notify.target = OWNER
     settings.channels = ChannelsConfig(
         policies={"telegram": {"mode": "allowlist", "allow": [OWNER]}}
     )
@@ -73,7 +78,8 @@ async def env():
 
 async def _card(
     env, *, kind: str = KIND_SCHEDULE_CREATE, digest: str = "tap-digest",
-    present: bool = True,
+    present: bool = True, requested_by: str = "chat:web",
+    origin_target: str | None = None, origin_thread_id: str | None = None,
 ):
     body = BODY if kind == KIND_SCHEDULE_CREATE else (
         'Change "Water": prompt: water -> tea.'
@@ -82,8 +88,10 @@ async def _card(
         kind=kind,
         body=body,
         proposal_digest=digest,
-        requested_by="chat:web",
+        requested_by=requested_by,
         conversation_id="conv-a",
+        origin_target=origin_target,
+        origin_thread_id=origin_thread_id,
     )
     if present:
         await env.permissions.present_schedule_card(
@@ -195,6 +203,141 @@ async def test_a_stranger_cannot_tap_a_schedule_card(env) -> None:
     )
     assert row["status"] == "pending"
     assert env.adapter.edits == []
+
+
+async def test_a_member_who_did_not_ask_cannot_tap_even_if_allowlisted(env) -> None:
+    """A channel allowlist is membership, not consent to someone else's job."""
+    card = await _card(env, requested_by=OWNER, origin_target=OWNER)
+
+    result = await handle_tap(
+        "telegram", _tap(card, "once", sender=STRANGER), settings=env.settings,
+        permissions=env.permissions, adapters=env.adapters,
+        allowed=[OWNER, STRANGER],
+    )
+
+    assert result["ok"] is False
+    assert result["reason"] == "Only the person who asked for this job can decide it"
+    row = await db.fetchone(
+        "SELECT status FROM approvals WHERE id=?", (card.approval_id,)
+    )
+    assert row["status"] == "pending"
+
+
+async def test_a_legacy_row_without_an_address_is_operator_only(env) -> None:
+    """A targetless card can be decided by the operator, never by a chat holder."""
+    card = await _card(env, requested_by=STRANGER)
+
+    result = await handle_tap(
+        "telegram", _tap(card, "once", sender=STRANGER), settings=env.settings,
+        permissions=env.permissions, adapters=env.adapters,
+        allowed=[OWNER, STRANGER],
+    )
+
+    assert result["ok"] is False
+    assert result["reason"] == "Only the operator can decide this card"
+
+
+async def test_a_disabled_notify_target_confers_no_operator_authority(env) -> None:
+    """A stale target left behind after disable must not make its owner an operator."""
+    card = await _card(env, requested_by="chat:web", origin_target=OWNER)
+    disabled = Settings()
+    disabled.security.notify.enabled = False
+    disabled.security.notify.channel = "telegram"
+    disabled.security.notify.target = OWNER
+    disabled.channels = ChannelsConfig(
+        policies={"telegram": {"mode": "allowlist", "allow": [OWNER]}}
+    )
+
+    result = await handle_tap(
+        "telegram", _tap(card, "once"), settings=disabled,
+        permissions=env.permissions, adapters=env.adapters,
+        allowed=[OWNER],
+    )
+
+    assert result["ok"] is False
+    assert result["reason"] == "Only the operator can decide this card"
+
+
+async def test_the_requester_can_tap_their_own_card(env) -> None:
+    card = await _card(env, requested_by=OWNER)
+
+    result = await handle_tap(
+        "telegram", _tap(card, "once"), settings=env.settings,
+        permissions=env.permissions, adapters=env.adapters, allowed=[OWNER],
+    )
+
+    assert result["ok"] is True and result["choice"] == "once"
+
+
+async def test_a_card_can_only_be_tapped_in_the_chat_it_was_sent_to(env) -> None:
+    """Routing the card into a group must not make it portable to another chat."""
+    card = await _card(env, requested_by=STRANGER, origin_target="-100999")
+
+    result = await handle_tap(
+        "telegram", _tap(card, "once", sender=STRANGER), settings=env.settings,
+        permissions=env.permissions, adapters=env.adapters,
+        allowed=[OWNER, STRANGER],
+    )
+
+    assert result["ok"] is False
+    assert result["reason"] == "This card can only be decided in the chat it was sent to"
+    row = await db.fetchone(
+        "SELECT status FROM approvals WHERE id=?", (card.approval_id,)
+    )
+    assert row["status"] == "pending"
+
+
+async def test_the_operator_can_tap_a_card_fell_back_to_the_operator_dm(env) -> None:
+    """A fallback card lives in the DM; the operator must still be able to tap it."""
+    card = await _card(env, requested_by=OWNER, origin_target="-100999")
+    # The notifier records where a fallback copy actually landed.
+    await db.execute(
+        "UPDATE approvals SET metadata=json_set(COALESCE(metadata,'{}'),"
+        "'$.delivered_target',?) WHERE id=?",
+        (OWNER, card.approval_id),
+    )
+
+    result = await handle_tap(
+        "telegram", _tap(card, "once"), settings=env.settings,
+        permissions=env.permissions, adapters=env.adapters, allowed=[OWNER],
+    )
+
+    assert result["ok"] is True and result["choice"] == "once"
+
+
+async def test_a_schedule_tap_fails_closed_without_an_operator_identity(env) -> None:
+    """No person requester and no notify target means nobody may tap."""
+    card = await _card(env, requested_by="chat:web")
+    no_operator = Settings()
+    no_operator.channels = ChannelsConfig(
+        policies={"telegram": {"mode": "allowlist", "allow": [OWNER, STRANGER]}}
+    )
+
+    result = await handle_tap(
+        "telegram", _tap(card, "once", sender=STRANGER), settings=no_operator,
+        permissions=env.permissions, adapters=env.adapters,
+        allowed=[OWNER, STRANGER],
+    )
+
+    assert result["ok"] is False
+    assert result["reason"] == "Only the operator can decide this card"
+    row = await db.fetchone(
+        "SELECT status FROM approvals WHERE id=?", (card.approval_id,)
+    )
+    assert row["status"] == "pending"
+
+
+@pytest.mark.parametrize("requester", ["chat", "gateway", "scheduled", "operator"])
+async def test_bare_surface_placeholders_still_let_the_operator_tap(env, requester) -> None:
+    """Bare sentinels are not people; the operator identity may still decide."""
+    card = await _card(env, requested_by=requester)
+
+    result = await handle_tap(
+        "telegram", _tap(card, "once"), settings=env.settings,
+        permissions=env.permissions, adapters=env.adapters, allowed=[OWNER],
+    )
+
+    assert result["ok"] is True and result["choice"] == "once"
 
 
 async def test_an_unpresented_schedule_card_refuses_the_tap(env) -> None:

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+
 import pytest
 
 from leo.config import Settings
@@ -317,28 +319,57 @@ def test_stop_unsubscribes() -> None:
 
 
 class KeyboardAdapter(FakeAdapter):
-    """Records whether a decision keyboard was attached."""
+    """Records whether a decision keyboard and a topic were attached."""
 
     def __init__(self) -> None:
         super().__init__()
         self.markups: list[dict | None] = []
+        self.threads: list[str | None] = []
 
-    async def send(self, target: str, text: str, *, reply_markup=None) -> dict:
+    async def send(
+        self, target: str, text: str, *, reply_markup=None, thread_id=None
+    ) -> dict:
         self.sent.append((target, text))
         self.markups.append(reply_markup)
+        self.threads.append(thread_id)
         return {"message_id": "1"}
 
 
-async def _schedule_card(*, body: str = 'Schedule "Water": drink water.'):
+class TargetFailingAdapter(KeyboardAdapter):
+    """Fails the way a bot removed from a group fails: only that chat."""
+
+    def __init__(self, failing_target: str) -> None:
+        super().__init__()
+        self.failing_target = failing_target
+
+    async def send(
+        self, target: str, text: str, *, reply_markup=None, thread_id=None
+    ) -> dict:
+        if str(target) == self.failing_target:
+            raise RuntimeError("chat not found")
+        self.sent.append((target, text))
+        self.markups.append(reply_markup)
+        self.threads.append(thread_id)
+        return {"message_id": "1"}
+
+
+async def _schedule_card(
+    *, body: str = 'Schedule "Water": drink water.', events: EventBus | None = None,
+    origin_channel: str | None = None, origin_target: str | None = None,
+    origin_thread_id: str | None = None,
+):
     from leo.security.permissions import PermissionManagerImpl
 
-    permissions = PermissionManagerImpl(_settings())
+    permissions = PermissionManagerImpl(_settings(), events)
     card = await permissions.create_schedule_card(
         kind="schedule_create",
         body=body,
         proposal_digest="notify-digest",
         requested_by="chat:web",
         conversation_id="conv-a",
+        origin=origin_channel,
+        origin_target=origin_target,
+        origin_thread_id=origin_thread_id,
         shown_first_run=None,
     )
     return permissions, card
@@ -689,8 +720,8 @@ async def test_review_notices_are_off_without_operator_config() -> None:
 # the operator to their main DM. Now the card goes to the turn's origin chat
 # when that chat can carry a decision; an origin that cannot gets a short
 # text notice there and the card still goes to the operator channel. Schedule
-# cards keep the operator path: the schedule flow already shows that card in
-# the originating chat.
+# cards route the same way: the consent belongs in the chat that asked for the
+# job.
 
 
 class OriginGateway:
@@ -922,8 +953,13 @@ async def test_origin_without_target_falls_back_silently(monkeypatch) -> None:
 
 
 @pytest.mark.asyncio
-async def test_schedule_approval_stays_on_operator_channel(monkeypatch) -> None:
-    """Schedule cards keep the operator path even with a telegram origin."""
+async def test_schedule_approval_follows_the_origin_group_topic(monkeypatch) -> None:
+    """A job proposed in a group topic is asked there, with its thread.
+
+    The payload is not hand-built: the card's own production emit
+    (``create_schedule_card`` -> ``approval.requested``) must carry the
+    address, or the notifier cannot route it.
+    """
     from leo import db
 
     monkeypatch.setenv("LEO_DB_PATH", str(db.get_db_path()))
@@ -934,15 +970,195 @@ async def test_schedule_approval_stays_on_operator_channel(monkeypatch) -> None:
     notifier = ApprovalNotifier(gateway, _settings(), events=bus)
     assert notifier.start() is True
 
-    _permissions, card = await _schedule_card()
-    payload = card.event_payload()
-    payload["origin_channel"] = "telegram"
-    payload["origin_target"] = "-100123456"
-    await bus.emit("approval.requested", **payload)
+    await _schedule_card(
+        events=bus,
+        origin_channel="telegram",
+        origin_target="-100123456",
+        origin_thread_id="61",
+    )
 
-    assert len(telegram.sent) == 1
-    assert telegram.sent[0][0] == "525083981"
+    assert len(telegram.sent) == 2
+    assert telegram.sent[0][0] == "-100123456"
+    assert telegram.threads[0] == "61"
+    # The origin copy is notification-only (not presented yet), so the operator
+    # still gets its announcement — without the group's foreign thread.
+    assert telegram.sent[1][0] == "525083981"
+    assert telegram.threads[1] is None
     assert whatsapp.sent == []
+
+
+@pytest.mark.asyncio
+async def test_schedule_approval_follows_the_origin_private_chat(monkeypatch) -> None:
+    """The same production emit routes a plain chat to the chat, no thread."""
+    from leo import db
+
+    monkeypatch.setenv("LEO_DB_PATH", str(db.get_db_path()))
+    bus = EventBus(persist=False)
+    telegram = KeyboardAdapter()
+    whatsapp = KeyboardAdapter()
+    gateway = OriginGateway({"telegram": telegram, "whatsapp_web": whatsapp}, bus)
+    notifier = ApprovalNotifier(gateway, _settings(), events=bus)
+    assert notifier.start() is True
+
+    await _schedule_card(
+        events=bus,
+        origin_channel="telegram",
+        origin_target="777000111",
+    )
+
+    assert len(telegram.sent) == 2
+    assert telegram.sent[0][0] == "777000111"
+    assert telegram.threads[0] is None
+    assert telegram.sent[1][0] == "525083981"
+    assert whatsapp.sent == []
+
+
+@pytest.mark.asyncio
+async def test_expired_notice_reaches_the_origin_chat_and_the_operator(monkeypatch) -> None:
+    """The chat that saw the ask must see that it lapsed, not just the operator."""
+    from leo import db
+
+    monkeypatch.setenv("LEO_DB_PATH", str(db.get_db_path()))
+    bus = EventBus(persist=False)
+    telegram = KeyboardAdapter()
+    whatsapp = KeyboardAdapter()
+    gateway = OriginGateway({"telegram": telegram, "whatsapp_web": whatsapp}, bus)
+    notifier = ApprovalNotifier(gateway, _settings(), events=bus)
+    assert notifier.start() is True
+
+    await _pending_approval("apr_expired", action="tool:shell")
+    await db.execute(
+        "UPDATE approvals SET metadata=? WHERE id=?",
+        (json.dumps({"delivered_target": "-100123456"}), "apr_expired"),
+    )
+    await bus.emit(
+        "approval.expired",
+        approval_id="apr_expired",
+        action="tool:shell",
+        resource="/root/workspace",
+        risk="high",
+        origin_channel="telegram",
+        origin_target="-100123456",
+        origin_thread_id="61",
+    )
+
+    assert [target for target, _text in telegram.sent] == ["-100123456", "525083981"]
+    assert telegram.threads == ["61", None]
+    assert "expired" in telegram.sent[0][1].lower()
+    assert whatsapp.sent == []
+
+
+@pytest.mark.asyncio
+async def test_expiry_skips_an_origin_the_card_never_reached(monkeypatch) -> None:
+    """A fallback card only landed in the operator DM; don't tell the group."""
+    from leo import db
+
+    monkeypatch.setenv("LEO_DB_PATH", str(db.get_db_path()))
+    bus = EventBus(persist=False)
+    telegram = KeyboardAdapter()
+    whatsapp = KeyboardAdapter()
+    gateway = OriginGateway({"telegram": telegram, "whatsapp_web": whatsapp}, bus)
+    notifier = ApprovalNotifier(gateway, _settings(), events=bus)
+    assert notifier.start() is True
+
+    await _pending_approval("apr_exp_fallback", action="tool:shell")
+    await db.execute(
+        "UPDATE approvals SET metadata=? WHERE id=?",
+        (json.dumps({"delivered_target": "525083981"}), "apr_exp_fallback"),
+    )
+    await bus.emit(
+        "approval.expired",
+        approval_id="apr_exp_fallback",
+        action="tool:shell",
+        resource="/root/workspace",
+        risk="high",
+        origin_channel="telegram",
+        origin_target="-100123456",
+        origin_thread_id="61",
+    )
+
+    assert [target for target, _text in telegram.sent] == ["525083981"]
+    assert telegram.threads == [None]
+    assert whatsapp.sent == []
+
+
+@pytest.mark.asyncio
+async def test_schedule_card_never_gets_a_whatsapp_poll(monkeypatch) -> None:
+    """A schedule card must not invite a vote a stranger could cast."""
+    from leo import db
+
+    monkeypatch.setenv("LEO_DB_PATH", str(db.get_db_path()))
+    bus = EventBus(persist=False)
+    telegram = KeyboardAdapter()
+    whatsapp = PollAdapter()
+    gateway = OriginGateway({"telegram": telegram, "whatsapp_web": whatsapp}, bus)
+    notifier = ApprovalNotifier(gateway, _settings(), events=bus)
+    assert notifier.start() is True
+
+    await _schedule_card(
+        events=bus,
+        origin_channel="whatsapp_web",
+        origin_target="111@lid",
+    )
+
+    assert telegram.sent and telegram.sent[0][0] == "525083981"
+    assert whatsapp.polls == [], "a schedule card has no poll decision path"
+    assert len(whatsapp.sent) == 1
+    assert "APPROVE" not in whatsapp.sent[0][1]
+    assert "Approve" not in whatsapp.sent[0][1]
+
+
+@pytest.mark.asyncio
+async def test_a_buttonless_origin_copy_still_announces_to_the_operator(monkeypatch) -> None:
+    """The origin copy may be notification-only; the operator still hears about it."""
+    from leo import db
+
+    monkeypatch.setenv("LEO_DB_PATH", str(db.get_db_path()))
+    bus = EventBus(persist=False)
+    telegram = KeyboardAdapter()
+    whatsapp = KeyboardAdapter()
+    gateway = OriginGateway({"telegram": telegram, "whatsapp_web": whatsapp}, bus)
+    notifier = ApprovalNotifier(gateway, _settings(), events=bus)
+    assert notifier.start() is True
+
+    await _schedule_card(
+        events=bus,
+        origin_channel="telegram",
+        origin_target="-100123456",
+        origin_thread_id="61",
+    )
+
+    assert [target for target, _text in telegram.sent] == ["-100123456", "525083981"]
+    assert telegram.threads == ["61", None]
+    assert telegram.markups == [None, None]
+
+
+@pytest.mark.asyncio
+async def test_failed_origin_delivery_falls_back_to_the_operator(monkeypatch) -> None:
+    """A bot that lost the group must still reach the operator, not nobody."""
+    from leo import db
+
+    monkeypatch.setenv("LEO_DB_PATH", str(db.get_db_path()))
+    bus = EventBus(persist=False)
+    telegram = TargetFailingAdapter("-100123456")
+    whatsapp = KeyboardAdapter()
+    gateway = OriginGateway({"telegram": telegram, "whatsapp_web": whatsapp}, bus)
+    notifier = ApprovalNotifier(gateway, _settings(), events=bus)
+    assert notifier.start() is True
+
+    _permissions, card = await _schedule_card(
+        events=bus,
+        origin_channel="telegram",
+        origin_target="-100123456",
+        origin_thread_id="61",
+    )
+
+    assert telegram.sent and telegram.sent[0][0] == "525083981"
+    assert telegram.threads[0] is None
+    assert notifier.stats()["sent"] == 1
+    row = await db.fetchone("SELECT metadata FROM approvals WHERE id=?", (card.approval_id,))
+    metadata = json.loads(row["metadata"] or "{}")
+    assert metadata["delivered_target"] == "525083981"
 
 
 @pytest.mark.asyncio

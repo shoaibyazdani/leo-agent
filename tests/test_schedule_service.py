@@ -23,6 +23,7 @@ from leo.security.approval_cards import (
     KIND_SCHEDULE_CREATE,
     KIND_SCHEDULE_EDIT,
 )
+from leo.security.notifier import ApprovalNotifier
 from leo.security.permissions import PermissionManagerImpl
 from leo.schedules.clock import FrozenClock
 from leo.schedules.compiler import ScheduleCompileError
@@ -43,6 +44,7 @@ def _chat(surface: str = "tui", *, conversation_id: str = "conv-a", principal: s
     return TurnContext(
         principal=principal,
         channel=surface,
+        target="-10055",
         conversation_id=conversation_id,
         surface=surface,
         origin=surface,
@@ -125,6 +127,118 @@ async def test_answerable_surface_presents_one_create_card(env):
     assert card["shown_at"] and card["presented_surface"] == "tui"
     assert await db.fetchone("SELECT id FROM schedules WHERE name='water'") is None
     assert await db.fetchone("SELECT id FROM approvals WHERE id=?", (card["approval_id"],)) is not None
+    # The card must be addressable from where the job was proposed: the
+    # notifier reads these to decide which chat (and topic) to ask in.
+    row = await db.fetchone("SELECT metadata FROM approvals WHERE id=?", (card["approval_id"],))
+    meta = json.loads(row["metadata"] or "{}")
+    assert meta["origin_channel"] == "tui"
+    assert meta["origin_target"] == "-10055"
+
+
+class _RecordingAdapter:
+    """A telegram adapter that records where each card was sent."""
+
+    channel = "telegram"
+
+    def __init__(self) -> None:
+        self.sent: list[tuple[str, str]] = []
+        self.threads: list[str | None] = []
+        self.markups: list[dict | None] = []
+
+    async def send(self, target: str, text: str, *, reply_markup=None, thread_id=None) -> dict:
+        self.sent.append((target, text))
+        self.threads.append(thread_id)
+        self.markups.append(reply_markup)
+        return {"message_id": "1"}
+
+
+def _telegram_turn(*, target: str, thread_id: str | None) -> TurnContext:
+    return TurnContext(
+        principal="525083981",
+        channel="telegram",
+        target=target,
+        thread_id=thread_id,
+        conversation_id="conv-group",
+        surface="telegram",
+        source="chat",
+    )
+
+
+async def _notifying_env(env, monkeypatch, adapter: _RecordingAdapter) -> ApprovalNotifier:
+    monkeypatch.delenv("LEO_NO_NOTIFY", raising=False)
+    monkeypatch.setenv("LEO_DB_PATH", str(db.get_db_path()))
+    # The notifier checks the real deadline, so a card minted at the frozen
+    # fixture instant would already be stale. Move the shared clock to now.
+    env.clock.set(datetime.now(timezone.utc))
+    env.settings.security.notify.enabled = True
+    env.settings.security.notify.channel = "telegram"
+    env.settings.security.notify.target = "525083981"
+    gateway = SimpleNamespace(_adapter=lambda channel: adapter, events=env.events)
+    notifier = ApprovalNotifier(gateway, env.settings, events=env.events)
+    assert notifier.start() is True
+    return notifier
+
+
+async def test_a_live_group_turn_announces_to_the_operator_not_the_origin(env, monkeypatch):
+    """The flow presenter already sends the tappable card in the group topic.
+
+    The notifier must not post a second, buttonless copy there: it announces to
+    the operator instead, so the operator still sees that a job is waiting.
+    """
+    from leo.security.approval_cards import presenting_cards_via
+
+    adapter = _RecordingAdapter()
+    await _notifying_env(env, monkeypatch, adapter)
+    presented: list[tuple[str, str]] = []
+
+    async def presenter(approval_id: str, surface: str) -> bool:
+        presented.append((approval_id, surface))
+        return True
+
+    with presenting_cards_via(presenter):
+        out = await env.service.create(
+            {"name": "water", "schedule": "every day at 8am", "prompt": "Drink water."},
+            actor="525083981",
+            turn=_telegram_turn(target="-100123456", thread_id="61"),
+        )
+
+    assert out["status"] == "approval_required"
+    assert presented == [(out["card"]["approval_id"], "telegram")]
+    # Exactly one notifier message, to the operator — never a duplicate group copy,
+    # and never the group's forum thread (Telegram rejects a foreign thread).
+    assert [target for target, _text in adapter.sent] == ["525083981"]
+    assert adapter.threads == [None]
+    row = await db.fetchone(
+        "SELECT metadata, shown_at FROM approvals WHERE id=?",
+        (out["card"]["approval_id"],),
+    )
+    assert row["shown_at"], "the flow presenter recorded the real card"
+    metadata = json.loads(row["metadata"] or "{}")
+    assert metadata["delivered_target"] == "525083981"
+
+
+async def test_a_live_private_chat_announces_without_a_foreign_thread(env, monkeypatch):
+    """Origin == operator chat: still announce, but never with a foreign thread."""
+    from leo.security.approval_cards import presenting_cards_via
+
+    adapter = _RecordingAdapter()
+    await _notifying_env(env, monkeypatch, adapter)
+
+    async def presenter(approval_id: str, surface: str) -> bool:
+        return True
+
+    with presenting_cards_via(presenter):
+        out = await env.service.create(
+            {"name": "water", "schedule": "every day at 8am", "prompt": "Drink water."},
+            actor="525083981",
+            turn=_telegram_turn(target="525083981", thread_id="61"),
+        )
+
+    assert out["status"] == "approval_required"
+    # The presenter may fail; the announcement must still go out, and a thread
+    # that belongs to no group topic must not be attached to the DM.
+    assert [target for target, _text in adapter.sent] == ["525083981"]
+    assert adapter.threads == [None]
 
 
 async def test_incapable_surface_leaves_a_t3_job_pending(env):
@@ -418,6 +532,14 @@ async def test_an_undecided_card_expires_its_proposal(env):
     assert proposal["status"] == "expired"
     topics = [event.topic for event in await env.events.history(limit=50)]
     assert "approval.expired" in topics
+    expired_event = next(
+        event for event in await env.events.history(limit=50)
+        if event.topic == "approval.expired"
+    )
+    # The expiry notices the chat that saw the ask, so the event must carry
+    # the origin address even though only metadata held it at creation.
+    assert expired_event.payload["origin_channel"] == "cli"
+    assert expired_event.payload["origin_target"] == "-10055"
     # No lingering active-name reservation: the same name can be created.
     again = await env.service.create(
         {"name": "waiting", "schedule": "1h", "prompt": "Water the plants.",

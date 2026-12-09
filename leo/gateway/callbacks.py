@@ -33,6 +33,7 @@ from ..security.approval_cards import (
     card_from_row,
     is_schedule_kind,
     normalize_choice,
+    schedule_decider_refusal,
     schedule_terminal_text,
 )
 from ..security.permissions import _command_pattern, metadata_trustable
@@ -105,6 +106,24 @@ def approval_senders(settings: Any, channel: str) -> list[str]:
 
     raw = os.environ.get("TELEGRAM_ALLOWED_USER_IDS", "") if channel == "telegram" else ""
     return [part.strip() for part in raw.replace(";", ",").split(",") if part.strip()]
+
+
+# A schedule card carries the full job body, so the channel allowlist (which
+# answers "who may talk to LEO here") is not enough to decide it. The shared
+# check binds the decision to the delivered chat and to the requester or the
+# operator; buttons and WhatsApp votes use exactly the same rule.
+def _schedule_tap_refusal(
+    row: Any, *, settings: Any, channel: str, sender_id: str, chat_id: str,
+) -> str | None:
+    """Why this sender may not decide this schedule card here, or None."""
+    return schedule_decider_refusal(
+        requested_by=row["requested_by"],
+        metadata=row["metadata"],
+        settings=settings,
+        channel=channel,
+        sender=sender_id,
+        chats=(chat_id,),
+    )
 
 
 async def resolve_tap_id(parsed: Mapping[str, str]) -> str | None:
@@ -259,6 +278,16 @@ async def handle_tap(
     actor = f"{channel}-button:{sender_id}"
 
     if is_schedule_kind(row["kind"]):
+        refused = _schedule_tap_refusal(
+            row, settings=settings, channel=channel,
+            sender_id=sender_id, chat_id=chat_id,
+        )
+        if refused:
+            await reply(refused)
+            _LOG.info("schedule tap refused", extra={
+                "channel": channel, "approval_id": approval_id,
+                "sender_id": sender_id, "reason": refused})
+            return {"ok": False, "reason": refused}
         return await _resolve_schedule_tap(
             approval_id, parsed=parsed, row=row, actor=actor,
             channel=channel, sender_id=sender_id, thread_id=thread_id,

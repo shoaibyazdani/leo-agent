@@ -212,6 +212,86 @@ def is_schedule_kind(kind: str | None) -> bool:
     return str(kind or "").strip() in SCHEDULE_KINDS
 
 
+# A surface/process token is not a human who can tap or vote. The operator is
+# the configured notify target (only while notifications are enabled).
+_NON_PERSON_NAMES = frozenset({
+    "chat", "gateway", "scheduled", "operator", "system",
+    "agent", "automation", "worker", "subagent",
+})
+_NON_PERSON_PREFIXES = tuple(f"{name}:" for name in _NON_PERSON_NAMES)
+
+
+def is_person_principal(value: Any) -> bool:
+    """True when *value* names a human sender, not a surface/process token."""
+    text = str(value or "").strip().lower()
+    if not text or text in _NON_PERSON_NAMES:
+        return False
+    return not text.startswith(_NON_PERSON_PREFIXES)
+
+
+def operator_identity(settings: Any, channel: str) -> str:
+    """The operator's own sender identity on this channel, when configured."""
+    notify = getattr(getattr(settings, "security", None), "notify", None)
+    if not getattr(notify, "enabled", False):
+        # A stale target left behind after notifications were disabled must not
+        # confer operator decision authority.
+        return ""
+    if str(getattr(notify, "channel", "") or "").strip() != str(channel):
+        return ""
+    return str(getattr(notify, "target", "") or "").strip()
+
+
+def schedule_decider_refusal(
+    *,
+    requested_by: Any,
+    metadata: Any,
+    settings: Any,
+    channel: str,
+    sender: Any,
+    chats: Sequence[Any] = (),
+) -> str | None:
+    """Why this sender may not decide this schedule card here, or None.
+
+    Shared by inline button taps and WhatsApp poll/text votes. The decision
+    must arrive from a chat that actually received the card (its origin or the
+    operator chat a fallback copy was delivered to), and only the person who
+    proposed the job or the operator may answer it. The operator is exempt from
+    the chat check because a fallback/replay card legitimately lives in their
+    DM. A row with no address, or one whose requester is only a surface token
+    with no operator configured, is operator-only: fail closed rather than let
+    a channel allowlist decide someone else's job.
+    """
+    if isinstance(metadata, Mapping):
+        details = dict(metadata)
+    else:
+        try:
+            details = json.loads(metadata or "{}")
+        except (TypeError, ValueError):
+            details = {}
+        if not isinstance(details, Mapping):
+            details = {}
+    sender_text = str(sender or "").strip().lower()
+    operator = operator_identity(settings, channel).lower()
+    if operator and sender_text == operator:
+        return None
+    origin_target = str(details.get("origin_target") or "").strip()
+    delivered_target = str(details.get("delivered_target") or "").strip()
+    delivered_chats = {item for item in (origin_target, delivered_target) if item}
+    if not delivered_chats:
+        return "Only the operator can decide this card"
+    if not any(str(chat or "").strip() in delivered_chats for chat in chats):
+        return "This card can only be decided in the chat it was sent to"
+    requester = str(requested_by or "").strip()
+    if not is_person_principal(requester):
+        return "Only the operator can decide this card"
+    allowed = {requester.lower()}
+    if operator:
+        allowed.add(operator)
+    if sender_text not in allowed:
+        return "Only the person who asked for this job can decide it"
+    return None
+
+
 def kind_config(kind: str) -> CardKindConfig:
     try:
         return KIND_CONFIG[str(kind)]
@@ -727,6 +807,15 @@ class ApprovalCard(BaseModel):
     run_id: str | None = None
     tool_call_id: str | None = None
     origin: str | None = None
+    # Where the request came from. ``origin`` is only the channel name; these
+    # address the chat and forum topic the consent card belongs in, so routing
+    # survives the trip from the durable row to the approval event.
+    origin_target: str | None = None
+    origin_thread_id: str | None = None
+    # True when the live turn's flow presenter will already send the full
+    # tappable card to the origin chat. The notifier then announces to the
+    # operator instead of posting a second, buttonless copy in the same chat.
+    present_on_origin: bool = False
     requested_by: str | None = None
     resolver: str | None = None
     decision: str | None = None
@@ -807,6 +896,13 @@ class ApprovalCard(BaseModel):
             "run_id": self.run_id,
             "tool_call_id": self.tool_call_id,
             "origin": self.origin,
+            # The notifier routes on ``origin_channel`` (the command approval
+            # path emits the same key). Keeping ``origin`` for compatibility
+            # means a card event can be read by both old and new callers.
+            "origin_channel": self.origin,
+            "origin_target": self.origin_target,
+            "origin_thread_id": self.origin_thread_id,
+            "present_on_origin": self.present_on_origin,
             "requested_by": self.requested_by,
         }
 
@@ -1125,6 +1221,16 @@ def card_from_row(row: Any) -> ApprovalCard:
             merged["outcome"] = acknowledged["outcome"]
         if acknowledged.get("schedule_id"):
             merged["schedule_id"] = acknowledged["schedule_id"]
+        # Older cards stored the routing address only in row metadata; new
+        # cards carry it in the frozen body too. Either way the projection
+        # must know the chat and topic, or delivery falls back to the
+        # operator channel.
+        if acknowledged.get("origin_target") and not merged.get("origin_target"):
+            merged["origin_target"] = acknowledged["origin_target"]
+        if acknowledged.get("origin_thread_id") and not merged.get("origin_thread_id"):
+            merged["origin_thread_id"] = acknowledged["origin_thread_id"]
+        if acknowledged.get("present_on_origin"):
+            merged["present_on_origin"] = True
     return ApprovalCard.model_validate(merged)
 
 

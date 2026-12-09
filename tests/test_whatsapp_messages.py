@@ -403,6 +403,68 @@ async def test_resolve_whatsapp_approval_checks_the_origin_chat():
 
 
 @pytest.mark.asyncio
+async def test_whatsapp_schedule_vote_is_bound_to_requester_or_operator():
+    """A poll/text vote must obey the same rule as a schedule button tap."""
+    import json
+
+    from leo import db
+    from leo.config import Settings
+    from leo.contracts import Decision, RiskLevel, utcnow
+    from leo.integrations.whatsapp_msg import resolve_whatsapp_approval
+
+    await db.execute(
+        "INSERT INTO approvals(id,created_at,status,actor,action,resource,risk,"
+        "reason,requested_by,metadata,kind) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+        ("apr_sched_wa", utcnow(), "pending", "999999999", "schedule:create", None,
+         "high", "test", "999999999",
+         json.dumps({"origin_channel": "whatsapp_web", "origin_target": "111@lid"}),
+         "schedule_create"),
+    )
+
+    calls: list[tuple[str, bool, str]] = []
+
+    class FakePermissions:
+        async def resolve_approval(self, approval_id, approved, resolver="user"):
+            calls.append((approval_id, approved, resolver))
+            return Decision(allowed=approved, reason="ok", risk=RiskLevel.HIGH,
+                            approval_id=approval_id)
+
+    class FakeApp:
+        permissions = FakePermissions()
+        settings = Settings()
+
+    # A different allowlisted member voting in the origin chat is refused.
+    outcome = await resolve_whatsapp_approval(
+        FakeApp(), approval_id="apr_sched_wa", approved=True,
+        sender="777777777", reply_to="111@lid",
+    )
+    assert "Cannot resolve" in outcome
+    assert calls == []
+
+    # The requester may decide it.
+    outcome = await resolve_whatsapp_approval(
+        FakeApp(), approval_id="apr_sched_wa", approved=True,
+        sender="999999999", reply_to="111@lid",
+    )
+    assert outcome == "approved: apr_sched_wa"
+    assert calls == [("apr_sched_wa", True, "whatsapp:999999999")]
+
+    # The configured operator (notify target) may decide it too.
+    calls.clear()
+    operator_app = FakeApp()
+    operator_app.settings = Settings()
+    operator_app.settings.security.notify.enabled = True
+    operator_app.settings.security.notify.channel = "whatsapp_web"
+    operator_app.settings.security.notify.target = "777777777"
+    outcome = await resolve_whatsapp_approval(
+        operator_app, approval_id="apr_sched_wa", approved=False,
+        sender="777777777", reply_to="111@lid",
+    )
+    assert outcome == "denied: apr_sched_wa"
+    assert calls == [("apr_sched_wa", False, "whatsapp:777777777")]
+
+
+@pytest.mark.asyncio
 async def test_resolve_poll_vote_maps_the_poll_to_its_approval():
     """A tap on the Approve/Deny poll resolves the approval the notifier
     recorded under that poll message id. A vote for an unknown poll, or for

@@ -234,6 +234,9 @@ async def test_native_callback_resolves_a_threaded_schedule_card_and_rewrites_it
     from leo.security.permissions import PermissionManagerImpl
 
     settings = Settings()
+    settings.security.notify.enabled = True
+    settings.security.notify.channel = "telegram"
+    settings.security.notify.target = "111"
     permissions = PermissionManagerImpl(settings)
     card = await permissions.create_schedule_card(
         kind="schedule_create", body='Schedule "Water": drink water.',

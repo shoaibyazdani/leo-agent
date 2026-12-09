@@ -29,6 +29,7 @@ from typing import Any, Callable
 
 from ..config import Settings
 from ..core import LeoApp
+from ..security.approval_cards import is_schedule_kind, schedule_decider_refusal
 from .messaging import MessagingAdapter
 from .whatsapp_bridge import BridgeConfig, BridgeError, BridgeTimeout, WhatsAppBridgeManager
 from .whatsapp_link import CONNECTED, LinkUnavailable, bridge_status, ensure_ready
@@ -337,15 +338,32 @@ async def resolve_whatsapp_approval(
     """
     from .. import db  # local import: db is initialised after this module loads
 
-    row = await db.fetchone("SELECT metadata FROM approvals WHERE id=?", (approval_id,))
+    row = await db.fetchone(
+        "SELECT metadata, kind, requested_by FROM approvals WHERE id=?",
+        (approval_id,),
+    )
     if row is None:
         return f"Unknown approval: {approval_id}"
     try:
-        origin_target = str((json.loads(row[0] or "{}") or {}).get("origin_target") or "")
+        origin_target = str((json.loads(row["metadata"] or "{}") or {}).get("origin_target") or "")
     except Exception:  # noqa: BLE001 - a corrupt metadata blob must not end the turn
         origin_target = ""
     if origin_target and origin_target not in {str(reply_to), str(sender)}:
         return f"That approval belongs to another chat — not resolving {approval_id}."
+    if is_schedule_kind(row["kind"]):
+        # A schedule decision needs the same binding as a button tap. A
+        # channel allowlist (or a poll anyone in the chat can vote on) must
+        # never let a stranger create, change or remove someone else's job.
+        refusal = schedule_decider_refusal(
+            requested_by=row["requested_by"],
+            metadata=row["metadata"],
+            settings=app.settings,
+            channel=CHANNEL,
+            sender=sender,
+            chats=(reply_to, sender),
+        )
+        if refusal:
+            return f"Cannot resolve: {refusal}"
     try:
         decision = await app.permissions.resolve_approval(
             approval_id, approved, resolver=f"whatsapp:{sender}"
