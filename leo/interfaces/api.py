@@ -2840,6 +2840,109 @@ async def agent_activity_timeline(
         return await timeline.unified_activity(limit=limit, before=before)
     except timeline.ActivityCursorError as exc:
         raise HTTPException(400, str(exc)) from exc
+# --- Ideas inbox (leo/ideas) -------------------------------------------------
+# Generation is a bounded read-only pass that can only insert ideas. Accept is
+# the one action that reaches the chat machinery: it calls the same
+# LeoApp.ask() path as POST /chat and records the conversation it started.
+# Dismiss/snooze are operator decisions, exposed here and never as model tools.
+
+from ..ideas import IdeaGenerator, IdeaService  # noqa: E402
+
+
+class IdeaDismissRequest(BaseModel):
+    reason: str = Field(default="", max_length=500)
+
+
+class IdeaSnoozeRequest(BaseModel):
+    minutes: int = Field(default=60, ge=1, le=60 * 24 * 30)
+
+
+def _ideas_service() -> IdeaService:
+    app = get_app()
+    return IdeaService(app.settings, app.events)
+
+
+def _ideas_generator() -> IdeaGenerator:
+    app = get_app()
+    return IdeaGenerator(
+        app.settings,
+        getattr(app, "router", None),
+        memory=getattr(app, "search", None),
+        goals=getattr(app, "goals", None),
+        events=getattr(app, "events", None),
+    )
+
+
+@api.get("/ideas")
+async def list_ideas(status: str | None = None, limit: int = 100) -> dict[str, Any]:
+    if status is not None and status.lower() == "all":
+        status = None
+    try:
+        ideas = await _ideas_service().list(
+            status=status, limit=_positive_limit(limit, cap=500, default=100)
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return {"ideas": [idea.model_dump(mode="json") for idea in ideas]}
+
+
+@api.post("/ideas/{idea_id}/accept")
+async def accept_idea(idea_id: str, request: Request) -> dict[str, Any]:
+    app = get_app()
+    # Same trusted turn facts as POST /chat: the route decides the surface, the
+    # middleware-authenticated principal decides who is asking.
+    turn = _request_turn(request, surface="api", channel="api")
+
+    async def start(idea: Any) -> str:
+        result = await app.ask(idea.prompt, channel="api", turn=turn)
+        if str(result.get("status") or "") == "error":
+            error = result.get("error") if isinstance(result.get("error"), dict) else {}
+            code = str(error.get("code") or "model_error")[:80]
+            raise HTTPException(502, f"could not start the idea's turn ({code})")
+        return str(result.get("conversation_id") or "")
+
+    try:
+        idea, conversation_id = await _ideas_service().accept(idea_id, start)
+    except LookupError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    return {"idea": idea.model_dump(mode="json"), "conversation_id": conversation_id}
+
+
+@api.post("/ideas/{idea_id}/dismiss")
+async def dismiss_idea(
+    idea_id: str, req: IdeaDismissRequest | None = None
+) -> dict[str, Any]:
+    try:
+        idea = await _ideas_service().dismiss(
+            idea_id, reason=(req.reason if req is not None else "")
+        )
+    except LookupError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    return {"idea": idea.model_dump(mode="json")}
+
+
+@api.post("/ideas/{idea_id}/snooze")
+async def snooze_idea(
+    idea_id: str, req: IdeaSnoozeRequest | None = None
+) -> dict[str, Any]:
+    try:
+        idea = await _ideas_service().snooze(
+            idea_id, minutes=(req.minutes if req is not None else 60)
+        )
+    except LookupError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    return {"idea": idea.model_dump(mode="json")}
+
+
+@api.post("/ideas/generate")
+async def generate_ideas() -> dict[str, Any]:
+    return await _ideas_generator().generate()
 
 
 _static = Path(__file__).parent / "static"
