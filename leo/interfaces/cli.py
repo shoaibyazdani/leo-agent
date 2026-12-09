@@ -802,6 +802,24 @@ def skill_list() -> None:
     console.print(table)
 
 
+@skill_app.command("import-dir")
+def skill_import_dir(
+    path: str = typer.Argument(..., help="directory containing one or more SKILL.md packages"),
+    replace: bool = typer.Option(
+        False, "--replace", help="replace a same-named skill whose content differs"
+    ),
+) -> None:
+    """Import SKILL.md packages, recording origin.imported_from for each."""
+    from ..skills.importing import import_directory
+
+    with _handle_errors("skill import-dir"):
+        summary = run(
+            import_directory, ready().skills, path,
+            duplicate_action="replace" if replace else "skip",
+        )
+    show(summary.to_dict())
+
+
 @skill_app.command("run")
 def skill_run(name: str, arguments: str = "{}") -> None:
     try:
