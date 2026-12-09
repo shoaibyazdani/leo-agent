@@ -3152,8 +3152,8 @@ async def maintenance_command(ctx: CommandContext) -> CommandResult:
     message = (
         "Retention pruned "
         f"{counts['events']} events, {counts['deliveries']} deliveries, "
-        f"{counts['outbox']} outbox rows; compacted {counts['tasks']} tasks "
-        f"and {counts['messages']} tool rows. "
+        f"{counts['outbox']} outbox rows, {counts['usage']} usage rows; "
+        f"compacted {counts['tasks']} tasks and {counts['messages']} tool rows. "
         f"~{report.reclaimed_bytes} bytes reclaimable (VACUUM is not run live)."
     )
     return _summary(ctx, "maintenance", message, counts)

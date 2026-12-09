@@ -8,7 +8,9 @@ do without evicting whole message groups.
 
 from __future__ import annotations
 
+from leo.config import Settings
 from leo.contracts import ChatMessage
+from leo.core import LeoApp
 from leo.core.replay_pruning import (
     CLEARED_PLACEHOLDER,
     DEMOTED_TOOL_PREFIX,
@@ -139,3 +141,35 @@ def test_clearing_stops_once_the_threshold_is_met() -> None:
     # 10,000 chars, threshold 5,000: five clears of ~910 each gets there.
     assert 1 <= stats.cleared <= 6
     assert stats.chars_after <= 5_000
+
+
+def test_replay_cap_uses_the_context_limit_and_is_never_exceeded() -> None:
+    """The replay cap follows ``context.tool_output_chars``, not storage.
+
+    A 500-char cap with a long tool name is the worst case: the marker header
+    eats most of the budget, so the cap must hold for the whole result, not
+    just the body. Storage is set much higher to prove it is not consulted.
+    """
+    settings = Settings()
+    settings.context.tool_output_chars = 500
+    settings.storage.tool_content_chars = 4000
+    settings.replay_pruning.keep_recent_tools = 0  # nothing is exempt
+    app = LeoApp.__new__(LeoApp)
+    app.settings = settings
+    app.CONVERSATION_HISTORY_MAX_CHARS = 1_000_000  # do not hard-clear first
+
+    long_name = "very_long_tool_name_" * 5
+    messages = [
+        _user("go"),
+        ChatMessage(
+            role="tool", content="z" * 5000,
+            tool_call_id="c1", metadata={"name": long_name},
+        ),
+    ]
+
+    pruned = app._prune_for_replay(messages)
+
+    capped = pruned[-1].content
+    assert capped.startswith("[tool output capped by retention]")
+    assert len(capped) <= 500
+    assert long_name in capped  # the audit header survives

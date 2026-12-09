@@ -65,8 +65,8 @@ Explicit command, not a silent startup rewrite.
 
 | Item | Reference | Status |
 |---|---|---|
-| Event/delivery/task retention | Hermes state compaction | Done (#149) |
-| Cap old tool output in durable history | Hermes context pruning | Done (#149) |
+| Event/delivery/task retention | Prior agent state compaction | Done (#149) |
+| Cap old tool output in durable history | Prior agent context pruning | Done (#149) |
 | Tune live history budget and compaction trigger | Hermes compaction | Planned |
 | Measure per-turn tool-spec and memory tokens | OpenClaw usage panel | Partly (#83) |
 

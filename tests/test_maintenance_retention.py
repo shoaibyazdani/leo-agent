@@ -317,3 +317,75 @@ def test_cap_tool_outputs_in_memory_preserves_newest() -> None:
     assert capped[2]["content"] == "y" * 500  # newest tool result untouched
     # Input is not mutated.
     assert rows[0]["content"] == "x" * 500
+
+
+async def test_recent_turns_floor_is_per_conversation(env) -> None:
+    """A busy conversation must not push a quiet one past its floor."""
+    for conv in ("conv-busy", "conv-quiet"):
+        await db.execute(
+            "INSERT INTO conversations(id,channel,created_at,updated_at) VALUES(?,?,?,?)",
+            (conv, "test", _iso(1), _iso(1)),
+        )
+    # conv-busy: an old tool row, then many openers (the fixture keeps 2).
+    await db.execute(
+        "INSERT INTO messages(conversation_id,role,content,metadata,created_at) "
+        "VALUES(?,?,?,?,?)",
+        ("conv-busy", "tool", "B" * 5000, '{"name": "shell"}', _iso(20)),
+    )
+    for _ in range(5):
+        await db.execute(
+            "INSERT INTO messages(conversation_id,role,content,metadata,created_at) "
+            "VALUES(?,?,?,?,?)",
+            ("conv-busy", "user", "ask", "{}", _iso(20)),
+        )
+    # conv-quiet: one opener followed by its tool row, so the tool row sits
+    # inside that conversation's own recent turn and must be kept.
+    await db.execute(
+        "INSERT INTO messages(conversation_id,role,content,metadata,created_at) "
+        "VALUES(?,?,?,?,?)",
+        ("conv-quiet", "user", "ask", "{}", _iso(20)),
+    )
+    await db.execute(
+        "INSERT INTO messages(conversation_id,role,content,metadata,created_at) "
+        "VALUES(?,?,?,?,?)",
+        ("conv-quiet", "tool", "Q" * 5000, '{"name": "shell"}', _iso(20)),
+    )
+
+    report = await maintenance.run_retention(env.settings)
+
+    # Only the busy conversation's stray tool row is capped; the quiet
+    # conversation keeps its single turn verbatim.
+    assert report.counts["messages"] == 1
+    quiet = await db.fetchone(
+        "SELECT content FROM messages WHERE conversation_id='conv-quiet' AND role='tool'"
+    )
+    assert quiet["content"] == "Q" * 5000
+    busy = await db.fetchone(
+        "SELECT content FROM messages WHERE conversation_id='conv-busy' AND role='tool'"
+    )
+    assert busy["content"].startswith(maintenance.DEFAULT_CAP_MARKER)
+
+
+async def test_capped_row_with_lost_metadata_is_not_recapped(env) -> None:
+    """The marker prefix alone must protect a row whose metadata was lost."""
+    await db.execute(
+        "INSERT INTO conversations(id,channel,created_at,updated_at) VALUES(?,?,?,?)",
+        ("conv-meta", "test", _iso(1), _iso(1)),
+    )
+    original = maintenance._capped_text(
+        maintenance.DEFAULT_CAP_MARKER, "shell", "A" * 5000, maintenance.digest("A" * 5000), 1000,
+    )
+    # Metadata was lost/cleared but the content still carries the marker.
+    await db.execute(
+        "INSERT INTO messages(conversation_id,role,content,metadata,created_at) "
+        "VALUES(?,?,?,?,?)",
+        ("conv-meta", "tool", original, "{}", _iso(20)),
+    )
+
+    report = await maintenance.run_retention(env.settings)
+
+    assert report.counts["messages"] == 0
+    row = await db.fetchone(
+        "SELECT content FROM messages WHERE conversation_id='conv-meta'"
+    )
+    assert row["content"] == original

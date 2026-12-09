@@ -193,48 +193,63 @@ async def _cap_tool_rows(
     """Replace old, large tool rows with a bounded, auditable marker.
 
     A "turn" is one user/assistant opener plus the tool rows after it. The
-    floor is the oldest opener among the newest ``keep_recent_turns`` turns,
-    and everything from that opener onward is left untouched, so a turn's
-    tool results are kept together with the message that asked for them and a
-    session being read right now never loses what it is about to reuse.
+    floor is the oldest opener among the newest ``keep_recent_turns`` turns
+    *of that conversation*, and everything from that opener onward is left
+    untouched, so a turn's tool results are kept together with the message
+    that asked for them and a session being read right now never loses what
+    it is about to reuse. The window is per ``conversation_id``: a busy
+    conversation cannot push a quiet one past its floor.
 
     Each capped row keeps its ``metadata`` JSON and gains the tool name, the
     original size and a content digest; the marker is prefixed so a reader can
-    tell a capped result from a real one. Already-capped rows are skipped,
-    which is what makes a second run a no-op.
+    tell a capped result from a real one. Already-capped rows are skipped --
+    both by the metadata flag and by the marker prefix, so even a row whose
+    metadata was lost is never re-capped (which would corrupt its digest).
     """
     cap = max(0, int(cap))
     if cap <= 0:
         return 0
-    # No opener means no recent-turn floor: every old tool row is eligible.
-    floor_id = 2**63 - 1
+    # floors[conversation_id] is the oldest opener among that conversation's
+    # newest keep_recent_turns turns. A conversation with no opener has no
+    # floor, so every old tool row in it is eligible.
+    floors: dict[str, int] = {}
     if keep_recent_turns > 0:
         rows = await (
             await conn.execute(
-                "SELECT id FROM messages WHERE role IN ('user','assistant') "
-                "ORDER BY id DESC LIMIT ?",
+                "SELECT conversation_id, id FROM ("
+                "  SELECT conversation_id, id, ROW_NUMBER() OVER ("
+                "    PARTITION BY conversation_id ORDER BY id DESC"
+                "  ) AS rn FROM messages WHERE role IN ('user','assistant')"
+                ") WHERE rn <= ?",
                 (keep_recent_turns,),
             )
         ).fetchall()
-        if rows:
-            floor_id = min(int(row[0]) for row in rows)
+        for conversation_id, row_id in rows:
+            key = str(conversation_id or "")
+            value = int(row_id)
+            floors[key] = min(floors.get(key, value), value)
 
     rows = await (
         await conn.execute(
-            "SELECT id, content, metadata FROM messages "
-            "WHERE role='tool' AND created_at < ? AND id < ? AND length(content) > ? "
+            "SELECT id, conversation_id, content, metadata FROM messages "
+            "WHERE role='tool' AND created_at < ? AND length(content) > ? "
             f"AND COALESCE(CASE WHEN json_valid(metadata) "
             f"THEN json_extract(metadata,'$.{CAP_MARKER_KEY}') ELSE 0 END, 0) = 0 "
+            "AND substr(content, 1, ?) != ? "
             "ORDER BY id",
-            (cutoff, floor_id, cap),
+            (cutoff, cap, len(marker), marker),
         )
     ).fetchall()
 
     capped = 0
     for row in rows:
-        row_id, content = int(row[0]), str(row[1] or "")
+        row_id, conversation_id = int(row[0]), str(row[1] or "")
+        content = str(row[2] or "")
+        if row_id >= floors.get(conversation_id, 2**63 - 1):
+            # Inside this conversation's recent-turn floor: keep verbatim.
+            continue
         try:
-            metadata = json.loads(row[2] or "{}")
+            metadata = json.loads(row[3] or "{}")
         except (TypeError, ValueError):
             metadata = {}
         if not isinstance(metadata, dict):

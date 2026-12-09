@@ -3170,8 +3170,9 @@ class LeoApp:
         """
         from ..maintenance import run_retention
 
-        cfg = getattr(self.settings, "storage", Settings().storage)
-        report = await run_retention(self.settings)
+        settings = getattr(self, "settings", None)
+        cfg = getattr(settings, "storage", Settings().storage)
+        report = await run_retention(settings)
         counts = dict(report.counts)
         try:
             await self.events.emit(
@@ -4252,11 +4253,12 @@ class LeoApp:
         if stats.cleared:
             _LOG.info("replayed tool output pruned", extra=stats.as_log())
         # Hard-clear only drops the oldest results to the placeholder; a single
-        # giant result inside the kept window is still unbounded. Cap it to the
-        # same char limit the durable retention uses, so replay cost is bounded
-        # even when nothing was cleared.
-        storage = getattr(self.settings, "storage", None)
-        if storage is None:
+        # giant result inside the kept window is still unbounded. Cap it at the
+        # same limit ContextOptimizer._trim_tool_output uses on this request
+        # (``context.tool_output_chars``), not the unrelated storage setting, so
+        # one request is not trimmed twice by two different numbers.
+        context_cfg = getattr(getattr(self, "settings", None), "context", None)
+        if context_cfg is None:
             return pruned
         try:
             from ..maintenance import cap_tool_outputs_sync
@@ -4264,7 +4266,7 @@ class LeoApp:
             return cap_tool_outputs_sync(
                 pruned,
                 keep_recent=int(getattr(cfg, "keep_recent_tools", DEFAULT_KEEP_RECENT_TOOLS)),
-                cap=int(storage.tool_content_chars),
+                cap=int(context_cfg.tool_output_chars),
             )
         except Exception as exc:  # noqa: BLE001 - capping must never fail a turn
             _LOG.warning("replay tool-output cap failed; sending pruned history", extra={
