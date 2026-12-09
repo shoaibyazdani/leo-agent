@@ -568,6 +568,31 @@ class StorageConfig(BaseModel):
     tool_content_chars: int = Field(default=4_000, ge=500, le=100_000)
 
 
+class ArtifactsConfig(BaseModel):
+    """Artifact Library bounds and retention.
+
+    Artifact bytes stay on disk; one ``artifacts`` row indexes each file. A
+    per-class retention window (measured from ``created_at``) decides when a
+    row may be pruned; ``0`` means keep until deleted. The library is also
+    capped by bytes and rows, oldest first, so a busy agent cannot fill the
+    disk. The existing ``storage.retention_enabled`` switch turns off the
+    time-based expiry (the byte/row caps still apply).
+    """
+
+    enabled: bool = True
+    # One artifact's size cap, checked before anything is hashed or stored.
+    max_bytes: int = Field(default=25 * 1024 * 1024, ge=1, le=1024 * 1024 * 1024)
+    # Whole-library caps, enforced oldest-first on every register.
+    max_total_bytes: int = Field(default=256 * 1024 * 1024, ge=1)
+    max_rows: int = Field(default=5_000, ge=1)
+    # Retention class used when a caller does not name one.
+    default_retention: str = "default"
+    # Class -> days. A missing class falls back to ``default``; 0 never expires.
+    retention_days: dict[str, int] = Field(
+        default_factory=lambda: {"default": 30, "temporary": 1, "pinned": 0}
+    )
+
+
 class MemoryNoticeConfig(BaseModel):
     """One-line chat log when a durable memory is saved, updated or removed.
 
@@ -1064,6 +1089,7 @@ class Settings(BaseModel):
     replay_pruning: ReplayPruningConfig = Field(default_factory=ReplayPruningConfig)
     agents: AgentRuntimeConfig = Field(default_factory=AgentRuntimeConfig)
     storage: StorageConfig = Field(default_factory=StorageConfig)
+    artifacts: ArtifactsConfig = Field(default_factory=ArtifactsConfig)
     skills: SkillsConfig = Field(default_factory=SkillsConfig)
     automation: AutomationConfig = Field(default_factory=AutomationConfig)
     server: ServerConfig = Field(default_factory=ServerConfig)
