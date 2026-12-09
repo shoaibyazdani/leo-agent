@@ -444,7 +444,7 @@ async def test_a_cancel_tap_dismisses_the_picker_without_switching(tmp_path) -> 
     result = await handle_tap(
         "telegram",
         {"callback_id": "cb-cancel", "chat_id": OWNER, "message_id": "45",
-         "sender_id": OWNER, "data": "mdl:close"},
+         "sender_id": OWNER, "data": "mdl:__cancel__"},
         settings=settings, permissions=PermissionManagerImpl(settings),
         adapters={"telegram": adapter}, admit=admit,
     )
@@ -453,6 +453,35 @@ async def test_a_cancel_tap_dismisses_the_picker_without_switching(tmp_path) -> 
     assert admitted == []                       # nothing switched
     assert settings.models.default == "m00"      # config untouched
     assert adapter.edits[-1][3] == {"inline_keyboard": []}  # buttons removed
+
+
+@pytest.mark.asyncio
+async def test_a_provider_named_close_is_still_selectable(tmp_path) -> None:
+    """The Cancel token is reserved: a model called "close" is a real choice."""
+    db.set_db_path(tmp_path / "taps-close.db")
+    from leo import db as db_module
+    await db_module.initialize()
+
+    adapter = FakeAdapter()
+    admitted: list[tuple[str, str, str]] = []
+
+    async def admit(text: str, channel: str, subject: str) -> None:
+        admitted.append((text, channel, subject))
+
+    settings = Settings()
+    settings.channels = ChannelsConfig(policies={"telegram": {"allow": [OWNER], "mode": "allowlist"}})
+    settings.models.providers = {"close": ModelProviderConfig(model="close")}
+    settings.models.default = "m00"
+    result = await handle_tap(
+        "telegram",
+        {"callback_id": "cb-close", "chat_id": OWNER, "message_id": "46",
+         "sender_id": OWNER, "data": "mdl:close"},
+        settings=settings, permissions=PermissionManagerImpl(settings),
+        adapters={"telegram": adapter}, admit=admit,
+    )
+
+    assert result == {"ok": True, "model": "close"}
+    assert admitted and admitted[0][0] == "/model close"
 
 
 @pytest.mark.asyncio

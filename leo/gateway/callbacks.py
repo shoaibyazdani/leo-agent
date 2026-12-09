@@ -559,9 +559,11 @@ async def _model_tap(
 ) -> dict[str, Any]:
     """Apply a model chosen from the picker keyboard."""
     name = name.strip()
-    if name == "close":
-        # Cancel: dismiss the picker in place. No model is switched and no
-        # config is written, so this needs no admission path either.
+    if name == "__cancel__":
+        # Cancel: dismiss the picker in place. The token is reserved (a model
+        # name can never contain it via the picker), so no provider is hidden.
+        # No model is switched and no config is written, so this needs no
+        # admission path either.
         if chat_id and message_id and hasattr(adapter, "edit_message_text"):
             await adapter.edit_message_text(
                 chat_id, message_id,

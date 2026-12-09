@@ -387,8 +387,10 @@ def _model_picker(
         rows.append(nav)
     # Cancel is always last and always present: a picker left open holds the
     # operator's attention until it is dismissed, and there was no way to
-    # dismiss it without choosing a model.
-    rows.append([{"text": "\u2716 Cancel", "callback_data": "mdl:close"}])
+    # dismiss it without choosing a model. The token is one no model button
+    # can produce (a model's payload is always "mdl:<name>"), so a provider
+    # literally named "close" stays selectable.
+    rows.append([{"text": "\u2716 Cancel", "callback_data": "mdl:__cancel__"}])
     return {"inline_keyboard": rows}
 
 
