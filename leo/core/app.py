@@ -58,6 +58,7 @@ from ..schedules.execution import (
 )
 from ..schedules.service import ScheduleService
 from ..schedules.store import ScheduleStore
+from ..schedules.batch import schedule_round_tags
 from ..task_discipline import (
     assess_action_request,
     assigned_task_block,
@@ -5580,7 +5581,10 @@ class LeoApp:
                 )
                 new_executions = 0
                 round_duplicates = 0
-                for raw_call in await self._safe_calls_before_wait(calls):
+                round_calls = await self._safe_calls_before_wait(calls)
+                round_ids = [new_id("call") for _ in round_calls]
+                schedule_rounds = schedule_round_tags(round_calls, round_ids)
+                for position, raw_call in enumerate(round_calls):
                     name = str(raw_call.get("name") or raw_call.get("function", {}).get("name", ""))
                     arguments = raw_call.get("arguments") or raw_call.get("function", {}).get("arguments", {})
                     if isinstance(arguments, str):
@@ -5607,11 +5611,13 @@ class LeoApp:
                     else:
                         executed_calls.append((name, dict(arguments)))
                         call = ToolCall(
+                            id=round_ids[position],
                             name=name,
                             arguments=arguments,
                             actor=f"chat:{channel}",
                             correlation_id=conversation_id,
                             task_id=conversation_id,
+                            schedule_round=schedule_rounds.get(round_ids[position]),
                             **turn.tool_fields(),
                         )
                         self.progress.tool_started(name, arguments)
@@ -6401,7 +6407,10 @@ class LeoApp:
                 yield ev(type="status", status="tool", count=len(calls))
                 new_executions = 0
                 round_duplicates = 0
-                for raw_call in await self._safe_calls_before_wait(calls):
+                round_calls = await self._safe_calls_before_wait(calls)
+                round_ids = [new_id("call") for _ in round_calls]
+                schedule_rounds = schedule_round_tags(round_calls, round_ids)
+                for position, raw_call in enumerate(round_calls):
                     if run_id in self._cancelled_runs or run_id in self._stop_runs:
                         # The assistant(tool_calls) row is already durable.
                         # Close every call that never ran with an explicit
@@ -6442,8 +6451,10 @@ class LeoApp:
                     else:
                         executed_calls.append((name, dict(arguments)))
                         call = ToolCall(
+                            id=round_ids[position],
                             name=name, arguments=arguments, actor=f"chat:{channel}",
                             correlation_id=conversation_id, task_id=conversation_id,
+                            schedule_round=schedule_rounds.get(round_ids[position]),
                             **turn.tool_fields(),
                         )
                         reporter.tool_started(name, arguments)

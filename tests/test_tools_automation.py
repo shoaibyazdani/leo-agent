@@ -8,6 +8,7 @@ presents a real card on an answerable surface or fails closed with no write.
 from __future__ import annotations
 
 import json
+import uuid
 from datetime import datetime, timezone
 from types import SimpleNamespace
 
@@ -480,3 +481,89 @@ async def test_missing_services_never_fake_success(env):
     ))
     assert fallback.success, fallback.error
     assert await db.fetchone("SELECT id FROM schedules WHERE name='via-register'") is not None
+
+
+async def test_a_round_of_creates_reaches_the_service_as_one_card(env):
+    """The round scope travels ToolCall -> executor ctx -> ScheduleService.
+
+    Two schedule_create calls in one model round share one card; each keeps
+    its own proposal and the answer must still name the jobs it keeps.
+    """
+    from leo.schedules.batch import schedule_round_tags
+
+    calls = [
+        {
+            "id": "call-round-1", "name": "schedule_create",
+            "arguments": {"name": "round-a", "schedule": "in 2h", "prompt": "A"},
+        },
+        {
+            "id": "call-round-2", "name": "schedule_create",
+            "arguments": {"name": "round-b", "schedule": "in 3h", "prompt": "B"},
+        },
+    ]
+    tags = schedule_round_tags(calls, [str(call["id"]) for call in calls])
+    assert tags
+    results = []
+    with turn_context(_chat_turn("tui")):
+        for call in calls:
+            results.append(await env.executor.execute(ToolCall(
+                id=call["id"], name=call["name"], arguments=call["arguments"],
+                actor="chat:web", schedule_round=tags[call["id"]],
+            )))
+    assert all(item.success for item in results), [item.error for item in results]
+    cards = [
+        item.output["card"] for item in results if isinstance(item.output, dict)
+    ]
+    assert len({card["approval_id"] for card in cards}) == 1
+    assert len(cards[0]["jobs"]) == 2
+    assert len(await db.fetchall("SELECT id FROM approvals")) == 1
+    assert len(await db.fetchall("SELECT id FROM schedule_proposals")) == 2
+
+
+async def test_a_round_sibling_with_a_secret_is_refused_by_its_own_preflight(env):
+    """Batching never reserves a sibling its own executor preflight refuses.
+
+    The first create reserves the round; the leaky sibling is refused when its
+    own call runs and must have been left off the card and out of storage.
+    """
+    from leo.schedules.batch import schedule_round_tags
+
+    secret = "sk-" + uuid.uuid4().hex
+    calls = [
+        {
+            "id": "call-round-1", "name": "schedule_create",
+            "arguments": {"name": "round-a", "schedule": "in 2h", "prompt": "A"},
+        },
+        {
+            "id": "call-round-2", "name": "schedule_create",
+            "arguments": {
+                "name": "round-leaky", "schedule": "in 3h", "prompt": "B",
+                "enabled_toolsets": [secret],
+            },
+        },
+        {
+            "id": "call-round-3", "name": "schedule_create",
+            "arguments": {"name": "round-c", "schedule": "in 4h", "prompt": "C"},
+        },
+    ]
+    tags = schedule_round_tags(calls, [str(call["id"]) for call in calls])
+    results = []
+    with turn_context(_chat_turn("tui")):
+        for call in calls:
+            results.append(await env.executor.execute(ToolCall(
+                id=call["id"], name=call["name"], arguments=call["arguments"],
+                actor="chat:web", schedule_round=tags[call["id"]],
+            )))
+    assert results[0].success
+    assert results[1].success is False
+    assert results[1].decision == "denied"
+    assert "secret preflight" in (results[1].error or "")
+    assert results[2].success
+
+    card = results[0].output["card"]
+    assert [job["name"] for job in card["jobs"]] == ["round-a", "round-c"]
+    proposals = await db.fetchall("SELECT request_key, spec FROM schedule_proposals")
+    assert {row["request_key"] for row in proposals} == {
+        "call-round-1", "call-round-3",
+    }
+    assert all(secret not in str(row["spec"]) for row in proposals)

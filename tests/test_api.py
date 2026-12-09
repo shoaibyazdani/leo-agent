@@ -217,6 +217,71 @@ async def test_schedule_card_projection_ack_and_digest_bound_resolve(
 
 
 @pytest.mark.asyncio
+async def test_batched_include_is_strict_and_reaches_the_resolver(
+    offline_app: LeoApp, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The API validates include strictly and passes it through unchanged."""
+    from leo.security.approval_cards import (
+        ScheduleJob, ScheduleResolution, batch_digest,
+    )
+
+    permissions = offline_app.permissions
+    jobs = [ScheduleJob(index=1, name="one"), ScheduleJob(index=2, name="two")]
+    card = await permissions.create_schedule_card(
+        kind="schedule_create",
+        body="two jobs",
+        proposal_digest=batch_digest(jobs),
+        requested_by="chat:web",
+        conversation_id="conv-batch",
+        jobs=jobs,
+    )
+    await permissions.present_schedule_card(card.approval_id, surface="web")
+    captured: dict = {}
+
+    async def fake_resolve(
+        approval_id, *, choice, resolver, confirm_proposal_digest,
+        deny_reason=None, commit=None, include=None,
+    ):
+        captured.update({
+            "approval_id": approval_id, "choice": choice, "include": include,
+        })
+        return ScheduleResolution(
+            approval_id=approval_id, kind="schedule_create", status="approved",
+            allowed=True, reason="ok", choice=choice, outcome="created",
+        )
+
+    monkeypatch.setattr(permissions, "resolve_schedule_card", fake_resolve)
+    transport = httpx.ASGITransport(app=api_module.api)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        # Booleans, strings and floats are refused, never coerced to integers.
+        for bad in ([True], ["1"], [1.0]):
+            response = await client.post(
+                f"/approvals/{card.approval_id}/resolve",
+                json={
+                    "choice": "once",
+                    "confirm_proposal_digest": card.proposal_digest,
+                    "include": bad,
+                },
+                headers={"origin": "http://test"},
+            )
+            assert response.status_code == 422, (bad, response.text)
+            assert captured == {}
+        ok = await client.post(
+            f"/approvals/{card.approval_id}/resolve",
+            json={
+                "choice": "once",
+                "confirm_proposal_digest": card.proposal_digest,
+                "include": [2, 1],
+            },
+            headers={"origin": "http://test"},
+        )
+        assert ok.status_code == 200, ok.text
+        # The route forwards the validated selection; ordering is the
+        # resolver's business (parse_include sorts and bounds it).
+        assert captured["include"] == [2, 1]
+
+
+@pytest.mark.asyncio
 async def test_api_refuses_a_schedule_card_the_route_principal_requested(
     offline_app: LeoApp,
 ) -> None:
