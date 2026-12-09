@@ -14,7 +14,7 @@ from types import SimpleNamespace
 import pytest
 
 from leo import db
-from leo.config import ChannelsConfig, Settings
+from leo.config import ChannelsConfig, ModelProviderConfig, Settings
 from leo.contracts import RiskLevel, RiskReason
 from leo.gateway.callbacks import handle_tap, install
 from leo.security.approval_buttons import build_callback_data
@@ -422,6 +422,37 @@ async def test_a_page_tap_asks_the_brain_for_that_page(tmp_path) -> None:
     assert "page 3" in adapter.edits[-1][2]
     # The new page keeps its navigation buttons (not stripped away).
     assert adapter.edits[-1][3]["inline_keyboard"] != []
+
+
+@pytest.mark.asyncio
+async def test_a_cancel_tap_dismisses_the_picker_without_switching(tmp_path) -> None:
+    """Cancel edits the picker away and changes no model."""
+    db.set_db_path(tmp_path / "taps-cancel.db")
+    from leo import db as db_module
+    await db_module.initialize()
+
+    adapter = FakeAdapter()
+    admitted: list[tuple[str, str, str]] = []
+
+    async def admit(text: str, channel: str, subject: str) -> None:
+        admitted.append((text, channel, subject))
+
+    settings = Settings()
+    settings.channels = ChannelsConfig(policies={"telegram": {"allow": [OWNER], "mode": "allowlist"}})
+    settings.models.providers = {"m00": ModelProviderConfig(model="model-0")}
+    settings.models.default = "m00"
+    result = await handle_tap(
+        "telegram",
+        {"callback_id": "cb-cancel", "chat_id": OWNER, "message_id": "45",
+         "sender_id": OWNER, "data": "mdl:close"},
+        settings=settings, permissions=PermissionManagerImpl(settings),
+        adapters={"telegram": adapter}, admit=admit,
+    )
+
+    assert result == {"ok": True, "closed": True}
+    assert admitted == []                       # nothing switched
+    assert settings.models.default == "m00"      # config untouched
+    assert adapter.edits[-1][3] == {"inline_keyboard": []}  # buttons removed
 
 
 @pytest.mark.asyncio
