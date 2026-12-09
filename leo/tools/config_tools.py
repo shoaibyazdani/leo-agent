@@ -330,6 +330,11 @@ def _lookup(rows: list[dict[str, Any]], key: str) -> dict[str, Any] | None:
 _KEY_ALIASES: tuple[str, ...] = ("key", "path", "name")
 
 
+def _present(args: Mapping[str, Any], name: str) -> bool:
+    value = args.get(name)
+    return isinstance(value, str) and bool(value.strip())
+
+
 def _alias_value(args: Mapping[str, Any], canonical: str, aliases: tuple[str, ...]) -> Any:
     """Return the canonical value, preferring it over any alias.
 
@@ -344,8 +349,25 @@ def _alias_value(args: Mapping[str, Any], canonical: str, aliases: tuple[str, ..
     return None
 
 
+def _ignored_alias_note(
+    args: Mapping[str, Any], canonical: str, aliases: tuple[str, ...]
+) -> str | None:
+    """Note any alias dropped because the canonical field was also supplied."""
+    if not _present(args, canonical):
+        return None
+    ignored = [alias for alias in aliases if _present(args, alias)]
+    if not ignored:
+        return None
+    names = ", ".join(repr(alias) for alias in ignored)
+    return f"note: ignored alias {names} because {canonical!r} was supplied"
+
+
 def _normalized_key(args: Mapping[str, Any]) -> str | None:
     return _alias_value(args, "key", _KEY_ALIASES[1:])
+
+
+def _key_alias_note(args: Mapping[str, Any]) -> str | None:
+    return _ignored_alias_note(args, "key", _KEY_ALIASES[1:])
 
 
 def _resolve_dotted(document: Any, key: str) -> tuple[bool, list[str], Any]:
@@ -462,6 +484,9 @@ async def _config_get(args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, An
         "env_var": row["env_var"] if row else None,
         "derived": bool(row["derived"]) if row else False,
         "path_error": path_error,
+        "note": _key_alias_note(args) or _ignored_alias_note(
+            args, "config_path", ("config_file",)
+        ) or _ignored_alias_note(args, "default", ("fallback",)),
         "config_path": _redact_text(str(path), secrets),
         "settings_from": origin,
     }
@@ -482,6 +507,7 @@ async def _config_sources(args: dict[str, Any], ctx: dict[str, Any]) -> dict[str
         "config_exists": path.is_file(),
         "settings_from": origin,
         "key_prefix": prefix,
+        "note": _ignored_alias_note(args, "key_prefix", ("prefix", "key")),
         "count": len(rows),
         "sources": {row["key"]: row["source"] for row in rows},
         "keys": rows,

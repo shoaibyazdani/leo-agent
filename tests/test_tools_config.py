@@ -236,6 +236,33 @@ async def test_config_get_canonical_wins_when_alias_supplied_together(env):
     assert absent.output["value"] == "D"
 
 
+async def test_config_get_notes_ignored_alias(env):
+    # Canonical key wins and the dropped alias is reported, not silently lost.
+    result = await run(env, "config_get", {"key": "server.port", "path": "app_name"})
+    assert result.success is True, result.error
+    assert result.output["key"] == "server.port"
+    assert result.output["value"] == 9911
+    assert result.output["note"] == "note: ignored alias 'path' because 'key' was supplied"
+
+    # A single supplied field (canonical or alias) produces no note.
+    alone = await run(env, "config_get", {"path": "server.port"})
+    assert alone.success is True, alone.error
+    assert alone.output["note"] is None
+    canonical_alone = await run(env, "config_get", {"key": "server.port"})
+    assert canonical_alone.output["note"] is None
+
+    # default/fallback: canonical wins and the note names the dropped alias.
+    defaulted = await run(env, "config_get", {"key": "no.such.key", "default": "D", "fallback": "F"})
+    assert defaulted.output["value"] == "D"
+    assert "ignored alias 'fallback'" in (defaulted.output["note"] or "")
+
+    # config_sources reports the same signal for prefix aliases.
+    sources = await run(env, "config_sources", {"key_prefix": "server", "prefix": "models"})
+    assert sources.success is True, sources.error
+    assert sources.output["key_prefix"] == "server"
+    assert "ignored alias 'prefix'" in (sources.output["note"] or "")
+
+
 async def test_config_get_missing_path_reports_where_it_stopped(env):
     result = await run(env, "config_get", {"key": "server.nope.deeper"})
     assert result.success is True, result.error
