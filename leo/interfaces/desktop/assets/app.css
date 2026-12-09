@@ -1,0 +1,375 @@
+/* LEO Agent desktop shell layout: titlebar / sidebar / main grid, sidebar nav,
+   view header + scrollable content, and the view enter transition.
+   Colors come only from tokens.css; nothing here defines a raw color. */
+
+:root {
+  --shell-titlebar-h: 40px;
+  --shell-sidebar-w: 232px;
+  --shell-sidebar-rail-w: 64px;
+  --shell-header-h: 56px;
+  --titlebar-inset-left: 16px; /* traffic lights only exist on macOS */
+  --shell-content-max: 860px;
+}
+
+html[data-platform="darwin"] {
+  --titlebar-inset-left: 80px;
+}
+
+/* ---------- window shell ---------- */
+
+html,
+body {
+  height: 100%;
+  margin: 0;
+}
+
+body {
+  display: grid;
+  grid-template-columns: var(--shell-sidebar-w) minmax(0, 1fr);
+  grid-template-rows: var(--shell-titlebar-h) minmax(0, 1fr);
+  grid-template-areas:
+    "titlebar titlebar"
+    "sidebar  main";
+  height: 100vh;
+  min-width: 900px;
+  min-height: 600px;
+  background: var(--color-bg);
+  color: var(--color-text);
+  overflow: hidden;
+}
+
+.titlebar { grid-area: titlebar; }
+.sidebar { grid-area: sidebar; }
+.main { grid-area: main; }
+
+.skip-link {
+  position: absolute;
+  top: -100px;
+  left: var(--l-space-4, 16px);
+  z-index: 10;
+  padding: var(--l-space-2, 8px) var(--l-space-3, 12px);
+  background: var(--color-surface-strong);
+  color: var(--color-text);
+  border-radius: var(--radius-control);
+}
+
+.skip-link:focus {
+  top: var(--l-space-2, 8px);
+}
+
+/* ---------- titlebar (drag region) ---------- */
+
+.titlebar {
+  display: flex;
+  align-items: center;
+  gap: var(--l-space-2, 8px);
+  height: var(--shell-titlebar-h);
+  padding: 0 var(--l-space-4, 16px) 0 var(--titlebar-inset-left);
+  border-bottom: 1px solid var(--color-hairline);
+  -webkit-app-region: drag; /* native window drag; buttons opt out below */
+  app-region: drag;
+  user-select: none;
+}
+
+.titlebar__title {
+  font: var(--font-subhead);
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  color: var(--color-text-secondary);
+}
+
+.titlebar__spacer {
+  flex: 1 1 auto;
+}
+
+.titlebar button,
+.titlebar .icon-btn {
+  -webkit-app-region: no-drag;
+  app-region: no-drag;
+}
+
+/* ---------- sidebar ---------- */
+
+.sidebar {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  border-right: 1px solid var(--color-hairline);
+  overflow: hidden;
+}
+
+.sidebar__nav {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding: var(--l-space-2, 8px) var(--l-space-2, 8px) var(--l-space-3, 12px);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.sidebar__footer {
+  flex: 0 0 auto;
+  padding: var(--l-space-2, 8px);
+  border-top: 1px solid var(--color-hairline);
+}
+
+/* Nav item: icon + label, 32px tall, leading 3px accent bar when active. */
+.nav-item {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: var(--l-space-3, 12px);
+  height: 32px;
+  padding: 0 var(--l-space-2, 8px);
+  border-radius: var(--radius-control);
+  color: var(--color-text-secondary);
+  text-decoration: none;
+  font: var(--font-subhead);
+  white-space: nowrap;
+  overflow: hidden;
+  transition: background-color var(--motion-dur-fast) var(--motion-ease-out),
+    color var(--l-dur-fast, 120ms) var(--l-ease-out);
+}
+
+.nav-item:hover {
+  background: var(--color-surface);
+  color: var(--color-text);
+}
+
+.nav-item:active {
+  transform: scale(0.99);
+}
+
+.nav-item[aria-current="page"],
+.nav-item.is-active {
+  background: var(--color-accent-soft);
+  color: var(--color-text);
+}
+
+/* Leading accent bar for the active item. */
+.nav-item[aria-current="page"]::before,
+.nav-item.is-active::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 6px;
+  bottom: 6px;
+  width: 3px;
+  border-radius: var(--l-radius-pill, 999px);
+  background: var(--color-accent);
+}
+
+.nav-item__icon {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+}
+
+.nav-item__icon svg {
+  width: 18px;
+  height: 18px;
+}
+
+.nav-item__label {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* Health chip in the footer. */
+.health {
+  display: flex;
+  align-items: center;
+  gap: var(--l-space-2, 8px);
+  width: 100%;
+  height: 30px;
+  padding: 0 var(--l-space-2, 8px);
+  border: 0;
+  border-radius: var(--radius-control);
+  background: transparent;
+  color: var(--color-text-secondary);
+  font: var(--font-footnote);
+  text-align: left;
+  cursor: pointer;
+  overflow: hidden;
+}
+
+.health:hover {
+  background: var(--color-surface);
+}
+
+.health__text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.health[data-state="ok"] .status-dot::before { background-color: var(--color-success); }
+.health[data-state="degraded"] .status-dot::before { background-color: var(--color-warning); }
+.health[data-state="offline"] .status-dot::before { background-color: var(--color-danger); }
+.health[data-state="checking"] .status-dot::before { background-color: var(--color-text-tertiary); }
+
+/* ---------- collapsed rail ---------- */
+
+body.sidebar-collapsed {
+  grid-template-columns: var(--shell-sidebar-rail-w) minmax(0, 1fr);
+}
+
+body.sidebar-collapsed .nav-item {
+  justify-content: center;
+  padding: 0;
+}
+
+body.sidebar-collapsed .nav-item__label,
+body.sidebar-collapsed .health__text {
+  display: none;
+}
+
+body.sidebar-collapsed .health {
+  justify-content: center;
+}
+
+/* ---------- main column ---------- */
+
+.main {
+  display: grid;
+  grid-template-rows: var(--shell-header-h) minmax(0, 1fr);
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.view-header {
+  display: flex;
+  align-items: center;
+  gap: var(--l-space-4, 16px);
+  height: var(--shell-header-h);
+  padding: 0 var(--l-space-5, 20px);
+  border-bottom: 1px solid var(--color-hairline);
+}
+
+.view-header h1 {
+  margin: 0;
+  font: var(--font-headline);
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+
+.view-header__actions {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: var(--l-space-2, 8px);
+}
+
+.view {
+  min-height: 0;
+  overflow-y: auto;
+  padding: var(--l-space-5, 20px);
+  /* Reading/chat views cap their width; tables can opt out with .view--wide. */
+  --view-max: var(--shell-content-max);
+}
+
+.view > * {
+  max-width: var(--view-max);
+  margin-left: auto;
+  margin-right: auto;
+}
+
+.view--wide {
+  --view-max: none;
+}
+
+.view--wide > * {
+  max-width: none;
+}
+
+/* ---------- view enter transition ---------- */
+
+.view.is-entering {
+  animation: view-enter var(--motion-dur-base) var(--motion-ease-out) both;
+}
+
+@keyframes view-enter {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+/* ---------- toasts ---------- */
+
+.toast-region {
+  position: fixed;
+  left: 50%;
+  bottom: var(--l-space-6, 24px);
+  transform: translateX(-50%);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--l-space-2, 8px);
+  z-index: 20;
+  pointer-events: none;
+}
+
+.toast-region > * {
+  pointer-events: auto;
+}
+
+.noscript {
+  position: fixed;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  font: var(--font-body);
+  color: var(--color-text-secondary);
+}
+
+/* ---------- responsive reflow ---------- */
+
+/* Below 1024px the sidebar becomes the icon rail automatically. */
+@media (max-width: 1023px) {
+  body {
+    grid-template-columns: var(--shell-sidebar-rail-w) minmax(0, 1fr);
+  }
+
+  .nav-item {
+    justify-content: center;
+    padding: 0;
+  }
+
+  .nav-item__label,
+  .health__text {
+    display: none;
+  }
+
+  .health {
+    justify-content: center;
+  }
+}
+
+/* ---------- reduced motion ---------- */
+
+@media (prefers-reduced-motion: reduce) {
+  .view.is-entering {
+    animation: view-fade var(--l-dur-fast, 120ms) linear both;
+  }
+
+  @keyframes view-fade {
+    from { opacity: 0; }
+    to { opacity: 1; }
+  }
+
+  .nav-item {
+    transition: none;
+  }
+}

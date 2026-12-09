@@ -1,0 +1,88 @@
+/* ==========================================================================
+   LEO Agent Desktop - glass materials and the ambient field
+   --------------------------------------------------------------------------
+   This is the ONLY stylesheet permitted to set backdrop-filter (the .ambient
+   ambient element below is the one background exception; it is a gradient,
+   not a blur). One glass layer per region - never nest .glass inside .glass;
+   content inside a sheet uses an opaque --color-surface-strong panel.
+
+   Every glass class declares an opaque background-color fallback BEFORE the
+   backdrop-filter. Engines without backdrop-filter keep that solid fill, and
+   prefers-reduced-transparency (handled in tokens.css by zeroing the blur and
+   making the tints opaque) lands on the same readable result.
+   ========================================================================== */
+
+/* ---- Regular glass: floating chrome (composer, popovers, toasts) ---- */
+.glass {
+  background-color: var(--glass-fallback);
+  background-image: linear-gradient(var(--glass-tint), var(--glass-tint));
+  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturate));
+  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturate));
+  box-shadow: inset 0 1px 0 var(--glass-edge), var(--glass-shadow);
+  border: 1px solid var(--color-hairline);
+}
+
+/* ---- Thin glass: sidebar and titlebar, the least material over the field ---- */
+.glass--thin {
+  background-color: var(--glass-fallback-thin);
+  background-image: linear-gradient(var(--glass-tint-thin), var(--glass-tint-thin));
+  -webkit-backdrop-filter: blur(var(--glass-blur-thin)) saturate(var(--glass-saturate));
+  backdrop-filter: blur(var(--glass-blur-thin)) saturate(var(--glass-saturate));
+  box-shadow: inset 0 1px 0 var(--glass-edge), var(--glass-shadow);
+  border: 1px solid var(--color-hairline);
+}
+
+/* ---- Sheet glass: modals and command palette, the deepest material ---- */
+.glass--sheet {
+  background-color: var(--glass-fallback);
+  background-image: linear-gradient(var(--glass-tint), var(--glass-tint));
+  -webkit-backdrop-filter: blur(var(--glass-blur-sheet)) saturate(var(--glass-saturate));
+  backdrop-filter: blur(var(--glass-blur-sheet)) saturate(var(--glass-saturate));
+  box-shadow: inset 0 1px 0 var(--glass-edge), var(--glass-shadow-lg);
+  border: 1px solid var(--color-hairline);
+}
+
+/* ==========================================================================
+   Ambient field
+   --------------------------------------------------------------------------
+   A fixed, full-window layer behind everything. Layered radial blooms over a
+   base color; the glass above refracts it. Pure CSS - no images, no network.
+   The animation moves only the balloon positions, which are paint-cheap and
+   never trigger layout.
+   Named `.ambient`, not `.field`: `.field` is the shared form-control class in
+   components.css, and a fixed full-window rule would silently break inputs.
+   ========================================================================== */
+
+.ambient {
+  position: fixed;
+  inset: 0;
+  z-index: -1;
+  pointer-events: none;
+  overflow: hidden;
+  background-color: var(--field-base);
+  background-image:
+    radial-gradient(42% 58% at 18% 22%, var(--field-bloom-lavender), transparent 70%),
+    radial-gradient(46% 52% at 82% 78%, var(--field-bloom-ice), transparent 72%),
+    radial-gradient(38% 44% at 68% 12%, var(--field-bloom-warm), transparent 70%);
+  background-repeat: no-repeat;
+  animation: field-drift var(--field-drift-duration) ease-in-out infinite alternate;
+}
+
+@keyframes field-drift {
+  0% {
+    background-position: 0% 0%, 100% 100%, 60% 0%;
+  }
+  50% {
+    background-position: 30% 18%, 70% 82%, 40% 22%;
+  }
+  100% {
+    background-position: 12% 40%, 88% 60%, 72% 30%;
+  }
+}
+
+/* Static field under Reduce Motion (tokens.css also zeroes the duration). */
+@media (prefers-reduced-motion: reduce) {
+  .ambient {
+    animation: none;
+  }
+}

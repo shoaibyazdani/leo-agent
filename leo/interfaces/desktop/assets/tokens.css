@@ -1,0 +1,335 @@
+/* ==========================================================================
+   LEO Agent Desktop - design tokens
+   --------------------------------------------------------------------------
+   Layer 1 (primitives) and layer 2 (semantic) live here. This is the ONLY
+   stylesheet allowed to hold raw color values; every other file consumes
+   var(--...). Layer 3 (component tokens, --cmp-...) is declared by each
+   component file, scoped to its root class and derived from the semantics
+   below.
+
+   Theme cascade, in order:
+     1. :root                                  dark - the default
+     2. [data-theme="light"]                    explicit user choice
+     3. @media (prefers-color-scheme: light)     OS choice, only while the user
+        :root:not([data-theme])                 has not set data-theme
+     4. accessibility media blocks             last, with doubled specificity
+
+   Derived tints (soft/hover/scroll/selection) are defined only once: their
+   color-mix() inputs resolve at use time, so they follow whichever theme is
+   active without being repeated in the light block.
+   ========================================================================== */
+
+/* ==========================================================================
+   1. Primitives - raw values, defined once
+   ========================================================================== */
+
+:root {
+  /* Neutral ink ramp, dark end (900) to light end (50). Cool-shifted so the
+     chrome sits comfortably under the lavender/ice ambient field. */
+  --l-ink-900: #06070b;
+  --l-ink-800: #0b0d15;
+  --l-ink-700: #121522;
+  --l-ink-600: #1a1e2e;
+  --l-ink-500: #262b3d;
+  --l-ink-400: #454b60;
+  --l-ink-300: #6b7186;
+  --l-ink-200: #9aa0b4;
+  --l-ink-100: #c8ccda;
+  --l-ink-50: #f2f3f7;
+
+  /* Light-theme paper: a warm parchment field and pure paper for panels. */
+  --l-paper: #ffffff;
+  --l-parchment-50: #f7f5f0;
+  --l-parchment-100: #efeae1;
+
+  /* Accent family: lavender -> ice. Extra stops exist because a theme needs
+     a different end of the ramp to keep text legible on its background. */
+  --l-lavender-300: #ddd6fe;
+  --l-lavender-400: #c4b5fd;
+  --l-lavender-500: #a78bfa;
+  --l-lavender-600: #8b5cf6;
+  --l-lavender-700: #6d28d9;
+  --l-ice-300: #a5e3fd;
+  --l-ice-400: #7dd3fc;
+  --l-ice-500: #38bdf8;
+  --l-ice-600: #0284c7;
+  --l-ice-700: #0369a1;
+
+  /* Status hues. Dark theme takes the bright stop, light theme the deep one,
+     so both clear contrast against their own background. */
+  --l-green-400: #4ade80;
+  --l-green-500: #22c55e;
+  --l-green-600: #16a34a;
+  --l-green-700: #15803d;
+  --l-amber-400: #fbbf24;
+  --l-amber-500: #f59e0b;
+  --l-amber-600: #d97706;
+  --l-amber-700: #b45309;
+  --l-red-400: #f87171;
+  --l-red-500: #ef4444;
+  --l-red-600: #dc2626;
+  --l-red-700: #b91c1c;
+  --l-blue-400: #60a5fa;
+  --l-blue-500: #3b82f6;
+  --l-blue-600: #2563eb;
+  --l-blue-700: #1d4ed8;
+
+  /* Shape scale */
+  --l-radius-xs: 6px;
+  --l-radius-sm: 8px;
+  --l-radius-md: 10px;
+  --l-radius-lg: 14px;
+  --l-radius-xl: 20px;
+  --l-radius-pill: 999px;
+
+  /* 8 px grid; 4 px is reserved for icon nudges. */
+  --l-space-1: 4px;
+  --l-space-2: 8px;
+  --l-space-3: 12px;
+  --l-space-4: 16px;
+  --l-space-5: 20px;
+  --l-space-6: 24px;
+  --l-space-8: 32px;
+  --l-space-12: 48px;
+
+  /* System/local fonts only - the renderer never requests a font over the
+     network. */
+  --l-font-ui: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Inter, system-ui, sans-serif;
+  --l-font-mono: ui-monospace, "SF Mono", "Cascadia Code", Menlo, Consolas, monospace;
+
+  /* Motion primitives */
+  --l-dur-fast: 120ms;
+  --l-dur-base: 240ms;
+  --l-dur-slow: 360ms;
+  --l-ease-spring: cubic-bezier(.2,.9,.25,1);
+  --l-ease-out: cubic-bezier(.16,1,.3,1);
+}
+
+/* ==========================================================================
+   2. Semantic layer - dark theme (the default)
+   ========================================================================== */
+
+:root {
+  color-scheme: dark; /* native controls, scrollbars and form widgets follow */
+
+  /* ---- Color ---- */
+  --color-bg: var(--l-ink-900);
+  --color-bg-elevated: var(--l-ink-800);
+  --color-hairline: rgba(255, 255, 255, 0.10);
+  --color-text: var(--l-ink-50);
+  --color-text-secondary: var(--l-ink-200);
+  /* ink-200 keeps 11-12px captions above 4.5:1 on the dark background;
+     ink-300 is reserved for non-text decoration (the status dot). */
+  --color-text-tertiary: var(--l-ink-200);
+  --color-accent: var(--l-lavender-400);
+  --color-accent-2: var(--l-ice-400);
+  --color-on-accent: var(--l-ink-900);
+  --color-success: var(--l-green-400);
+  --color-warning: var(--l-amber-400);
+  --color-danger: var(--l-red-400);
+  --color-info: var(--l-blue-400);
+  --color-focus: var(--l-ice-300);
+
+  /* Derived tints: defined once, resolved per theme at use time. */
+  --color-accent-soft: color-mix(in srgb, var(--color-accent) 12%, transparent);
+  --color-success-soft: color-mix(in srgb, var(--color-success) 15%, transparent);
+  --color-warning-soft: color-mix(in srgb, var(--color-warning) 15%, transparent);
+  --color-danger-soft: color-mix(in srgb, var(--color-danger) 15%, transparent);
+  --color-info-soft: color-mix(in srgb, var(--color-info) 15%, transparent);
+  --color-hover: color-mix(in srgb, var(--color-text) 6%, transparent);
+  --color-pressed: color-mix(in srgb, var(--color-text) 10%, transparent);
+  --color-selection-bg: color-mix(in srgb, var(--color-accent) 30%, transparent);
+  --color-selection-text: var(--color-text);
+  --color-placeholder: var(--color-text-tertiary);
+  --color-scroll-thumb: color-mix(in srgb, var(--color-text) 16%, transparent);
+  --color-scroll-thumb-hover: color-mix(in srgb, var(--color-text) 26%, transparent);
+  --color-scrim: rgba(0, 0, 0, 0.45);
+
+  /* ---- Glass ---- */
+  --color-surface: var(--glass-tint);
+  --color-surface-strong: rgba(18, 21, 34, 0.92);
+
+  --glass-blur: 22px;
+  --glass-blur-thin: 14px;
+  --glass-blur-sheet: 30px;
+  --glass-saturate: 160%;
+  --glass-tint: rgba(16, 19, 31, 0.58);
+  --glass-tint-thin: rgba(12, 14, 23, 0.42);
+  --glass-edge: rgba(255, 255, 255, 0.16);
+  --glass-shadow: 0 6px 20px rgba(0, 0, 0, 0.24);
+  --glass-shadow-lg: 0 18px 48px rgba(0, 0, 0, 0.36);
+  /* Opaque equivalents used before backdrop-filter and when transparency is
+     reduced or unsupported. */
+  --glass-fallback: var(--l-ink-800);
+  --glass-fallback-thin: var(--l-ink-800);
+
+  /* ---- Ambient field (what the glass refracts) ---- */
+  --field-base: var(--l-ink-900);
+  --field-bloom-lavender: rgba(139, 92, 246, 0.20);
+  --field-bloom-ice: rgba(56, 189, 248, 0.14);
+  --field-bloom-warm: rgba(196, 181, 253, 0.10);
+  --field-drift-duration: 70s;
+
+  /* ---- Typography ----
+     The shorthand carries family/size/line-height/weight; tracking is a
+     companion token because letter-spacing is not part of the shorthand. */
+  --font-display: 600 34px/1.15 var(--l-font-ui);
+  --tracking-display: -0.02em;
+  --font-title: 600 22px/1.3 var(--l-font-ui);
+  --tracking-title: -0.01em;
+  --font-headline: 600 17px/1.4 var(--l-font-ui);
+  --font-body: 400 15px/1.55 var(--l-font-ui);
+  --font-subhead: 500 13px/1.45 var(--l-font-ui);
+  --font-footnote: 400 12px/1.45 var(--l-font-ui);
+  --font-caption: 500 11px/1.35 var(--l-font-ui);
+  --tracking-caption: 0.06em;
+  --font-code: 400 13px/1.5 var(--l-font-mono);
+
+  /* ---- Spacing and shape ---- */
+  --space-xs: var(--l-space-1);
+  --space-sm: var(--l-space-2);
+  --space-md: var(--l-space-3);
+  --space-lg: var(--l-space-4);
+  --space-xl: var(--l-space-6);
+  --space-2xl: var(--l-space-8);
+  --radius-control: var(--l-radius-sm);
+  --radius-card: var(--l-radius-lg);
+  --radius-sheet: var(--l-radius-xl);
+
+  /* ---- Motion ----
+     Two kinds of token, deliberately distinct:
+     - motion-dur-* / motion-ease-* are single values, safe inside any
+       `animation:` or `transition:` shorthand.
+     - motion-enter/exit/spring are full transition LISTS for
+       `transition:` only. Never substitute a list where one duration is
+       expected: the declaration expands to duplicate property names and the
+       parser drops it silently. */
+  --motion-dur-fast: var(--l-dur-fast);
+  --motion-dur-base: var(--l-dur-base);
+  --motion-dur-slow: var(--l-dur-slow);
+  --motion-ease-spring: var(--l-ease-spring);
+  --motion-ease-out: var(--l-ease-out);
+  --motion-enter: opacity var(--l-dur-base) var(--l-ease-spring),
+    transform var(--l-dur-base) var(--l-ease-spring);
+  --motion-exit: opacity var(--l-dur-fast) var(--l-ease-out),
+    transform var(--l-dur-fast) var(--l-ease-out);
+  --motion-spring: transform var(--l-dur-base) var(--l-ease-spring);
+}
+
+/* ==========================================================================
+   3. Light theme - explicit choice
+   ========================================================================== */
+
+[data-theme="light"] {
+  color-scheme: light;
+  --color-bg: var(--l-parchment-50);
+  --color-bg-elevated: var(--l-paper);
+  --color-hairline: rgba(6, 7, 11, 0.12);
+  --color-text: var(--l-ink-900);
+  --color-text-secondary: var(--l-ink-600);
+  --color-text-tertiary: var(--l-ink-400);
+  --color-accent: var(--l-lavender-700);
+  --color-accent-2: var(--l-ice-700);
+  --color-on-accent: var(--l-paper);
+  --color-success: var(--l-green-700);
+  --color-warning: var(--l-amber-700);
+  --color-danger: var(--l-red-700);
+  --color-info: var(--l-blue-700);
+  --color-focus: var(--l-lavender-700);
+  --color-surface-strong: rgba(255, 255, 255, 0.94);
+  --color-scrim: rgba(23, 20, 15, 0.28);
+
+  --glass-tint: rgba(255, 255, 255, 0.62);
+  --glass-tint-thin: rgba(255, 255, 255, 0.48);
+  --glass-edge: rgba(255, 255, 255, 0.90);
+  --glass-shadow: 0 6px 20px rgba(23, 20, 15, 0.10);
+  --glass-shadow-lg: 0 18px 48px rgba(23, 20, 15, 0.16);
+  --glass-fallback: var(--l-paper);
+  --glass-fallback-thin: var(--l-parchment-100);
+
+  --field-base: var(--l-parchment-50);
+  --field-bloom-lavender: rgba(167, 139, 250, 0.22);
+  --field-bloom-ice: rgba(96, 165, 250, 0.16);
+  --field-bloom-warm: rgba(246, 197, 168, 0.18);
+}
+
+/* ==========================================================================
+   4. Light theme - OS preference, only while data-theme is absent
+   ========================================================================== */
+
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme]) {
+    color-scheme: light;
+    --color-bg: var(--l-parchment-50);
+    --color-bg-elevated: var(--l-paper);
+    --color-hairline: rgba(6, 7, 11, 0.12);
+    --color-text: var(--l-ink-900);
+    --color-text-secondary: var(--l-ink-600);
+    --color-text-tertiary: var(--l-ink-400);
+    --color-accent: var(--l-lavender-700);
+    --color-accent-2: var(--l-ice-700);
+    --color-on-accent: var(--l-paper);
+    --color-success: var(--l-green-700);
+    --color-warning: var(--l-amber-700);
+    --color-danger: var(--l-red-700);
+    --color-info: var(--l-blue-700);
+    --color-focus: var(--l-lavender-700);
+    --color-surface-strong: rgba(255, 255, 255, 0.94);
+    --color-scrim: rgba(23, 20, 15, 0.28);
+
+    --glass-tint: rgba(255, 255, 255, 0.62);
+    --glass-tint-thin: rgba(255, 255, 255, 0.48);
+    --glass-edge: rgba(255, 255, 255, 0.90);
+    --glass-shadow: 0 6px 20px rgba(23, 20, 15, 0.10);
+    --glass-shadow-lg: 0 18px 48px rgba(23, 20, 15, 0.16);
+    --glass-fallback: var(--l-paper);
+    --glass-fallback-thin: var(--l-parchment-100);
+
+    --field-base: var(--l-parchment-50);
+    --field-bloom-lavender: rgba(167, 139, 250, 0.22);
+    --field-bloom-ice: rgba(96, 165, 250, 0.16);
+    --field-bloom-warm: rgba(246, 197, 168, 0.18);
+  }
+}
+
+/* ==========================================================================
+   5. Accessibility overrides
+   --------------------------------------------------------------------------
+   :root:root is deliberate: it outranks every theme block above, including
+   the 0,2,0 :root:not([data-theme]) rule inside the light media query, so
+   these preferences win in both themes without !important.
+   ========================================================================== */
+
+/* More contrast: push secondary/tertiary text toward the primary label and
+   strengthen separators. color-mix keeps it theme-aware. */
+@media (prefers-contrast: more) {
+  :root:root {
+    --color-text-secondary: color-mix(in srgb, var(--color-text) 85%, var(--color-bg));
+    --color-text-tertiary: color-mix(in srgb, var(--color-text) 68%, var(--color-bg));
+    --color-hairline: color-mix(in srgb, var(--color-text) 32%, transparent);
+  }
+}
+
+/* Reduced transparency: swap the translucent tints for opaque surfaces and
+   drop the blur so the glass classes render as flat, readable panels. */
+@media (prefers-reduced-transparency: reduce) {
+  :root:root {
+    --glass-tint: var(--color-bg-elevated);
+    --glass-tint-thin: var(--color-bg);
+    --glass-saturate: 100%;
+    --glass-blur: 0px;
+    --glass-blur-thin: 0px;
+    --glass-blur-sheet: 0px;
+  }
+}
+
+/* Reduced motion: zero every duration; transitions collapse to instant
+   cross-fades and the ambient drift is disabled in glass.css as well. */
+@media (prefers-reduced-motion: reduce) {
+  :root:root {
+    --l-dur-fast: 0ms;
+    --l-dur-base: 0ms;
+    --l-dur-slow: 0ms;
+    --field-drift-duration: 0s;
+  }
+}

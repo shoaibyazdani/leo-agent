@@ -279,6 +279,13 @@ api.add_middleware(
 # surface; it reuses the same agent loop and the same bearer-token middleware.
 api.include_router(openai_router)
 
+# The LEO Agent desktop renderer (Electron loads this origin). It lives beside
+# the legacy dashboard, mounted under its own path so both can coexist while
+# the desktop client is built out.
+from .desktop.routes import router as _desktop_router  # noqa: E402
+
+api.include_router(_desktop_router, prefix="/desktop")
+
 
 # Export writes a file, so it is a POST (GET only lists existing files) with
 # an explicit Origin check and a small per-principal quota. The counters live

@@ -1,0 +1,234 @@
+/* ==========================================================================
+   LEO Agent Desktop - base
+   --------------------------------------------------------------------------
+   Reset, document defaults, typography, focus, scrollbars and small layout
+   utilities. Consumes semantic tokens only; no raw values. Load order is
+   tokens.css, glass.css, base.css, components.css.
+   ========================================================================== */
+
+/* ---- Reset ---- */
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+* {
+  margin: 0;
+}
+
+html,
+body {
+  height: 100%;
+}
+
+body {
+  font: var(--font-body);
+  color: var(--color-text);
+  background: var(--color-bg);
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  text-rendering: optimizeLegibility;
+  /* Native desktop chrome: the app owns no text selection of its own frame. */
+  overflow: hidden;
+}
+
+#app {
+  height: 100%;
+}
+
+/* ---- Selection ---- */
+::selection {
+  background: var(--color-selection-bg);
+  color: var(--color-selection-text);
+}
+
+/* ---- Typography defaults ---- */
+h1,
+h2,
+h3,
+h4,
+h5,
+h6 {
+  font: inherit;
+  color: inherit;
+  font-weight: 600;
+}
+
+h1 {
+  font: var(--font-display);
+  letter-spacing: var(--tracking-display);
+}
+
+h2 {
+  font: var(--font-title);
+  letter-spacing: var(--tracking-title);
+}
+
+h3 {
+  font: var(--font-headline);
+}
+
+p {
+  margin: 0 0 var(--space-md);
+  color: var(--color-text-secondary);
+}
+
+p:last-child {
+  margin-bottom: 0;
+}
+
+a {
+  color: var(--color-accent);
+  text-decoration: none;
+}
+
+a:hover {
+  text-decoration: underline;
+}
+
+strong,
+b {
+  font-weight: 600;
+  color: var(--color-text);
+}
+
+small {
+  font: var(--font-footnote);
+  color: var(--color-text-secondary);
+}
+
+code,
+pre,
+kbd,
+samp {
+  font: var(--font-code);
+}
+
+code {
+  background: var(--color-hover);
+  border-radius: var(--l-radius-xs);
+  padding: 0.1em 0.35em;
+}
+
+pre {
+  background: var(--color-bg-elevated);
+  border: 1px solid var(--color-hairline);
+  border-radius: var(--radius-control);
+  padding: var(--space-md);
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+pre code {
+  background: none;
+  padding: 0;
+  font: inherit;
+}
+
+hr {
+  border: 0;
+  border-top: 1px solid var(--color-hairline);
+  margin: var(--space-md) 0;
+}
+
+button,
+input,
+textarea,
+select {
+  font: inherit;
+  color: inherit;
+}
+
+/* ---- Focus ---- */
+:focus {
+  outline: none;
+}
+
+:focus-visible {
+  outline: 2px solid var(--color-focus);
+  outline-offset: 2px;
+  border-radius: var(--l-radius-xs);
+}
+
+/* ---- Placeholder ---- */
+::placeholder {
+  color: var(--color-placeholder);
+  opacity: 1;
+}
+
+/* ---- Scrollbars ----
+   Thin, theme-aware, and only visible on hover of the scroll container. */
+.scroll {
+  scrollbar-width: thin;
+  scrollbar-color: transparent transparent;
+}
+
+.scroll:hover {
+  scrollbar-color: var(--color-scroll-thumb) transparent;
+}
+
+.scroll::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+.scroll::-webkit-scrollbar-thumb {
+  background: transparent;
+  border-radius: var(--l-radius-pill);
+  border: 2px solid transparent;
+  background-clip: content-box;
+}
+
+.scroll:hover::-webkit-scrollbar-thumb {
+  background: var(--color-scroll-thumb);
+  background-clip: content-box;
+}
+
+.scroll::-webkit-scrollbar-thumb:hover {
+  background: var(--color-scroll-thumb-hover);
+  background-clip: content-box;
+}
+
+.scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+/* ---- Screen-reader-only utility ---- */
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+/* ---- Layout utilities ----
+   .stack spaces children vertically, .cluster packs them horizontally with
+   wrapping. The --gap override lets a view tighten or loosen the rhythm
+   without inventing a new value. */
+.stack {
+  display: flex;
+  flex-direction: column;
+  gap: var(--gap, var(--space-md));
+}
+
+.cluster {
+  display: flex;
+  flex-direction: row;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--gap, var(--space-sm));
+}
+
+/* Any transition added here is motion-gated: Reduce Motion zeroes the
+   durations in tokens.css, so this collapses to an instant change. */
+.stack > *,
+.cluster > * {
+  min-width: 0;
+}
