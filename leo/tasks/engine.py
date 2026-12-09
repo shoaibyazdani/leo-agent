@@ -383,6 +383,9 @@ class DurableTaskEngine:
         # task id -> lease token for claims held by this engine instance; a
         # watchdog never recovers work that is still executing in-process.
         self._active_claims: dict[str, str] = {}
+        # Strong references to non-blocking continuation runs, so the event
+        # loop never garbage-collects a dispatch that is still executing.
+        self._background_tasks: set[asyncio.Task[Any]] = set()
 
     # ------------------------------------------------------------------
     # Persistence helpers
@@ -1746,6 +1749,20 @@ class DurableTaskEngine:
             return None
         return max(0.0, ((now or datetime.now(timezone.utc)) - basis).total_seconds())
 
+    @staticmethod
+    def _history_note(task: TaskRecord) -> str | None:
+        """The most recent explanatory note recorded on the task, if any."""
+        for entry in reversed(task.history or []):
+            if entry.get("event") not in (
+                "transition", "recovered", "status", "continued", "error", "dead_letter"
+            ):
+                continue
+            for key in ("note", "reason", "error"):
+                value = entry.get(key)
+                if value:
+                    return str(value)
+        return None
+
     async def blocked_tasks(self, limit: int = 100) -> list[dict[str, Any]]:
         """Project BLOCKED/READY tasks for an operator deciding what to continue.
 
@@ -1772,7 +1789,8 @@ class DurableTaskEngine:
                     "status": task.status.value,
                     "reason": metadata.get("recovery_reason")
                     or metadata.get("blocked_reason")
-                    or "",
+                    or self._history_note(task)
+                    or "unknown",
                     "last_error": metadata.get("last_error")
                     or (task.errors[-1] if task.errors else None),
                     "attempts": task.retry_count,
@@ -1784,6 +1802,62 @@ class DurableTaskEngine:
             )
         return entries
 
+    @staticmethod
+    def _refuse_continuation(task: TaskRecord) -> None:
+        """Raise the same refusal the continuation contract documents for ``task``."""
+        if task.status.terminal:
+            raise ValueError(f"cannot continue terminal task: {task.status.value}")
+        if task.cancellation_requested:
+            raise ValueError("cannot continue a task whose cancellation was requested")
+        if task.status not in DurableTaskEngine._CONTINUABLE:
+            raise ValueError(
+                f"cannot continue active task: {task.status.value}; "
+                "only blocked/ready tasks are continuable"
+            )
+
+    async def _settle_continuation(
+        self, task_id: str, worker: Worker, audit_id: int | None
+    ) -> TaskRecord:
+        """Run a continuation and record its real outcome on the audit row."""
+        decision = "failed"
+        try:
+            finished = await self.run(task_id, worker)
+        except Exception as exc:  # noqa: BLE001 - the audit row must record the failure
+            self._log.warning(
+                "continuation run raised", extra={"task_id": task_id, "error": str(exc)}
+            )
+            raise
+        else:
+            decision = "failed" if finished.status is TaskStatus.FAILED else "allowed"
+            return finished
+        finally:
+            if audit_id is not None:
+                await db.execute(
+                    "UPDATE audit_log SET decision=? WHERE id=?", (decision, audit_id)
+                )
+
+    def _dispatch_continuation(
+        self, task_id: str, worker: Worker, audit_id: int | None
+    ) -> None:
+        """Schedule a continuation in the background, keeping a strong reference."""
+        background = asyncio.create_task(self._settle_continuation(task_id, worker, audit_id))
+        self._background_tasks.add(background)
+
+        def _finished(done: asyncio.Task[Any]) -> None:
+            self._background_tasks.discard(done)
+            if done.cancelled():
+                return
+            error = done.exception()
+            if error is not None:
+                # Retrieving the exception prevents "never retrieved" noise; the
+                # audit row already records the failed outcome.
+                self._log.warning(
+                    "background continuation failed",
+                    extra={"task_id": task_id, "error": str(error)},
+                )
+
+        background.add_done_callback(_finished)
+
     async def continue_task(
         self,
         task_id: str,
@@ -1791,6 +1865,7 @@ class DurableTaskEngine:
         actor: str,
         reason: str,
         worker: Worker | None = None,
+        wait: bool = False,
     ) -> TaskRecord:
         """Explicitly resume a BLOCKED/READY task with a new worker run.
 
@@ -1803,6 +1878,11 @@ class DurableTaskEngine:
         worker for the task; if none is registered the call refuses instead of
         silently leaving the task READY (never an implicit dispatch). Active
         (RUNNING/WAITING/VERIFYING/...) and terminal tasks are refused.
+
+        The metadata write is compare-and-swap on the status that was inspected,
+        so two continuations can never both win. By default the run is
+        dispatched in the background and the continued task state is returned;
+        pass ``wait=True`` to await the run and return its settled record.
         """
         actor = str(actor or "").strip()
         reason = str(reason or "").strip()
@@ -1811,15 +1891,7 @@ class DurableTaskEngine:
         if not reason:
             raise ValueError("continuation requires a reason")
         task = await self._load(task_id)
-        if task.status.terminal:
-            raise ValueError(f"cannot continue terminal task: {task.status.value}")
-        if task.cancellation_requested:
-            raise ValueError("cannot continue a task whose cancellation was requested")
-        if task.status not in self._CONTINUABLE:
-            raise ValueError(
-                f"cannot continue active task: {task.status.value}; "
-                "only blocked/ready tasks are continuable"
-            )
+        self._refuse_continuation(task)
         resolved = worker if worker is not None else self._resolve_worker(task)
         if resolved is None:
             raise ValueError(
@@ -1832,30 +1904,58 @@ class DurableTaskEngine:
             "reason": reason,
             "from_status": previous,
         }
-        metadata = dict(task.metadata)
-        continuation = metadata.get("continuation")
-        metadata["continuation"] = (
-            [*continuation, record] if isinstance(continuation, list) else [record]
-        )
-        metadata["continued_by"] = actor
-        metadata["continued_at"] = record["at"]
-        metadata["continuation_reason"] = reason
-        task.metadata = metadata
-        _history(task, "continued", actor=actor, reason=reason, **{"from": previous})
-        await self._save(task)
+        audit_id: int | None = None
+        current = task
+        try:
+            async with db.transaction() as conn:
+                # Re-read under the write lock: the status check, the metadata
+                # write and the "requested" audit row are one unit, and the CAS
+                # below requires the status this decision was based on.
+                row = await (await conn.execute("SELECT * FROM tasks WHERE id=?", (task_id,))).fetchone()
+                if row is None:
+                    raise KeyError(f"unknown task: {task_id}")
+                current = _row_to_task(row)
+                self._refuse_continuation(current)
+                if current.status.value != previous:
+                    raise ValueError(
+                        f"task {task_id} changed concurrently ({previous} -> "
+                        f"{current.status.value}); continuation refused, reload"
+                    )
+                # Merge onto the row read under the lock, not the earlier copy.
+                metadata = dict(current.metadata)
+                continuation = metadata.get("continuation")
+                metadata["continuation"] = (
+                    [*continuation, record] if isinstance(continuation, list) else [record]
+                )
+                metadata["continued_by"] = actor
+                metadata["continued_at"] = record["at"]
+                metadata["continuation_reason"] = reason
+                current.metadata = metadata
+                _history(current, "continued", actor=actor, reason=reason, **{"from": previous})
+                await self._write_task(conn, current, require_status=previous)
+                cursor = await conn.execute(
+                    "INSERT INTO audit_log(ts,actor,action,resource,risk,decision,reason,metadata) "
+                    "VALUES(?,?,?,?,?,?,?,?)",
+                    (
+                        record["at"],
+                        actor,
+                        "task.continue",
+                        task_id,
+                        "medium",
+                        "requested",
+                        reason[:500],
+                        _dumps({"from_status": previous, "objective": current.objective})[:2000],
+                    ),
+                )
+                audit_id = getattr(cursor, "lastrowid", None)
+        except TaskConflictError as exc:
+            # The CAS lost: another writer moved the row between the read and
+            # this write. The transaction rolled back, so nothing was recorded;
+            # refuse instead of mutating a row we no longer own.
+            raise ValueError(f"task {task_id} changed concurrently; continuation refused: {exc}") from exc
+        task = current
         await self._emit("task.continued", task, actor=actor, reason=reason, from_status=previous)
-        await db.execute(
-            "INSERT INTO audit_log(ts,actor,action,resource,risk,decision,reason,metadata) "
-            "VALUES(?,?,?,?,?,?,?,?)",
-            (
-                record["at"],
-                actor,
-                "task.continue",
-                task.id,
-                "medium",
-                "allowed",
-                reason[:500],
-                _dumps({"from_status": previous, "objective": task.objective})[:2000],
-            ),
-        )
-        return await self.run(task_id, resolved)
+        if wait:
+            return await self._settle_continuation(task_id, resolved, audit_id)
+        self._dispatch_continuation(task_id, resolved, audit_id)
+        return task

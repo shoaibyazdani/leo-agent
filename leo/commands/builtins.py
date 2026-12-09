@@ -2785,19 +2785,31 @@ async def tasks_command(ctx: CommandContext) -> CommandResult:
             ctx, "tasks", f"{len(entries)} blocked/ready tasks", {"tasks": entries, "limit": limit}
         )
     if sub in ("continue", "resume", "retry"):
+        # Resuming a recovered task can replay side effects: operators only.
+        if not _operator(ctx):
+            return CommandResult.denied(
+                "tasks", "only an operator may continue a recovered task"
+            )
         task_id = ctx.require(1, "task id")
         reason = (ctx.option("--reason") or "").strip()
         if not reason:
-            raise ValueError("usage: /tasks continue <id> --reason <why>")
+            raise ValueError("usage: /tasks continue <id> --reason <why> [--wait]")
         worker = await tasks.resolve_worker(task_id)
         if worker is None:
             return CommandResult.unsupported(
                 "tasks", f"No worker registered for task {task_id}; continuation never replays implicitly."
             )
-        finished = await tasks.continue_task(task_id, actor=ctx.actor, reason=reason, worker=worker)
+        finished = await tasks.continue_task(
+            task_id,
+            actor=ctx.actor,
+            reason=reason,
+            worker=worker,
+            wait=ctx.has_flag("--wait"),
+        )
         await _audit(
             ctx, "slash.tasks.continue", task_id, reason,
-            risk=RiskLevel.MEDIUM, metadata={"status": finished.status.value},
+            risk=RiskLevel.MEDIUM,
+            metadata={"status": finished.status.value, "wait": ctx.has_flag("--wait")},
         )
         return _summary(ctx, "tasks", f"Task {task_id}: {finished.status.value}",
                         {"task": _dump(finished)})

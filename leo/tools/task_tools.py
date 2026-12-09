@@ -265,18 +265,14 @@ async def _continue(args: dict[str, Any], ctx: dict[str, Any], services: Any = N
     """Explicitly resume a BLOCKED/READY task; never an implicit replay."""
     engine = _engine(ctx, services)
     task_id = args["task_id"]
-    worker = None
-    if hasattr(engine, "resolve_worker"):
-        worker = await engine.resolve_worker(task_id)
-    if worker is None:
-        raise RuntimeError(
-            f"no worker registered for task {task_id}; "
-            "continuation never replays a worker implicitly"
-        )
+    # The engine's continue_task resolves (and refuses a missing) worker itself;
+    # asking it to resolve first would dispatch a resolved worker that the CAS
+    # re-read may no longer consider continuable.
     actor = str(ctx.get("actor") or "").strip()
     if not actor:
         raise RuntimeError("continuation requires an authenticated actor")
-    task = await engine.continue_task(task_id, actor=actor, reason=args["reason"], worker=worker)
+    # Continuation dispatches in the background and returns the continued state.
+    task = await engine.continue_task(task_id, actor=actor, reason=args["reason"])
     return _task_view(task)
 
 
@@ -440,7 +436,8 @@ _TOOL_DEFS: list[tuple[ToolSpec, Any]] = [
             description=(
                 "Explicitly resume one BLOCKED/READY task with a new worker run, recording who "
                 "continued it and why. Refuses active or terminal tasks; never replays a worker "
-                "implicitly. The reason is required and durable."
+                "implicitly. The reason is required and durable. The worker is dispatched in the "
+                "background and the continued task state is returned."
             ),
             category="tasks",
             risk=RiskLevel.MEDIUM,

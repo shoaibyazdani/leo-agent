@@ -489,11 +489,24 @@ async def test_tasks_blocked_lists_and_continue_requires_reason(registry, app):
     assert entry["attempts"] == 0
     assert entry["age_seconds"] is not None
 
+    # Continuation is operator-only: a chat principal is refused even with a reason.
+    denied = await call(
+        registry,
+        app,
+        f'/tasks continue {task_id} --reason "operator verified side effects"',
+        principal="user:42",
+        surface="chat",
+    )
+    assert denied.status is CommandStatus.DENIED
+    assert (await db.fetchone("SELECT status FROM tasks WHERE id=?", (task_id,)))["status"] == "blocked"
+
     # Continuation is explicit: a reason is mandatory, and the slash record is audited.
     without_reason = await call(registry, app, f"/tasks continue {task_id}")
     assert without_reason.status is CommandStatus.ERROR
     continued = await call(
-        registry, app, f'/tasks continue {task_id} --reason "operator verified side effects"'
+        registry,
+        app,
+        f'/tasks continue {task_id} --reason "operator verified side effects" --wait',
     )
     assert continued.status is CommandStatus.OK
     row = await db.fetchone("SELECT status, metadata FROM tasks WHERE id=?", (task_id,))

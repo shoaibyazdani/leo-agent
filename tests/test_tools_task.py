@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from types import SimpleNamespace
 
@@ -483,15 +484,28 @@ async def test_task_continue_runs_worker_records_audit_and_refuses_terminal(env)
         "task_continue", {"task_id": blocked.id, "reason": "operator verified"}
     )
     assert result.success, result.error
+    # The tool dispatches continuation in the background and returns the
+    # continued state; the worker itself settles shortly afterwards.
+    assert result.output["status"] in {"blocked", "ready", "running", "completed"}
+    for _ in range(100):
+        if runs and (await restarted.get(blocked.id)).status is TaskStatus.COMPLETED:
+            break
+        await asyncio.sleep(0.01)
     assert runs == [blocked.id]
-    assert result.output["status"] == "completed"
+    assert (await restarted.get(blocked.id)).status is TaskStatus.COMPLETED
     stored = await restarted.get(blocked.id)
     assert stored.metadata["continued_by"] == "operator:cli"
-    row = await db.fetchone(
-        "SELECT actor, action FROM audit_log WHERE action='task.continue' AND resource=?",
-        (blocked.id,),
-    )
+    for _ in range(100):
+        row = await db.fetchone(
+            "SELECT actor, action, decision FROM audit_log "
+            "WHERE action='task.continue' AND resource=?",
+            (blocked.id,),
+        )
+        if row is not None and row["decision"] != "requested":
+            break
+        await asyncio.sleep(0.01)
     assert row["actor"] == "operator:cli"
+    assert row["decision"] == "allowed"
 
     # A terminal task is refused; the worker does not run again.
     again = await run_bound("task_continue", {"task_id": blocked.id, "reason": "again"})

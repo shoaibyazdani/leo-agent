@@ -811,7 +811,13 @@ def task_blocked(limit: int = 100) -> None:
 
 
 @task_app.command("continue")
-def task_continue(task_id: str, reason: str = typer.Option(..., "--reason", help="why this task is resumed")) -> None:
+def task_continue(
+    task_id: str,
+    reason: str = typer.Option(..., "--reason", help="why this task is resumed"),
+    wait: bool = typer.Option(
+        True, "--wait/--no-wait", help="block until the worker run settles (default for the one-shot CLI)"
+    ),
+) -> None:
     """Explicitly resume a BLOCKED/READY task with a new worker run."""
     async def _continue() -> dict:
         tasks = ready().tasks
@@ -821,7 +827,7 @@ def task_continue(task_id: str, reason: str = typer.Option(..., "--reason", help
                 f"no worker registered for task {task_id}; continuation never replays implicitly"
             )
         task = await tasks.continue_task(
-            task_id, actor="operator:cli", reason=reason, worker=worker
+            task_id, actor="operator:cli", reason=reason, worker=worker, wait=wait
         )
         return task.model_dump(mode="json")
 
