@@ -43,6 +43,7 @@ def _chat(surface: str = "tui", *, conversation_id: str = "conv-a", principal: s
     return TurnContext(
         principal=principal,
         channel=surface,
+        target="-10055",
         conversation_id=conversation_id,
         surface=surface,
         origin=surface,
@@ -125,6 +126,12 @@ async def test_answerable_surface_presents_one_create_card(env):
     assert card["shown_at"] and card["presented_surface"] == "tui"
     assert await db.fetchone("SELECT id FROM schedules WHERE name='water'") is None
     assert await db.fetchone("SELECT id FROM approvals WHERE id=?", (card["approval_id"],)) is not None
+    # The card must be addressable from where the job was proposed: the
+    # notifier reads these to decide which chat (and topic) to ask in.
+    row = await db.fetchone("SELECT metadata FROM approvals WHERE id=?", (card["approval_id"],))
+    meta = json.loads(row["metadata"] or "{}")
+    assert meta["origin_channel"] == "tui"
+    assert meta["origin_target"] == "-10055"
 
 
 async def test_incapable_surface_saves_at_once_audited(env):

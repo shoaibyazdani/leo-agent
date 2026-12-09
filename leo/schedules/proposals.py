@@ -216,6 +216,8 @@ def build_create_proposal(
     request_key: str | None,
     digest: str,
     schedule_id: str,
+    origin_target: str | None = None,
+    origin_thread_id: str | None = None,
 ) -> ScheduleProposal:
     return ScheduleProposal(
         active_name=spec.name,
@@ -226,6 +228,8 @@ def build_create_proposal(
         digest=digest,
         spec=spec,
         origin=origin,
+        origin_target=origin_target,
+        origin_thread_id=origin_thread_id,
         conversation_id=conversation_id,
         run_id=run_id,
         tool_call_id=tool_call_id,
