@@ -732,6 +732,10 @@ class ApprovalCard(BaseModel):
     # survives the trip from the durable row to the approval event.
     origin_target: str | None = None
     origin_thread_id: str | None = None
+    # True when the live turn's flow presenter will already send the full
+    # tappable card to the origin chat. The notifier then announces to the
+    # operator instead of posting a second, buttonless copy in the same chat.
+    present_on_origin: bool = False
     requested_by: str | None = None
     resolver: str | None = None
     decision: str | None = None
@@ -818,6 +822,7 @@ class ApprovalCard(BaseModel):
             "origin_channel": self.origin,
             "origin_target": self.origin_target,
             "origin_thread_id": self.origin_thread_id,
+            "present_on_origin": self.present_on_origin,
             "requested_by": self.requested_by,
         }
 
@@ -1144,6 +1149,8 @@ def card_from_row(row: Any) -> ApprovalCard:
             merged["origin_target"] = acknowledged["origin_target"]
         if acknowledged.get("origin_thread_id") and not merged.get("origin_thread_id"):
             merged["origin_thread_id"] = acknowledged["origin_thread_id"]
+        if acknowledged.get("present_on_origin"):
+            merged["present_on_origin"] = True
     return ApprovalCard.model_validate(merged)
 
 

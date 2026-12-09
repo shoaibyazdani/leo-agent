@@ -356,21 +356,40 @@ class ApprovalNotifier:
         resolved = self._resolved()
         if resolved is None:
             return
-        channel, target = resolved
+        operator_channel, operator_target = resolved
         payload = event.payload if isinstance(event.payload, dict) else {}
         text = self._expired_message(payload)
-        try:
-            adapter = self.gateway._adapter(channel)  # noqa: SLF001 - same package
-            await self._send_notice(adapter, target, text, None, plain=False)
-        except Exception as exc:  # noqa: BLE001 - an announcement must never break a turn
-            self._failed += 1
-            _LOG.warning("approval expiry notice failed", extra={
-                "channel": channel,
-                "approval_id": payload.get("approval_id"),
-                "error": str(exc),
-            })
-            return
-        self._sent += 1
+        origin_channel = str(payload.get("origin_channel") or "").strip()
+        origin_target = str(payload.get("origin_target") or "").strip()
+        origin_thread = str(payload.get("origin_thread_id") or "") or None
+        destinations: list[tuple[str, str, str | None]] = []
+        if origin_channel and origin_target:
+            # The chat that saw the ask should also see that it lapsed, even
+            # when it cannot carry buttons. Sending only to the operator left
+            # the originating conversation waiting for a card that was gone.
+            destinations.append((origin_channel, origin_target, origin_thread))
+        if (operator_channel, operator_target) not in {
+            (item[0], item[1]) for item in destinations
+        }:
+            destinations.append((operator_channel, operator_target, None))
+        sent = False
+        for channel, target, thread_id in destinations:
+            try:
+                adapter = self.gateway._adapter(channel)  # noqa: SLF001 - same package
+                await self._send_notice(
+                    adapter, target, text, None,
+                    plain=(channel == "telegram"), thread_id=thread_id,
+                )
+                sent = True
+            except Exception as exc:  # noqa: BLE001 - an announcement must never break a turn
+                self._failed += 1
+                _LOG.warning("approval expiry notice failed", extra={
+                    "channel": channel,
+                    "approval_id": payload.get("approval_id"),
+                    "error": str(exc),
+                })
+        if sent:
+            self._sent += 1
 
     # -- handler -----------------------------------------------------------
     async def _card_presented(self, approval_id: str) -> bool:
@@ -514,6 +533,31 @@ class ApprovalNotifier:
                 extra={"target_kind": type(target).__name__},
             )
 
+    async def _record_delivery(
+        self, approval_id: str, channel: str, target: str | None,
+    ) -> None:
+        """Persist the chat that actually received the schedule card.
+
+        A fallback or replay card can legitimately land somewhere other than
+        the origin chat; the tap binding needs that address to accept a
+        decision where the human actually saw it.
+        """
+        if not approval_id or not target:
+            return
+        from .. import db  # local import: the notifier is imported before db
+
+        try:
+            await db.execute(
+                "UPDATE approvals SET metadata=json_set(COALESCE(metadata,'{}'),"
+                "'$.delivered_channel',?,'$.delivered_target',?) WHERE id=?",
+                (str(channel), str(target), str(approval_id)),
+            )
+        except Exception as exc:  # noqa: BLE001 - routing bookkeeping is best effort
+            _LOG.warning(
+                "approval delivery record failed",
+                extra={"approval_id": approval_id, "error": str(exc)},
+            )
+
     def _plaintext_approval_message(self, payload: dict[str, Any]) -> str:
         """The approval as plain English, not a log line.
 
@@ -583,9 +627,28 @@ class ApprovalNotifier:
         # when it can carry a decision, else the operator channel. Schedule
         # cards used to be pinned to the operator target, so a job proposed
         # inside a group topic asked for consent somewhere else entirely.
-        channel, target, origin_notice = self._destination_for(
-            payload, operator_channel, operator_target
+        origin_channel = str(payload.get("origin_channel") or "").strip()
+        origin_target = str(payload.get("origin_target") or "").strip()
+        flow_presents = bool(
+            is_schedule_kind(kind)
+            and payload.get("present_on_origin")
+            and origin_channel
+            and origin_target
+            and self._answerable(origin_channel)
         )
+        if flow_presents:
+            # The live turn's flow presenter already sends the full tappable
+            # card to the origin chat. A second, buttonless copy there would
+            # bury the operator's announcement, so this event only announces
+            # to the operator (and is skipped when the origin is that chat).
+            if (origin_channel, origin_target) == (operator_channel, operator_target):
+                self._skipped += 1
+                return
+            channel, target, origin_notice = operator_channel, operator_target, None
+        else:
+            channel, target, origin_notice = self._destination_for(
+                payload, operator_channel, operator_target
+            )
         answerable = self._answerable(channel)
         if is_schedule_kind(kind):
             # A schedule decision is only valid once the full card reached a
@@ -599,6 +662,8 @@ class ApprovalNotifier:
         else:
             text = self._message(payload, channel=channel)
         keyboard: dict[str, Any] | None = None
+        delivered_channel: str | None = None
+        delivered_target: str | None = None
         try:
             adapter = self.gateway._adapter(channel)  # noqa: SLF001 - same package
             action = str(payload.get("action") or "")
@@ -673,8 +738,20 @@ class ApprovalNotifier:
                 plain=(channel == "telegram"),
                 thread_id=str(payload.get("origin_thread_id") or "") or None,
             )
+            delivered_channel, delivered_target = channel, target
         except Exception as exc:  # noqa: BLE001 - never break the requesting call
-            if (channel, target) != (operator_channel, operator_target):
+            if delivered_channel is not None:
+                # The card already went out; a late exception must not make us
+                # post a second copy to the operator.
+                _LOG.warning(
+                    "approval delivered before a late failure",
+                    extra={
+                        "channel": delivered_channel,
+                        "approval_id": payload.get("approval_id"),
+                        "error": str(exc),
+                    },
+                )
+            elif (channel, target) != (operator_channel, operator_target):
                 # The origin chat is the right place to ask, but a bot that was
                 # removed from the group (or a dead topic) can no longer reach
                 # it. Falling back to the operator channel keeps the job
@@ -694,6 +771,7 @@ class ApprovalNotifier:
                         plain=(operator_channel == "telegram"),
                         thread_id=None,
                     )
+                    delivered_channel, delivered_target = operator_channel, operator_target
                 except Exception as fallback_exc:  # noqa: BLE001 - nothing else to try
                     self._failed += 1
                     _LOG.warning(
@@ -716,6 +794,14 @@ class ApprovalNotifier:
                     },
                 )
                 return
+        if delivered_channel is not None:
+            # Remember the chat that actually received the actionable copy, so
+            # a tap back in a fallback DM is bound to the delivered surface
+            # rather than only the origin the job was proposed in.
+            await self._record_delivery(
+                str(payload.get("approval_id") or ""),
+                delivered_channel, delivered_target,
+            )
         if origin_notice is not None:
             # The card is delivered; the origin notice is best-effort and must
             # never turn a delivered card into a failed notification.

@@ -628,7 +628,9 @@ class ScheduleService:
                 # follows outside this transaction: a split gateway reads the
                 # card on its own SQLite connection and cannot see an uncommitted
                 # row, so no gateway RPC may run inside a write transaction.
-                card = await self._create_create_card(stored, result, actor, tier)
+                card = await self._create_create_card(
+                    stored, result, actor, tier, present_on_origin=True
+                )
                 outcome = self._outcome(
                     stored, "approval_required", result.spec.name, result
                 )
@@ -924,7 +926,7 @@ class ScheduleService:
             primary_row = next(item for item in reserved if item[0] is primary)
             if len(reserved) == 1:
                 card = await self._create_create_card(
-                    primary_row[1], primary_row[2], actor
+                    primary_row[1], primary_row[2], actor, present_on_origin=True
                 )
             else:
                 card = await self._create_batch_card(
@@ -992,6 +994,7 @@ class ScheduleService:
             origin=primary_proposal.origin,
             origin_target=primary_proposal.origin_target,
             origin_thread_id=primary_proposal.origin_thread_id,
+            present_on_origin=True,
             jobs=jobs,
             shown_first_run=shown.isoformat() if shown is not None else None,
         )
@@ -1148,7 +1151,8 @@ class ScheduleService:
                 outcome = self._outcome(stored, "updated", result.spec.name, result)
             elif self._can_answer(turn):
                 card = await self._create_edit_card(
-                    stored, result, actor, changes, schedule_id=view.id, tier=tier
+                    stored, result, actor, changes, schedule_id=view.id, tier=tier,
+                    present_on_origin=True,
                 )
                 outcome = self._outcome(
                     stored, "approval_required", result.spec.name, result
@@ -1328,6 +1332,7 @@ class ScheduleService:
                     card = await self._create_edit_card(
                         stored, None, actor, changes,
                         schedule_id=view.id, config_revision=view.config_revision,
+                        present_on_origin=True,
                     )
                     outcome = self._outcome(
                         stored, "approval_required", view.name, None
@@ -1988,6 +1993,8 @@ class ScheduleService:
         result: CompileResult,
         actor: str,
         tier: JobTier | None = None,
+        *,
+        present_on_origin: bool = False,
     ) -> Any:
         """Persist the create card inside the caller's proposal transaction."""
         spec = result.spec
@@ -2009,6 +2016,7 @@ class ScheduleService:
             origin=proposal.origin,
             origin_target=proposal.origin_target,
             origin_thread_id=proposal.origin_thread_id,
+            present_on_origin=present_on_origin,
             # First-run staleness binds one-shot consent to its one instant.
             # A recurring job can be approved after its first tick: it has
             # future occurrences, and the normal approval timeout still bounds
@@ -2035,6 +2043,7 @@ class ScheduleService:
         schedule_id: str,
         config_revision: int | None = None,
         tier: JobTier | None = None,
+        present_on_origin: bool = False,
     ) -> Any:
         """Persist the edit/remove card inside the caller's transaction."""
         spec = proposal.spec
@@ -2059,6 +2068,7 @@ class ScheduleService:
             origin=proposal.origin,
             origin_target=proposal.origin_target,
             origin_thread_id=proposal.origin_thread_id,
+            present_on_origin=present_on_origin,
             shown_first_run=(
                 first_run.isoformat()
                 if first_run is not None and spec.expression.kind == "once"

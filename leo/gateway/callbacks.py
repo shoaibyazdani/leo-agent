@@ -111,9 +111,21 @@ def approval_senders(settings: Any, channel: str) -> list[str]:
 # answers "who may talk to LEO here") is not enough to decide it: every group
 # member who may chat would read and tap the job. The requester identity is a
 # trusted sender id; the operator is the configured notify target on the same
-# channel. Values starting with these prefixes name a surface or process, not a
-# person who can tap.
-_NON_PERSON_PREFIXES = ("chat:", "operator:", "system:")
+# channel. Bare sentinels and ``kind:`` prefixes name a surface or process, not
+# a person who can tap.
+_NON_PERSON_NAMES = frozenset({
+    "chat", "gateway", "scheduled", "operator", "system",
+    "agent", "automation", "worker", "subagent",
+})
+_NON_PERSON_PREFIXES = tuple(f"{name}:" for name in _NON_PERSON_NAMES)
+
+
+def _is_person_principal(value: Any) -> bool:
+    """True when *value* names a human sender, not a surface/process token."""
+    text = str(value or "").strip().lower()
+    if not text or text in _NON_PERSON_NAMES:
+        return False
+    return not text.startswith(_NON_PERSON_PREFIXES)
 
 
 def _operator_identity(settings: Any, channel: str) -> str:
@@ -129,11 +141,13 @@ def _schedule_tap_refusal(
 ) -> str | None:
     """Why this sender may not decide this schedule card here, or None.
 
-    Routing is only safe when the decision follows the address: the tap must
-    come back from the chat the card was sent to (``origin_target``), and only
-    the person who proposed the job or the operator may answer it. A tappable
-    group card otherwise lets any allowlisted member approve a job it never
-    asked for.
+    The tap must come back from a chat that actually received the card: the
+    origin chat, or the operator chat the notifier fell back to when the
+    origin could not be reached. Only the person who proposed the job or the
+    operator may answer it; the operator is exempt from the chat check because
+    a fallback/replay card legitimately lands in their DM. Anything without a
+    person requester or a configured operator identity fails closed, so a
+    channel allowlist alone can never decide someone else's job.
     """
     try:
         metadata = json.loads(row["metadata"] or "{}")
@@ -141,24 +155,25 @@ def _schedule_tap_refusal(
         metadata = {}
     if not isinstance(metadata, Mapping):
         metadata = {}
+    sender = str(sender_id or "").strip().lower()
+    operator = _operator_identity(settings, channel).lower()
+    if operator and sender == operator:
+        return None
     origin_target = str(metadata.get("origin_target") or "").strip()
-    if origin_target and str(chat_id or "").strip() != origin_target:
+    delivered_target = str(metadata.get("delivered_target") or "").strip()
+    delivered_chats = {item for item in (origin_target, delivered_target) if item}
+    if delivered_chats and str(chat_id or "").strip() not in delivered_chats:
         return "This card can only be decided in the chat it was sent to"
     requester = str(row["requested_by"] or "").strip()
-    if not requester or requester.lower().startswith(_NON_PERSON_PREFIXES):
-        # No person to bind to (an operator/chat-actor card): the operator
-        # identity, when configured, still narrows the tap set.
-        allowed = {
-            identity for identity in (_operator_identity(settings, channel),) if identity
-        }
-    else:
-        allowed = {requester}
-        operator = _operator_identity(settings, channel)
-        if operator:
-            allowed.add(operator)
-    if not allowed:
-        return None
-    if str(sender_id or "").strip().lower() not in {item.lower() for item in allowed}:
+    if not _is_person_principal(requester):
+        # No human to bind to (an operator/chat-actor card). The operator is
+        # the only allowed tapper; with no operator identity configured, fail
+        # closed rather than letting the channel allowlist decide.
+        return "Only the operator can decide this card"
+    allowed = {requester.lower()}
+    if operator:
+        allowed.add(operator)
+    if sender not in allowed:
         return "Only the person who asked for this job can decide it"
     return None
 

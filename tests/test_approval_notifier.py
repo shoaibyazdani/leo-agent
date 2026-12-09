@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+
 import pytest
 
 from leo.config import Settings
@@ -1007,6 +1009,36 @@ async def test_schedule_approval_follows_the_origin_private_chat(monkeypatch) ->
 
 
 @pytest.mark.asyncio
+async def test_expired_notice_reaches_the_origin_chat_and_the_operator(monkeypatch) -> None:
+    """The chat that saw the ask must see that it lapsed, not just the operator."""
+    from leo import db
+
+    monkeypatch.setenv("LEO_DB_PATH", str(db.get_db_path()))
+    bus = EventBus(persist=False)
+    telegram = KeyboardAdapter()
+    whatsapp = KeyboardAdapter()
+    gateway = OriginGateway({"telegram": telegram, "whatsapp_web": whatsapp}, bus)
+    notifier = ApprovalNotifier(gateway, _settings(), events=bus)
+    assert notifier.start() is True
+
+    await bus.emit(
+        "approval.expired",
+        approval_id="apr_expired",
+        action="tool:shell",
+        resource="/root/workspace",
+        risk="high",
+        origin_channel="telegram",
+        origin_target="-100123456",
+        origin_thread_id="61",
+    )
+
+    assert [target for target, _text in telegram.sent] == ["-100123456", "525083981"]
+    assert telegram.threads == ["61", None]
+    assert "expired" in telegram.sent[0][1].lower()
+    assert whatsapp.sent == []
+
+
+@pytest.mark.asyncio
 async def test_failed_origin_delivery_falls_back_to_the_operator(monkeypatch) -> None:
     """A bot that lost the group must still reach the operator, not nobody."""
     from leo import db
@@ -1019,7 +1051,7 @@ async def test_failed_origin_delivery_falls_back_to_the_operator(monkeypatch) ->
     notifier = ApprovalNotifier(gateway, _settings(), events=bus)
     assert notifier.start() is True
 
-    await _schedule_card(
+    _permissions, card = await _schedule_card(
         events=bus,
         origin_channel="telegram",
         origin_target="-100123456",
@@ -1029,6 +1061,9 @@ async def test_failed_origin_delivery_falls_back_to_the_operator(monkeypatch) ->
     assert telegram.sent and telegram.sent[0][0] == "525083981"
     assert telegram.threads[0] is None
     assert notifier.stats()["sent"] == 1
+    row = await db.fetchone("SELECT metadata FROM approvals WHERE id=?", (card.approval_id,))
+    metadata = json.loads(row["metadata"] or "{}")
+    assert metadata["delivered_target"] == "525083981"
 
 
 @pytest.mark.asyncio

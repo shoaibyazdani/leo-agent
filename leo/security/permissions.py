@@ -735,6 +735,9 @@ class PermissionManagerImpl:
                 risk=str(row["risk"]),
                 command=str(details.get("command_preview") or ""),
                 risk_reason=str(details.get("risk_reason") or ""),
+                origin_channel=str(details.get("origin_channel") or details.get("origin") or ""),
+                origin_target=str(details.get("origin_target") or ""),
+                origin_thread_id=str(details.get("origin_thread_id") or ""),
                 reason="approval expired: the action was not run",
             )
         return True
@@ -1172,6 +1175,7 @@ class PermissionManagerImpl:
         origin: str | None = None,
         origin_target: str | None = None,
         origin_thread_id: str | None = None,
+        present_on_origin: bool = False,
         requested_by: str | None = None,
         actor: str | None = None,
         resource: str | None = None,
@@ -1258,6 +1262,7 @@ class PermissionManagerImpl:
             origin=origin,
             origin_target=origin_target,
             origin_thread_id=origin_thread_id,
+            present_on_origin=bool(present_on_origin),
             requested_by=requester,
         )
         metadata = {
@@ -1270,6 +1275,7 @@ class PermissionManagerImpl:
             "origin_channel": origin,
             "origin_target": origin_target,
             "origin_thread_id": origin_thread_id,
+            "present_on_origin": bool(present_on_origin),
             "conversation_id": conversation_id,
             "run_id": run_id,
             "tool_call_id": tool_call_id,
@@ -1561,6 +1567,9 @@ class PermissionManagerImpl:
                 resource=row["resource"],
                 risk=str(row["risk"]),
                 kind=expired.kind,
+                origin_channel=str(expired.origin or ""),
+                origin_target=str(expired.origin_target or ""),
+                origin_thread_id=str(expired.origin_thread_id or ""),
                 reason=outcome,
             )
         return expired
