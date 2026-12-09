@@ -105,6 +105,31 @@ can be resolved, and expires at the earlier of the approval timeout and the
 first run it displayed. Grants never cover edits, lifecycle actions, future
 tools or workspace trust; chat actors cannot resolve their own cards.
 
+Schedule cards are asked where the job was proposed. The create, edit and
+remove proposals record the origin chat and forum topic from the trusted turn,
+and the approval row keeps them in metadata; the notifier delivers to that chat
+with its topic when the surface can present a decision, and otherwise to the
+configured operator, with a short notice left in the origin. A live turn whose
+flow presenter already sent the tappable card announces to the operator instead
+of posting a second buttonless copy there; a buttonless origin copy also
+announces to the operator, and an operator copy never carries the origin
+group's forum thread. A failed origin delivery falls back to the operator.
+
+A schedule answer is bound to the card's requester and address. Telegram button
+taps and WhatsApp replies or poll votes share one rule
+(`schedule_decider_refusal`): only the person who proposed the job or the
+configured operator (`security.notify.target` on that channel, and only while
+`notify.enabled`) may decide, and only from a chat the card reached (its origin
+or the recorded delivered copy); the operator may decide a fallback copy in
+their DM. A legacy row with no address is operator-only, and a requester that
+is only a surface token (`chat`, `gateway`, `scheduled`, `operator`, ...) with
+no operator identity fails closed - the channel allowlist is membership, not
+consent. An incapable origin (for example `whatsapp_web`) gets a buttonless,
+poll-less informational line pointing at the LEO app or TUI, never an
+Approve/Deny poll. An expiry notice reaches the origin only when the card
+actually reached it (delivered target, or the presented channel; presentation
+is channel-level), otherwise only the operator.
+
 A model turn that proposes several jobs in one tool round shows one batched
 card instead of one card per job: `jobs[]` lists each job with a 1-based index,
 and an allow must name the kept jobs (`include`). An absent or empty selection

@@ -146,6 +146,39 @@ Evidence: `tests/test_schedule_security.py`, `tests/test_secret_sinks.py`,
 `tests/test_unattended_gate.py`, `tests/test_schedule_compat.py` and
 [docs/SCHEDULES.md](docs/SCHEDULES.md).
 
+### Schedule consent routing and deciders (2026-12-09)
+
+A schedule consent card is asked where the job was proposed, and the channel
+allowlist is not consent to answer it:
+
+- **Origin-addressed, with an operator announcement**: create, edit and remove
+  proposals record the origin chat and forum topic from the trusted turn, and
+  the approval row keeps them in metadata. The notifier sends a schedule card
+  to that origin when it can present a decision, with the topic; otherwise to
+  the configured operator. A live turn whose flow presenter already showed the
+  tappable card announces to the operator instead of posting a second
+  buttonless copy. A buttonless origin copy still announces to the operator,
+  an operator copy never carries the origin group's forum thread, and a failed
+  origin delivery falls back to the operator.
+- **One rule for every answer**: `schedule_decider_refusal` is shared by
+  Telegram button taps and WhatsApp reply/poll votes. Only the requester or
+  the configured operator (`security.notify.channel`/`target`, and only while
+  `notify.enabled`) may decide, and the decision must arrive from a chat the
+  card reached (its origin or the recorded delivery); the operator may decide
+  a fallback copy in their DM. A targetless legacy row is operator-only, and a
+  requester that is only a surface token (`chat`, `gateway`, `scheduled`,
+  `operator`, ...) with no operator identity fails closed.
+- **No vote path for schedule consent**: an incapable origin (for example
+  `whatsapp_web`) receives a buttonless, poll-less informational line pointing
+  at the LEO app or TUI - never the plain-text approval or an Approve/Deny
+  poll. Expiry notices use delivered/presented facts: an origin the card never
+  reached is skipped, unknown delivery is operator-only, each destination is
+  counted, and presentation is recorded at channel level.
+
+Evidence: `tests/test_approval_notifier.py`, `tests/test_schedule_callbacks.py`,
+`tests/test_whatsapp_messages.py`, `tests/test_schedule_service.py`,
+`tests/test_schedule_batch.py` and [docs/SCHEDULES.md](docs/SCHEDULES.md).
+
 ## Residual risks
 
 - **Browser is not uniformly BLOCKED**: the persistent per-actor browser

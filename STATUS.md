@@ -79,6 +79,12 @@ narrative changelog.
   surface stay as `approval_required` proposals; direct operator scheduling is
   unasked and audited. Details and capability matrix:
   [docs/SCHEDULES.md](docs/SCHEDULES.md).
+- Schedule consent is asked in the chat/topic that proposed the job, not the
+  operator DM: only the requester or the configured operator can decide it
+  (Telegram taps and WhatsApp votes share one rule), and a chat that cannot
+  present a card gets a notice, never a vote. The operator announcement is kept
+  when the origin copy is buttonless, and expiry notices follow what was
+  actually delivered.
 
 ## Limits
 
