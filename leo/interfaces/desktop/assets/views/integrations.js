@@ -280,6 +280,9 @@ export async function mount(container) {
       resultLine.dataset.tone = 'danger';
       return;
     }
+    // The view may have been torn down while the catalog was loading: opening
+    // a sheet now would attach it (and its keydown listener) to a dead view.
+    if (disposed) return;
     const fields = Array.isArray(details?.credential_fields) ? details.credential_fields
       : Array.isArray(details?.fields) ? details.fields : [];
     const inputs = new Map();
