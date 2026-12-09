@@ -1,0 +1,272 @@
+/* LEO Agent desktop - Approvals view.
+ *
+ * A vertical stack of approval cards. Every color is a semantic token from
+ * tokens.css; component locals below are derived from that layer.
+ */
+
+.approvals {
+  display: flex;
+  flex-direction: column;
+  gap: var(--l-space-4);
+  min-height: 0;
+}
+
+/* ------------------------------------------------------------- toolbar */
+
+.approvals__toolbar {
+  display: flex;
+  align-items: center;
+  gap: var(--l-space-2);
+}
+
+.approvals__spacer {
+  flex: 1 1 auto;
+}
+
+.approvals__count {
+  font: var(--font-subhead);
+  color: var(--color-text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.approvals__auto {
+  font: var(--font-caption);
+  color: var(--color-text-tertiary);
+}
+
+/* ------------------------------------------------------------- banner */
+
+.approvals__banner {
+  display: flex;
+  flex-direction: column;
+  gap: var(--l-space-2);
+}
+
+.approvals__banner:empty {
+  display: none;
+}
+
+.approvals__banner-item {
+  display: flex;
+  align-items: center;
+  gap: var(--l-space-2);
+}
+
+.approvals__banner-item > span {
+  flex: 1 1 auto;
+}
+
+.approvals__banner-close {
+  flex: none;
+  width: 22px;
+  height: 22px;
+  font-size: 15px;
+  line-height: 1;
+}
+
+/* --------------------------------------------------------------- list */
+
+.approvals__list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--l-space-3);
+}
+
+/* --------------------------------------------------------------- card */
+
+.approvals__card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--l-space-3);
+  padding: var(--l-space-4);
+  border: 1px solid var(--color-hairline);
+  border-radius: var(--radius-card);
+  background-color: var(--color-bg-elevated);
+  color: var(--color-text);
+}
+
+.approvals__card--schedule {
+  border-left: 3px solid var(--color-accent);
+}
+
+.approvals__head {
+  display: flex;
+  align-items: center;
+  gap: var(--l-space-2);
+}
+
+.approvals__kind {
+  font: var(--font-caption);
+  letter-spacing: var(--tracking-caption);
+  text-transform: uppercase;
+  color: var(--color-text-tertiary);
+}
+
+.approvals__created {
+  margin-left: auto;
+  font: var(--font-caption);
+  color: var(--color-text-tertiary);
+  white-space: nowrap;
+}
+
+/* The exact command, monospace and wrapped so a long line stays readable. */
+.approvals__action {
+  margin: 0;
+  padding: var(--l-space-3);
+  border: 1px solid var(--color-hairline);
+  border-radius: var(--radius-control);
+  background-color: var(--color-hover);
+  color: var(--color-text);
+  font: var(--font-code);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.approvals__card-title {
+  margin: 0;
+  font: var(--font-headline);
+}
+
+/* Literal card body - preformatted text, never parsed as markup. */
+.approvals__card-body {
+  margin: 0;
+  max-height: 320px;
+  overflow: auto;
+  font: var(--font-code);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.approvals__reason {
+  margin: 0;
+  font: var(--font-body);
+  color: var(--color-text-secondary);
+}
+
+.approvals__deadline {
+  margin: 0;
+  font: var(--font-footnote);
+  color: var(--color-warning);
+}
+
+.approvals__digest {
+  margin: 0;
+  font: var(--font-caption);
+  color: var(--color-text-tertiary);
+  font-family: var(--l-font-mono);
+  word-break: break-all;
+}
+
+/* ---------------------------------------------------- confirm and actions */
+
+/* The explicit confirm step echoes the action that will be authorised. */
+.approvals__confirm {
+  display: flex;
+  flex-direction: column;
+  gap: var(--l-space-2);
+  padding: var(--l-space-3);
+  border-radius: var(--radius-control);
+  background-color: var(--color-warning-soft);
+  border-left: 3px solid var(--color-warning);
+  font: var(--font-footnote);
+  color: var(--color-text);
+}
+
+.approvals__confirm-action {
+  display: block;
+  padding: var(--l-space-2);
+  border-radius: var(--l-radius-xs);
+  background-color: var(--color-bg-elevated);
+  font: var(--font-code);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.approvals__actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--l-space-2);
+  justify-content: flex-end;
+}
+
+/* ------------------------------------------------------- batched jobs */
+
+.approvals__jobs {
+  display: flex;
+  flex-direction: column;
+  gap: var(--l-space-1);
+  padding: var(--l-space-2);
+  border: 1px solid var(--color-hairline);
+  border-radius: var(--radius-control);
+}
+
+.approvals__job {
+  display: flex;
+  align-items: baseline;
+  gap: var(--l-space-2);
+  font: var(--font-footnote);
+  color: var(--color-text-secondary);
+}
+
+.approvals__job input {
+  margin-top: 0.2em;
+  accent-color: var(--color-accent);
+}
+
+/* --------------------------------------------------------------- fields */
+
+.approvals__field {
+  display: flex;
+  flex-direction: column;
+  gap: var(--l-space-1);
+}
+
+.approvals__label {
+  font: var(--font-footnote);
+  color: var(--color-text-secondary);
+}
+
+/* ------------------------------------------------------------- messages */
+
+.approvals__message {
+  margin: 0;
+  padding: var(--l-space-2) var(--l-space-3);
+  border-radius: var(--radius-control);
+  font: var(--font-footnote);
+  color: var(--color-text);
+}
+
+.approvals__message--success {
+  background-color: var(--color-success-soft);
+  border-left: 3px solid var(--color-success);
+}
+
+.approvals__message--info {
+  background-color: var(--color-info-soft);
+  border-left: 3px solid var(--color-info);
+}
+
+.approvals__message--warning {
+  background-color: var(--color-warning-soft);
+  border-left: 3px solid var(--color-warning);
+}
+
+.approvals__message--danger {
+  background-color: var(--color-danger-soft);
+  border-left: 3px solid var(--color-danger);
+}
+
+/* --------------------------------------------------------------- states */
+
+.approvals__skeleton {
+  height: 128px;
+}
+
+.approvals__empty,
+.approvals__error {
+  padding: var(--l-space-12) var(--l-space-4);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  /* Nothing here animates on its own; the shared components handle theirs. */
+}

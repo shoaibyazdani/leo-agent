@@ -107,6 +107,18 @@ def test_renderer_uses_no_node_apis() -> None:
             assert forbidden not in source, f"{path.name}: {forbidden}"
 
 
+def test_every_view_module_and_stylesheet_exists() -> None:
+    views = ASSETS / "views"
+    for view in (
+        "chat", "tasks", "agents", "skills", "memory", "models", "tools",
+        "approvals", "integrations", "events", "settings",
+    ):
+        assert (views / f"{view}.js").is_file(), view
+        assert (views / f"{view}.css").is_file(), view
+        source = read(views / f"{view}.js")
+        assert "export" in source and "mount" in source, view
+
+
 # ------------------------------------------------------------------- route
 
 

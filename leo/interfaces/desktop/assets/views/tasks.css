@@ -1,0 +1,446 @@
+/* LEO Agent desktop - Tasks view.
+ *
+ * Layout: toolbar (filter chips + actions), then a two-column master/detail
+ * grid that collapses to one column on narrow windows. Tokens only: every
+ * color comes from tokens.css, and component locals are derived from the
+ * semantic layer.
+ */
+
+.tasks {
+  --cmp-gutter: var(--l-space-3);
+  display: flex;
+  flex-direction: column;
+  gap: var(--l-space-4);
+  min-height: 0;
+  height: 100%;
+}
+
+/* ------------------------------------------------------------- toolbar */
+
+.tasks__toolbar {
+  display: flex;
+  align-items: center;
+  gap: var(--l-space-2);
+  flex-wrap: wrap;
+}
+
+.tasks__spacer {
+  flex: 1 1 auto;
+}
+
+.tasks__filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--l-space-1);
+  min-width: 0;
+}
+
+.tasks__chip {
+  height: 26px;
+  padding: 0 var(--l-space-3);
+  border: 1px solid var(--color-hairline);
+  border-radius: var(--l-radius-pill);
+  background-color: transparent;
+  color: var(--color-text-secondary);
+  font: var(--font-footnote);
+  font-weight: 500;
+  text-transform: capitalize;
+  cursor: pointer;
+  transition:
+    background-color var(--motion-dur-fast) var(--motion-ease-out),
+    color var(--motion-dur-fast) var(--motion-ease-out),
+    border-color var(--motion-dur-fast) var(--motion-ease-out);
+}
+
+.tasks__chip:hover {
+  color: var(--color-text);
+  background-color: var(--color-hover);
+}
+
+.tasks__chip[aria-pressed="true"] {
+  background-color: var(--color-accent-soft);
+  border-color: transparent;
+  color: var(--color-text);
+}
+
+/* -------------------------------------------------------------- notice */
+
+.tasks__notice {
+  padding: var(--l-space-2) var(--l-space-3);
+  border-radius: var(--radius-control);
+  font: var(--font-footnote);
+  border-left: 3px solid var(--color-info);
+  background-color: var(--color-info-soft);
+  color: var(--color-text);
+}
+
+.tasks__notice--success {
+  border-left-color: var(--color-success);
+  background-color: var(--color-success-soft);
+}
+
+.tasks__notice--danger {
+  border-left-color: var(--color-danger);
+  background-color: var(--color-danger-soft);
+}
+
+.tasks__notice--info {
+  border-left-color: var(--color-info);
+  background-color: var(--color-info-soft);
+}
+
+/* ---------------------------------------------------------------- grid */
+
+.tasks__grid {
+  display: grid;
+  grid-template-columns: minmax(280px, 380px) minmax(0, 1fr);
+  gap: var(--l-space-4);
+  min-height: 0;
+  flex: 1 1 auto;
+}
+
+.tasks__list-pane,
+.tasks__detail-pane {
+  min-height: 0;
+  overflow-y: auto;
+  border: 1px solid var(--color-hairline);
+  border-radius: var(--radius-card);
+  background-color: var(--color-bg-elevated);
+}
+
+.tasks__list-pane {
+  padding: var(--l-space-2);
+}
+
+.tasks__detail-pane {
+  padding: var(--l-space-5);
+}
+
+/* Narrow windows: detail under the list instead of beside it. */
+@media (max-width: 1100px) {
+  .tasks__grid {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: minmax(180px, 40%) minmax(0, 1fr);
+  }
+}
+
+/* --------------------------------------------------------------- rows */
+
+.tasks__list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.tasks__row {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: var(--l-space-3);
+  min-height: 56px;
+  padding: var(--l-space-2) var(--l-space-3);
+  border-radius: var(--l-radius-sm);
+  cursor: pointer;
+  transition: background-color var(--motion-dur-fast) var(--motion-ease-out);
+}
+
+.tasks__row:hover {
+  background-color: var(--color-hover);
+}
+
+.tasks__row.is-selected {
+  background-color: var(--color-accent-soft);
+}
+
+.tasks__row.is-selected::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 8px;
+  bottom: 8px;
+  width: 3px;
+  border-radius: var(--l-radius-pill);
+  background-image: linear-gradient(180deg, var(--color-accent), var(--color-accent-2));
+}
+
+.tasks__row-main {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.tasks__row-objective {
+  font: var(--font-subhead);
+  color: var(--color-text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+}
+
+.tasks__row-meta {
+  font: var(--font-caption);
+  color: var(--color-text-tertiary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* ------------------------------------------------------------- detail */
+
+.tasks__detail-header {
+  display: flex;
+  flex-direction: column;
+  gap: var(--l-space-2);
+  padding-bottom: var(--l-space-4);
+  border-bottom: 1px solid var(--color-hairline);
+  margin-bottom: var(--l-space-4);
+}
+
+.tasks__detail-title-row {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--l-space-3);
+}
+
+.tasks__detail-title {
+  margin: 0;
+  flex: 1 1 auto;
+  font: var(--font-title);
+  letter-spacing: var(--tracking-title);
+  color: var(--color-text);
+  word-break: break-word;
+}
+
+.tasks__detail-meta {
+  margin: 0;
+  font: var(--font-caption);
+  color: var(--color-text-tertiary);
+  word-break: break-all;
+}
+
+.tasks__detail-actions {
+  display: flex;
+  gap: var(--l-space-2);
+  margin-top: var(--l-space-1);
+}
+
+.tasks__section {
+  margin-bottom: var(--l-space-5);
+}
+
+.tasks__section:last-child {
+  margin-bottom: 0;
+}
+
+.tasks__section-title {
+  margin: 0 0 var(--l-space-2);
+  font: var(--font-caption);
+  letter-spacing: var(--tracking-caption);
+  text-transform: uppercase;
+  color: var(--color-text-tertiary);
+}
+
+.tasks__hint {
+  margin: 0;
+  font: var(--font-footnote);
+  color: var(--color-text-tertiary);
+}
+
+/* Plan steps: numbered, current step accented, done steps dimmed. */
+.tasks__plan {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--l-space-1);
+  counter-reset: plan;
+}
+
+.tasks__plan-step {
+  counter-increment: plan;
+  display: flex;
+  align-items: baseline;
+  gap: var(--l-space-3);
+  padding: var(--l-space-2) var(--l-space-3);
+  border-radius: var(--l-radius-sm);
+  font: var(--font-body);
+  color: var(--color-text-secondary);
+}
+
+.tasks__plan-step::before {
+  content: counter(plan);
+  flex: none;
+  width: 20px;
+  font: var(--font-caption);
+  color: var(--color-text-tertiary);
+  text-align: right;
+}
+
+.tasks__plan-marker {
+  display: none;
+}
+
+.tasks__plan-step.is-current {
+  background-color: var(--color-accent-soft);
+  color: var(--color-text);
+}
+
+.tasks__plan-step.is-current::before {
+  color: var(--color-accent);
+  font-weight: 700;
+}
+
+.tasks__plan-step.is-done {
+  color: var(--color-text-tertiary);
+  text-decoration: line-through;
+  text-decoration-color: var(--color-hairline);
+}
+
+/* Timeline from task.history. */
+.tasks__timeline {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.tasks__timeline-item {
+  position: relative;
+  display: flex;
+  gap: var(--l-space-3);
+  padding: 0 0 var(--l-space-3);
+}
+
+/* The connector line between dots. */
+.tasks__timeline-item::before {
+  content: "";
+  position: absolute;
+  left: 4px;
+  top: 12px;
+  bottom: 0;
+  width: 1px;
+  background-color: var(--color-hairline);
+}
+
+.tasks__timeline-item:last-child::before {
+  display: none;
+}
+
+.tasks__timeline-dot {
+  flex: none;
+  width: 9px;
+  height: 9px;
+  margin-top: 4px;
+  border-radius: var(--l-radius-pill);
+  background-color: var(--color-accent);
+}
+
+.tasks__timeline-body {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.tasks__timeline-label {
+  font: var(--font-footnote);
+  color: var(--color-text);
+  word-break: break-word;
+}
+
+.tasks__timeline-time {
+  font: var(--font-caption);
+  color: var(--color-text-tertiary);
+}
+
+/* Result / errors. */
+.tasks__result {
+  margin: 0;
+  max-height: 320px;
+  overflow: auto;
+}
+
+.tasks__errors,
+.tasks__deps {
+  margin: 0;
+  padding-left: var(--l-space-5);
+  font: var(--font-footnote);
+  color: var(--color-danger);
+}
+
+.tasks__deps {
+  color: var(--color-text-secondary);
+  font-family: var(--l-font-mono);
+}
+
+/* ------------------------------------------------------------- forms */
+
+.tasks__form {
+  display: flex;
+  flex-direction: column;
+  gap: var(--l-space-3);
+}
+
+.tasks__field {
+  display: flex;
+  flex-direction: column;
+  gap: var(--l-space-1);
+}
+
+.tasks__label {
+  font: var(--font-subhead);
+  color: var(--color-text-secondary);
+}
+
+.tasks__form-error {
+  margin: 0;
+  font: var(--font-footnote);
+  color: var(--color-danger);
+}
+
+.tasks__confirm-text {
+  margin: 0 0 var(--l-space-2);
+  font: var(--font-body);
+  color: var(--color-text-secondary);
+}
+
+/* ------------------------------------------------------------- states */
+
+.tasks__skeleton {
+  margin: var(--l-space-2) 0;
+}
+
+.tasks__detail-skeleton {
+  display: flex;
+  flex-direction: column;
+  gap: var(--l-space-2);
+}
+
+.tasks__skeleton-line-0 { width: 60%; }
+.tasks__skeleton-line-1 { width: 90%; }
+.tasks__skeleton-line-2 { width: 80%; }
+.tasks__skeleton-line-3 { width: 40%; }
+
+.tasks__empty,
+.tasks__error {
+  padding: var(--l-space-8) var(--l-space-4);
+}
+
+/* Keyboard focus ring for rows (they are divs with a role, not buttons). */
+.tasks__row:focus-visible {
+  outline: 2px solid var(--color-focus);
+  outline-offset: 2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .tasks__row,
+  .tasks__chip {
+    transition: none;
+  }
+}

@@ -1,0 +1,221 @@
+/* Memory view (memory.js). Tokens only: no raw colors, no blur here - the
+ * sheet and cards are already glass/tinted surfaces from components.css. */
+
+.memory-view {
+  --mv-gap: var(--l-space-3);
+  display: flex;
+  flex-direction: column;
+  gap: var(--l-space-4);
+  padding-bottom: var(--l-space-6);
+}
+
+/* ------------------------------------------------------------- toolbar */
+
+.mv-toolbar {
+  display: flex;
+  align-items: center;
+  gap: var(--l-space-2);
+}
+
+.mv-search {
+  position: relative;
+  flex: 1 1 auto;
+  display: flex;
+  align-items: center;
+  min-width: 0;
+}
+
+.mv-search .mv-icon {
+  position: absolute;
+  left: var(--l-space-3);
+  display: inline-flex;
+  color: var(--color-text-tertiary);
+  pointer-events: none;
+}
+
+.mv-search .mv-icon svg {
+  width: 16px;
+  height: 16px;
+}
+
+.mv-search__input {
+  padding-left: calc(var(--l-space-3) * 2 + 16px);
+  /* Chromium draws its own clear affordance for type=search; keep ours. */
+  appearance: none;
+}
+
+.mv-search__input::-webkit-search-cancel-button {
+  appearance: none;
+}
+
+.mv-count {
+  margin: 0;
+  min-height: 16px;
+  font: var(--font-caption);
+  letter-spacing: var(--tracking-caption);
+  text-transform: uppercase;
+  color: var(--color-text-secondary);
+}
+
+/* --------------------------------------------------------------- list */
+
+.mv-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--mv-gap);
+}
+
+.mv-item {
+  display: flex;
+  flex-direction: column;
+  gap: var(--l-space-2);
+  padding: var(--l-space-4);
+}
+
+.mv-item__content {
+  margin: 0;
+  font: var(--font-body);
+  color: var(--color-text);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.mv-item__meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--l-space-2);
+}
+
+.mv-item__stat {
+  font: var(--font-footnote);
+  color: var(--color-text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.mv-item__toggle {
+  align-self: flex-start;
+  height: 24px;
+  padding: 0 var(--l-space-2);
+  font-size: 12px;
+}
+
+/* Tags are content, not status: quiet pill, no uppercase tracking. */
+.mv-tag {
+  display: inline-flex;
+  align-items: center;
+  height: 20px;
+  padding: 0 var(--l-space-2);
+  border-radius: var(--l-radius-pill);
+  border: 1px solid var(--color-hairline);
+  color: var(--color-text-secondary);
+  font: var(--font-caption);
+  letter-spacing: normal;
+  text-transform: none;
+  white-space: nowrap;
+}
+
+/* ---------------------------------------------------------- loading */
+
+.mv-skeleton {
+  padding: var(--l-space-4);
+  border-radius: var(--radius-card);
+  background-color: var(--color-bg-elevated);
+  border: 1px solid var(--color-hairline);
+}
+
+.mv-skeleton__line {
+  margin: 0 0 var(--l-space-2);
+}
+
+.mv-skeleton__line--short {
+  width: 40%;
+  margin-bottom: 0;
+}
+
+/* ------------------------------------------------------------ error */
+
+.mv-error .empty__hint {
+  color: var(--color-text-secondary);
+}
+
+/* ------------------------------------------------------------- sheet */
+
+.sheet--memory {
+  display: flex;
+  flex-direction: column;
+  gap: var(--l-space-4);
+  padding: var(--l-space-6);
+}
+
+.sheet--memory .sheet__actions {
+  margin-top: var(--l-space-2);
+}
+
+.mv-field {
+  display: flex;
+  flex-direction: column;
+  gap: var(--l-space-1);
+  min-width: 0;
+}
+
+.mv-field__label {
+  font: var(--font-subhead);
+  color: var(--color-text-secondary);
+}
+
+.mv-field-row {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: var(--l-space-3);
+}
+
+/* Native select inherits .field; give it the same height and a chevron. */
+.sheet--memory select.field {
+  height: 32px;
+  padding-top: 0;
+  padding-bottom: 0;
+}
+
+.mv-confidence__value {
+  font-variant-numeric: tabular-nums;
+  color: var(--color-text);
+}
+
+.mv-slider {
+  width: 100%;
+  height: 20px;
+  accent-color: var(--color-accent);
+  cursor: pointer;
+}
+
+.mv-slider:focus-visible {
+  outline: 2px solid var(--color-focus);
+  outline-offset: 2px;
+  border-radius: var(--l-radius-pill);
+}
+
+.mv-sheet__error {
+  margin: 0;
+  padding: var(--l-space-2) var(--l-space-3);
+  border-radius: var(--radius-control);
+  background-color: var(--color-danger-soft);
+  color: var(--color-danger);
+  font: var(--font-footnote);
+}
+
+.mv-sheet__error[hidden] {
+  display: none;
+}
+
+@media (max-width: 640px) {
+  .mv-field-row {
+    grid-template-columns: 1fr;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .mv-item {
+    transition: none;
+  }
+}
