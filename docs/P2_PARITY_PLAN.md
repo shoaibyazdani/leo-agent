@@ -68,7 +68,14 @@ Explicit command, not a silent startup rewrite.
 | Event/delivery/task retention | Prior agent state compaction | Done (#149) |
 | Cap old tool output in durable history | Prior agent context pruning | Done (#149) |
 | Tune live history budget and compaction trigger | Hermes compaction | Planned |
-| Measure per-turn tool-spec and memory tokens | OpenClaw usage panel | Partly (#83) |
+| Measure per-turn tool-spec and memory tokens | OpenClaw usage panel | Done |
+
+**Done:** each turn's assembled request is broken down by part (system
+prompt, tool specs, memory, skills index, history, user message) as an
+explicit characters/4 ESTIMATE, persisted in `context_breakdowns` beside
+`model_usage`, and surfaced by `leo model breakdown` and the
+`context_breakdown` tool (mean/p95 per part). Provider tokenizer counts are
+never claimed.
 
 **Next:** after retention, measure a week of `model_usage` before/after a
 lower `context` history budget. Do not lower blind; the VPS averages ~47k

@@ -1033,6 +1033,43 @@ def model_usage() -> None:
     show(run(lambda: ready().router.usage_report()))
 
 
+@model_app.command("breakdown")
+def model_breakdown(
+    conversation: str = typer.Option("", "--conversation", help="only this conversation id"),
+    since: str = typer.Option("", "--since", help="only rows at or after this ISO timestamp"),
+    limit: int = typer.Option(20, "--limit", min=1, max=500, help="per-turn rows to print"),
+    aggregate: bool = typer.Option(True, "--aggregate/--no-aggregate", help="print mean/p95 per part"),
+) -> None:
+    """Per-turn input-token breakdown by part (characters/4 ESTIMATE).
+
+    Every number is a local estimate of the assembled prompt, never the
+    provider's tokenizer count. Provider-reported usage stays in
+    `leo model usage`.
+    """
+    from ..models.breakdown import TOKEN_METHOD
+
+    async def _collect() -> dict[str, Any]:
+        app = ready()
+        store = getattr(app, "breakdown_store", None)
+        if store is None:
+            return {"estimated": True, "method": TOKEN_METHOD, "turns": [], "aggregate": {}}
+        rows = await store.rows(
+            conversation_id=conversation or None, since=since or None, limit=limit
+        )
+        payload: dict[str, Any] = {
+            "estimated": True,
+            "method": TOKEN_METHOD,
+            "turns": [row.as_dict() for row in rows],
+        }
+        if aggregate:
+            payload["aggregate"] = await store.aggregate(
+                conversation_id=conversation or None, since=since or None
+            )
+        return payload
+
+    show(run(_collect))
+
+
 @agent_app.command("list")
 def agent_list() -> None:
     show([a.model_dump(mode="json") for a in run(lambda: ready().agent_registry.list())])

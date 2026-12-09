@@ -740,6 +740,11 @@ class LeoApp:
         self.compaction = compaction.CompactionEngine(
             self._compaction_config(), memory=None
         )
+        # Per-turn input-token breakdown by prompt part (estimate, never a
+        # provider tokenizer count). Kept beside the router's model_usage rows.
+        from ..models.breakdown import ContextBreakdownStore
+
+        self.breakdown_store = ContextBreakdownStore()
         self.evaluation = Evaluation()
         self.router = ModelRouter(self.settings)
         # Images are read by their own slot, never by the chat model: see
@@ -3175,6 +3180,12 @@ class LeoApp:
         cfg = getattr(settings, "storage", Settings().storage)
         report = await run_retention(settings)
         counts = dict(report.counts)
+        # Per-turn breakdowns are small but append forever; keep the newest
+        # rows so the table stays bounded like the rest of durable state.
+        from ..models.breakdown import ContextBreakdownStore
+
+        keep_rows = int(getattr(cfg, "context_breakdown_rows", 20_000))
+        counts["context_breakdowns"] = await ContextBreakdownStore().prune(keep=keep_rows)
         try:
             await self.events.emit(
                 "storage.retention.completed",
@@ -4458,6 +4469,59 @@ class LeoApp:
     def _identity_dir() -> "Path":
         return Path(os.getenv("LEO_HOME") or (Path.home() / ".config" / "leo"))
 
+    async def _record_context_breakdown(
+        self,
+        conversation_id: str,
+        system_prompt: str,
+        tool_specs: list[dict[str, Any]],
+        messages: list[ChatMessage],
+        user_message: ChatMessage,
+    ) -> Any:
+        """Estimate this turn's input tokens by part, persist and keep it.
+
+        Runs once per turn on the already-assembled request (one pass over
+        strings in memory), so it adds no model call and no re-read of the
+        transcript. A store failure is logged and never fails the turn; the
+        estimate is also attached to the final assistant row for the UI.
+        """
+        from ..models.breakdown import ContextBreakdownTurn, breakdown_from_turn
+
+        try:
+            value = breakdown_from_turn(
+                system_prompt=system_prompt,
+                tools=tool_specs,
+                messages=messages,
+                user_message=user_message,
+            )
+            store = getattr(self, "breakdown_store", None)
+            if store is not None:
+                # Recorded before the model runs, so a crash still leaves a
+                # trace. The outcome starts as "incomplete" and is corrected to
+                # the real terminal status by _finish_context_breakdown.
+                row_id = await store.record(
+                    value, conversation_id=conversation_id, outcome="incomplete",
+                    metadata={"tools_sent": len(tool_specs)},
+                )
+                return ContextBreakdownTurn(value=value, row_id=row_id)
+            return ContextBreakdownTurn(value=value)
+        except Exception as exc:  # noqa: BLE001 - measurement must never fail a turn
+            _LOG.warning("context breakdown failed", extra={"error": str(exc)[:200]})
+            return None
+
+    async def _finish_context_breakdown(
+        self, recorded: Any, outcome: str
+    ) -> None:
+        """Correct a turn's breakdown row to its terminal outcome."""
+        row_id = getattr(recorded, "row_id", 0)
+        if not row_id:
+            return
+        try:
+            store = getattr(self, "breakdown_store", None)
+            if store is not None:
+                await store.update_outcome(int(row_id), outcome)
+        except Exception as exc:  # noqa: BLE001 - measurement must never fail a turn
+            _LOG.warning("context breakdown outcome failed", extra={"error": str(exc)[:200]})
+
     def _identity_blocks(self) -> str:
         """Load SOUL/USER/MEMORY in that order; missing files are simply absent."""
         blocks: list[str] = []
@@ -5586,6 +5650,12 @@ class LeoApp:
             pending_user_id=user_row_id,
         )
         request.messages = self.context.optimize(request.messages, budget=budget, memories=memories, provider=self.router)
+        turn_breakdown = await self._record_context_breakdown(
+            conversation_id, system, tool_specs, request.messages, user_message
+        )
+        # Default is a failed turn: any exception path leaves it unchanged and
+        # only a completed answer updates it (see the finally block).
+        breakdown_outcome = "failed"
         tool_results: list[dict[str, Any]] = []
         pending_calls: list[dict[str, Any]] = []
         # One execution per distinct operation, but only while no other tool has
@@ -5851,6 +5921,9 @@ class LeoApp:
             assistant_meta["tool_calls_pending"] = pending_names
             assistant_meta["tools_sent"] = len(tool_specs)
             assistant_meta["tool_spec_tokens"] = estimate_tool_spec_tokens(tool_specs)
+            if turn_breakdown is not None:
+                assistant_meta["context_breakdown"] = turn_breakdown.payload()
+            breakdown_outcome = final_status
             assistant_meta["run_status"] = final_status
             assistant_meta["reasoning_effort"] = selection["effort"]
             assistant_meta["reasoning_source"] = selection["effort_source"]
@@ -5933,6 +6006,7 @@ class LeoApp:
             )
         finally:
             reset_current_reasoning(reasoning_token)
+            await self._finish_context_breakdown(turn_breakdown, breakdown_outcome)
 
     async def ask_stream(
         self,
@@ -6230,6 +6304,10 @@ class LeoApp:
             from ..models.reasoning_state import reset_current_reasoning, set_current_reasoning
 
             reasoning_token = set_current_reasoning(selection)
+            # Set before any early return (e.g. the slash path), so the finally
+            # block below can always finalize the breakdown safely.
+            turn_breakdown = None
+            breakdown_outcome = "failed"
             request = ModelRequest(
                 messages=[
                     *history,
@@ -6250,6 +6328,9 @@ class LeoApp:
                 pending_user_id=user_row_id,
             )
             request.messages = self.context.optimize(request.messages, budget=budget, memories=memories, provider=self.router)
+            turn_breakdown = await self._record_context_breakdown(
+                conversation_id, system, tool_specs, request.messages, user_message
+            )
             tool_results: list[dict[str, Any]] = []
             content = ""
             provider_name = self.settings.models.default
@@ -6720,6 +6801,8 @@ class LeoApp:
                      "tool_calls_pending": pending_names,
                      "tools_sent": len(tool_specs),
                      "tool_spec_tokens": estimate_tool_spec_tokens(tool_specs),
+                     **({"context_breakdown": turn_breakdown.payload()}
+                        if turn_breakdown is not None else {}),
                      "run_status": final_status,
                      "reasoning_effort": selection["effort"],
                      "reasoning_source": selection["effort_source"],
@@ -6727,6 +6810,7 @@ class LeoApp:
                  }, default=str), utcnow()),
             )
             final_row_id = getattr(final_row, "lastrowid", None)
+            breakdown_outcome = final_status
             await db.execute("UPDATE conversations SET updated_at=? WHERE id=?", (utcnow(), conversation_id))
             # (c2) Cancellation can also land while the persistence awaits are
             # in flight. Check once more before any terminal event so a
@@ -6870,6 +6954,10 @@ class LeoApp:
         finally:
             if reasoning_token is not None:
                 reset_current_reasoning(reasoning_token)
+            # locals() guard: an early return (slash path) can precede the
+            # assignment, so only finalize when a breakdown was recorded.
+            if "turn_breakdown" in locals():
+                await self._finish_context_breakdown(turn_breakdown, breakdown_outcome)
 
     async def operator_resolve_approval(
         self, approval_id: str, approved: bool, *, actor: str = "operator:cli"

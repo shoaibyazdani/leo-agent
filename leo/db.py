@@ -306,6 +306,21 @@ CREATE TABLE IF NOT EXISTS model_usage (
 );
 CREATE INDEX IF NOT EXISTS idx_usage_ts ON model_usage(ts);
 
+-- Per-turn input-token breakdown by prompt part. Sibling of model_usage so a
+-- provider's reported count and LEO's own characters/4 estimate stay separate.
+-- Every row is an ESTIMATE, never a provider tokenizer count.
+CREATE TABLE IF NOT EXISTS context_breakdowns (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT NOT NULL,
+  conversation_id TEXT, turn_id TEXT,
+  outcome TEXT NOT NULL DEFAULT 'ok',
+  total_tokens INTEGER NOT NULL DEFAULT 0,
+  parts TEXT NOT NULL DEFAULT '{}', parts_chars TEXT NOT NULL DEFAULT '{}',
+  metadata TEXT NOT NULL DEFAULT '{}'
+);
+CREATE INDEX IF NOT EXISTS idx_context_breakdowns_ts ON context_breakdowns(ts);
+CREATE INDEX IF NOT EXISTS idx_context_breakdowns_conversation
+  ON context_breakdowns(conversation_id, id);
+
 CREATE TABLE IF NOT EXISTS conversations (
   id TEXT PRIMARY KEY, channel TEXT NOT NULL, subject TEXT, created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL, metadata TEXT NOT NULL DEFAULT '{}'
@@ -1076,6 +1091,9 @@ async def _migrate(conn: aiosqlite.Connection) -> None:
     await _add_column(conn, "memory_items", "scope", "TEXT NOT NULL DEFAULT 'user'")
     await _add_column(conn, "memory_items", "conversation_id", "TEXT")
     await _add_column(conn, "memory_items", "person", "TEXT")
+    # Breakdown outcome (ok/failed/cancelled/incomplete). Old rows predate the
+    # column and default to ``ok`` so no existing estimate changes meaning.
+    await _add_column(conn, "context_breakdowns", "outcome", "TEXT NOT NULL DEFAULT 'ok'")
     await _create_index(
         conn,
         "CREATE INDEX IF NOT EXISTS idx_memory_scope "

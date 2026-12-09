@@ -576,6 +576,10 @@ class StorageConfig(BaseModel):
     # model_usage is a counter, not evidence; 0 keeps it forever.
     usage_days: int = Field(default=365, ge=0, le=36_500)
 
+    # Per-turn token breakdowns are one small row per turn; keep the newest
+    # rows and drop the rest so the table stays bounded.
+    context_breakdown_rows: int = Field(default=20_000, ge=100, le=1_000_000)
+
 
 class MemoryNoticeConfig(BaseModel):
     """One-line chat log when a durable memory is saved, updated or removed.

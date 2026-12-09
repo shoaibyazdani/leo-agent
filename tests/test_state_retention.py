@@ -141,6 +141,25 @@ async def test_retention_prunes_delivered_and_compacts_old_payloads(env):
     assert tool_new["n"] == 3000
 
 
+async def test_retention_bounds_context_breakdowns(env):
+    from leo.models.breakdown import ContextBreakdown, ContextBreakdownStore
+
+    env.settings.storage.context_breakdown_rows = 100
+    store = ContextBreakdownStore()
+    for index in range(120):
+        await store.record(
+            ContextBreakdown(parts_chars={"history": 4}), conversation_id="conv-1"
+        )
+    counts = await env.state_retention()
+    assert counts["context_breakdowns"] == 20
+    remaining = await db.fetchall("SELECT id FROM context_breakdowns ORDER BY id")
+    assert len(remaining) == 100
+    # The newest rows survive, so recent turns stay queryable.
+    assert remaining[-1]["id"] == 120
+    # Idempotent: a second pass has nothing left to delete.
+    assert (await env.state_retention())["context_breakdowns"] == 0
+
+
 async def test_retention_is_idempotent(env):
     # Re-running on already-pruned state is a no-op, not an error.
     await _seed()
