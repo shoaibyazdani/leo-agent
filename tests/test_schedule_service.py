@@ -1802,6 +1802,63 @@ async def test_a_preexisting_grant_survives_a_duplicate_name_decline(env):
     ) is not None
 
 
+async def test_a_lapsed_grant_is_not_revived_by_a_declined_card(env):
+    """A squatted create must not resurrect a grant whose time had passed."""
+    first = await env.service.create(
+        {"name": "lapsed", "schedule": "1h", "prompt": "a"},
+        actor="chat:web", turn=_chat("tui"),
+    )
+    resolved = await _resolve(
+        env, first["approval_id"], choice="session",
+        digest=first["card"]["proposal_digest"],
+    )
+    assert resolved.grant_id
+    grant = await db.fetchone(
+        "SELECT expires_at FROM approval_grants WHERE id=?", (resolved.grant_id,)
+    )
+    lapsed_expiry = grant["expires_at"]
+    env.clock.advance(seconds=9 * 3600)  # a session grant lasts 8h
+
+    second = await env.service.create(
+        {"name": "squat-lapsed", "schedule": "1h", "prompt": "Check."},
+        actor="chat:web", turn=_chat("tui"),
+    )
+    await db.execute(
+        "INSERT INTO schedules(id,name,kind,expression,payload,enabled,next_run_at,"
+        "created_at,status) VALUES(?,?,?,?,?,?,?,?,?)",
+        (
+            "squatter-lapsed", "squat-lapsed", "interval", "3600", "{}", 1,
+            NOW.isoformat(), NOW.isoformat(), "active",
+        ),
+    )
+    declined = await _resolve(
+        env, second["approval_id"], choice="session",
+        digest=second["card"]["proposal_digest"],
+    )
+    assert declined.status == "expired"
+    assert declined.decline_message == DECLINE_MESSAGES["duplicate_name"]
+    after = await db.fetchone(
+        "SELECT expires_at FROM approval_grants WHERE id=?", (resolved.grant_id,)
+    )
+    assert after["expires_at"] == lapsed_expiry, "a lapsed grant stays lapsed"
+    assert await env.permissions.has_live_schedule_create_grant(
+        principal="chat:web", conversation_id="conv-a", profile="chat:web"
+    ) is False
+    # The undone renewal is traceable on the declined approval.
+    row = await db.fetchone(
+        "SELECT metadata FROM approvals WHERE id=?", (second["approval_id"],)
+    )
+    renewal = json.loads(row["metadata"])["grant_renewal"]
+    assert renewal["grant_id"] == resolved.grant_id
+    assert renewal["restored"] is True
+    # No phantom approval.granted for a create that never committed.
+    granted_events = [
+        event for event in await env.events.history(limit=100)
+        if event.topic == "approval.granted"
+    ]
+    assert len(granted_events) == 1
+
+
 async def test_a_rename_collision_ends_the_edit_card_honestly(env):
     await _create_operator(env, name="alpha", schedule="1h", prompt="a")
     pending = await env.service.update(

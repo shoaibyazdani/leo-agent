@@ -331,7 +331,7 @@ def test_capability_fingerprint_tracks_each_dimension() -> None:
     assert fingerprint_raises(both, one) is False
 
 
-def test_inheriting_the_tool_scope_outranks_an_explicit_mcp_list() -> None:
+def test_any_tool_scope_substitution_asks_again() -> None:
     from leo.schedules.tiers import capability_fingerprint, fingerprint_raises
 
     mcp = capability_fingerprint(
@@ -340,12 +340,26 @@ def test_inheriting_the_tool_scope_outranks_an_explicit_mcp_list() -> None:
     inherited = capability_fingerprint(
         _spec(execution=ExecutionSpec(enabled_toolsets=None))
     )
+    write = capability_fingerprint(
+        _spec(execution=ExecutionSpec(enabled_toolsets=["filesystem"]))
+    )
+    read_only = capability_fingerprint(
+        _spec(execution=ExecutionSpec(enabled_toolsets=["search"]))
+    )
     assert mcp["tools"] == "mcp"
     assert inherited["tools"] == "inherited"
-    # Clearing the list hands the job the whole agent scope, MCP included.
+    assert write["tools"] == "write"
+    assert read_only["tools"] == "read_only"
+    # Inheriting is the whole agent scope, MCP included.
     assert fingerprint_raises(mcp, inherited) is True
-    # Narrowing from inherited back to an explicit MCP list is not a raise.
-    assert fingerprint_raises(inherited, mcp) is False
+    # Both directions of an MCP/write swap, and even a narrowing, ask again:
+    # the scopes are different capabilities, not an ordered quantity.
+    assert fingerprint_raises(mcp, write) is True
+    assert fingerprint_raises(write, mcp) is True
+    assert fingerprint_raises(mcp, read_only) is True
+    assert fingerprint_raises(read_only, mcp) is True
+    # An unchanged scope does not.
+    assert fingerprint_raises(mcp, mcp) is False
 
 
 def test_monitor_retargets_and_script_path_case_are_visible() -> None:

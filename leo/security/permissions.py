@@ -12,7 +12,7 @@ import shlex
 from collections.abc import Awaitable, Callable, Iterable, Mapping
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 from .. import db
 from ..config import Settings
@@ -64,6 +64,26 @@ _SCHEDULE_ACTIONS: dict[str, str] = {
     "schedule_create": "schedule:create",
     "schedule_edit": "schedule:edit",
 }
+
+
+class ScheduleGrant(NamedTuple):
+    """What one consent decision did to the durable create-grant row."""
+
+    grant_id: str
+    created: bool
+    previous_expires_at: str | None
+    expires_at: str
+    subject_type: str
+    subject_id: str
+    principal: str
+
+    @property
+    def renewed(self) -> bool:
+        """True when an existing row's expiry was pushed forward."""
+        return (
+            self.previous_expires_at is not None
+            and self.previous_expires_at != self.expires_at
+        )
 
 
 def _bounded_deny_reason(value: Any) -> str:
@@ -1737,12 +1757,13 @@ class PermissionManagerImpl:
                     decline_message=DECLINE_MESSAGES["denied"],
                 )
 
+            grant: ScheduleGrant | None = None
             grant_id: str | None = None
-            grant_created = False
             if card.kind == KIND_SCHEDULE_CREATE and canonical in {"session", "always"}:
-                grant_id, grant_created = await self._insert_schedule_create_grant(
+                grant = await self._insert_schedule_create_grant(
                     card, canonical=canonical, granted_by=str(resolver)
                 )
+                grant_id = grant.grant_id
             commit_result: Any = None
             if committer is not None:
                 # Must run inside this transaction; a failure rolls the
@@ -1765,14 +1786,36 @@ class PermissionManagerImpl:
                     if card.kind == KIND_SCHEDULE_CREATE and code == "duplicate_name":
                         # The name was squatted after the card was reserved:
                         # end the card honestly instead of leaving the human's
-                        # approval pending forever. Only a grant this call
-                        # created may be rolled back: an existing session or
-                        # always grant was earned earlier and must survive.
-                        if grant_id and grant_created:
-                            await db.execute(
-                                "DELETE FROM approval_grants WHERE id=?", (grant_id,)
-                            )
-                            grant_id = None
+                        # approval pending forever. A grant this call created
+                        # is rolled back; a pre-existing one is restored to its
+                        # exact prior expiry (a lapsed grant must stay lapsed),
+                        # with a durable trace of the undone renewal.
+                        if grant is not None:
+                            if grant.created:
+                                await db.execute(
+                                    "DELETE FROM approval_grants WHERE id=?",
+                                    (grant.grant_id,),
+                                )
+                            elif grant.renewed:
+                                await db.execute(
+                                    "UPDATE approval_grants SET expires_at=? WHERE id=?",
+                                    (grant.previous_expires_at, grant.grant_id),
+                                )
+                                await db.execute(
+                                    "UPDATE approvals SET metadata=json_set("
+                                    "COALESCE(metadata,'{}'),'$.grant_renewal',"
+                                    "json(?)) WHERE id=?",
+                                    (
+                                        json.dumps({
+                                            "grant_id": grant.grant_id,
+                                            "previous_expires_at": grant.previous_expires_at,
+                                            "renewed_expires_at": grant.expires_at,
+                                            "restored": True,
+                                        }),
+                                        approval_id,
+                                    ),
+                                )
+                        grant_id = None
                         decline = DECLINE_MESSAGES["duplicate_name"]
                         expired = await self._expire_schedule_card(
                             approval_id, decline_override=decline
@@ -1829,6 +1872,16 @@ class PermissionManagerImpl:
                     grant_id, committed_schedule, approval_id,
                 ),
             )
+            # Announced only after the committer succeeded: a rolled-back
+            # grant must never have emitted a phantom approval.granted.
+            if grant is not None and self.events:
+                await self.events.emit(
+                    "approval.granted", grant_id=grant.grant_id,
+                    action=SCHEDULE_CREATE_ACTION,
+                    resource=f"{grant.subject_type}:{grant.subject_id}",
+                    granted_by=str(resolver), scope=grant.subject_type,
+                    principal=grant.principal, subject_id=grant.subject_id,
+                )
             if card.jobs:
                 await self._close_batch_card_jobs(
                     conn, card, kept=list(kept or [])
@@ -1957,12 +2010,13 @@ class PermissionManagerImpl:
 
     async def _insert_schedule_create_grant(
         self, card: Any, *, canonical: str, granted_by: str
-    ) -> tuple[str, bool]:
+    ) -> ScheduleGrant:
         """Insert/renew one conversation- or profile-scoped create grant.
 
-        Returns ``(grant_id, created)``. ``created`` is False when an existing
-        live grant was found (and possibly renewed): callers that roll a failed
-        approval back must not delete a grant the human earned earlier.
+        The row is looked up regardless of expiry: an expired row still owns
+        the subject through the partial unique index, so it is resurrected by
+        an UPDATE rather than shadowed by an INSERT. ``previous_expires_at``
+        lets a later rollback put a lapsed grant back exactly as it was.
 
         Edit cards never reach this method: edits have no grant. The action is
         ``schedule:create``, so this row can never satisfy an ordinary tool,
@@ -1991,23 +2045,15 @@ class PermissionManagerImpl:
             days = max(1, min(_MAX_SCHEDULE_GRANT_DAYS, days))
             subject_type, subject_id = "profile", principal
             seconds = days * 86400
-        created = self._now()
-        expires = (created + timedelta(seconds=seconds)).isoformat()
+        now = self._now()
+        expires = (now + timedelta(seconds=seconds)).isoformat()
         existing = await db.fetchone(
             "SELECT id,expires_at FROM approval_grants WHERE principal=? "
             "AND subject_type=? AND subject_id=? AND action=? "
             "AND revoked_at IS NULL LIMIT 1",
             (principal, subject_type, subject_id, SCHEDULE_CREATE_ACTION),
         )
-        created_row = existing is None
-        if existing is not None:
-            grant_id = str(existing["id"])
-            if str(existing["expires_at"]) < expires:
-                await db.execute(
-                    "UPDATE approval_grants SET expires_at=? WHERE id=?",
-                    (expires, grant_id),
-                )
-        else:
+        if existing is None:
             grant_id = new_id("grn")
             resource = f"{subject_type}:{subject_id}"
             await db.execute(
@@ -2015,7 +2061,7 @@ class PermissionManagerImpl:
                 "resource,granted_by,scope,metadata,principal,subject_type,"
                 "subject_id,conversation_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
-                    grant_id, created.isoformat(), expires, SCHEDULE_CREATE_ACTION,
+                    grant_id, now.isoformat(), expires, SCHEDULE_CREATE_ACTION,
                     resource, str(granted_by), subject_type,
                     json.dumps(
                         {"kind": KIND_SCHEDULE_CREATE, "choice": canonical},
@@ -2025,14 +2071,23 @@ class PermissionManagerImpl:
                     str(getattr(card, "conversation_id", "") or "") or None,
                 ),
             )
-        if self.events:
-            await self.events.emit(
-                "approval.granted", grant_id=grant_id, action=SCHEDULE_CREATE_ACTION,
-                resource=f"{subject_type}:{subject_id}",
-                granted_by=str(granted_by), scope=subject_type,
-                principal=principal, subject_id=subject_id,
+            return ScheduleGrant(
+                grant_id, True, None, expires, subject_type, subject_id, principal
             )
-        return grant_id, created_row
+        grant_id = str(existing["id"])
+        previous = str(existing["expires_at"] or "") or None
+        if previous is None or previous < expires:
+            # A lapsed row is revived in place; a live one is extended. The
+            # previous value travels back so a failed consent can restore it.
+            await db.execute(
+                "UPDATE approval_grants SET expires_at=? WHERE id=?",
+                (expires, grant_id),
+            )
+        else:
+            expires = previous
+        return ScheduleGrant(
+            grant_id, False, previous, expires, subject_type, subject_id, principal
+        )
 
     async def has_live_schedule_create_grant(
         self,
