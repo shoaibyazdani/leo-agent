@@ -240,6 +240,10 @@ export function mount(container) {
 
   // Paging state: the page currently shown plus the tokens around it.
   let page = { events: [], total: 0, next: null, prev: null, hasMore: false };
+  // Cursors of the pages visited from the first page forward: the last entry
+  // is the current page's own cursor, so "newer" pops one and asks for what
+  // followed it.
+  let pageStack = [];
   let filters = { topic: '', source: '' };
 
   // Live feed state.
@@ -347,7 +351,7 @@ export function mount(container) {
 
   function updatePager() {
     olderButton.disabled = !page.next;
-    newerButton.disabled = !page.prev;
+    newerButton.disabled = !pageStack.length;
     pager.hidden = !(page.next || page.prev);
   }
 
@@ -383,41 +387,54 @@ export function mount(container) {
     };
   }
 
-  async function loadHistory({ cursor = null, direction = 'before' } = {}) {
+  async function loadHistory({ cursor = null, direction = 'before', stack = [] } = {}) {
     historyController?.abort();
     historyController = new AbortController();
     const { signal } = historyController;
+    // The keyset cursors are exclusive bounds, so "newer" pages are only
+    // correct by walking back through the cursors we came from: each page
+    // pushes its own next_cursor for "older" and remembers the current one.
+    const keep = [...stack, cursor];
     showHistoryLoading();
     try {
       const payload = await get(historyPath({ cursor, direction }), { signal });
       if (disposed || signal.aborted) return;
       adoptPage(payload);
+      pageStack = direction === 'after' ? stack : keep;
       renderHistory();
     } catch (err) {
       if (isAbortError(err) || signal.aborted || disposed) return;
       listEl.setAttribute('aria-busy', 'false');
       summaryEl.textContent = '';
       pager.hidden = true;
-      listEl.replaceChildren(errorBlock('Events could not load', err, () => loadHistory({ cursor, direction })));
+      listEl.replaceChildren(errorBlock('Events could not load', err,
+        () => loadHistory({ cursor, direction, stack })));
     }
   }
 
   filterForm.addEventListener('submit', (event) => {
     event.preventDefault();
     filters = { topic: topicInput.value.trim(), source: sourceInput.value.trim() };
+    pageStack = [];
     void loadHistory();
   });
   clearButton.addEventListener('click', () => {
     topicInput.value = '';
     sourceInput.value = '';
     filters = { topic: '', source: '' };
+    pageStack = [];
     void loadHistory();
   });
   olderButton.addEventListener('click', () => {
-    if (page.next) void loadHistory({ cursor: page.next, direction: 'before' });
+    if (page.next) void loadHistory({ cursor: page.next, direction: 'before', stack: pageStack });
   });
   newerButton.addEventListener('click', () => {
-    if (page.prev) void loadHistory({ cursor: page.prev, direction: 'after' });
+    // The previous page's next_cursor is the exact newer boundary; the
+    // current page's prev_cursor would repeat its first row.
+    if (!pageStack.length) return;
+    const stack = [...pageStack];
+    const cursor = stack.pop();
+    void loadHistory({ cursor, direction: 'after', stack });
   });
 
   // ---- live feed --------------------------------------------------------

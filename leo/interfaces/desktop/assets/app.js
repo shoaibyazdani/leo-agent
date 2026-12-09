@@ -153,29 +153,6 @@ const VIEW_MODULES = {
   settings: () => import('./views/settings.js'),
 };
 
-function placeholder(container, view) {
-  container.replaceChildren();
-  const empty = document.createElement('div');
-  empty.className = 'empty';
-
-  const iconHost = document.createElement('div');
-  iconHost.className = 'empty__icon';
-  iconHost.appendChild(safeIcon(view.icon));
-  empty.appendChild(iconHost);
-
-  const title = document.createElement('span');
-  title.className = 'empty__title';
-  title.textContent = view.label;
-  empty.appendChild(title);
-
-  const text = document.createElement('span');
-  text.className = 'empty__hint';
-  text.textContent = 'Coming soon';
-  empty.appendChild(text);
-
-  container.appendChild(empty);
-}
-
 let mountToken = 0;
 let activeTeardown = null;
 
@@ -211,28 +188,25 @@ async function mountView(id) {
   container.className = 'view__body';
   viewEl?.replaceChildren(container);
 
-  // Only the import is allowed to mean "module not built yet". An error
-  // thrown inside mount() is a real bug and must show the error state, not a
+  // Every view module exists, so a failed import is a real error (a broken
+  // import path, a syntax error) and must show the error state, never a
   // "Coming soon" placeholder that hides it.
   let mod;
   try {
     mod = await VIEW_MODULES[view.id]();
   } catch (err) {
     if (token !== mountToken) return;
-    console.debug(`view ${view.id} not available yet`, err);
-    placeholder(container, view);
+    console.error(`view ${view.id} failed to load`, err);
+    showError(container, view);
     return;
   }
   if (token !== mountToken) return; // a newer navigation superseded this one
 
   try {
-    if (typeof mod.mount === 'function') {
-      const teardown = await mod.mount(container);
-      if (token === mountToken && typeof teardown === 'function') activeTeardown = teardown;
-      else if (token === mountToken && typeof mod.unmount === 'function') activeTeardown = () => mod.unmount();
-    } else {
-      placeholder(container, view);
-    }
+    if (typeof mod.mount !== 'function') throw new Error(`view ${view.id} exports no mount()`);
+    const teardown = await mod.mount(container);
+    if (token === mountToken && typeof teardown === 'function') activeTeardown = teardown;
+    else if (token === mountToken && typeof mod.unmount === 'function') activeTeardown = () => mod.unmount();
   } catch (err) {
     if (token !== mountToken) return;
     console.error(`view ${view.id} failed to mount`, err);

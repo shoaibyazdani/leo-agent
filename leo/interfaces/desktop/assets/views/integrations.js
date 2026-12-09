@@ -62,13 +62,24 @@ const TONE_BADGE = {
   neutral: 'badge--neutral',
 };
 
-/** A configured row is "ready" only when it is enabled with no error. */
+/** Map a stored integration row's real status to a truthful label.
+ *
+ * The table has no `enabled` column: status is `configured`, `blocked` or
+ * `error`. Only `configured` may read as enabled, and a verification field
+ * that reports a problem downgrades it - a channel with no credentials must
+ * never look enabled.
+ */
 function stateOf(row) {
   const status = String(row.status || row.state || '').toLowerCase();
+  const verification = String(row.verification || '').toLowerCase();
   if (row.enabled === 0 || row.enabled === false) return { label: 'Disabled', tone: 'neutral' };
-  if (status.includes('degrad') || status.includes('error')) return { label: 'Degraded', tone: 'warning' };
-  if (status.includes('fail')) return { label: 'Failing', tone: 'danger' };
-  return { label: 'Enabled', tone: 'success' };
+  if (status === 'blocked') return { label: 'Not configured', tone: 'warning' };
+  if (status === 'error' || status.includes('fail')) return { label: 'Error', tone: 'danger' };
+  if (status.includes('degrad') || verification.includes('degrad') || verification.includes('error')) {
+    return { label: 'Degraded', tone: 'warning' };
+  }
+  if (status === 'configured') return { label: 'Enabled', tone: 'success' };
+  return { label: status ? status[0].toUpperCase() + status.slice(1) : 'Unknown', tone: 'neutral' };
 }
 
 function detailText(detail) {

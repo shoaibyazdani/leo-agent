@@ -198,13 +198,15 @@ export function statusTone(status) {
   const warning = new Set([
     'pending', 'running', 'waiting', 'queued', 'planning', 'verifying', 'blocked',
     'degraded', 'created', 'in_progress', 'in-progress', 'paused', 'warning', 'acknowledged',
+    // A medium-risk action asks for a decision: amber, not informational blue.
+    'medium',
   ]);
   const danger = new Set([
     'failed', 'error', 'denied', 'unavailable', 'dangerous', 'high', 'cancelled',
     'canceled', 'rejected', 'offline', 'critical', 'expired', 'timeout',
   ]);
   const info = new Set([
-    'info', 'new', 'notice', 'streaming', 'responding', 'thinking', 'tool', 'low', 'medium',
+    'info', 'new', 'notice', 'streaming', 'responding', 'thinking', 'tool', 'low',
   ]);
 
   if (success.has(value)) return 'success';

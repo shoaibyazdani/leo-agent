@@ -440,6 +440,13 @@ textarea.field {
 .status-dot--success::before {
   background-color: var(--color-success);
 }
+.status-dot--info::before {
+  background-color: var(--color-info);
+}
+.badge--neutral {
+  background-color: var(--color-hover);
+  color: var(--color-text-secondary);
+}
 .status-dot--warning::before {
   background-color: var(--color-warning);
 }

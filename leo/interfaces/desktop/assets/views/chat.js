@@ -386,24 +386,31 @@ export function mount(container) {
       deny.disabled = true;
       note.textContent = 'Loading the approval…';
       let row;
+      let card = null;
       try {
         const payload = await get('/approvals');
         const rows = Array.isArray(payload?.approvals) ? payload.approvals : [];
         const cards = Array.isArray(payload?.cards) ? payload.cards : [];
-        row = rows.find((r) => String(r?.id ?? r?.approval_id ?? '') === id)
-          || cards.find((c) => String(c?.approval_id ?? '') === id);
-        if (!row) throw new Error('This approval is no longer pending.');
+        row = rows.find((r) => String(r?.id ?? r?.approval_id ?? '') === id);
+        card = cards.find((c) => String(c?.approval_id ?? c?.id ?? '') === id) || null;
+        if (!row && !card) throw new Error('This approval is no longer pending.');
       } catch (err) {
         note.textContent = err?.message || 'Could not load the approval.';
         approve.disabled = false;
         deny.disabled = false;
         return;
       }
+      // The buttons were built disabled (nothing is decided before the row is
+      // known); now that it is loaded, a schedule card swaps them out and a
+      // command card must be usable.
+      approve.disabled = false;
+      deny.disabled = false;
       // A schedule card is a digest-bound CHOICE SET, not a boolean: never
       // guess which choice an Approve click means. Present every frozen
-      // choice and let the operator pick one explicitly.
-      if (String(row?.kind || '').toLowerCase().includes('schedule')) {
-        presentScheduleChoices(row);
+      // choice and let the operator pick one explicitly. The frozen choices
+      // and the proposal digest live on the card projection, not the raw row.
+      if (String(row?.kind || card?.kind || '').toLowerCase().includes('schedule')) {
+        presentScheduleChoices(row, card);
         return;
       }
       try {
@@ -423,11 +430,14 @@ export function mount(container) {
     };
 
     /** Replace Approve/Deny with the card's own choices (value + label). */
-    function presentScheduleChoices(row) {
-      const choices = (Array.isArray(row?.choices) ? row.choices : [])
+    function presentScheduleChoices(row, card) {
+      // The card projection owns the frozen choice set and digest; the raw row
+      // only has a JSON string (and maybe no digest at all).
+      const raw = card?.choices ?? row?.choices;
+      const choices = (Array.isArray(raw) ? raw : [])
         .map((c) => (typeof c === 'string' ? { value: c, label: c } : c))
         .filter((c) => c && c.value);
-      const digest = String(row?.digest ?? row?.proposal_digest ?? '');
+      const digest = String(card?.proposal_digest ?? row?.proposal_digest ?? row?.digest ?? '');
       actions.replaceChildren();
       if (!choices.length) {
         note.textContent = 'This card has no choices to offer. Refresh approvals.';
@@ -456,6 +466,12 @@ export function mount(container) {
           for (const b of actions.querySelectorAll('button')) b.disabled = true;
           note.textContent = 'Recording your decision…';
           try {
+            // Presentation receipt first: a schedule resolve requires the card
+            // to have been shown. Ack grants nothing, so its failure is not fatal -
+            // the resolve reports the real problem if presentation is missing.
+            if (!(card?.shown_at || card?.presented_at)) {
+              await post(`/approvals/${encodeURIComponent(id)}/ack`, {}).catch(() => {});
+            }
             const body = { choice: String(choice.value), confirm_proposal_digest: digest };
             if (reason.value.trim()) body.deny_reason = reason.value.trim();
             await post(`/approvals/${encodeURIComponent(id)}/resolve`, body);

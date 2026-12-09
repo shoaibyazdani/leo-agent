@@ -345,6 +345,9 @@ export function mount(container) {
       handleResolveError(id, err, () => {
         state.confirmingId = approved ? id : null;
       });
+      // Rebuild the card: the buttons were disabled when the resolve began,
+      // and a failed decision must leave them usable again.
+      render();
     } finally {
       if (!alive) return;
       state.busyId = null;
@@ -464,6 +467,9 @@ export function mount(container) {
         button.textContent = label;
         button.disabled = busy;
         button.dataset.choice = value;
+        // A batched card always sends its kept-job selection, even when empty:
+        // resolveSchedule turns an empty allow into an explicit deny. Omitting
+        // it would make the server reject the allow ("must name its include").
         button.addEventListener('click', () => resolveSchedule(
           row, card, value, reasonInput.value,
           jobs.length ? Array.from(checked).sort((a, b) => a - b) : undefined,
@@ -496,8 +502,10 @@ export function mount(container) {
       return;
     }
     // An allow with no kept jobs is never "all": answer the explicit deny.
+    // `include` is an array (possibly empty) for a batched card, undefined
+    // for an unbatched one.
     let answer = choice;
-    let kept = include;
+    let kept = Array.isArray(include) ? include : undefined;
     if (kept && choice !== 'deny') {
       if (!kept.length) {
         answer = 'deny';

@@ -325,14 +325,20 @@ export function mount(container) {
     );
 
     try {
-      const payload = await get('/models/usage', { signal });
+      // Usage and the provider catalog come from different endpoints: the
+      // catalog (and the current default) live on /health, which is also the
+      // only place the switcher can be populated from.
+      const [payload, health] = await Promise.all([
+        get('/models/usage', { signal }),
+        get('/health', { signal }).catch(() => null),
+      ]);
       if (disposed || signal.aborted) return;
       renderUsage(payload?.usage);
 
-      // The default is shown when the payload carries it; usage_report() is a
-      // list today, so a list payload simply has no default to show.
-      const providers = Array.isArray(payload?.providers) ? payload.providers : [];
-      const defaultProvider = payload?.default_provider || payload?.default || '';
+      const providers = Array.isArray(health?.catalog)
+        ? health.catalog.filter((entry) => entry && entry.name)
+        : [];
+      const defaultProvider = health?.default_provider || '';
       renderDefault(providers, String(defaultProvider || ''));
     } catch (err) {
       if (isAbortError(err) || signal.aborted || disposed) return;
