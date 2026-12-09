@@ -59,6 +59,7 @@ from ..schedules.execution import (
     apply_wrap_response,
     record_session_note,
 )
+from ..schedules.lease import SchedulerLeaseHeld
 from ..schedules.service import ScheduleService
 from ..schedules.store import ScheduleStore
 from ..schedules.batch import schedule_round_tags
@@ -1207,10 +1208,27 @@ class LeoApp:
         await self._register_watcher_job()
         if self._scheduler_task is None or self._scheduler_task.done():
             # One scheduler per database: take the lease first, so a second
-            # instance is refused with a clear error instead of double-firing
-            # the same jobs. A crash leaves the lease to expire by TTL.
-            await self.scheduler.start_lease()
-            self._scheduler_task = asyncio.create_task(self._scheduler_loop(), name="leo-scheduler")
+            # instance does not double-fire the same jobs. A crash leaves the
+            # lease to expire by TTL. Losing the lease must not kill the whole
+            # brain (the API/dashboard and gateway live in this same process),
+            # so the default is to log and run without scheduling; operators
+            # who want the strict single-instance refusal set
+            # automation.require_lease.
+            try:
+                await self.scheduler.start_lease()
+            except SchedulerLeaseHeld as exc:
+                if self.settings.automation.require_lease:
+                    raise
+                _LOG.warning(
+                    "scheduler lease held by another process; running without "
+                    "scheduling (gateway, outbox and API stay up)",
+                    extra={"owner": exc.owner, "expires_at": exc.expires_at},
+                )
+                self._scheduler_task = None
+            else:
+                self._scheduler_task = asyncio.create_task(
+                    self._scheduler_loop(), name="leo-scheduler"
+                )
         if self._gateway_task is None or self._gateway_task.done():
             self._gateway_task = asyncio.create_task(self._gateway_loop(), name="leo-gateway-outbox")
         if self._outbox_sweep_task is None or self._outbox_sweep_task.done():

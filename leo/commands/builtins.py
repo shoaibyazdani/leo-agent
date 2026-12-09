@@ -3177,9 +3177,11 @@ async def schedule_command(ctx: CommandContext) -> CommandResult:
         items = await scheduler.list_schedules()
         return _summary(ctx, "schedule", f"{len(items)} schedules", {"schedules": items})
     if sub in ("status", "lease", "lock"):
-        # Which scheduler owns this database. A stale lease is reported as
-        # reclaimable rather than as a live holder.
+        # Which scheduler owns this database, plus the schedules it would
+        # fire: status is the operator overview, not only the lease. A stale
+        # lease is reported as reclaimable rather than as a live holder.
         lease = await scheduler.lease.status()
+        items = await scheduler.list_schedules()
         if lease["owner"] is None:
             message = "scheduler lease: free (no scheduler has claimed this database)"
         elif lease["held"]:
@@ -3193,7 +3195,12 @@ async def schedule_command(ctx: CommandContext) -> CommandResult:
                 f"scheduler lease: stale lease from {lease['owner']} "
                 "(reclaimable on the next scheduler start)"
             )
-        return _summary(ctx, "schedule", message, {"lease": lease})
+        return _summary(
+            ctx,
+            "schedule",
+            f"{message}; {len(items)} schedules",
+            {"lease": lease, "schedules": items},
+        )
     if sub in ("add", "create", "interval"):
         name = _schedule_name(ctx)
         seconds = ctx.require(2, "interval seconds")

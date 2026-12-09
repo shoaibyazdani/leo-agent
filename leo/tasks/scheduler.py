@@ -363,8 +363,23 @@ class Scheduler:
 
     async def stop_lease(self) -> None:
         """Release the lease on clean shutdown (a crash lets it expire)."""
-        self._lease_started = False
-        await self.lease.stop()
+        try:
+            await self.lease.stop()
+        finally:
+            # Clear the flag even if the release failed: this instance must not
+            # keep gating ticks/drain on a lease it no longer has.
+            self._lease_started = False
+
+    async def lease_held(self) -> bool:
+        """Whether this instance may act as the database's scheduler.
+
+        A bare scheduler that never called :meth:`start_lease` is unguarded and
+        counts as held (unit tests and embedded use); once it has opted in, the
+        lease must still be ours and unexpired.
+        """
+        if not self._lease_started:
+            return True
+        return await self.lease.ensure_held()
 
     # ------------------------------------------------------------------
     # Registration
@@ -933,9 +948,9 @@ class Scheduler:
         """
         moment = as_utc(now) if now is not None else self.clock.now()
         # Only the lease holder fires jobs. A lost/expired lease returns an
-        # empty tick (never an exception): the loop keeps serving dispatch and
-        # delivery, but a second scheduler cannot run this database's jobs.
-        if self._lease_started and not await self.lease.ensure_held():
+        # empty tick (never an exception); drain() is gated the same way, so a
+        # second scheduler can neither fire nor dispatch this database's jobs.
+        if not await self.lease_held():
             _LOG.warning(
                 "scheduler tick skipped: lease not held",
                 extra={"owner": self.lease.owner},
@@ -1445,7 +1460,24 @@ class Scheduler:
         endpoints. It delegates all task mutation and delivery receipts to the
         task engine's registered worker/delivery APIs: creating or queueing a
         task NEVER completes it, and this method never calls ``complete``.
+
+        Dispatch is gated on the lease exactly like :meth:`tick`: a scheduler
+        that lost the lease must not adopt or deliver the holder's tasks. The
+        return value keeps its shape with empty work, so callers need no
+        special case.
         """
+        if not await self.lease_held():
+            _LOG.warning(
+                "scheduler drain skipped: lease not held",
+                extra={"owner": self.lease.owner},
+            )
+            return {
+                "recovered_cancellations": [],
+                "dispatch": None,
+                "delivery": None,
+                "redelivered": [],
+                "terminal_events": [],
+            }
         dispatch = getattr(self.engine, "dispatch_ready", None)
         if not callable(dispatch):
             raise RuntimeError("task engine has no registered-worker dispatch API (dispatch_ready)")

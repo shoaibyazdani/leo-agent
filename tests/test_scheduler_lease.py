@@ -114,12 +114,19 @@ async def test_release_never_erases_a_takeover(env):
     old = _lease(env.clock, "host-a:1:boot1")
     await old.acquire()
     env.clock.advance(seconds=31)
-    await _lease(env.clock, "host-b:2:boot2").acquire()
+    takeover = _lease(env.clock, "host-b:2:boot2")
+    await takeover.acquire()
 
     # The old holder wakes up and tries to release: it no longer owns the row.
     assert await old.release() is False
     stored = await old.read()
     assert stored is not None and stored.owner == "host-b:2:boot2"
+
+    # The old holder's stop must not disturb the takeover holder either.
+    await old.stop()
+    stored = await old.read()
+    assert stored is not None and stored.owner == "host-b:2:boot2"
+    assert await takeover.renew() is True
 
 
 async def test_expired_owner_cannot_fire(env):
@@ -165,6 +172,48 @@ async def test_no_double_fire_of_a_due_job(env):
     await second.stop_lease()
 
 
+async def test_lease_loser_does_not_drain_the_holders_tasks(env):
+    """A lease loser must not dispatch or deliver the holder's work."""
+    first = Scheduler(
+        env.engine, env.settings, env.events, clock=env.clock,
+        lease=_lease(env.clock, "host-a:1:boot1"),
+    )
+    second = Scheduler(
+        env.engine, env.settings, env.events, clock=env.clock,
+        lease=_lease(env.clock, "host-b:2:boot2"),
+    )
+    await first.start_lease()
+    # The second was refused the lease, yet its loop still calls drain().
+    with pytest.raises(SchedulerLeaseHeld):
+        await second.start_lease()
+    second._lease_started = True  # simulate a loop that outlived a lost lease
+
+    calls: list[str] = []
+
+    async def dispatch_ready(limit=None):
+        calls.append("dispatch")
+        return {"dispatched": []}
+
+    async def deliver_terminal(limit=None):
+        calls.append("delivery")
+        return {"delivered": []}
+
+    env.engine.dispatch_ready = dispatch_ready  # type: ignore[attr-defined]
+    env.engine.deliver_terminal = deliver_terminal  # type: ignore[attr-defined]
+
+    outcome = await second.drain()
+    assert calls == []  # neither dispatch nor delivery ran for a loser
+    assert outcome["dispatch"] is None
+    assert outcome["delivery"] is None
+
+    # The holder, in contrast, drains normally.
+    holder = await first.drain()
+    assert calls == ["dispatch", "delivery"]
+    assert holder["dispatch"] == {"dispatched": []}
+
+    await first.stop_lease()
+
+
 async def test_tick_after_lease_loss_fires_nothing(env):
     scheduler = Scheduler(
         env.engine, env.settings, env.events, clock=env.clock,
@@ -183,6 +232,42 @@ async def test_tick_after_lease_loss_fires_nothing(env):
     await scheduler.stop_lease()
 
 
+async def test_ensure_held_renews_only_when_the_lease_is_getting_old(env):
+    lease = _lease(env.clock, "host-a:1:boot1")
+    await lease.acquire()
+    expiry = (await lease.read()).expires_at  # type: ignore[union-attr]
+
+    # A fresh lease is checked, not rewritten: expiry is untouched.
+    env.clock.advance(seconds=5)
+    assert await lease.ensure_held() is True
+    assert (await lease.read()).expires_at == expiry  # type: ignore[union-attr]
+
+    # Past half the TTL it renews, so the expiry moves forward.
+    env.clock.advance(seconds=11)  # 16s elapsed, 14s left of 30
+    assert await lease.ensure_held() is True
+    assert (await lease.read()).expires_at > expiry  # type: ignore[union-attr]
+
+
+async def test_absurd_future_expiry_is_not_honoured(env):
+    """A clock jump must not lock scheduling out for ages."""
+    lease = _lease(env.clock, "host-a:1:boot1")
+    await lease.acquire()
+    far = START.timestamp() + 7200.0  # two hours out: beyond the 1h sanity cap
+    await db.execute(
+        "UPDATE kv SET value=json_set(value,'$.expires_at',?) WHERE key=?",
+        (far, LEASE_KEY),
+    )
+    takeover = _lease(env.clock, "host-b:2:boot2")
+    record = await takeover.acquire()  # not refused
+    assert record.owner == "host-b:2:boot2"
+
+    # A plausible lease (within the cap) is still refused normally.
+    env.clock.advance(seconds=7200)
+    await lease.acquire()
+    with pytest.raises(SchedulerLeaseHeld):
+        await _lease(env.clock, "host-c:3:boot3").acquire()
+
+
 async def test_status_reports_stale_lease(env):
     lease = _lease(env.clock, "host-a:1:boot1")
     await lease.acquire()
@@ -197,3 +282,37 @@ async def test_lease_row_lives_in_kv(env):
     await _lease(env.clock, "host-a:1:boot1").acquire()
     row = await db.fetchone("SELECT value FROM kv WHERE key=?", (LEASE_KEY,))
     assert row is not None
+
+
+async def test_app_survives_a_lease_held_elsewhere(env):
+    """A second process's lease must not kill the API/gateway of this one."""
+    import asyncio
+
+    from leo.core.app import LeoApp
+
+    # Another process owns the database's scheduler lease. The app uses the
+    # real clock, so the holder must too (the frozen test clock is in 2030,
+    # which the clock-skew guard would rightly treat as a bogus expiry).
+    await SchedulerLease(owner="host-b:2:boot2").acquire()
+
+    app = LeoApp(env.settings)
+    try:
+        await app.start_background(inbound=False)
+        # No scheduler loop, but the gateway/outbox loops (and the API serving
+        # them) are up: losing scheduling must not take the brain down.
+        assert app._scheduler_task is None
+        assert app._gateway_task is not None
+        assert app._outbox_sweep_task is not None
+    finally:
+        for task in (app._scheduler_task, app._gateway_task,
+                     app._outbox_sweep_task, app._inbound_task,
+                     app._resource_guard_task):
+            if task is not None:
+                task.cancel()
+        await asyncio.gather(
+            *[t for t in (app._scheduler_task, app._gateway_task,
+                          app._outbox_sweep_task, app._inbound_task,
+                          app._resource_guard_task) if t is not None],
+            return_exceptions=True,
+        )
+        await app.shutdown()

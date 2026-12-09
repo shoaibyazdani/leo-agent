@@ -15,7 +15,8 @@ its lease becomes reclaimable after a bounded TTL instead of blocking forever.
 This is a single-database guard, not a cluster membership service: it assumes
 every scheduler shares the same database file and roughly the same wall clock
 (SQLite itself is a single-host database). The owner id is
-``host:pid:boot`` so a reused pid after a reboot is still a different owner.
+``host:pid:boot:nonce``: the boot id separates a reused pid across reboots and
+the per-process nonce separates two processes that share a pid namespace.
 """
 
 from __future__ import annotations
@@ -23,6 +24,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import secrets
 import socket
 import time
 from contextlib import suppress
@@ -38,6 +40,14 @@ LEASE_KEY = "scheduler.lease"
 DEFAULT_LEASE_TTL_SECONDS = 30.0
 # Renew comfortably before expiry: three heartbeats fit in one TTL.
 HEARTBEAT_FRACTION = 3.0
+# A stored expiry further out than this is treated as a clock jump/corruption,
+# not as a live lease: honouring it could lock scheduling out for ages.
+MAX_FUTURE_EXPIRY_SECONDS = 3600.0
+# Renew once less than this fraction of the TTL remains (half, not every tick).
+RENEW_BELOW_FRACTION = 0.5
+
+# Unique per process: a pid alone can repeat inside a shared pid namespace.
+_PROCESS_NONCE = secrets.token_hex(4)
 
 
 def _boot_id() -> str:
@@ -63,13 +73,17 @@ def _boot_id() -> str:
 
 
 def owner_id() -> str:
-    """The identity written into the lease: host, pid and boot id."""
+    """The identity written into the lease: host, pid, boot id and nonce.
+
+    The nonce keeps two processes with the same pid (containers sharing a pid
+    namespace) from being mistaken for one another.
+    """
     host = ""
     try:
         host = socket.gethostname()
     except OSError:  # pragma: no cover - defensive
         host = "unknown"
-    return f"{host}:{os.getpid()}:{_boot_id()}"
+    return f"{host}:{os.getpid()}:{_boot_id()}:{_PROCESS_NONCE}"
 
 
 @dataclass(frozen=True)
@@ -185,7 +199,7 @@ class SchedulerLease:
             if (
                 current is not None
                 and current.owner != self.owner
-                and current.expires_at > now
+                and now < current.expires_at <= now + MAX_FUTURE_EXPIRY_SECONDS
             ):
                 raise SchedulerLeaseHeld(
                     current.owner,
@@ -215,7 +229,11 @@ class SchedulerLease:
         return int(getattr(cursor, "rowcount", 0) or 0) >= 1
 
     async def ensure_held(self) -> bool:
-        """Whether we may fire now: we own an unexpired lease, renewed here.
+        """Whether we may fire now, renewing only when the lease is getting old.
+
+        The check is read-only unless less than half the TTL remains, so a
+        once-a-second tick does not write the lease row every second; the
+        background heartbeat is what normally keeps it fresh.
 
         A lease that expired under us (a long stall, or a frozen process) is
         *not* renewed: another scheduler may already have taken it over, and
@@ -224,9 +242,12 @@ class SchedulerLease:
         current = await self.read()
         if current is None or current.owner != self.owner:
             return False
-        if current.expires_at <= self._epoch():
+        remaining = current.expires_at - self._epoch()
+        if remaining <= 0:
             self._lost = True
             return False
+        if remaining >= self.ttl_seconds * RENEW_BELOW_FRACTION:
+            return True
         return await self.renew()
 
     async def release(self) -> bool:

@@ -649,11 +649,16 @@ async def test_schedule_cron_loop_toggle_trigger_and_remove(registry, app):
 
 
 async def test_schedule_status_reports_the_lease_holder(registry, app):
-    """/schedule status is the operator view of the single-instance lease."""
+    """/schedule status is the operator overview: lease holder and schedules."""
     free = await call(registry, app, "/schedule status")
     assert free.status is CommandStatus.OK
     assert free.data["lease"]["held"] is False
     assert free.data["lease"]["owner"] is None
+    names = [item["name"] for item in free.data["schedules"]]
+
+    # Status must keep listing the schedules, not only the lease.
+    added = await call(registry, app, "/schedule add status-check 600 write report")
+    assert added.status is CommandStatus.OK
 
     await app.scheduler.start_lease()
     try:
@@ -662,11 +667,15 @@ async def test_schedule_status_reports_the_lease_holder(registry, app):
         assert held.data["lease"]["held"] is True
         assert held.data["lease"]["held_by_me"] is True
         assert "held by this process" in held.message
+        held_names = [item["name"] for item in held.data["schedules"]]
+        assert held_names == [*names, "status-check"]
+        assert f"{len(held_names)} schedules" in held.message
     finally:
         await app.scheduler.stop_lease()
 
     released = await call(registry, app, "/schedule status")
     assert released.data["lease"]["owner"] is None
+    assert [item["name"] for item in released.data["schedules"]] == [*names, "status-check"]
 
 
 async def test_schedule_remove_retires_pending_runs_and_accepts_the_id(registry, app):

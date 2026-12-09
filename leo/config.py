@@ -737,6 +737,10 @@ class AutomationConfig(BaseModel):
     recovery_on_startup: bool = True
     max_concurrent_tasks: int = 4
     default_task_timeout_seconds: int = 3600
+    # One scheduler per database by default. When another process holds the
+    # scheduler lease, ``False`` keeps the brain (gateway, outbox, dashboard)
+    # running without scheduling; ``True`` refuses to start at all.
+    require_lease: bool = False
     # Conditional scheduling guidance only. ``off`` removes the hint without
     # changing any tool, card or grant; ``create`` is an opt-in for a later
     # evaluation campaign and never bypasses consent.

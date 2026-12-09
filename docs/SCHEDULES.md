@@ -338,22 +338,27 @@ regressions:
 
 The scheduler fires jobs, so exactly one scheduler may run per database. On
 startup it takes a lease: one `kv` row (`scheduler.lease`) holding an owner id
-(`host:pid:boot-id`), the acquisition and heartbeat instants, and a numeric UTC
-expiry epoch. Acquisition is a `BEGIN IMMEDIATE` read-then-write, so two
-processes racing for the same lease cannot both win.
+(`host:pid:boot-id:nonce`), the acquisition and heartbeat instants, and a
+numeric UTC expiry epoch. Acquisition is a `BEGIN IMMEDIATE` read-then-write,
+so two processes racing for the same lease cannot both win. A stored expiry
+more than an hour in the future is treated as a clock jump and not honoured.
 
-A second scheduler on the same database is **refused** (clear message naming the
-holder and the remaining TTL) rather than running in standby. The holder
-renews the expiry every TTL/3 while it runs and deletes the row on a clean
-shutdown. A crashed holder stops renewing; after the TTL (default 30 s) its
-lease is stale and the next scheduler start takes it over, so a crash never
-blocks scheduling forever.
+A second scheduler on the same database does not schedule: by default the
+brain (gateway, outbox and API/dashboard) still starts and an explicit warning
+names the holder and the remaining TTL; with `automation.require_lease: true`
+startup is **refused** instead. The holder renews the expiry every TTL/3 while
+it runs (and, at most, once the remaining TTL drops below half) and deletes the
+row on a clean shutdown. A crashed holder stops renewing; after the TTL
+(default 30 s) its lease is stale and the next scheduler start takes it over,
+so a crash never blocks scheduling forever.
 
-The lease is checked on every tick: a holder that lost its lease (a long stall
-or a frozen process) fires nothing, because another process may already own it.
+The lease is checked on every tick **and every drain**: a holder that lost its
+lease (a long stall or a frozen process) fires nothing and dispatches or
+delivers nothing, because another process may already own it.
 `/schedule status` reports the holder, the time left, or a stale/reclaimable
-lease. This is a single-database guard, not cluster membership: it assumes
-schedulers share one SQLite file and roughly one wall clock.
+lease, plus the schedules it would fire. This is a single-database guard, not
+cluster membership: it assumes schedulers share one SQLite file and roughly
+one wall clock.
 
 ## Migration, rollback and replay
 
