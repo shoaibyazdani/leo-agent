@@ -356,6 +356,62 @@ documented down-migration: older code cannot read `kind=once` rows or the new
 approval-card columns. A feature flag alone is not a rollback. Mixed-version
 split gateways must not claim new schedule rows or present schedule cards.
 
+## Proactivity dial and briefing
+
+The dial is opt-in operator configuration in `automation.proactivity`:
+
+```yaml
+automation:
+  proactivity:
+    mode: normal            # off | important | normal | eager (optional)
+    quiet_hours: {start: "22:00", end: "07:00"}   # optional, local wall clock
+    timezone: Europe/Berlin # optional; defaults to the process clock's zone
+```
+
+An absent or empty block is the shipped default and changes nothing: every
+scheduled result is delivered exactly as before. `automation.proactive_mode`
+remains the model-guidance switch it always was (`off`/`offer`/`create`); the
+dial is a separate delivery decision and never grants or removes consent.
+Setting any dial field opts in; `mode` then defaults to `normal`.
+
+The modes form a ladder from quietest to loudest, applied to a terminal
+scheduled outcome:
+
+- `off`: only a result that needs the operator's decision is delivered.
+- `important`: a decision, or a job the operator marked `important`.
+- `normal`: meaningful changes; an unchanged outcome, a silent no-op and quiet
+  hours are suppressed.
+- `eager`: every completed result outside quiet hours.
+
+The "worth interrupting" gate (`leo/schedules/proactivity.py`) is consulted by
+the scheduled outcome adapter. It never suppresses a result that needs a
+decision (an approval wait, a blocking question, a non-completed status) or a
+result marked `important`. A `reminder` is treated as important because it is
+the operator's own sentence at the time they chose. Quiet hours never suppress
+a decision or an important result; they hold back `normal` and `eager`.
+
+Suppression stores a bounded SHA-256 fingerprint of `(status, normalized text)`
+in the schedule runtime kv (`proactivity_last_delivered`), never the text. A
+suppressed result does not overwrite the last delivered fingerprint, so a
+digest held back by quiet hours is still delivered once the window ends. The
+decision is written to the task's delivery metadata and every suppression
+leaves a durable `audit_log` row (`schedule.delivery_suppressed`) plus the
+existing delivery receipt path. Manual runs are never suppressed.
+
+`important` is an operator-only schedule field; the model cannot mark its own
+output important. `deliver` and `failure_deliver` are unchanged: the failure
+lane is never silenced by the dial.
+
+`/briefing create --sources <urls/paths/topics> [--cadence daily|weekdays|weekly|hourly]
+[--at 08:00] [--deliver home] [--name brief] [--prompt text] [--timezone tz]
+[--important]` is a template, not a new schedule kind. It builds ordinary
+`schedule_create` arguments: the prompt is a briefing prompt, the structured
+sources and cadence live in the schedule config (`briefing.sources`,
+`briefing.cadence`), and the job goes through the same proposal/consent path,
+tiers, delivery resolution and audit as any other schedule. The prompt stays
+editable with the ordinary update path; at run time any source added to the
+config after the prompt was written is appended to the brief.
+
 ## Verification limits
 
 - Playwright DOM tests assert literal rendering, all choices and lossless

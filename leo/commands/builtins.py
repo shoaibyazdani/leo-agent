@@ -3148,6 +3148,61 @@ async def schedule_command(ctx: CommandContext) -> CommandResult:
     raise ValueError(f"unknown /schedule subcommand {sub!r}; try list, add, cron, enable, disable, run, remove")
 
 
+async def briefing_command(ctx: CommandContext) -> CommandResult:
+    """Create an opt-in briefing through the ordinary schedule consent path."""
+    from ..schedules.briefing import BriefingError, BriefingRequest, briefing_create_arguments
+
+    sub = ctx.argv[0].lower() if ctx.argv else "help"
+    usage = (
+        "usage: /briefing create --sources <urls/paths/topics> "
+        "[--cadence daily|weekdays|weekly|hourly] [--at 08:00] "
+        "[--deliver home] [--name brief] [--prompt text] [--timezone tz] [--important]"
+    )
+    if sub in ("help", "usage"):
+        return _summary(ctx, "briefing", usage, {})
+    if sub not in ("create", "add", "new"):
+        raise ValueError(usage)
+    raw_sources = ctx.option("--sources", "--source", "-s")
+    if not raw_sources:
+        raise ValueError(usage)
+    try:
+        arguments = briefing_create_arguments(
+            BriefingRequest(
+                sources=raw_sources,
+                cadence=ctx.option("--cadence", default="daily") or "daily",
+                at=ctx.option("--at", default="08:00") or "08:00",
+                deliver=ctx.option("--deliver"),
+                name=ctx.option("--name"),
+                prompt=ctx.option("--prompt"),
+                important=ctx.has_flag("--important"),
+                timezone=ctx.option("--timezone"),
+            )
+        )
+    except BriefingError as exc:
+        raise ValueError(f"{exc.message} ({exc.code})") from None
+    service = _require_service(ctx, "schedule_service")
+    outcome = await service.create(
+        arguments, actor=ctx.actor, operator=_operator(ctx)
+    )
+    await _audit(
+        ctx,
+        "slash.briefing.create",
+        str(arguments.get("name") or "briefing"),
+        "briefing requested through the schedule consent path",
+        metadata={
+            "schedule_id": outcome.get("schedule_id"),
+            "status": outcome.get("status"),
+            "sources": arguments["briefing"]["sources"],
+        },
+    )
+    return _summary(
+        ctx,
+        "briefing",
+        str(outcome.get("message") or "Briefing requested"),
+        {"outcome": outcome, "arguments": arguments},
+    )
+
+
 async def loop_command(ctx: CommandContext) -> CommandResult:
     """Map /loop onto the durable scheduler, without claiming in-session loops."""
     scheduler = _require_service(ctx, "scheduler")
@@ -3716,6 +3771,12 @@ def register_builtins(registry: CommandRegistry | None = None) -> CommandRegistr
         "schedule", "Manage durable schedules (interval and cron-lite)",
         schedule_command, aliases=("cron", "schedules"),
         args_hint="[list|add <name> <seconds> <objective>|cron <name> <expr> <objective>|enable|disable|run|remove]",
+        category="automation", risk=RiskLevel.MEDIUM,
+    ))
+    registry.register(_spec(
+        "briefing", "Create an opt-in briefing/digest schedule through the consent path",
+        briefing_command,
+        args_hint="create --sources <urls/paths/topics> [--cadence daily] [--at 08:00] [--deliver home]",
         category="automation", risk=RiskLevel.MEDIUM,
     ))
     registry.register(_spec(
