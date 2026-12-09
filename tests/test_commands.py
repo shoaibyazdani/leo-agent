@@ -648,6 +648,27 @@ async def test_schedule_cron_loop_toggle_trigger_and_remove(registry, app):
     assert audit
 
 
+async def test_schedule_status_reports_the_lease_holder(registry, app):
+    """/schedule status is the operator view of the single-instance lease."""
+    free = await call(registry, app, "/schedule status")
+    assert free.status is CommandStatus.OK
+    assert free.data["lease"]["held"] is False
+    assert free.data["lease"]["owner"] is None
+
+    await app.scheduler.start_lease()
+    try:
+        held = await call(registry, app, "/schedule status")
+        assert held.status is CommandStatus.OK
+        assert held.data["lease"]["held"] is True
+        assert held.data["lease"]["held_by_me"] is True
+        assert "held by this process" in held.message
+    finally:
+        await app.scheduler.stop_lease()
+
+    released = await call(registry, app, "/schedule status")
+    assert released.data["lease"]["owner"] is None
+
+
 async def test_schedule_remove_retires_pending_runs_and_accepts_the_id(registry, app):
     """The undo line names the durable id; removing it retires queued runs."""
     added = await call(registry, app, "/schedule add undo-me 3600 check the queue")

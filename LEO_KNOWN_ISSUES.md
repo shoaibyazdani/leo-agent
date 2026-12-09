@@ -230,7 +230,11 @@ Details and evidence: deep research synthesis.
   (`cryptography`/`PyNaCl`), not installed by default.
 - Integration factory "isolation" is cooperative (restricted view, separate
   thread, timeout), not an OS-level sandbox.
-- Scheduler has no distributed lock; run one scheduler per database.
+- The scheduler holds a database-backed single-instance lease, so a second
+  scheduler on the same SQLite database is refused at startup (or fires
+  nothing if it loses the lease). It is not a distributed lock across separate
+  databases or hosts: run one scheduler per database. Run `/schedule status`
+  to see the current holder.
 - Recovery never replays workers by design; interrupted tasks become READY or
   BLOCKED for explicit continuation.
 - No Docker available, so OS-level sandboxing is not used; path/permission

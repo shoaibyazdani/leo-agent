@@ -3176,6 +3176,24 @@ async def schedule_command(ctx: CommandContext) -> CommandResult:
     if sub in ("list", "ls"):
         items = await scheduler.list_schedules()
         return _summary(ctx, "schedule", f"{len(items)} schedules", {"schedules": items})
+    if sub in ("status", "lease", "lock"):
+        # Which scheduler owns this database. A stale lease is reported as
+        # reclaimable rather than as a live holder.
+        lease = await scheduler.lease.status()
+        if lease["owner"] is None:
+            message = "scheduler lease: free (no scheduler has claimed this database)"
+        elif lease["held"]:
+            who = "this process" if lease["held_by_me"] else lease["owner"]
+            message = (
+                f"scheduler lease: held by {who} "
+                f"({lease['expires_in_seconds']:.0f}s left)"
+            )
+        else:
+            message = (
+                f"scheduler lease: stale lease from {lease['owner']} "
+                "(reclaimable on the next scheduler start)"
+            )
+        return _summary(ctx, "schedule", message, {"lease": lease})
     if sub in ("add", "create", "interval"):
         name = _schedule_name(ctx)
         seconds = ctx.require(2, "interval seconds")
@@ -3237,7 +3255,10 @@ async def schedule_command(ctx: CommandContext) -> CommandResult:
             f"Removed schedule {name} and retired its pending runs",
             {"deleted": name, **retired},
         )
-    raise ValueError(f"unknown /schedule subcommand {sub!r}; try list, add, cron, enable, disable, run, remove")
+    raise ValueError(
+        f"unknown /schedule subcommand {sub!r}; try list, status, add, cron, "
+        "enable, disable, run, remove"
+    )
 
 
 async def loop_command(ctx: CommandContext) -> CommandResult:

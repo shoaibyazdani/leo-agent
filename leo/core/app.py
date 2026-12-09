@@ -1206,6 +1206,10 @@ class LeoApp:
         # a normal scheduler job rather than a separate loop.
         await self._register_watcher_job()
         if self._scheduler_task is None or self._scheduler_task.done():
+            # One scheduler per database: take the lease first, so a second
+            # instance is refused with a clear error instead of double-firing
+            # the same jobs. A crash leaves the lease to expire by TTL.
+            await self.scheduler.start_lease()
             self._scheduler_task = asyncio.create_task(self._scheduler_loop(), name="leo-scheduler")
         if self._gateway_task is None or self._gateway_task.done():
             self._gateway_task = asyncio.create_task(self._gateway_loop(), name="leo-gateway-outbox")
@@ -1377,6 +1381,12 @@ class LeoApp:
         self._inbound_task = None
         self._scheduler_task = None
         self._resource_guard_task = None
+        # Release the scheduler lease only after its loop has stopped, and
+        # only on a clean shutdown: a crash leaves it to expire by TTL.
+        try:
+            await self.scheduler.stop_lease()
+        except Exception as exc:  # noqa: BLE001 - shutdown must not fail
+            _LOG.debug("scheduler lease release failed", extra={"error": str(exc)})
         self._heartbeat_tasks.clear()
         self._goal_tasks.clear()
         self._detach_self_evolution()
