@@ -272,10 +272,11 @@ class PreActionReview:
             and request.risk.value in self.tiers
         ):
             decision = await self._model_review(request)
-        if self._active or decision.verdict != "allow":
-            # Every real decision is audited; a disabled gate that passed the
-            # static checks is a pass-through, not a decision, and must not
-            # change the audit/metric stream of an existing deployment.
+        if self.enabled or decision.verdict == "deny":
+            # A real decision is audited. When the gate is disabled, an ask is
+            # left to the permission layer's own approval (already audited) and
+            # a clean pass is a pass-through: neither may change an existing
+            # deployment's audit/metric stream. A static deny is always kept.
             await self._record(request, decision)
         return decision
 
@@ -711,11 +712,12 @@ class PreActionReview:
     def _active(self) -> bool:
         """Whether the gate is doing real work in this deployment.
 
-        Disabled with no policy layer and a clean static pass is the shipped
-        default: recording that pass-through would spam audit/metric tables
-        and change an existing deployment's observability for nothing.
+        Disabled with a clean static pass is the shipped default: recording
+        that pass-through would spam audit/metric tables and change an
+        existing deployment's observability for nothing. The presence of the
+        policy layer does not activate the gate; only the operator switch does.
         """
-        return self.enabled or self._policy_module() is not None
+        return self.enabled
 
     def _now(self) -> datetime:
         clock = self._clock

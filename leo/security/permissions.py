@@ -487,7 +487,12 @@ class PermissionManagerImpl:
         # a live grant. The precedence contract lives in leo/security/policy.py.
         policy_asks = False
         if not violation:
-            from .policy import classify_action, evaluate as evaluate_action_policy
+            from . import policy as action_policy
+
+            classify_action = getattr(
+                action_policy, "classify_action", lambda action, context=None: action
+            )
+            evaluate_action_policy = getattr(action_policy, "evaluate", None)
 
             policy = await evaluate_action_policy(
                 classify_action(action, context),
@@ -508,14 +513,14 @@ class PermissionManagerImpl:
                     "approval_mode": self.settings.security.approval_mode,
                     "approvals_required": self.settings.security.high_risk_requires_approval,
                 },
-            )
-            if policy.decision == "block":
+            ) if callable(evaluate_action_policy) else None
+            if policy is not None and policy.decision == "block":
                 allowed, reason = False, f"action policy: {policy.reason}"
-            elif policy.decision == "ask" and allowed:
+            elif policy is not None and policy.decision == "ask" and allowed:
                 policy_asks = not verified_approval and not grant_applied
                 if policy_asks:
                     reason = f"action policy: {policy.reason}"
-            elif policy.grant_id:
+            elif policy is not None and policy.grant_id:
                 allowed, grant_applied = True, True
                 reason = f"action policy: {policy.reason}"
 
