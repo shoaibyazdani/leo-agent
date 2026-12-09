@@ -505,6 +505,29 @@ CREATE INDEX IF NOT EXISTS idx_metrics_name_ts ON metrics(name, ts);
 CREATE TABLE IF NOT EXISTS kv (
   key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL
 );
+
+-- Artifact Library: first-class records for generated outputs. The bytes stay
+-- on disk (never a database blob) and this row is the durable index over them:
+-- path, digest, preview kind, retention class and approval-bound sharing. The
+-- service confines ``path`` to allowed roots both when registering and when
+-- serving content, and only deletes files inside its managed artifact dir.
+CREATE TABLE IF NOT EXISTS artifacts (
+  id TEXT PRIMARY KEY, created_at TEXT NOT NULL, conversation_id TEXT,
+  task_id TEXT, tool_name TEXT, filename TEXT NOT NULL, mime TEXT NOT NULL,
+  path TEXT NOT NULL, size INTEGER NOT NULL DEFAULT 0, sha256 TEXT,
+  preview_kind TEXT, retention TEXT NOT NULL DEFAULT 'default',
+  shared_at TEXT, metadata TEXT NOT NULL DEFAULT '{}'
+);
+CREATE INDEX IF NOT EXISTS idx_artifacts_created ON artifacts(created_at);
+CREATE INDEX IF NOT EXISTS idx_artifacts_conversation ON artifacts(conversation_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_artifacts_task ON artifacts(task_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_artifacts_path ON artifacts(path);
+CREATE INDEX IF NOT EXISTS idx_artifacts_retention ON artifacts(retention, created_at);
+-- The service dedupes identical (path, digest) rows, and the partial unique
+-- index makes that hold under concurrent registrations too (legacy NULL
+-- digests stay allowed multiple times).
+CREATE UNIQUE INDEX IF NOT EXISTS uq_artifacts_path_digest
+  ON artifacts(path, sha256) WHERE sha256 IS NOT NULL;
 """
 
 # Execute schema statements one at a time instead of via ``executescript``.

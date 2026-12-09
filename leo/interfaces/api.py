@@ -2531,6 +2531,105 @@ async def agent_activity_summary(request: Request) -> dict[str, Any]:
         await activity.sync_agent_activity()
     return await activity.activity_summary()
 
+
+# --- Artifact Library (first-class generated outputs, approval-bound sharing) ---
+# Same middleware auth as every neighboring route. Records never carry the host
+# path to a client; content is served only after the stored path is re-confined.
+
+
+def _artifact_service() -> Any:
+    from ..artifacts import ArtifactService
+
+    app = get_app()
+    return ArtifactService(app.settings, permissions=app.permissions)
+
+
+@api.get("/artifacts")
+async def list_artifacts(
+    conversation_id: str | None = None,
+    task_id: str | None = None,
+    retention: str | None = None,
+    limit: int = 50,
+    offset: int = 0,
+) -> dict[str, Any]:
+    if offset < 0 or offset > 100_000:
+        raise HTTPException(400, "offset must be between 0 and 100000")
+    bounded = _positive_limit(limit, cap=200, default=50)
+    artifacts = await _artifact_service().list(
+        conversation_id=conversation_id,
+        task_id=task_id,
+        retention=retention,
+        limit=bounded,
+        offset=offset,
+    )
+    return {
+        "artifacts": artifacts,
+        "count": len(artifacts),
+        "limit": bounded,
+        "offset": offset,
+    }
+
+
+@api.get("/artifacts/{artifact_id}")
+async def get_artifact(artifact_id: str) -> dict[str, Any]:
+    artifact = await _artifact_service().get(artifact_id)
+    if artifact is None:
+        raise HTTPException(404, "artifact not found")
+    return {"artifact": artifact}
+
+
+@api.get("/artifacts/{artifact_id}/content")
+async def artifact_content(artifact_id: str) -> FileResponse:
+    service = _artifact_service()
+    record = await service.record(artifact_id)
+    if record is None:
+        raise HTTPException(404, "artifact not found")
+    # Re-check confinement, regular-file status, size and symlink swaps now:
+    # the row may be older or tampered with since registration.
+    path = service.resolve_content(record)
+    if path is None:
+        raise HTTPException(404, "artifact content unavailable")
+    return FileResponse(
+        path,
+        media_type=service.safe_mime(record),
+        filename=str(record.get("filename") or "artifact"),
+    )
+
+
+@api.delete("/artifacts/{artifact_id}")
+async def delete_artifact(artifact_id: str) -> dict[str, Any]:
+    result = await _artifact_service().delete(artifact_id)
+    if result is None:
+        raise HTTPException(404, "artifact not found")
+    return result
+
+
+@api.post("/artifacts/{artifact_id}/share")
+async def share_artifact(artifact_id: str, request: Request) -> dict[str, Any]:
+    from ..artifacts import ArtifactNotFound, ArtifactShareError
+
+    principal = str(getattr(request.state, "principal", "local") or "local")
+    try:
+        result = await _artifact_service().share(
+            artifact_id, actor=f"api:{principal}"
+        )
+    except ArtifactNotFound:
+        raise HTTPException(404, "artifact not found")
+    except ArtifactShareError as exc:
+        raise HTTPException(409, str(exc))
+    if not result.get("shared"):
+        raise HTTPException(
+            409,
+            detail={
+                "status": result.get("status", "pending_approval"),
+                "approval_id": result.get("approval_id"),
+                "artifact_id": artifact_id,
+                "message": "sharing requires operator approval; resolve the approval first",
+            },
+        )
+    return result
+
+
 _static = Path(__file__).parent / "static"
 if _static.exists():
     api.mount("/assets", StaticFiles(directory=_static), name="assets")
