@@ -744,6 +744,36 @@ class ResourceGuardConfig(BaseModel):
     cooldown_seconds: float = Field(default=1800.0, ge=0.0)
 
 
+class QuietHoursConfig(BaseModel):
+    """Operator quiet window, local wall clock; wraps midnight when start>end."""
+
+    start: str = "22:00"
+    end: str = "07:00"
+
+    @field_validator("start", "end")
+    @classmethod
+    def _validate_clock(cls, value: str) -> str:
+        try:
+            parsed = time.fromisoformat(value)
+        except ValueError as exc:
+            raise ValueError("quiet hours must be HH:MM") from exc
+        return parsed.strftime("%H:%M")
+
+
+class ProactivityConfig(BaseModel):
+    """Opt-in delivery dial for proactive schedule results.
+
+    Absent (or an empty block) keeps today's behavior: every scheduled result
+    is delivered and ``proactive_mode`` above remains the only proactivity
+    switch, governing model guidance. Setting any field opts in; see
+    docs/SCHEDULES.md for the mode ladder and the "worth interrupting" gate.
+    """
+
+    mode: Literal["off", "important", "normal", "eager"] | None = None
+    quiet_hours: QuietHoursConfig | None = None
+    timezone: str | None = None
+
+
 class AutomationConfig(BaseModel):
     tick_seconds: float = 1.0
     recovery_on_startup: bool = True
@@ -778,6 +808,9 @@ class AutomationConfig(BaseModel):
     bot_profiles: list[str] = Field(default_factory=list)
     local_conversations: list[str] = Field(default_factory=list)
     watcher: WatcherConfig = Field(default_factory=WatcherConfig)
+    # Opt-in proactivity dial for scheduled delivery. It never changes what a
+    # schedule runs, only whether a routine result is worth interrupting for.
+    proactivity: ProactivityConfig = Field(default_factory=ProactivityConfig)
 
 
 class ComputerConfig(BaseModel):

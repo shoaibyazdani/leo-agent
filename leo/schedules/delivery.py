@@ -213,6 +213,11 @@ class DeliveryPlan:
     unresolved: tuple[UnresolvedRoute, ...] = ()
     local_only: bool = False
     lane_note: str | None = None
+    # Set when the proactivity gate decided this result is not worth an
+    # interruption. It is not "nowhere": the destination exists, delivery was
+    # deliberately held back, and the reason is kept for the durable receipt.
+    suppressed: bool = False
+    suppression_reason: str | None = None
 
     @property
     def targets(self) -> tuple[DeliveryTarget, ...]:
@@ -239,7 +244,7 @@ class DeliveryPlan:
 
     @property
     def nowhere(self) -> bool:
-        return not self.routes and not self.local_only
+        return not self.routes and not self.local_only and not self.suppressed
 
     def audiences(self) -> tuple[str, ...]:
         seen: list[str] = []
@@ -249,6 +254,9 @@ class DeliveryPlan:
         return tuple(seen)
 
     def describe(self) -> str:
+        if self.suppressed:
+            reason = f" ({self.suppression_reason})" if self.suppression_reason else ""
+            return f"delivery suppressed by proactivity{reason}"
         if self.local_only:
             extra = [route.audience for route in self.routes if route.audience != "local history only"]
             return "local history only" + (f"; {', '.join(extra)}" if extra else "")
@@ -971,12 +979,30 @@ def task_delivery_plan(
     The second value says whether that lane was explicitly configured. An
     unconfigured failure lane follows the result targets, matching the compiler's
     preview; nowhere is returned honestly rather than replaced by a guess.
+
+    A proactivity suppression recorded on the payload by the scheduled outcome
+    gate holds back only the result lane: the failure lane is operator news and
+    is never silenced here.
     """
     data = payload if isinstance(payload, Mapping) else {}
     result = data.get("delivery")
     failure = data.get("failure_delivery")
     explicit = bool(failure) if lane == "failure" else True
     value = failure if lane == "failure" and failure else result
+    if lane == "result":
+        from .proactivity import suppression_from_payload
+
+        suppression = suppression_from_payload(data)
+        if suppression is not None:
+            return (
+                DeliveryPlan(
+                    raw="",
+                    lane=lane,
+                    suppressed=True,
+                    suppression_reason=suppression["reason"],
+                ),
+                explicit,
+            )
     plan = (resolver or DeliveryResolver()).resolve_stored(value, lane=lane)
     return plan, explicit
 

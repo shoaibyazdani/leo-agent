@@ -27,6 +27,15 @@ from .. import db
 from ..logging import get_logger
 from .clock import Clock, SystemClock
 from .monitor import BASELINE_KEY, Monitor, MonitorError, MonitorResult
+from .proactivity import (
+    FINGERPRINT_KEY,
+    MARKER_KEY,
+    ProactivityPolicy,
+    fingerprint_record,
+    marker_for,
+    stored_fingerprint,
+    worth_interrupting,
+)
 from .scan import scan_text
 from .script_runner import ScriptExecutionError, ScriptResult, ScriptRunner
 from .store import ScheduleStore
@@ -508,6 +517,15 @@ class ScheduleExecution:
             parts.append(f"{heading}\n\n{body}")
         if skill_blocks:
             parts.append(f"{skill_heading}\n\n" + "\n\n".join(skill_blocks))
+        briefing = payload.get("briefing")
+        if isinstance(briefing, Mapping):
+            from .briefing import briefing_sources_block
+
+            block = briefing_sources_block(
+                str(payload.get("prompt") or ""), briefing.get("sources") or []
+            )
+            if block:
+                parts.append(block)
         # Nightly self-review is written without a card; the next scheduled run
         # carries a bounded copy so the finding is actually surfaced to the user.
         try:
@@ -619,6 +637,16 @@ class ScheduleExecution:
         text: str,
     ) -> None:
         payload, execution = self._task_payload(task, context)
+        # The proactivity gate runs for every terminal outcome, not only for
+        # jobs with a session note: it decides whether this result is worth an
+        # interruption and records that decision in the delivery metadata.
+        await self._apply_proactivity_gate(
+            task=task,
+            payload=payload,
+            execution=execution,
+            status=status,
+            text=text,
+        )
         if not execution.get("attach_to_session"):
             return
         schedule_id = str(
@@ -636,6 +664,136 @@ class ScheduleExecution:
             status=status,
             text=text,
             clock=self.clock,
+        )
+
+    # ------------------------------------------------------------------
+    # Proactivity gate
+    # ------------------------------------------------------------------
+    async def _apply_proactivity_gate(
+        self,
+        *,
+        task: Any,
+        payload: Mapping[str, Any],
+        execution: Mapping[str, Any],
+        status: str,
+        text: str,
+    ) -> None:
+        """Decide whether this outcome may interrupt, and record the answer.
+
+        The decision is written into ``task.metadata["schedule_payload"]`` as a
+        bounded marker; :func:`leo.schedules.delivery.task_delivery_plan` reads
+        it and holds external delivery back. The last *delivered* fingerprint
+        lives in the schedule runtime kv, so a result suppressed by quiet hours
+        is still delivered later. A suppressed result always leaves a durable
+        audit row. Nothing here may fail the run.
+        """
+        try:
+            policy = ProactivityPolicy.from_settings(self.settings)
+            if not policy.configured:
+                # Absent dial = legacy behavior: no marker, no kv, no audit.
+                return
+            metadata = getattr(task, "metadata", None)
+            metadata = metadata if isinstance(metadata, Mapping) else {}
+            if metadata.get("manual_run"):
+                # An operator explicitly asked for this run; deliver it.
+                return
+            schedule_id = str(
+                metadata.get("schedule_id") or payload.get("__schedule_id") or ""
+            )
+            if not schedule_id:
+                return
+            previous = stored_fingerprint(
+                await self.store.runtime_get(schedule_id, FINGERPRINT_KEY)
+            )
+            # A reminder is the operator's own sentence at the time they chose;
+            # it is never routine agent noise. The adapter choice is durable
+            # payload state, not a guess about the text.
+            important = bool(execution.get("important")) or select_adapter(
+                payload
+            ) == "reminder"
+            now = self.clock.now()
+            decision = worth_interrupting(
+                policy=policy,
+                status=status,
+                text=text,
+                previous_fingerprint=previous,
+                important=important,
+                now=now,
+            )
+            await self._record_proactivity_decision(
+                task=task,
+                schedule_id=schedule_id,
+                name=str(payload.get("name") or metadata.get("schedule") or schedule_id),
+                decision=decision,
+                now=now,
+                chars=len(str(text or "")),
+            )
+        except Exception as exc:  # noqa: BLE001 - the dial never breaks a run
+            _LOG.warning(
+                "proactivity gate failed", extra={
+                    "task_id": getattr(task, "id", None),
+                    "error": f"{type(exc).__name__}: {exc}"[:200],
+                },
+            )
+
+    async def _record_proactivity_decision(
+        self,
+        *,
+        task: Any,
+        schedule_id: str,
+        name: str,
+        decision: Any,
+        now: datetime,
+        chars: int,
+    ) -> None:
+        task_id = str(getattr(task, "id", "") or "")
+        marker = marker_for(decision)
+        if decision.deliver:
+            await self.store.runtime_set(
+                schedule_id, FINGERPRINT_KEY, fingerprint_record(decision, at=now, chars=chars)
+            )
+            if task_id:
+                # A retried occurrence that now delivers clears an earlier
+                # suppression marker; redelivery must follow the latest truth.
+                await db.execute(
+                    "UPDATE tasks SET metadata=json_remove(metadata, ?) WHERE id=?",
+                    (f"$.schedule_payload.{MARKER_KEY}", task_id),
+                )
+            return
+        if task_id:
+            await db.execute(
+                "UPDATE tasks SET metadata=json_set(metadata, ?, json(?)) WHERE id=?",
+                (
+                    f"$.schedule_payload.{MARKER_KEY}",
+                    json.dumps(marker, ensure_ascii=False),
+                    task_id,
+                ),
+            )
+        metadata = getattr(task, "metadata", None)
+        if isinstance(metadata, dict):
+            stored = metadata.get("schedule_payload")
+            if isinstance(stored, dict):
+                stored[MARKER_KEY] = marker
+        await db.execute(
+            "INSERT INTO audit_log(ts,actor,action,resource,risk,decision,reason,metadata) "
+            "VALUES(?,?,?,?,?,?,?,?)",
+            (
+                now.isoformat(),
+                f"schedule:{schedule_id}",
+                "schedule.delivery_suppressed",
+                name[:160],
+                "low",
+                "suppressed",
+                decision.reason,
+                json.dumps(
+                    {
+                        "schedule_id": schedule_id,
+                        "task_id": task_id or None,
+                        "digest": decision.fingerprint[:16],
+                    },
+                    ensure_ascii=False,
+                ),
+            ),
         )
 
     # ------------------------------------------------------------------
