@@ -331,6 +331,62 @@ def test_capability_fingerprint_tracks_each_dimension() -> None:
     assert fingerprint_raises(both, one) is False
 
 
+def test_any_tool_scope_substitution_asks_again() -> None:
+    from leo.schedules.tiers import capability_fingerprint, fingerprint_raises
+
+    mcp = capability_fingerprint(
+        _spec(execution=ExecutionSpec(enabled_toolsets=["mcp_late_tool"]))
+    )
+    inherited = capability_fingerprint(
+        _spec(execution=ExecutionSpec(enabled_toolsets=None))
+    )
+    write = capability_fingerprint(
+        _spec(execution=ExecutionSpec(enabled_toolsets=["filesystem"]))
+    )
+    read_only = capability_fingerprint(
+        _spec(execution=ExecutionSpec(enabled_toolsets=["search"]))
+    )
+    assert mcp["tools"] == "mcp"
+    assert inherited["tools"] == "inherited"
+    assert write["tools"] == "write"
+    assert read_only["tools"] == "read_only"
+    # Inheriting is the whole agent scope, MCP included.
+    assert fingerprint_raises(mcp, inherited) is True
+    # Both directions of an MCP/write swap, and even a narrowing, ask again:
+    # the scopes are different capabilities, not an ordered quantity.
+    assert fingerprint_raises(mcp, write) is True
+    assert fingerprint_raises(write, mcp) is True
+    assert fingerprint_raises(mcp, read_only) is True
+    assert fingerprint_raises(read_only, mcp) is True
+    # An unchanged scope does not.
+    assert fingerprint_raises(mcp, mcp) is False
+
+
+def test_monitor_retargets_and_script_path_case_are_visible() -> None:
+    from leo.schedules.tiers import capability_fingerprint, fingerprint_raises
+
+    url_a = capability_fingerprint(
+        _spec(execution=ExecutionSpec(
+            enabled_toolsets=[], monitor="https://a.example/feed",
+        ))
+    )
+    url_b = capability_fingerprint(
+        _spec(execution=ExecutionSpec(
+            enabled_toolsets=[], monitor="https://b.example/feed",
+        ))
+    )
+    assert url_a["monitor"].startswith("url:")
+    assert fingerprint_raises(url_a, url_b) is True
+
+    upper = capability_fingerprint(
+        _spec(execution=ExecutionSpec(enabled_toolsets=[], script="/opt/Mon.sh"))
+    )
+    lower = capability_fingerprint(
+        _spec(execution=ExecutionSpec(enabled_toolsets=[], script="/opt/mon.sh"))
+    )
+    assert upper["script"] != lower["script"]
+
+
 def test_internal_principal_matches_a_namespace_not_a_bare_prefix() -> None:
     from leo.contracts import is_internal_principal
 

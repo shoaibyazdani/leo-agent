@@ -175,7 +175,10 @@ schedule at create/update, so an edit is compared with the consent that was
 actually given, not with a tier recomputed under today's turn. A row that
 predates this record is compared conservatively: its known structural
 dimensions are read from the row, and delivery is treated as local so an
-unknown destination can never hide a raise.
+unknown destination can never hide a raise. Rows consented before the
+current fingerprint literals (older `url`/`script`/`yes` values or ranked tool
+scopes) will spuriously raise on their first edit after the upgrade: one extra
+card, fail-closed, and the edit records the new fingerprint.
 
 Removal (`/schedule remove` and the service delete path) is limited to the
 trusted operator, or to the caller who owns the schedule (`created_by` equals

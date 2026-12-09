@@ -346,11 +346,13 @@ def capability_fingerprint(
     mcp_server_names = frozenset(str(item).lower() for item in mcp_servers)
     read_only = frozenset(str(item).lower() for item in read_only_toolsets)
     execution = spec.execution
-    monitor = str(execution.monitor or "").strip().lower()
+    # Case is preserved: a script path is case-sensitive on many filesystems,
+    # and a URL's path can be too. Only the scheme test is case-insensitive.
+    monitor = str(execution.monitor or "").strip()
     if not monitor:
         monitor_kind = "none"
-    elif monitor.startswith(("http://", "https://")):
-        monitor_kind = "url"
+    elif monitor.lower().startswith(("http://", "https://")):
+        monitor_kind = f"url:{monitor}"
     else:
         # A monitor script is a subprocess with LEO's OS privileges - a
         # different capability class than an HTTP fetch, and its path is part
@@ -387,15 +389,17 @@ def capability_fingerprint(
 # capable (err low, never high).
 _CAPABILITY_RANK: dict[str, dict[str, int]] = {
     "no_agent": {"no": 0, "yes": 1},
-    # An inherited scope is the agent's whole toolset (MCP included), so it is
-    # ranked above an explicit write-capable list.
-    "tools": {"read_only": 0, "write": 1, "inherited": 2, "mcp": 3},
     "pin": {"no": 0, "yes": 1},
 }
 # Source dimensions compare by value: any change to a different non-none
 # source (url -> script, script:a -> script:b) raises; dropping to none does
 # not.
 _SOURCE_DIMENSIONS = frozenset({"script", "monitor"})
+# Tool scope is a substituted identity, not an ordered quantity: write and MCP
+# lists can each do things the other cannot, and an inherited scope can do
+# everything. Any change of scope (even read_only -> mcp or mcp -> read_only)
+# asks again, so no swap is silent.
+_SCOPE_DIMENSIONS = frozenset({"tools"})
 # Delivery lanes compare as identity sets: adding a destination raises, an
 # unchanged or narrower lane does not.
 _DELIVERY_DIMENSIONS = frozenset({"delivery", "failure_delivery"})
@@ -423,6 +427,9 @@ def fingerprint_raises(
         before = str(before_all.get(key) or "none")
         after = str(after_all.get(key) or "none")
         if after != before and after != "none":
+            return True
+    for key in _SCOPE_DIMENSIONS:
+        if str(before_all.get(key) or "") != str(after_all.get(key) or ""):
             return True
     for key, ranks in _CAPABILITY_RANK.items():
         before = ranks.get(str(before_all.get(key) or ""), 0)
