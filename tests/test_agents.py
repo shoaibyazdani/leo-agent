@@ -700,6 +700,76 @@ async def test_negative_context_depth_cannot_bypass_limit(engine):
     assert seen == [0]  # root clamped to 0; its child at depth 1 is blocked
 
 
+async def test_two_level_delegation_records_the_real_tool_depth(scoped_engine):
+    """A subagent's tool call carries its own nesting depth, not one more.
+
+    Semantics: ``agent_depth`` is the number of delegations above the agent
+    that issued the call -- 1 for a first-level child, 2 for its child -- and
+    it is copied onto every ToolCall via TurnContext.tool_fields().
+    """
+    from leo.contracts import ToolCall, ToolSpec, TurnContext, turn_context
+
+    env = scoped_engine
+    depths: dict[str, int] = {}
+
+    async def probe(args, ctx):
+        return {"seen": ctx.get("agent_depth")}
+
+    env.executor.registry.register(
+        ToolSpec(name="depth_probe", description="probe", category="utility"), probe
+    )
+
+    async def grandchild(objective, context):
+        # What an agent's tool call sees in production: the turn fields are
+        # copied onto the call, and the engine sets the turn's depth.
+        fields = TurnContext(
+            principal="chat", source="agent", agent_depth=context["depth"],
+        ).tool_fields()
+        await env.executor.execute(
+            ToolCall(
+                name="depth_probe", arguments={}, actor="agent:leaf",
+                **{k: v for k, v in fields.items() if k != "agent_depth"},
+                agent_depth=context["depth"],
+            )
+        )
+        return {"output": "leaf", "evidence": evidence("leaf")}
+
+    async def child(objective, context):
+        # context["depth"] is this agent's own depth: 0 for the root the human
+        # started, so the tool depth below is exactly that, not that plus one.
+        depths["child"] = context["depth"]
+        await context["delegate"]("grandchild work", agent_id="leaf")
+        return {"output": "child", "evidence": evidence("child")}
+
+    for agent_id in ("child", "leaf"):
+        await env.registry.register(
+            AgentSpec(
+                id=agent_id, name=agent_id.title(), purpose="depth probe",
+                tool_permissions=["utility"], capabilities=["delegation"],
+            ),
+            replace=True,
+        )
+    env.engine.set_handler("leaf", grandchild)
+    env.engine.set_handler("child", child)
+
+    captured: list[int] = []
+    original_execute = env.executor.execute
+
+    async def recording_execute(call, *args, **kwargs):
+        if call.name == "depth_probe":
+            captured.append(int(getattr(call, "agent_depth", 0) or 0))
+        return await original_execute(call, *args, **kwargs)
+
+    env.executor.execute = recording_execute
+    result = await env.engine.delegate("root work", agent_id="child")
+    assert result.success, result.error
+    # Context depth is the depth of the run that delegated: the root child gets
+    # 0, its grandchild's handler gets 1, so the grandchild's tool call carries
+    # agent_depth 1 -- never 2, which the old +1 would have reported.
+    assert depths["child"] == 0
+    assert captured == [1]
+
+
 # ----------------------------------------------------------------------
 # Final verification fixes: tool rounds, concrete evidence, capability routing
 # ----------------------------------------------------------------------

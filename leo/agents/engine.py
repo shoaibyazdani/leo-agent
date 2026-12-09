@@ -907,6 +907,8 @@ class AgentEngine:
                     if key not in RESERVED_DELEGATION_KEYS
                 },
                 "correlation_id": correlation_id,
+                # Delegations above this agent: 0 at the top level, 1 for its
+                # child. Tool calls made by this agent carry the same value.
                 "depth": depth,
                 "shared_state": shared,
                 "task_id": actual_task_id,
@@ -1288,15 +1290,19 @@ class AgentEngine:
             # Record the real nesting depth on the call. A tool that must not
             # run from a subagent reads this trusted field instead of inferring
             # delegation from a principal (which a child inherits unchanged).
+            # ``depth`` counts delegations above this agent: the top-level run a
+            # human started has depth 0, its child 1, its grandchild 2. The tool
+            # call belongs to this agent, so it carries exactly that depth --
+            # adding one here would report a first-level child as depth 2.
             try:
-                parent_depth = int((context or {}).get("depth", 0) or 0)
+                nesting = int((context or {}).get("depth", 0) or 0)
             except (TypeError, ValueError):
-                parent_depth = 0
+                nesting = 0
             nested_provenance = {
                 "source": nested_source,
                 "origin": f"agent:{spec.id}",
                 "principal": getattr(turn, "principal", None) if turn else None,
-                "agent_depth": max(0, parent_depth) + 1,
+                "agent_depth": max(0, nesting),
                 "conversation_id": (
                     getattr(turn, "conversation_id", None) if turn else None
                 ),

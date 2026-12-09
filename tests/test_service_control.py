@@ -122,7 +122,10 @@ def test_systemd_status_inactive_has_no_pid() -> None:
     snap = service_control.status(FakeSystemd(active=False), platform="linux")
     assert snap.running is False
     assert snap.pid is None
-    assert snap.version is None
+    # The version is the asking process's, labelled as such -- never claimed
+    # to be the (not running) service's own.
+    assert snap.version == service_control.__version__
+    assert snap.as_dict()["version_source"] == "client"
 
 
 def test_launchd_status_reports_pid() -> None:
@@ -145,6 +148,40 @@ def test_logs_clamps_line_count() -> None:
     service_control.logs(10**6, fake, platform="linux")
     journal = next(call for call in fake.calls if call[0] == "journalctl")
     assert journal[journal.index("-n") + 1] == str(service_control.MAX_LOG_LINES)
+
+
+def test_launchd_logs_tail_each_file_separately_and_merge_by_mtime(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import os
+
+    out_log = tmp_path / "serve.log"
+    err_log = tmp_path / "serve.err.log"
+    out_log.write_text("out 1\nout 2\n", encoding="utf-8")
+    err_log.write_text("err 1\nerr 2\n", encoding="utf-8")
+    # The error log was written more recently, so its lines come last.
+    os.utime(out_log, (1_000_000, 1_000_000))
+    os.utime(err_log, (2_000_000, 2_000_000))
+    monkeypatch.setattr(
+        service_control, "_launchd_log_paths", lambda: [str(out_log), str(err_log)]
+    )
+
+    calls: list[list[str]] = []
+
+    def runner(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess:
+        calls.append(list(argv))
+        path = argv[-1]
+        with open(path, encoding="utf-8") as handle:
+            body = handle.read()
+        return _completed(argv, stdout=body)
+
+    result = service_control.logs(10, runner, platform="darwin")
+    # One tail per file: never two files in one call, which would interleave
+    # them with no timestamp to restore the order.
+    assert len(calls) == 2
+    assert all(call[0] == "tail" and len([a for a in call if a.endswith(".log")]) == 1 for call in calls)
+    assert [call[-1] for call in calls] == [str(out_log), str(err_log)]
+    assert result["lines"] == ["out 1", "out 2", "err 1", "err 2"]
 
 
 # --------------------------------------------------------------------------- restart
@@ -203,6 +240,71 @@ def test_launchd_restart_uses_kill_then_kickstart() -> None:
     verbs = [call[1] for call in fake.calls if call[0] == "launchctl"]
     assert "kill" in verbs and "kickstart" in verbs
     assert verbs.index("kill") < verbs.index("kickstart")
+
+
+class CrashLoopSystemd(FakeSystemd):
+    """`start` succeeds but the unit never stays up (a crash loop)."""
+
+    def __call__(self, argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess:
+        done = super().__call__(argv, **kwargs)
+        argv = list(argv)
+        if argv[:3] == ["systemctl", "--user", "start"]:
+            self.active = False  # started, then died before the next status
+        return done
+
+
+def test_restart_is_not_reported_when_the_unit_crash_loops() -> None:
+    fake = CrashLoopSystemd(pid=10)
+    report = service_control.restart(
+        fake, platform="linux", sleeper=_noop_sleep, clock=lambda: 0.0,
+        settle_timeout=0.0,
+    )
+    # `systemctl start` returned 0, but the service is not running: that is
+    # not a restart, and the report says why instead of claiming success.
+    assert report["restarted"] is False
+    assert report["running"] is False
+    assert "not running" in report["error"]
+    assert report["detail"] == "inactive"
+
+
+class StopFailsAfterKilling(FakeSystemd):
+    """`stop` reports an error even though the process was actually killed."""
+
+    def __call__(self, argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess:
+        done = super().__call__(argv, **kwargs)
+        argv = list(argv)
+        if argv[:3] == ["systemctl", "--user", "stop"]:
+            self.active = False  # the stop did take effect...
+            return _completed(argv, code=1, stderr="stop timed out")  # ...but errored
+        return done
+
+
+def test_failed_stop_tries_to_start_the_service_again() -> None:
+    fake = StopFailsAfterKilling(pid=10)
+    report = service_control.restart(
+        fake, platform="linux", sleeper=_noop_sleep, clock=lambda: 0.0
+    )
+    assert report["restarted"] is False
+    assert report["restart_aborted"] is True
+    assert "stop timed out" in report["error"]
+    # Availability is no worse than before: the service that the stop left
+    # down was started again and is running.
+    assert report["started_again"] is True
+    assert report["running"] is True
+    verbs = [call[2] for call in fake.calls if call[:2] == ["systemctl", "--user"]]
+    assert verbs.count("start") == 1
+
+
+def test_failed_stop_and_failed_recovery_says_so() -> None:
+    def runner(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess:
+        if argv[:3] == ["systemctl", "--user", "show"]:
+            return _completed(argv, stdout="ActiveState=inactive\nMainPID=0\n")
+        return _completed(argv, code=1, stderr="access denied")
+
+    report = service_control.restart(runner, platform="linux", sleeper=_noop_sleep)
+    assert report["restart_aborted"] is True
+    assert report["started_again"] is False
+    assert "access denied" in report["error"]
 
 
 def test_restart_without_a_service_manager_is_truthful() -> None:

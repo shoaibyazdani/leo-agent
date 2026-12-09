@@ -33,6 +33,9 @@ DEFAULT_LAUNCHD_LABEL = "com.leo.agent"
 # Bounded, not endless: a stop that never completes must return an honest
 # failure instead of hanging the chat turn that asked for it.
 DEFAULT_STOP_TIMEOUT_SECONDS = 20.0
+# How long a started unit gets to actually stay up before a restart is
+# reported as failed (a crash loop exits cleanly from `systemctl start`).
+DEFAULT_SETTLE_TIMEOUT_SECONDS = 5.0
 DEFAULT_POLL_SECONDS = 0.5
 
 Runner = Callable[..., "subprocess.CompletedProcess[str]"]
@@ -57,12 +60,17 @@ class ServiceSnapshot:
     pid: int | None = None
     uptime_seconds: float | None = None
     started_at: str | None = None
+    # The asking process's version; the supervisor cannot report the running
+    # unit's, so this is never presented as the service's own.
     version: str | None = None
     detail: str = ""
     extra: dict[str, Any] = field(default_factory=dict)
 
     def as_dict(self) -> dict[str, Any]:
+        # ``version`` is this process's version unless version_source says the
+        # running service reported its own (see status()).
         return {
+            **self.extra,
             "manager": self.manager,
             "name": self.name,
             "running": self.running,
@@ -70,8 +78,10 @@ class ServiceSnapshot:
             "uptime_seconds": self.uptime_seconds,
             "started_at": self.started_at,
             "version": self.version,
+            # "client" when the version came from the asking process, not the
+            # running service (see status()).
+            "version_source": self.extra.get("version_source"),
             "detail": self.detail,
-            **self.extra,
         }
 
 
@@ -216,7 +226,7 @@ def _status_systemd(runner: Runner, target: ServiceTarget) -> ServiceSnapshot:
             datetime.fromtimestamp(started, timezone.utc).isoformat()
             if started is not None else None
         ),
-        version=__version__ if running else None,
+        version=__version__,
         detail=state or "unknown",
         extra={"restarts": props.get("NRestarts", "")},
     )
@@ -256,7 +266,7 @@ def _status_launchd(runner: Runner, target: ServiceTarget) -> ServiceSnapshot:
         pid=pid,
         uptime_seconds=uptime,
         started_at=None,
-        version=__version__ if pid is not None else None,
+        version=__version__,
         detail="running" if pid is not None else "loaded, not running",
         extra={"last_exit_status": fields.get("LastExitStatus", "")},
     )
@@ -281,17 +291,28 @@ def _process_uptime(pid: int) -> float | None:
 
 
 def status(runner: Runner | None = None, *, platform: str | None = None) -> ServiceSnapshot:
-    """Observe the service: running state, pid, uptime and version."""
+    """Observe the service: running state, pid, uptime and version.
+
+    ``version`` is always the version of the process that asked -- this one --
+    and is labelled as such in ``extra["version_source"]``. The supervisor does
+    not expose the running unit's package version, so claiming a running
+    service's version from here would be a guess: after an upgrade the unit may
+    still run the old code. ``started_at``/``uptime_seconds`` are the running
+    service's own facts, read from the supervisor.
+    """
     run = runner or subprocess.run
     target = resolve_target(platform)
     if target.manager == "systemd":
-        return _status_systemd(run, target)
-    if target.manager == "launchd":
-        return _status_launchd(run, target)
-    return ServiceSnapshot(
-        manager="none", name="", running=False,
-        detail=f"no service manager on {platform or sys.platform}",
-    )
+        snapshot = _status_systemd(run, target)
+    elif target.manager == "launchd":
+        snapshot = _status_launchd(run, target)
+    else:
+        return ServiceSnapshot(
+            manager="none", name="", running=False,
+            detail=f"no service manager on {platform or sys.platform}",
+        )
+    snapshot.extra = {**snapshot.extra, "version_source": "client"}
+    return snapshot
 
 
 # ---------------------------------------------------------------------------
@@ -322,21 +343,40 @@ def _launchd_log_paths() -> list[str]:
 def _launchd_logs(runner: Runner, lines: int) -> dict[str, Any]:
     from pathlib import Path
 
-    # The LaunchAgent writes to fixed files (see onboarding_wizard); tail the
-    # error log first because a crash loop shows up there.
-    paths = [path for path in _launchd_log_paths() if Path(path).is_file()]
-    if not paths:
+    # The LaunchAgent writes to fixed files (see onboarding_wizard): stdout in
+    # serve.log, stderr in serve.err.log. Tailing both in one `tail` call
+    # interleaves them without any timestamp to restore the real order, so each
+    # file is tailed on its own and the chunks are merged by file mtime -- the
+    # most recently written file's lines come last. Within one file the order
+    # is exact; across files it is only as good as the mtime.
+    existing = [
+        Path(path) for path in _launchd_log_paths() if Path(path).is_file()
+    ]
+    if not existing:
         return {
             "manager": "launchd", "name": _launchd_label(), "lines": [],
             "error": "no LaunchAgent log files found",
         }
-    done = _run(["tail", "-n", str(lines), *paths], runner)
+    existing.sort(key=lambda path: path.stat().st_mtime)
+    merged: list[str] = []
+    errors: list[str] = []
+    returncode = 0
+    for path in existing:
+        done = _run(["tail", "-n", str(lines), str(path)], runner)
+        returncode = returncode or done.returncode
+        if done.returncode != 0:
+            errors.append(_text(done.stderr).strip() or f"tail failed for {path.name}")
+            continue
+        merged.extend(_text(done.stdout).splitlines())
     return {
         "manager": "launchd",
         "name": _launchd_label(),
-        "lines": _text(done.stdout).splitlines()[-lines:],
-        "returncode": done.returncode,
-        "error": _text(done.stderr).strip() or None,
+        # The whole merged window is bounded by the caller's line count: keep
+        # the most recent lines, which come from the most recently written file.
+        "lines": merged[-lines:],
+        "files": [str(path) for path in existing],
+        "returncode": returncode,
+        "error": "; ".join(errors) or None,
     }
 
 
@@ -406,16 +446,20 @@ def restart(
     *,
     platform: str | None = None,
     stop_timeout: float = DEFAULT_STOP_TIMEOUT_SECONDS,
+    settle_timeout: float = DEFAULT_SETTLE_TIMEOUT_SECONDS,
     poll_seconds: float = DEFAULT_POLL_SECONDS,
     sleeper: Callable[[float], None] = time.sleep,
     clock: Callable[[], float] = time.monotonic,
 ) -> dict[str, Any]:
     """Gracefully restart the service: stop, wait (bounded), then start.
 
-    Returns a report naming whether the stop was observed, whether the start
-    succeeded and -- read back from the supervisor, not assumed -- the new pid
-    and version. If the process is still alive after ``stop_timeout`` the
-    restart is abandoned rather than starting a second copy.
+    Returns a report naming whether the stop was observed, whether the service
+    actually came back and -- read back from the supervisor, not assumed -- the
+    new pid and version. A start that only asked the supervisor to start is not
+    a restart: if the unit is not running afterwards (a crash loop, a failed
+    exec) the report says ``restarted: False`` with the reason. If the process
+    is still alive after ``stop_timeout`` the restart is abandoned rather than
+    starting a second copy.
     """
     run = runner or subprocess.run
     target = resolve_target(platform)
@@ -430,9 +474,20 @@ def restart(
     else:
         stop_ok, stop_detail = _stop_launchd(run, target, stop_timeout)
     if not stop_ok:
+        # The stop request itself failed. The service may have been left
+        # stopped anyway (a partial stop, a supervisor error after killing it),
+        # so making the error path safe is the same work as making it available:
+        # ask the supervisor to start it and report whether it came back.
+        start_ok, start_detail = _start(run, target)
+        recovered = status(run, platform=platform) if start_ok else None
         return {
             "manager": target.manager, "name": target.name, "restarted": False,
             "error": stop_detail, "before_pid": before.pid,
+            "restart_aborted": True,
+            "started_again": bool(start_ok and recovered is not None and recovered.running),
+            "start_detail": start_detail,
+            "running": bool(recovered.running) if recovered is not None else None,
+            "pid": recovered.pid if recovered is not None else None,
         }
     started_waiting = clock()
     deadline = started_waiting + max(0.0, stop_timeout)
@@ -455,15 +510,28 @@ def restart(
             "before_pid": before.pid, "still_pid": still.pid,
             "waited_seconds": round(clock() - started_waiting, 1),
         }
-    if target.manager == "systemd":
-        start_ok, start_detail = _start_systemd(run, target)
+    start_ok, start_detail = _start(run, target)
+    # A successful `systemctl start` only means the job was queued: a unit that
+    # crash-loops returns 0 and then dies. Give it a bounded moment to stay up
+    # and report what the supervisor actually says afterwards.
+    after = _settled_status(
+        run, platform, start_ok=start_ok,
+        settle_timeout=settle_timeout, poll_seconds=poll_seconds,
+        sleeper=sleeper, clock=clock,
+    )
+    restarted = bool(start_ok and after.running)
+    if restarted:
+        error = None
+    elif not start_ok:
+        error = start_detail
     else:
-        start_ok, start_detail = _start_launchd(run, target)
-    after = status(run, platform=platform)
+        error = (
+            f"start requested but the service is not running ({after.detail or 'unknown state'})"
+        )
     return {
         "manager": target.manager,
         "name": target.name,
-        "restarted": bool(start_ok),
+        "restarted": restarted,
         "stopped": True,
         "start_detail": start_detail,
         "before_pid": before.pid,
@@ -471,8 +539,45 @@ def restart(
         "running": after.running,
         "version": after.version,
         "uptime_seconds": after.uptime_seconds,
-        "error": None if start_ok else start_detail,
+        "detail": after.detail,
+        "error": error,
     }
+
+
+def _start(runner: Runner, target: ServiceTarget) -> tuple[bool, str]:
+    if target.manager == "systemd":
+        return _start_systemd(runner, target)
+    return _start_launchd(runner, target)
+
+
+def _settled_status(
+    runner: Runner,
+    platform: str | None,
+    *,
+    start_ok: bool,
+    settle_timeout: float,
+    poll_seconds: float,
+    sleeper: Callable[[float], None],
+    clock: Callable[[], float],
+) -> ServiceSnapshot:
+    """Status after a start, waiting (bounded) for a crash-looping unit to die.
+
+    When the start failed there is nothing to wait for; when it succeeded, a
+    service that is running at the first look is returned immediately, and one
+    that is not gets up to ``settle_timeout`` to come back before we conclude
+    it did not.
+    """
+    after = status(runner, platform=platform)
+    if not start_ok or after.running:
+        return after
+    deadline = clock() + max(0.0, settle_timeout)
+    while clock() < deadline:
+        sleeper(poll_seconds)
+        after = status(runner, platform=platform)
+        if after.running:
+            break
+    return after
+
 
 
 __all__ = [

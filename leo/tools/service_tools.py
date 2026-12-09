@@ -15,6 +15,7 @@ from __future__ import annotations
 from typing import Any, Mapping
 
 from .. import service_control
+from ..config import Settings
 from ..contracts import RiskLevel, ToolSpec, current_turn_context, is_internal_principal
 
 TOOL_NAMES = ("service_status", "service_restart", "service_logs")
@@ -26,8 +27,13 @@ _UNATTENDED_SOURCES = frozenset(
 )
 # Live human surfaces. Anything else (a generated prompt re-entering chat, a
 # webhook, a goal continuation) is refused.
+# The HTTP API is deliberately absent: a loopback request with no token is
+# admitted as ``local`` (see the API auth middleware), so an ``api`` source
+# proves a local caller, not the owner. Restart over HTTP is not offered; the
+# CLI or a chat turn is. Observation still goes through ``_refusal``'s source
+# check, so api callers get the same answer as everyone else.
 _LIVE_OWNER_SOURCES = frozenset(
-    {"chat", "gateway", "api", "cli", "web", "tui", "operator"}
+    {"chat", "gateway", "cli", "web", "tui", "operator"}
 )
 # A subagent's actor/principal is namespaced (``agent:<id>``). The bare
 # namespaces are internal too, so match whole names rather than prefixes:
@@ -88,20 +94,67 @@ def _refusal(ctx: Mapping[str, Any], *, write: bool = False) -> str | None:
 
 
 def _owner_principal(principal: str, actor: str) -> bool:
-    """True when one of the identities is the operator's own session.
+    """True only for the operator's own session, never a generic channel.
 
-    ``operator`` (and ``operator:*``) is the explicit operator namespace; the
-    bare ``local``/``cli``/``chat``/``api-token`` principals are the owner's own
-    channels, which LEO's chats are (1:1 with the owner). A channel sender id
-    or a namespaced agent is neither.
+    ``operator``/``operator:*`` is the explicit operator namespace. Beyond it,
+    an identity is the owner only when it is one of the owner's configured ids
+    (``security.owner`` or the ``security.notify.target`` the owner receives
+    approvals at), or a bare local process principal (``local``/``cli``) --
+    code running as the owner on the owner's machine.
+
+    ``chat`` and ``api-token`` are deliberately NOT owners: ``chat`` is every
+    chat turn (any admitted sender), and a loopback HTTP caller is admitted as
+    ``local``/``api-token`` without proving it is the owner. Restarting the
+    shared process needs more than "some turn" -- the explicit operator, a
+    configured owner id, or a local CLI process.
     """
-    owner = frozenset({"operator", "local", "cli", "chat", "api-token"})
+    owner_ids = _configured_owner_ids()
     for identity in (principal, actor):
-        if not identity:
+        text = _principal_name(identity)
+        if not text:
             continue
-        if identity in owner or identity.startswith("operator:"):
+        if text == "operator" or text.startswith("operator:"):
+            return True
+        if text in {"local", "cli"}:
+            return True
+        if text in owner_ids:
             return True
     return False
+
+
+def _principal_name(identity: str) -> str:
+    """The bare id of an identity: ``channel:123`` / ``chat:123`` -> ``123``."""
+    text = str(identity or "").strip().lower()
+    for prefix in ("channel:", "chat:"):
+        if text.startswith(prefix):
+            return text[len(prefix):]
+    return text
+
+
+def _configured_owner_ids() -> frozenset[str]:
+    """Owner ids configured in ``security.owner`` / ``security.notify.target``.
+
+    Read from the app's live settings when the composition root wired one in;
+    otherwise from the same ``leo.yaml`` every other component loads. A missing
+    or broken config yields no extra owners -- the allowlist only ever shrinks.
+    """
+    values: list[str] = []
+    settings = _app_settings()
+    if settings is None:
+        try:
+            settings = Settings.load()
+        except Exception:  # noqa: BLE001 - an unreadable config grants nothing
+            return frozenset()
+    security = getattr(settings, "security", None)
+    values.append(str(getattr(security, "owner", "") or ""))
+    values.append(str(getattr(getattr(security, "notify", None), "target", "") or ""))
+    ids: set[str] = set()
+    for value in values:
+        for part in str(value).replace(",", " ").split():
+            name = _principal_name(part)
+            if name:
+                ids.add(name)
+    return frozenset(ids)
 
 
 def _app(ctx: Mapping[str, Any]) -> Any:
@@ -109,6 +162,16 @@ def _app(ctx: Mapping[str, Any]) -> Any:
     if isinstance(services, Mapping):
         return services.get("app")
     return None
+
+
+# The services mapping this registrar was called with (see register()).
+_SERVICES: Mapping[str, Any] = {}
+
+
+def _app_settings() -> Any:
+    """The live settings from the app service, when one is wired in."""
+    app = _app({"services": _SERVICES})
+    return getattr(app, "settings", None) if app is not None else None
 
 
 def _platform(ctx: Mapping[str, Any]) -> str | None:
@@ -148,16 +211,23 @@ async def service_restart(args: dict[str, Any], ctx: dict[str, Any]) -> Any:
         return {"success": False, "error": refusal}
     report = service_control.restart(platform=_platform(ctx))
     ok = bool(report.get("restarted"))
-    return {
-        "success": ok,
-        **report,
-        "message": (
-            f"{report.get('name') or 'service'} restarted"
-            + (f" (pid {report['pid']}, version {report.get('version')})" if report.get("pid") else "")
-            if ok
-            else f"restart failed: {report.get('error') or 'unknown error'}"
-        ),
-    }
+    if ok:
+        message = f"{report.get('name') or 'service'} restarted"
+        if report.get("pid"):
+            message += f" (pid {report['pid']}, version {report.get('version')})"
+    elif report.get("restart_aborted"):
+        message = (
+            "restart aborted: "
+            f"{report.get('error') or 'unknown error'}"
+            + (
+                ", service started again"
+                if report.get("started_again")
+                else ", service could NOT be started again"
+            )
+        )
+    else:
+        message = f"restart failed: {report.get('error') or 'unknown error'}"
+    return {"success": ok, **report, "message": message}
 
 
 _SCHEMA_EMPTY = {"type": "object", "properties": {}, "additionalProperties": False}
@@ -169,8 +239,9 @@ def _specs() -> list[tuple[ToolSpec, Any]]:
             ToolSpec(
                 name="service_status",
                 description=(
-                    "Report the LEO service's running state, pid, uptime and version "
-                    "from the installed service manager."
+                    "Report the LEO service's running state, pid and uptime from the "
+                    "installed service manager. ``version`` is this client's version "
+                    "(``version_source: client``), not the running service's."
                 ),
                 category="ops",
                 risk=RiskLevel.LOW,
@@ -223,6 +294,10 @@ def _specs() -> list[tuple[ToolSpec, Any]]:
 
 def register(registry: Any, services: Any = None) -> list[str]:
     """Register the service tools and return their names in order."""
+    global _SERVICES
+    # The composition root passes its live services here; the owner check reads
+    # the owner ids from the same settings the rest of the process uses.
+    _SERVICES = dict(services) if isinstance(services, Mapping) else {}
     registered: list[str] = []
     for spec, implementation in _specs():
 
