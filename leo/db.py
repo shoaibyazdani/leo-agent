@@ -806,6 +806,47 @@ _GATEWAY_ADMISSION_COLUMNS: tuple[tuple[str, str], ...] = (
     ("reply_target", "TEXT"),
 )
 
+# -- standing goals: operator scope ------------------------------------------
+# Goals started conversation-only with a NOT NULL conversation_id. ``scope``
+# now separates a chat's goal from the operator's global list, and the
+# conversation link is optional for operator goals. SQLite cannot drop NOT NULL
+# in place, so a legacy table is rebuilt once; every row is copied and old rows
+# keep their conversation with scope='conversation'. The pass is driven by the
+# observed table shape (not a version marker), wrapped in a savepoint, and is
+# therefore idempotent and crash-safe.
+_GOAL_COLUMNS: tuple[str, ...] = (
+    "id", "conversation_id", "text", "scope", "status", "criteria",
+    "continuation_count", "max_continuations", "token_budget", "tokens_used",
+    "last_reason", "last_confidence", "metadata", "created_at", "updated_at",
+    "completed_at",
+)
+
+_GOALS_SCOPE_DDL = """
+CREATE TABLE goals (
+  id TEXT PRIMARY KEY, conversation_id TEXT, text TEXT NOT NULL,
+  scope TEXT NOT NULL DEFAULT 'conversation',
+  status TEXT NOT NULL DEFAULT 'active', criteria TEXT NOT NULL DEFAULT '[]',
+  continuation_count INTEGER NOT NULL DEFAULT 0,
+  max_continuations INTEGER NOT NULL DEFAULT 0,
+  token_budget INTEGER NOT NULL DEFAULT 0,
+  tokens_used INTEGER NOT NULL DEFAULT 0,
+  last_reason TEXT NOT NULL DEFAULT '', last_confidence REAL NOT NULL DEFAULT 0,
+  metadata TEXT NOT NULL DEFAULT '{}',
+  created_at TEXT NOT NULL, updated_at TEXT NOT NULL, completed_at TEXT
+)
+""".strip()
+
+_GOALS_SCOPE_INDEXES: tuple[str, ...] = (
+    "CREATE INDEX IF NOT EXISTS idx_goals_conversation "
+    "ON goals(conversation_id, status, created_at)",
+    "CREATE INDEX IF NOT EXISTS idx_goals_scope ON goals(scope, status, created_at)",
+    # Only a conversation's own goals are one-live-per-chat; the operator list
+    # may hold many active goals and operator goals never join the chat loop.
+    "CREATE UNIQUE INDEX IF NOT EXISTS uq_goals_one_live_per_conversation "
+    "ON goals(conversation_id) WHERE status IN ('active','paused') "
+    "AND scope='conversation'",
+)
+
 _BLOCKERS_DDL = """
 CREATE TABLE IF NOT EXISTS schedule_migration_blockers (
   id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, name TEXT,
@@ -1040,6 +1081,81 @@ async def _record_blockers(blockers: list[dict[str, str]]) -> None:
             )
 
 
+async def _goals_columns(
+    conn: aiosqlite.Connection, table: str = "goals"
+) -> dict[str, sqlite3.Row]:
+    rows = await (await conn.execute(f"PRAGMA table_info({table})")).fetchall()
+    return {str(row["name"]): row for row in rows}
+
+
+async def _goals_need_rebuild(conn: aiosqlite.Connection) -> bool:
+    """A goals table needs the rebuild until scope exists and the link is nullable."""
+    columns = await _goals_columns(conn)
+    if not columns:
+        return False
+    return "scope" not in columns or bool(columns["conversation_id"]["notnull"])
+
+
+async def _copy_legacy_goals(conn: aiosqlite.Connection) -> None:
+    """Copy goals_legacy into the new-shape goals table, keeping every row."""
+    legacy = await _goals_columns(conn, "goals_legacy")
+    scope = "COALESCE(scope,'conversation')" if "scope" in legacy else "'conversation'"
+    targets = ", ".join(_GOAL_COLUMNS)
+    sources = ", ".join(
+        scope if column == "scope" else column for column in _GOAL_COLUMNS
+    )
+    await conn.execute(
+        f"INSERT OR IGNORE INTO goals({targets}) SELECT {sources} FROM goals_legacy"
+    )
+
+
+async def _migrate_goals(conn: aiosqlite.Connection) -> None:
+    """Make goals operator-scopable without changing any existing row's owner."""
+    await conn.execute("SAVEPOINT goals_scope")
+    try:
+        names = {
+            str(row["name"])
+            for row in await (
+                await conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' "
+                    "AND name IN ('goals','goals_legacy')"
+                )
+            ).fetchall()
+        }
+        if "goals_legacy" in names:
+            # Recovery path for an interrupted rebuild from an older build.
+            if "goals" not in names:
+                await conn.execute("ALTER TABLE goals_legacy RENAME TO goals")
+                names = {"goals"}
+            elif not await _goals_need_rebuild(conn):
+                await _copy_legacy_goals(conn)
+                await conn.execute("DROP TABLE goals_legacy")
+                names = {"goals"}
+            else:  # pragma: no cover - only a hand-edited database gets here
+                raise RuntimeError(
+                    "interrupted goal migration: both a legacy and a current "
+                    "goals table exist; resolve them manually"
+                )
+        if "goals" in names and await _goals_need_rebuild(conn):
+            for name in (
+                "idx_goals_conversation",
+                "uq_goals_one_live_per_conversation",
+                "idx_goals_scope",
+            ):
+                await conn.execute(f"DROP INDEX IF EXISTS {name}")
+            await conn.execute("ALTER TABLE goals RENAME TO goals_legacy")
+            await conn.execute(_GOALS_SCOPE_DDL)
+            await _copy_legacy_goals(conn)
+            await conn.execute("DROP TABLE goals_legacy")
+            for statement in _GOALS_SCOPE_INDEXES:
+                await conn.execute(statement)
+    except BaseException:
+        await conn.execute("ROLLBACK TO SAVEPOINT goals_scope")
+        await conn.execute("RELEASE SAVEPOINT goals_scope")
+        raise
+    await conn.execute("RELEASE SAVEPOINT goals_scope")
+
+
 async def _migrate(conn: aiosqlite.Connection) -> None:
     """Idempotent in-place migrations for databases created before a change."""
     # Compare-and-swap guard for task rows (durable engine lost-update defence).
@@ -1057,6 +1173,10 @@ async def _migrate(conn: aiosqlite.Connection) -> None:
         await _add_column(conn, "approval_grants", column, declaration)
     for column, declaration in _GATEWAY_ADMISSION_COLUMNS:
         await _add_column(conn, "gateway_admissions", column, declaration)
+
+    # Standing goals gained an operator scope: conversation_id is nullable and
+    # old rows keep scope='conversation'.
+    await _migrate_goals(conn)
 
     # Memory scoping (#81). Existing rows default to ``user`` scope: most of
     # what LEO stored is about the owner and his work, and nothing is deleted.

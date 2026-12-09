@@ -1,7 +1,10 @@
 """SQLite persistence for standing goals.
 
-The ``goals`` table is owned by this module (see :mod:`leo.db` for the schema);
-every query is conversation-scoped so one chat can never read or mutate
+The ``goals`` table is owned by this module (see :mod:`leo.db` for the schema).
+A goal is either ``conversation``-scoped (one chat owns it and the post-turn
+judge loop drives it) or ``operator``-scoped (one row in the global list, with
+an optional conversation link used only for transcript context). Queries that
+feed the chat loop are conversation-scoped so one chat can never read or mutate
 another's goal. Rows are projected into :class:`leo.contracts.GoalRecord`
 instead of leaking raw SQLite values to the service and tools.
 """
@@ -35,7 +38,7 @@ UPDATABLE_COLUMNS: frozenset[str] = frozenset(
 
 _JSON_COLUMNS = frozenset({"criteria", "metadata"})
 _SELECT = (
-    "SELECT id,conversation_id,text,status,criteria,continuation_count,"
+    "SELECT id,conversation_id,scope,text,status,criteria,continuation_count,"
     "max_continuations,token_budget,tokens_used,last_reason,last_confidence,"
     "metadata,created_at,updated_at,completed_at FROM goals"
 )
@@ -68,29 +71,36 @@ def _encode(column: str, value: Any) -> Any:
         return _json_dump(value)
     if column == "status" and isinstance(value, GoalStatus):
         return value.value
+    if column == "scope":
+        return getattr(value, "value", value)
     return value
 
 
 class GoalStore:
-    """CRUD over the durable ``goals`` table, always scoped by conversation."""
+    """CRUD over the durable ``goals`` table."""
 
     async def get(self, goal_id: str) -> GoalRecord | None:
         row = await db.fetchone(f"{_SELECT} WHERE id=?", (goal_id,))
         return _record(row) if row is not None else None
 
     async def current(self, conversation_id: str) -> GoalRecord | None:
-        """The newest live (active or paused) goal for one conversation."""
+        """The newest live (active or paused) conversation goal for one chat.
+
+        Operator goals are excluded even when they link the conversation: they
+        belong to the operator list and must never hijack a chat's judge loop.
+        """
         row = await db.fetchone(
-            f"{_SELECT} WHERE conversation_id=? AND status IN (?,?) "
-            "ORDER BY created_at DESC, id DESC LIMIT 1",
+            f"{_SELECT} WHERE conversation_id=? AND scope='conversation' "
+            "AND status IN (?,?) ORDER BY created_at DESC, id DESC LIMIT 1",
             (conversation_id, GoalStatus.ACTIVE.value, GoalStatus.PAUSED.value),
         )
         return _record(row) if row is not None else None
 
     async def latest(self, conversation_id: str) -> GoalRecord | None:
-        """The newest goal of any status, for status displays after completion."""
+        """The newest conversation goal of any status, for status displays."""
         row = await db.fetchone(
-            f"{_SELECT} WHERE conversation_id=? ORDER BY created_at DESC, id DESC LIMIT 1",
+            f"{_SELECT} WHERE conversation_id=? AND scope='conversation' "
+            "ORDER BY created_at DESC, id DESC LIMIT 1",
             (conversation_id,),
         )
         return _record(row) if row is not None else None
@@ -99,6 +109,7 @@ class GoalStore:
         self,
         *,
         conversation_id: str | None = None,
+        scope: str | None = None,
         status: str | None = None,
         limit: int = 100,
     ) -> list[GoalRecord]:
@@ -107,6 +118,9 @@ class GoalStore:
         if conversation_id:
             clauses.append("conversation_id=?")
             params.append(conversation_id)
+        if scope:
+            clauses.append("scope=?")
+            params.append(str(scope))
         if status:
             clauses.append("status=?")
             params.append(str(status))
@@ -119,12 +133,13 @@ class GoalStore:
 
     async def insert(self, goal: GoalRecord) -> GoalRecord:
         await db.execute(
-            "INSERT INTO goals(id,conversation_id,text,status,criteria,"
+            "INSERT INTO goals(id,conversation_id,text,scope,status,criteria,"
             "continuation_count,max_continuations,token_budget,tokens_used,"
             "last_reason,last_confidence,metadata,created_at,updated_at,completed_at) "
-            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (
                 goal.id, goal.conversation_id, goal.text,
+                _encode("scope", goal.scope),
                 _encode("status", goal.status), _encode("criteria", goal.criteria),
                 goal.continuation_count, goal.max_continuations, goal.token_budget,
                 goal.tokens_used, goal.last_reason, goal.last_confidence,
