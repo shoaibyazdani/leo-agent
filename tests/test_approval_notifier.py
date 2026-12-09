@@ -317,15 +317,19 @@ def test_stop_unsubscribes() -> None:
 
 
 class KeyboardAdapter(FakeAdapter):
-    """Records whether a decision keyboard was attached."""
+    """Records whether a decision keyboard and a topic were attached."""
 
     def __init__(self) -> None:
         super().__init__()
         self.markups: list[dict | None] = []
+        self.threads: list[str | None] = []
 
-    async def send(self, target: str, text: str, *, reply_markup=None) -> dict:
+    async def send(
+        self, target: str, text: str, *, reply_markup=None, thread_id=None
+    ) -> dict:
         self.sent.append((target, text))
         self.markups.append(reply_markup)
+        self.threads.append(thread_id)
         return {"message_id": "1"}
 
 
@@ -895,8 +899,8 @@ async def test_origin_without_target_falls_back_silently(monkeypatch) -> None:
 
 
 @pytest.mark.asyncio
-async def test_schedule_approval_stays_on_operator_channel(monkeypatch) -> None:
-    """Schedule cards keep the operator path even with a telegram origin."""
+async def test_schedule_approval_follows_the_origin_chat(monkeypatch) -> None:
+    """Schedule cards are asked where the job was proposed, not elsewhere."""
     from leo import db
 
     monkeypatch.setenv("LEO_DB_PATH", str(db.get_db_path()))
@@ -911,10 +915,12 @@ async def test_schedule_approval_stays_on_operator_channel(monkeypatch) -> None:
     payload = card.event_payload()
     payload["origin_channel"] = "telegram"
     payload["origin_target"] = "-100123456"
+    payload["origin_thread_id"] = "61"
     await bus.emit("approval.requested", **payload)
 
     assert len(telegram.sent) == 1
-    assert telegram.sent[0][0] == "525083981"
+    assert telegram.sent[0][0] == "-100123456"
+    assert telegram.threads[0] == "61"
     assert whatsapp.sent == []
 
 

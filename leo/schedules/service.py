@@ -480,6 +480,8 @@ class ScheduleService:
             spec=with_commit_meta(result.spec, result, actor=actor),
             principal=principal,
             origin=self._origin(turn, actor),
+            origin_target=self._origin_target(turn),
+            origin_thread_id=self._origin_thread(turn),
             conversation_id=self._conversation(turn),
             run_id=run_id,
             tool_call_id=tool_call_id,
@@ -1371,6 +1373,8 @@ class ScheduleService:
             run_id=proposal.run_id,
             tool_call_id=proposal.tool_call_id,
             origin=proposal.origin,
+            origin_target=proposal.origin_target,
+            origin_thread_id=proposal.origin_thread_id,
             # First-run staleness binds one-shot consent to its one instant.
             # A recurring job can be approved after its first tick: it has
             # future occurrences, and the normal approval timeout still bounds
@@ -1416,6 +1420,8 @@ class ScheduleService:
             run_id=proposal.run_id,
             tool_call_id=proposal.tool_call_id,
             origin=proposal.origin,
+            origin_target=proposal.origin_target,
+            origin_thread_id=proposal.origin_thread_id,
             shown_first_run=(
                 first_run.isoformat()
                 if first_run is not None and spec.expression.kind == "once"
@@ -1647,6 +1653,20 @@ class ScheduleService:
     def _origin(turn: TurnContext | None, actor: str) -> str | None:
         if turn is not None:
             return turn.origin or turn.channel or None
+        return None
+
+    @staticmethod
+    def _origin_target(turn: TurnContext | None) -> str | None:
+        """The chat id the request came from (None for an operator session)."""
+        if turn is not None and turn.target:
+            return str(turn.target)
+        return None
+
+    @staticmethod
+    def _origin_thread(turn: TurnContext | None) -> str | None:
+        """The forum topic the request came from, when there is one."""
+        if turn is not None and getattr(turn, "thread_id", None):
+            return str(turn.thread_id)
         return None
 
     @staticmethod

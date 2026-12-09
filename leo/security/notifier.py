@@ -565,15 +565,14 @@ class ApprovalNotifier:
                 "channel": operator_channel, "approval_id": payload.get("approval_id")})
             return
         kind = str(payload.get("kind") or KIND_COMMAND)
-        # Schedule kinds keep the operator path: the schedule flow already
-        # shows that card in the originating chat, and this message is its
-        # announcement to the operator.
-        if is_schedule_kind(kind):
-            channel, target, origin_notice = operator_channel, operator_target, None
-        else:
-            channel, target, origin_notice = self._destination_for(
-                payload, operator_channel, operator_target
-            )
+        # Every kind routes the same way now: the chat the work started in
+        # when it can carry a decision, else the operator channel. Schedule
+        # cards used to be pinned to the operator target, so a job proposed
+        # inside a group topic asked for consent somewhere else entirely.
+        channel, target, origin_notice = self._destination_for(
+            payload, operator_channel, operator_target
+        )
+        is_schedule = is_schedule_kind(kind)
         answerable = self._answerable(channel)
         text = self._message(payload, channel=channel)
         try:
@@ -649,7 +648,6 @@ class ApprovalNotifier:
                 # Markdown interpretation of a classifier reason, and the
                 # lossless splitter for a long one.
                 plain=(channel == "telegram"),
-                # Ask in the topic the work came from, not the group root.
                 thread_id=str(payload.get("origin_thread_id") or "") or None,
             )
         except Exception as exc:  # noqa: BLE001 - never break the requesting call
