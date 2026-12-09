@@ -567,6 +567,15 @@ CREATE INDEX IF NOT EXISTS idx_artifacts_retention ON artifacts(retention, creat
 -- digests stay allowed multiple times).
 CREATE UNIQUE INDEX IF NOT EXISTS uq_artifacts_path_digest
   ON artifacts(path, sha256) WHERE sha256 IS NOT NULL;
+-- Operator-editable per-action policy above the risk tiers and grants.
+-- One decision per (action class, scope). Precedence and validation live in
+-- leo/security/policy.py.
+CREATE TABLE IF NOT EXISTS action_policies (
+  id TEXT PRIMARY KEY, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+  action_class TEXT NOT NULL, decision TEXT NOT NULL,
+  scope TEXT NOT NULL DEFAULT 'operator', metadata TEXT NOT NULL DEFAULT '{}',
+  UNIQUE(action_class, scope)
+);
 """
 
 # Execute schema statements one at a time instead of via ``executescript``.
