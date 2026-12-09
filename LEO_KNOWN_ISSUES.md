@@ -221,6 +221,12 @@ Details and evidence: deep research synthesis.
 - Research findings on upstream ecosystems are timestamped 2026-11-18 and can
   drift; some upstream statistics could not be independently rechecked after
   GitHub API rate limiting.
+- The `opencode-go` preset reuses `ANTHROPIC_AUTH_TOKEN` (the gateway token
+  variable the shipped `leo.yaml` already uses), so rotating that variable
+  affects every provider that names it; `opencode-zen` uses
+  `OPENCODE_ZEN_API_KEY`. The preset does not model context window, costs or
+  other transport fields: on a setup re-run those are kept from the existing
+  entry rather than overwritten.
 
 ## Non-goals for this milestone
 
