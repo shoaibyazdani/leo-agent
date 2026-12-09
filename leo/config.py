@@ -164,6 +164,39 @@ class ApprovalNotifyConfig(BaseModel):
     target: str = ""
 
 
+class PreActionReviewConfig(BaseModel):
+    """Mandatory independent review between a proposed tool call and execution.
+
+    Static checks always run (policy layer, hardline floor, path roots,
+    argument digest). The model stage below is off by default: ``enabled``
+    turns it on for the risk tiers in ``tiers``, and any model error, timeout
+    or unparseable answer fails closed. Operator-owned only - no tool argument
+    or model output feeds these switches, so an agent cannot disable its own
+    review.
+    """
+
+    enabled: bool = False
+    tiers: list[str] = Field(default_factory=lambda: ["high"])
+    # Empty means the configured default chat model; a provider key or model id
+    # pins a cheaper reviewer.
+    model: str = ""
+    timeout_seconds: float = Field(default=20.0, ge=1.0, le=120.0)
+    max_argument_chars: int = Field(default=4_000, ge=200, le=20_000)
+
+    @field_validator("tiers")
+    @classmethod
+    def _check_tiers(cls, values: list[str]) -> list[str]:
+        allowed = {"low", "medium", "high"}
+        cleaned: list[str] = []
+        for item in values:
+            text = str(item).strip().lower()
+            if text not in allowed:
+                raise ValueError(f"tiers must be among {sorted(allowed)}; got {item!r}")
+            if text not in cleaned:
+                cleaned.append(text)
+        return cleaned
+
+
 class SecurityConfig(BaseModel):
     workspace_only: bool = True
     allow_medium_risk: bool = True
@@ -256,6 +289,11 @@ class SecurityConfig(BaseModel):
     # fails closed on any missing/partial grant.
     grants: list[str] | None = None
     notify: ApprovalNotifyConfig = Field(default_factory=ApprovalNotifyConfig)
+    # Independent pre-action review (P7). Appended at the end so the block
+    # stays a clean, mergeable addition; default off keeps existing behaviour.
+    pre_action_review: PreActionReviewConfig = Field(
+        default_factory=PreActionReviewConfig
+    )
 
 
 class ModelProviderConfig(BaseModel):
