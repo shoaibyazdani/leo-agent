@@ -33,6 +33,7 @@ def test_shell_installer_parses_and_installs_then_onboards() -> None:
         'cd "\\$repo"', 'LEO_SKIP_ONBOARD', 'uv_base_url', 'sha256sum',
         'archive/refs/heads/main.tar.gz', 'LEO_ARCHIVE_URL',
         'http.lowSpeedLimit=1000', 'sleep 180', '--max-time 300',
+        'refresh_checkout', 'reset --hard origin/main',
     ):
         assert marker in SHELL_INSTALLER, marker
     assert not re.search(r"(?:curl|wget)[^\n]*\|\s*(?:sh|bash)", SHELL_INSTALLER)
@@ -46,7 +47,7 @@ def test_powershell_installer_installs_and_onboards_without_remote_code() -> Non
         'uv.exe', 'venv --python 3.12', 'pip install --python', 'Get-FileHash',
         'Expand-Archive', 'astral-sh/uv', 'archive/refs/heads/main.zip',
         'Ensure-Uv', 'Install-RepoFromArchive', 'http.lowSpeedLimit=1000',
-        'Wait-Process -Timeout 180',
+        'Wait-Process -Timeout 180', 'Update-LeoCheckout', 'reset --hard origin/main',
     ):
         assert marker in PS_INSTALLER, marker
     code = _code(PS_INSTALLER)
