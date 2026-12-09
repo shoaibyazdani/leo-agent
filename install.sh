@@ -146,9 +146,40 @@ ensure_uv() {
     return 0
 }
 
+refresh_checkout() {
+    dir=$1
+    if [ -d "$dir/.git" ]; then
+        need git || die "git is required to update the existing checkout at $dir."
+        echo "→ updating existing LEO checkout at $dir"
+        git -C "$dir" fetch --quiet origin main || die "could not fetch origin/main for $dir."
+        # Never install stale tracked code. Untracked operator state (.leo/data)
+        # is left in place; only tracked files move to origin/main.
+        git -C "$dir" reset --hard origin/main || die "could not reset $dir to origin/main."
+    else
+        echo "→ existing LEO install at $dir is not a git checkout; refreshing from the source archive"
+        need tar || die "tar is required to unpack the LEO source archive."
+        tmp=$(mktemp -d)
+        download "$archive_url" "$tmp/leo.tar.gz" || die "could not download the LEO source archive."
+        tar -xzf "$tmp/leo.tar.gz" -C "$tmp" || die "could not unpack the LEO source archive."
+        src=
+        for candidate in "$tmp"/*; do
+            if [ -d "$candidate" ] && is_leo_checkout "$candidate"; then
+                src=$candidate
+                break
+            fi
+        done
+        [ -n "$src" ] || die "the downloaded archive did not contain the LEO checkout."
+        cp -R "$src"/. "$dir"/
+        rm -rf "$tmp"
+    fi
+}
+
 if is_leo_checkout "$script_dir"; then
     repo_dir=$script_dir
 elif is_leo_checkout "$install_dir"; then
+    # An install directory is not a dev checkout: always bring it to main.
+    # (A checkout you run install.sh from keeps whatever branch you chose.)
+    refresh_checkout "$install_dir"
     repo_dir=$install_dir
 else
     cloned=0

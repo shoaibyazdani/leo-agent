@@ -106,9 +106,27 @@ function Install-RepoFromArchive {
     return $InstallDir
 }
 
+function Update-LeoCheckout([string]$Directory) {
+    # An install directory is not a dev checkout: bring it to main before
+    # installing. Untracked operator state (.leo\data) is left in place.
+    if (Test-Path (Join-Path $Directory '.git')) {
+        $git = Get-Command git -ErrorAction SilentlyContinue
+        if (-not $git) { throw "git is required to update the existing checkout at $Directory" }
+        Write-Host "-> updating existing LEO checkout at $Directory"
+        & $git.Source -C $Directory fetch --quiet origin main
+        if ($LASTEXITCODE -ne 0) { throw "could not fetch origin/main for $Directory" }
+        & $git.Source -C $Directory reset --hard origin/main
+        if ($LASTEXITCODE -ne 0) { throw "could not reset $Directory to origin/main" }
+    } else {
+        Write-Host "-> existing LEO install at $Directory is not a git checkout; refreshing from the source archive"
+        Install-RepoFromArchive | Out-Null
+    }
+}
+
 if (Test-LeoCheckout $scriptRoot) {
     $repoDir = $scriptRoot
 } elseif (Test-LeoCheckout $InstallDir) {
+    Update-LeoCheckout $InstallDir
     $repoDir = $InstallDir
 } else {
     $cloned = $false
