@@ -157,3 +157,51 @@ def test_cli_import_dir_reports_summary(tmp_path: Path, monkeypatch: pytest.Monk
     assert result.exit_code == 0, result.output
     assert "cli-skill" in result.output
     assert '"imported": 1' in result.output
+
+
+class _FailingWriteRegistry(SkillRegistry):
+    """Registry whose supporting-file writes fail after the manifest registers."""
+
+    async def write_file(self, name: str, file_path: str, content: str):
+        raise RuntimeError("disk full")
+
+
+async def test_write_failure_mid_import_leaves_no_registered_skill(tmp_path: Path) -> None:
+    registry = _FailingWriteRegistry(events=EventBus())
+    package = _package(
+        tmp_path, "partial-import",
+        extra={"references/one.md": "First reference."},
+    )
+    result = await import_package(registry, package)
+    assert result.status == "failed"
+    assert "disk full" in result.reason
+    assert "rolled back" in result.reason
+    assert await registry.get("partial-import") is None
+
+
+async def test_same_body_different_references_is_imported_not_skipped(
+    skills: SkillRegistry, tmp_path: Path,
+) -> None:
+    package = _package(tmp_path, "evolving-skill", extra={"references/a.md": "Version one."})
+    first = await import_package(skills, package)
+    assert first.status == "imported", first.reason
+
+    # Same SKILL.md body, different supporting file: not a duplicate.
+    (package / "references/a.md").write_text("Version two.", encoding="utf-8")
+    second = await import_package(skills, package, duplicate_action="replace")
+    assert second.status == "imported", second.reason
+    assert await skills.read_file("evolving-skill", "references/a.md") == "Version two."
+
+
+async def test_non_utf8_file_is_still_secret_scanned(skills: SkillRegistry, tmp_path: Path) -> None:
+    package = _package(tmp_path, "binary-leak")
+    reference = package / "references" / "blob.bin"
+    reference.parent.mkdir(parents=True, exist_ok=True)
+    # Invalid UTF-8 around a credential-shaped value: naive decoding would skip it.
+    reference.write_bytes(
+        b"\xff\xfe\x00\x01" + SECRET_BLOCK.split(": ", 1)[1].encode("ascii") + b"\x80\x81"
+    )
+    result = await import_package(skills, package)
+    assert result.status == "skipped"
+    assert "secret" in result.reason
+    assert await skills.get("binary-leak") is None

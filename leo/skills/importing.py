@@ -9,9 +9,16 @@ untrusted data:
 * every bundled file must stay inside the package (no ``..`` segment, no
   symlink that resolves outside the root) and fit the text-only size limit,
 * credential-shaped content anywhere in the package skips it: a secret copied
-  into durable skill text is a disclosure, not a warning,
-* a package whose name and content already match an installed skill is skipped
-  as a duplicate.
+  into durable skill text is a disclosure, not a warning; readable non-UTF-8
+  files are scanned too (invalid bytes are replaced, never dropped), and files
+  whose bytes cannot be read at all are named in the summary rather than
+  assumed clean,
+* a package whose name and full content hash already match an installed skill
+  is skipped as a duplicate; a matching SKILL.md body alone is not a duplicate
+  because the supporting files may differ,
+* an import that fails after registration is rolled back: the skill is
+  unregistered (or, for a replace, its previous manifest and files are
+  restored) so no partial bundle stays installed.
 
 Nothing from the package is ever executed. The provenance of the source
 directory is recorded on ``origin.imported_from`` so a later review can tell
@@ -190,16 +197,29 @@ def _content_hash(files: list[tuple[str, Path]]) -> str:
     return digest.hexdigest()
 
 
-def _secrets(files: list[tuple[str, Path]]) -> list[str]:
-    """Credential-shaped findings anywhere in the package (SKILL.md included)."""
+def _secrets(files: list[tuple[str, Path]]) -> tuple[list[str], list[str]]:
+    """Credential-shaped findings anywhere in the package (SKILL.md included).
+
+    Returns ``(findings, unscanned)``. Every file that can be read is scanned:
+    non-UTF-8 bytes are decoded with replacement characters so a credential is
+    never hidden by an invalid byte, and oversize text is scanned whole anyway
+    (the size limit is enforced later for files that are actually stored). A
+    file whose bytes cannot be read at all cannot be scanned, so its name is
+    returned in ``unscanned`` and the caller reports the gap instead of
+    treating it as clean.
+    """
     findings: list[str] = []
+    unscanned: list[str] = []
     for relative, path in files:
-        text, error = _read_text(path)
-        if error:
+        try:
+            data = path.read_bytes()
+        except OSError:
+            unscanned.append(relative)
             continue
+        text = data.decode("utf-8", errors="replace")
         _, errors, _ = scan_text(text, field=relative)
         findings.extend(errors)
-    return sorted(set(findings))
+    return sorted(set(findings)), sorted(set(unscanned))
 
 
 def _build_manifest(
@@ -275,6 +295,40 @@ def _build_manifest(
     return manifest, warnings
 
 
+async def _rollback_import(
+    skills: Any,
+    manifest: SkillManifest,
+    existing: Any,
+    registered: bool,
+    stored: list[str],
+    previous_files: dict[str, str],
+) -> str:
+    """Undo a partially applied import; return a note describing any failure.
+
+    A fresh import is unregistered. A replace restores the previous manifest and
+    the files it overwrote, and removes files the failed import added. Rollback
+    is best effort: if it fails, the note says so instead of hiding it.
+    """
+    if not registered:
+        return ""
+    try:
+        if existing is None:
+            await skills.unregister(manifest.name)
+            return "rolled back: skill unregistered"
+        previous_manifest = SkillManifest(
+            **existing.model_dump(include=set(SkillManifest.model_fields))
+        )
+        await skills.register(previous_manifest, replace=True)
+        for file_path in stored:
+            if file_path in previous_files:
+                await skills.write_file(manifest.name, file_path, previous_files[file_path])
+            else:
+                await skills.remove_file(manifest.name, file_path)
+        return "rolled back: previous version restored"
+    except Exception as exc:  # noqa: BLE001 - report, never mask the original error
+        return f"rollback failed: {type(exc).__name__}: {exc}"
+
+
 async def import_package(
     skills: Any, package: Path, *, duplicate_action: str = "skip",
 ) -> PackageResult:
@@ -298,7 +352,7 @@ async def import_package(
         return PackageResult(label, imported_from, "failed", parse_error)
 
     content_hash = _content_hash(files)
-    secret_findings = _secrets(files)
+    secret_findings, unscanned = _secrets(files)
     if secret_findings:
         return PackageResult(
             label, imported_from, "skipped",
@@ -313,9 +367,11 @@ async def import_package(
     existing = await skills.get(manifest.name)
     if existing is not None:
         existing_origin = existing.origin if isinstance(existing.origin, dict) else {}
+        # Duplicate means the whole package matches: same full content hash.
+        # A matching SKILL.md body is not enough -- the supporting files (or an
+        # entire file) may differ, and skipping would silently drop them.
         same_hash = existing_origin.get("import_content_hash") == content_hash
-        same_body = str(existing.documentation or "") == manifest.documentation
-        if same_hash or same_body:
+        if same_hash:
             return PackageResult(
                 label, imported_from, "skipped",
                 f"duplicate: skill '{manifest.name}' is already installed",
@@ -334,8 +390,18 @@ async def import_package(
 
     stored: list[str] = []
     skipped_unsupported: list[str] = []
+    registered = False
+    previous_files: dict[str, str] = {}
+    if existing is not None:
+        # Capture the files a replace will overwrite so a failed import can
+        # restore them exactly instead of leaving a mixed bundle.
+        for item in await skills.files(manifest.name):
+            previous_content = await skills.read_file(manifest.name, str(item["path"]))
+            if previous_content is not None:
+                previous_files[str(item["path"])] = previous_content
     try:
         await skills.register(manifest, replace=existing is not None)
+        registered = True
         for relative, path in files:
             if relative == SKILL_FILE:
                 continue
@@ -351,14 +417,25 @@ async def import_package(
                 continue
             await skills.write_file(manifest.name, normalized, content)
             stored.append(normalized)
-    except (ValueError, KeyError, PermissionError) as exc:
-        return PackageResult(label, imported_from, "failed", str(exc))
+    except Exception as exc:  # noqa: BLE001 - any failure must roll back, not escape
+        rollback_note = await _rollback_import(
+            skills, manifest, existing, registered, stored, previous_files,
+        )
+        reason = f"{type(exc).__name__}: {exc}"
+        if rollback_note:
+            reason += f" ({rollback_note})"
+        return PackageResult(label, imported_from, "failed", reason)
 
     reason = "recorded origin.imported_from"
     if skipped_unsupported:
         reason += (
             f"; {len(skipped_unsupported)} bundled file(s) not stored "
             "(only references/, templates/ and scripts/ are imported)"
+        )
+    if unscanned:
+        reason += (
+            f"; {len(unscanned)} file(s) could not be read for the secret scan "
+            f"({', '.join(unscanned)})"
         )
     return PackageResult(
         label, imported_from, "imported", reason,
