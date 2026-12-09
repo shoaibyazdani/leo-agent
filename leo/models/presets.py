@@ -66,6 +66,14 @@ PRESETS: dict[str, dict[str, Any]] = {
         "extra_header_env": {"x-opencode-session": "LEO_OPENCODE_SESSION"},
         "extra_headers": {"User-Agent": "leo-agent-os/0.1.0"},
     },
+    "opencode-zen": {
+        "kind": "openai-compatible",
+        # OpenCode Zen: the pay-as-you-go surface (OpenAI-compatible), distinct
+        # from the Go subscription gateway above.
+        "base_url": "https://opencode.ai/zen/v1",
+        "api_key_env": "OPENCODE_ZEN_API_KEY",
+        "capabilities": [*_BASE_CAPS, "vision"],
+    },
     "groq": {
         "kind": "openai-compatible",
         "base_url": "https://api.groq.com/openai/v1",
