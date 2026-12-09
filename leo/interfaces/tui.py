@@ -472,6 +472,22 @@ class ChatTUI:
             rendered.append(f"{label} [{value}]")
         if rendered:
             self.console.print(Text("    choices: " + "  |  ".join(rendered), style="yellow dim"))
+        jobs = payload.get("jobs") or []
+        if jobs:
+            # Checkbox rows: the index is what an include answer names.
+            for job in jobs:
+                if not isinstance(job, dict):
+                    continue
+                self.console.print(Text(
+                    "    [ ] "
+                    f"{job.get('index')}. {job.get('name')} "
+                    f"({job.get('status') or 'pending'})",
+                    style="dim",
+                ))
+            self.console.print(Text(
+                "    keep some: /approve <id> <choice> 1,3   (or 'all')",
+                style="dim",
+            ))
         deadline = str(payload.get("deadline") or "").strip()
         if deadline:
             self.console.print(Text("    " + deadline, style="dim"))
@@ -484,6 +500,7 @@ class ChatTUI:
     async def _resolve_schedule_card_tui(
         self, approval_id: str, *, approved: bool, choice: str,
         deny_reason: str | None = None,
+        include: list[int] | None = None,
     ) -> dict[str, Any]:
         """Present-on-display then decide a schedule card as the operator CLI."""
         from .. import db
@@ -517,6 +534,7 @@ class ChatTUI:
                 resolver="operator:cli",
                 confirm_proposal_digest=str(row["digest"] or ""),
                 deny_reason=deny_reason,
+                include=include,
             )
         except Exception as exc:  # noqa: BLE001 - report, never crash the REPL
             return {"success": False, "error": str(exc)}
@@ -614,19 +632,52 @@ class ChatTUI:
                 return True
             from .. import db
 
-            row = await db.fetchone("SELECT kind FROM approvals WHERE id=?", (args[0],))
+            row = await db.fetchone("SELECT * FROM approvals WHERE id=?", (args[0],))
             if row is not None and is_schedule_kind(row["kind"]):
                 # Optional choice: once|session|always on create, once on edit.
                 # A denial may carry a short reason; it is never a choice.
+                include: list[int] | None = None
                 if name == "deny":
                     choice = "deny"
                     reason = " ".join(args[1:]).strip() or None
                 else:
                     choice = args[1].strip().lower() if len(args) > 1 else "once"
                     reason = None
+                    selection = " ".join(args[2:]).strip()
+                    try:
+                        card = card_from_row(row)
+                    except ValueError:
+                        card = None
+                    if card is not None and card.jobs and choice != "deny":
+                        pending = [
+                            int(job.index) for job in card.jobs
+                            if str(job.status or "pending") == "pending"
+                        ]
+                        if not selection:
+                            # Never default a batched allow to every job.
+                            self.console.print(Text(
+                                "This card lists several jobs: name the ones to keep, "
+                                "e.g. /approve <id> once 1,3 (or 'all').",
+                                style="yellow",
+                            ))
+                            return True
+                        if selection.lower() == "all":
+                            include = pending
+                        else:
+                            try:
+                                include = [
+                                    int(part) for part in
+                                    selection.replace(",", " ").split() if part
+                                ]
+                            except ValueError:
+                                self.console.print(Text(
+                                    "include must be job numbers, e.g. 1,3 or 'all'",
+                                    style="yellow",
+                                ))
+                                return True
                 result = await self._resolve_schedule_card_tui(
                     args[0], approved=(name == "approve"), choice=choice,
-                    deny_reason=reason,
+                    deny_reason=reason, include=include,
                 )
             else:
                 result = await self.app.operator_resolve_approval(

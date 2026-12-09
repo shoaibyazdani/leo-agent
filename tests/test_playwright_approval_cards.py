@@ -70,7 +70,7 @@ def test_renderer_never_parses_card_text_as_html() -> None:
     assert "document.createTextNode(" in render
     resolve = block(JS, "  async function acknowledgeThenResolve(", "  function renderTerminal(")
     assert "await acknowledge(card);" in resolve
-    assert "return resolve(card, choice);" in resolve
+    assert "return resolve(card, choice, include);" in resolve
 
 
 def _browser():

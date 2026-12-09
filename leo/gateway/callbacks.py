@@ -419,6 +419,18 @@ async def _resolve_schedule_tap(
     if choice is None:
         await reply("That choice is not offered on this card")
         return {"ok": False, "reason": "invalid choice"}
+    # Messaging keyboards have no per-job checkboxes: an Allow tap on a
+    # batched card names every job the card still lists, explicitly. An
+    # empty selection is refused rather than read as "all".
+    include = None
+    if card.jobs and choice != "deny":
+        include = [
+            int(job.index) for job in card.jobs
+            if str(job.status or "pending") == "pending"
+        ]
+        if not include:
+            await reply("No jobs are left to decide on this card")
+            return {"ok": False, "reason": "no pending jobs"}
     try:
         resolution = await permissions.resolve_schedule_card(
             approval_id,
@@ -430,6 +442,7 @@ async def _resolve_schedule_tap(
             deny_reason=(
                 "no reason supplied" if choice == "deny" else None
             ),
+            include=include,
         )
     except PermissionError as exc:
         await reply(str(exc))

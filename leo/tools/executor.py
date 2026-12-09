@@ -589,6 +589,11 @@ class ToolExecutorImpl:
             # Trusted adapter-provided anchor. Path tools still call
             # ``_safe_path`` so this can never widen the allowed roots.
             ctx["workdir"] = workdir
+        round_scope = getattr(call, "schedule_round", None)
+        if isinstance(round_scope, Mapping):
+            # Round grouping for a batched schedule card. Presentation only:
+            # the schedule service re-binds every job to its own proposal.
+            ctx["schedule_round"] = round_scope
         turn = current_turn_context()
         if turn is not None:
             # The trusted, task-local turn facts are the authority. A tool sees

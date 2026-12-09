@@ -187,6 +187,11 @@ class ToolCall(BaseRecord):
     # (the automation specialist after its own gate). It is never read from
     # model arguments, so it cannot be forged through a tool payload.
     authorization: str | None = None
+    # Presentation grouping for one tool round's schedule creates, set by the
+    # tool loop that owns the round. It carries no authority and is never read
+    # from model arguments; each job on the resulting card still commits
+    # through its own digest-bound proposal.
+    schedule_round: dict[str, Any] | None = None
 
 
 class ToolResult(BaseRecord):
