@@ -272,7 +272,7 @@ async def test_model_usage_context_and_config_are_read_only(
         for row in listed.data["reply_markup"]["inline_keyboard"]
         for button in row
     ]
-    assert [button["callback_data"] for button in buttons] == ["mdl:mock"]
+    assert [button["callback_data"] for button in buttons] == ["mdl:mock", "mdl:__cancel__"]
     assert buttons[0]["text"].startswith("\u2713")  # current model is ticked
     switched = await call(registry, app, "/model mock")
     assert switched.status is CommandStatus.OK
@@ -817,18 +817,21 @@ def test_the_model_picker_pages_instead_of_flooding_the_keyboard() -> None:
     }
 
     first = _model_picker(providers, "model-07")["inline_keyboard"]
-    cells = [button for row in first[:-1] for button in row]
+    cells = [button for row in first[:-2] for button in row]
     assert len(cells) == 8
     assert [b["callback_data"] for b in cells] == [f"mdl:model-0{i}" for i in range(8)]
     assert cells[7]["text"].startswith("\u2713")  # current model is ticked
-    assert first[-1] == [{"text": "Next \u2192", "callback_data": "mdl:pg:1"}]
+    assert first[-2] == [{"text": "Next \u2192", "callback_data": "mdl:pg:1"}]
+    # Cancel is always the last row, on every page.
+    assert first[-1] == [{"text": "\u2716 Cancel", "callback_data": "mdl:__cancel__"}]
 
     second = _model_picker(providers, "model-07", page=1)["inline_keyboard"]
-    assert [b["text"] for b in second[-1]] == ["\u2190 Back", "Next \u2192"]
-    assert second[-1][0]["callback_data"] == "mdl:pg:0"
+    assert [b["text"] for b in second[-2]] == ["\u2190 Back", "Next \u2192"]
+    assert second[-2][0]["callback_data"] == "mdl:pg:0"
+    assert second[-1][0]["callback_data"] == "mdl:__cancel__"
 
     last = _model_picker(providers, "model-07", page=3)["inline_keyboard"]
-    assert [b["text"] for b in last[-1]] == ["\u2190 Back"]
+    assert [b["text"] for b in last[-2]] == ["\u2190 Back"]
 
     # an out-of-range page clamps instead of rendering an empty keyboard
     assert _model_picker(providers, "model-07", page=99)["inline_keyboard"] == last
