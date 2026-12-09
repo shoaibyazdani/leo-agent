@@ -1883,6 +1883,14 @@ async def metrics(
     section's ``next_cursors`` entry in the response is an opaque token for
     the following page, or null once that section is exhausted. A bad bound or
     cursor is a 400, never a silently ignored filter or a full scan.
+
+    A cursor encodes only the keyset position ``(timestamp, id)`` of one
+    section, not the window: re-send the same ``after``/``before`` bounds with
+    the cursor on every later page, or the pages will silently disagree about
+    which rows they cover. Cursors are positional hints, not tamper-proof or
+    auth-bearing tokens: they are validated for shape and section, but a
+    caller must still be authorized for the endpoint, and a hand-crafted
+    cursor can only reposition the scan, never widen its filters.
     """
     cursors = {
         "metrics": cursor_metrics or cursor,

@@ -355,3 +355,33 @@ async def test_metrics_api_pages_with_cursors(offline_app) -> None:
         bad = await client.get("/metrics", params={"cursor": "not-a-cursor"})
         assert bad.status_code == 400
         assert "metrics cursor" in bad.text
+
+
+async def test_metrics_global_cursor_rejects_a_section_mismatch(offline_app) -> None:
+    """The global ``cursor`` is decoded against every section.
+
+    A token embeds the section it came from, so feeding a ``metrics`` cursor
+    through the global parameter is rejected for ``model_usage`` (and
+    ``tool_calls``) with a 400 rather than being silently applied to the wrong
+    series. Clients paging several sections use ``cursor_<section>``.
+    """
+    from httpx import ASGITransport, AsyncClient
+
+    from leo.interfaces.api import api as app_api
+
+    for index in range(3):
+        await _seed_metric(f"m{index}", f"2026-01-01T00:00:0{index + 1}+00:00")
+    transport = ASGITransport(app=app_api)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        first = await client.get("/metrics", params={"limit": 2})
+        section_cursor = first.json()["next_cursors"]["metrics"]
+        assert section_cursor
+        mismatched = await client.get("/metrics", params={"cursor": section_cursor})
+        assert mismatched.status_code == 400
+        assert "not 'model_usage'" in mismatched.text
+        # The per-section parameter applies it to the series it belongs to.
+        matched = await client.get(
+            "/metrics", params={"limit": 2, "cursor_metrics": section_cursor}
+        )
+        assert matched.status_code == 200
+        assert [m["name"] for m in matched.json()["metrics"]] == ["m0"]

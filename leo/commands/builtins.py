@@ -3787,7 +3787,9 @@ def register_builtins(registry: CommandRegistry | None = None) -> CommandRegistr
         category="observability",
     ))
     registry.register(_spec(
-        "metrics", "Show LEO metrics, model usage and tool call counters",
+        "metrics",
+        "Show LEO metrics, model usage and tool call counters; pages carry "
+        "next_cursors (positional hints, re-send after/before bounds with them)",
         metrics_command, category="observability",
     ))
     registry.register(_spec(
