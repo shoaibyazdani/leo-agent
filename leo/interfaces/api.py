@@ -682,6 +682,8 @@ async def health() -> dict[str, Any]:
 async def status(request: Request) -> dict[str, Any]:
     app = get_app()
     authenticated = getattr(request.state, "principal", "") in ("api-token", "event-stream")
+    from ..agents import profile as agent_profile
+
     return {
         "health": await app.health(),
         "pending_approvals": await app.permissions.pending_approvals(),
@@ -695,6 +697,8 @@ async def status(request: Request) -> dict[str, Any]:
         "channel_verification": [
             item for item in _channel_verification() if item["status"] == "degraded"
         ],
+        # Appended for the operator profile: new turns are refused while true.
+        "agent_paused": await agent_profile.is_paused(),
     }
 
 
@@ -773,10 +777,21 @@ def _request_turn(
     )
 
 
+async def _require_turn_admission(app: LeoApp, text: str) -> None:
+    """Map the operator pause to HTTP 409 before a chat turn starts."""
+    from ..agents.profile import AgentPausedError
+
+    try:
+        await app.admit_turn(text)
+    except AgentPausedError as exc:
+        raise HTTPException(409, str(exc)) from exc
+
+
 @api.post("/chat")
 async def chat(request: Request, req: ChatRequest) -> dict[str, Any]:
     if not req.message.strip() and not req.attachments and not req.attachment_ids:
         raise HTTPException(400, "empty message")
+    await _require_turn_admission(get_app(), req.message)
     try:
         combined = list(req.attachments) + [{"id": item} for item in req.attachment_ids]
         # The blocking route cannot wait for a mid-flight card decision, so its
@@ -822,6 +837,7 @@ async def chat_stream(request: Request, req: ChatStreamRequest) -> StreamingResp
     if not req.message.strip() and not req.attachments and not req.attachment_ids:
         raise HTTPException(400, "empty message")
     app = get_app()
+    await _require_turn_admission(app, req.message)
     conversation_id = req.conversation_id
     # An interrupt-class command (/stop) is dispatched inline even while a turn
     # runs. It is not a turn itself, so it neither collides with the active-run
@@ -2706,6 +2722,74 @@ async def agent_activity_summary(request: Request) -> dict[str, Any]:
     if _allow_activity_refresh(request):
         await activity.sync_agent_activity()
     return await activity.activity_summary()
+
+
+# --- Operator agent profile, pause lifecycle and unified activity (wave 1) ---
+# Appended block: one durable profile row, an enforced pause and a read-only
+# timeline over existing tables. No earlier route is modified.
+
+
+class AgentProfileUpdateRequest(BaseModel):
+    """Editable display fields only; the pause flag has its own endpoints."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: str | None = Field(default=None, max_length=80)
+    avatar: str | None = Field(default=None, max_length=512)
+
+
+def _agent_actor(request: Request) -> str:
+    return str(getattr(request.state, "principal", "local") or "local")
+
+
+@api.get("/agent/profile")
+async def agent_profile() -> dict[str, Any]:
+    from ..agents import profile
+
+    return await profile.get_profile()
+
+
+@api.patch("/agent/profile")
+async def update_agent_profile(
+    req: AgentProfileUpdateRequest, request: Request
+) -> dict[str, Any]:
+    from ..agents import profile
+
+    try:
+        return await profile.update_profile(
+            req.model_dump(exclude_unset=True), actor=_agent_actor(request)
+        )
+    except profile.AgentProfileError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@api.post("/agent/profile/pause")
+async def pause_agent(request: Request) -> dict[str, Any]:
+    from ..agents import profile
+
+    return await profile.set_paused(True, actor=_agent_actor(request))
+
+
+@api.post("/agent/profile/resume")
+async def resume_agent(request: Request) -> dict[str, Any]:
+    from ..agents import profile
+
+    return await profile.set_paused(False, actor=_agent_actor(request))
+
+
+@api.get("/agent/activity")
+async def agent_activity_timeline(
+    limit: int = 20, before: str | None = None
+) -> dict[str, Any]:
+    from ..agents import timeline
+
+    if limit < 1:
+        raise HTTPException(400, "limit must be >= 1")
+    try:
+        return await timeline.unified_activity(limit=limit, before=before)
+    except timeline.ActivityCursorError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
 
 _static = Path(__file__).parent / "static"
 if _static.exists():

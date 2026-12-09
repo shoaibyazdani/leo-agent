@@ -505,6 +505,19 @@ CREATE INDEX IF NOT EXISTS idx_metrics_name_ts ON metrics(name, ts);
 CREATE TABLE IF NOT EXISTS kv (
   key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL
 );
+
+-- Operator agent profile (wave 1: profile / pause lifecycle / activity).
+-- Exactly one row exists: the CHECK makes a second identity impossible.
+-- `paused` is enforced at turn admission (leo/agents/profile.py), not here.
+CREATE TABLE IF NOT EXISTS agent_profile (
+  id TEXT PRIMARY KEY CHECK (id='operator'),
+  name TEXT NOT NULL,
+  avatar TEXT,
+  paused INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  metadata TEXT NOT NULL DEFAULT '{}'
+);
 """
 
 # Execute schema statements one at a time instead of via ``executescript``.
@@ -1158,6 +1171,15 @@ async def _migrate_goals(conn: aiosqlite.Connection) -> None:
 
 async def _migrate(conn: aiosqlite.Connection) -> None:
     """Idempotent in-place migrations for databases created before a change."""
+    # Operator agent profile (wave 1): seed the single row here so every
+    # initialized database has one identity even before the first request.
+    # INSERT OR IGNORE keeps later name/avatar/pause edits untouched.
+    await conn.execute(
+        "INSERT OR IGNORE INTO agent_profile"
+        "(id,name,avatar,paused,created_at,updated_at,metadata) "
+        "VALUES('operator','LEO',NULL,0,?,?,'{}')",
+        (_now_iso(), _now_iso()),
+    )
     # Compare-and-swap guard for task rows (durable engine lost-update defence).
     await _add_column(conn, "tasks", "version", "INTEGER NOT NULL DEFAULT 0")
     # Provenance of the manifest itself; older rows predate authored skills

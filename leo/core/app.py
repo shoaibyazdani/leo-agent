@@ -5151,6 +5151,27 @@ class LeoApp:
         self._goal_tasks.add(task)
         task.add_done_callback(self._goal_tasks.discard)
 
+    async def admit_turn(self, text: str) -> None:
+        """Refuse a new turn while the operator has paused the agent.
+
+        One admission check shared by every turn entry point: HTTP chat (which
+        also maps it to 409), the gateway worker, ACP and the OpenAI-compatible
+        API. Interrupt commands (``/stop``) stay admitted so in-flight work can
+        still be cancelled; running turns and tool calls are never interrupted
+        mid-action. Raises :class:`AgentPausedError` when paused.
+        """
+        commands = getattr(self, "commands", None)
+        is_interrupt = getattr(commands, "is_interrupt", None)
+        if callable(is_interrupt):
+            try:
+                if is_interrupt(text):
+                    return
+            except Exception:  # noqa: BLE001 - a classifier failure must not block /stop
+                pass
+        from ..agents.profile import require_active
+
+        await require_active()
+
     async def ask(
         self,
         text: str,
@@ -5176,6 +5197,7 @@ class LeoApp:
         reply) that is not the user's request.
         """
         await self.initialize()
+        await self.admit_turn(text)
         text = self._redact(text)
         conversation_id = conversation_id or new_id("conv")
         turn = self._resolve_turn_context(
@@ -5878,6 +5900,7 @@ class LeoApp:
         (gateway ingress) instead of storing the same text twice.
         """
         await self.initialize()
+        await self.admit_turn(text)
         text = self._redact(text)
         conversation_id = conversation_id or new_id("conv")
         turn = self._resolve_turn_context(
