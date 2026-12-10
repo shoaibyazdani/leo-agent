@@ -53,6 +53,11 @@ def _clamp(value: Any, low: int, high: int, default: int) -> int:
 class GoalService:
     """Create, inspect, pause, resume, clear and judge conversation goals."""
 
+    # The operator list a chat handle (#n) addresses. One bound shared by the
+    # resolver and the /goals list so the printed number always means the same
+    # goal, whatever a display filter hides.
+    OPERATOR_HANDLE_LIMIT = 200
+
     def __init__(
         self,
         settings: Any,
@@ -380,7 +385,7 @@ class GoalService:
         text = str(token or "").strip()
         if not text:
             raise ValueError("missing goal id")
-        records = await self.list(scope="operator", limit=200)
+        records = await self.list(scope="operator", limit=self.OPERATOR_HANDLE_LIMIT)
         if not records:
             raise ValueError("no operator goals")
         numbered = text.lstrip("#")

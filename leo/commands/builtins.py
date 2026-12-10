@@ -2969,12 +2969,23 @@ async def goals_command(ctx: CommandContext) -> CommandResult:
     )
     if sub in ("list", "ls"):
         status = ctx.option("--status")
-        records = await goals.list(
-            scope="operator", status=status, limit=_token_limit(ctx)
+        # Handles are positions in the full operator list - the same view the
+        # resolver addresses - so filtering or truncating for display can
+        # never renumber them.
+        everything = await goals.list(
+            scope="operator", limit=goals.OPERATOR_HANDLE_LIMIT
         )
+        numbered = list(enumerate(everything, start=1))
+        if status:
+            numbered = [
+                (index, goal) for index, goal in numbered
+                if str(getattr(goal.status, "value", goal.status)) == status
+            ]
+        numbered = numbered[: _token_limit(ctx)]
+        records = [goal for _, goal in numbered]
         lines = "\n".join(
             f"#{index} {goal.id[:12]} [{getattr(goal.status, 'value', goal.status)}] {goal.text}"
-            for index, goal in enumerate(records, start=1)
+            for index, goal in numbered
         )
         message = f"{len(records)} operator goals" + (f"\n{lines}" if lines else "")
         return _summary(ctx, "goals", message, {

@@ -451,3 +451,29 @@ async def test_goals_slash_command_lists_shows_and_controls(mock_settings):
         assert (await app.goals.get(goal.id)).status is GoalStatus.COMPLETED
     finally:
         await app.shutdown()
+
+
+async def test_goals_list_handles_survive_a_status_filter(mock_settings):
+    """#n is the position in the full list, never renumbered by --status (#239 review)."""
+    app = LeoApp(mock_settings)
+    await app.initialize()
+
+    async def call(text: str):
+        return await app.commands.dispatch(
+            text, app=app, principal="chat", surface="chat", channel="cli",
+            conversation_id="conv-cmd",
+        )
+
+    try:
+        for text in ("alpha active", "beta done", "gamma active"):
+            assert (await call(f"/goals new {text}")).status is CommandStatus.OK
+        records = await app.goals.list(scope="operator")  # newest first
+        done = await app.goals.resolve_operator(records[1].id)
+        await app.goals.complete_goal(done.id)
+
+        listed = await call("/goals list --status active")
+        assert listed.status is CommandStatus.OK
+        assert "#1 " in listed.message and "#3 " in listed.message
+        assert "#2 " not in listed.message
+    finally:
+        await app.shutdown()

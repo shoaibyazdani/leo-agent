@@ -573,11 +573,12 @@ class Gateway:
                     "attachments": list(item.attachment_ids),
                     "duplicate": False,
                 }
-                if (
+                interrupting = bool(
                     self._interrupt_handler is not None
                     and self._interrupt_classifier is not None
                     and self._interrupt_classifier(message.text)
-                ):
+                )
+                if interrupting:
                     # The handler receives the admitted payload so it can
                     # retire this row when it fully handles the command inline.
                     interrupts.append((conversation_id, message.text, payload))
@@ -590,7 +591,8 @@ class Gateway:
                     (
                         outbox_id, message.channel, item.subject, conversation_id, message.message_id,
                         message.sender_id, message.sender, message.reply_ref, reply_target,
-                        message.text, encoded, "pending", 0, now, now,
+                        message.text, encoded, "interrupt" if interrupting else "pending",
+                        0, now, now,
                     ),
                 )
                 await conn.execute(
@@ -605,6 +607,7 @@ class Gateway:
         # transaction would deadlock against SQLite's single writer.
         retired: set[str] = set()
         for interrupt_conversation, interrupt_text, interrupt_payload in interrupts:
+            outbox_id = str(interrupt_payload.get("outbox_id") or "")
             try:
                 handled = bool(await self._interrupt_handler(  # type: ignore[misc]
                     interrupt_conversation, interrupt_text, interrupt_payload
@@ -616,9 +619,25 @@ class Gateway:
                 )
                 handled = False
             if handled:
-                outbox_id = str(interrupt_payload.get("outbox_id") or "")
-                if outbox_id and await self.retire_outbox(outbox_id):
-                    retired.add(outbox_id)
+                if outbox_id:
+                    try:
+                        if await self.retire_outbox(outbox_id):
+                            retired.add(outbox_id)
+                    except Exception as exc:  # noqa: BLE001 - post-commit bookkeeping
+                        _LOG.warning(
+                            "could not retire inline-handled outbox row",
+                            extra={"outbox_id": outbox_id, "error": str(exc)},
+                        )
+            elif outbox_id:
+                # Not handled inline: release the parked row so the ordinary
+                # turn runs (e.g. /stop still delivers its acknowledgement).
+                try:
+                    await self.activate_outbox(outbox_id)
+                except Exception as exc:  # noqa: BLE001 - post-commit bookkeeping
+                    _LOG.warning(
+                        "could not release parked outbox row",
+                        extra={"outbox_id": outbox_id, "error": str(exc)},
+                    )
         for payload, message in to_publish:
             if str(payload.get("outbox_id") or "") in retired:
                 # Handled inline: the row has nothing left to run, so do not
@@ -886,18 +905,30 @@ class Gateway:
             )
 
     async def retire_outbox(self, outbox_id: str) -> bool:
-        """Retire a still-pending row handled out of band (interrupt dispatch).
+        """Retire a row handled out of band (interrupt dispatch).
 
-        Only a pending row is retired: if a drain already claimed it, this
-        returns False and the ordinary path owns it.
+        The row is parked as ``interrupt`` before the handler runs, so it is
+        never claimable here: both parked and still-pending rows may be
+        retired. Returns False when a drain already owns the row.
         """
         now = utcnow()
         async with db.transaction() as conn:
             cursor = await conn.execute(
                 "UPDATE " + GATEWAY_OUTBOX_TABLE
                 + " SET status='processed', processed_at=?, updated_at=? "
-                "WHERE id=? AND status='pending'",
+                "WHERE id=? AND status IN ('pending','interrupt')",
                 (now, now, outbox_id),
+            )
+            return int(getattr(cursor, "rowcount", 0) or 0) == 1
+
+    async def activate_outbox(self, outbox_id: str) -> bool:
+        """Release a parked interrupt row into the ordinary pending queue."""
+        async with db.transaction() as conn:
+            cursor = await conn.execute(
+                "UPDATE " + GATEWAY_OUTBOX_TABLE
+                + " SET status='pending', updated_at=? "
+                "WHERE id=? AND status='interrupt'",
+                (utcnow(), outbox_id),
             )
             return int(getattr(cursor, "rowcount", 0) or 0) == 1
 
@@ -938,7 +969,16 @@ class Gateway:
                 + " SET status='pending', updated_at=? WHERE status='processing' AND updated_at < ?",
                 (utcnow(), cutoff),
             )
-            return int(cursor.rowcount or 0)
+            recovered = int(cursor.rowcount or 0)
+            # A crash between admitting an interrupt and retiring/releasing it
+            # leaves a parked row: no claim query looks at ``interrupt``, so
+            # requeue it as an ordinary turn rather than losing the message.
+            parked = await conn.execute(
+                "UPDATE " + GATEWAY_OUTBOX_TABLE
+                + " SET status='pending', updated_at=? WHERE status='interrupt'",
+                (utcnow(),),
+            )
+            return recovered + int(parked.rowcount or 0)
 
     async def outbox_stats(self) -> dict[str, int]:
         """Per-status counts; useful for health checks and drain loops."""
@@ -946,7 +986,7 @@ class Gateway:
         rows = await db.fetchall(
             "SELECT status, COUNT(*) AS count FROM " + GATEWAY_OUTBOX_TABLE + " GROUP BY status"
         )
-        stats = {"pending": 0, "processing": 0, "failed": 0, "processed": 0}
+        stats = {"pending": 0, "processing": 0, "failed": 0, "processed": 0, "interrupt": 0}
         for row in rows:
             stats[str(row["status"])] = int(row["count"])
         return stats
