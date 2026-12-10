@@ -291,17 +291,43 @@ export async function mount(container) {
       const key = String(field.name || field.key || '');
       if (!key) continue;
       const label = String(field.label || key.replace(/_/g, ' '));
-      const input = el('input', {
-        class: 'field',
-        name: key,
-        type: /secret|token|key|password/i.test(key) ? 'password' : 'text',
-        autocomplete: 'off',
-        placeholder: field.required ? 'Required' : 'Optional',
-        'aria-label': label,
-      });
+      const kind = String(field.kind || '').toLowerCase();
+      const options = Array.isArray(field.options) ? field.options.map(String) : [];
+      const placeholder = String(field.placeholder || '') || (field.required ? 'Required' : 'Optional');
+      let input;
+      // Render the field's declared kind: a choice needs a real select, a
+      // number a numeric input, a textarea a multi-line box, and a secret a
+      // masked one. Free text for everything would submit invalid values.
+      if (kind === 'choice' && options.length) {
+        input = el('select', { class: 'field', name: key, 'aria-label': label },
+          el('option', { value: '', text: field.required ? 'Choose…' : 'Default (unset)' }),
+          ...options.map((option) => el('option', {
+            value: option,
+            text: option,
+            selected: String(field.default ?? '') === option,
+          })));
+      } else if (kind === 'textarea') {
+        input = el('textarea', { class: 'field', name: key, rows: '3', placeholder, 'aria-label': label });
+      } else {
+        input = el('input', {
+          class: 'field',
+          name: key,
+          type: kind === 'number' ? 'number'
+            : kind === 'secret' || /secret|token|key|password/i.test(key) ? 'password' : 'text',
+          autocomplete: 'off',
+          placeholder,
+          'aria-label': label,
+        });
+      }
+      if (field.default !== undefined && field.default !== null && field.default !== ''
+        && kind !== 'choice' && !(kind === 'secret' || /secret|token|key|password/i.test(key))) {
+        input.value = String(field.default); // prefill a non-secret default only
+      }
+      if (kind === 'number') input.inputMode = 'numeric';
       inputs.set(key, input);
       form.append(el('label', { class: 'integrations__label' }, el('span', { text: label }), input));
-      if (field.help || field.description) form.append(el('p', { class: 'integrations__help', text: String(field.help || field.description) }));
+      const hint = field.hint || field.help || field.description;
+      if (hint) form.append(el('p', { class: 'integrations__help', text: String(hint) }));
     }
     const allowlist = el('input', { class: 'field', type: 'text', placeholder: 'Optional: comma-separated senders allowed to reach LEO', 'aria-label': 'Allowlist' });
     form.append(el('label', { class: 'integrations__label' }, el('span', { text: 'Allowlist' }), allowlist));

@@ -260,18 +260,42 @@ function offlinePage(state) {
   return `data:text/html;charset=utf-8,${encodeURIComponent(html)}`;
 }
 
-// The LEO Agent desktop renderer lives beside the legacy dashboard. Fall back
-// to the dashboard root only if /desktop is not served by this backend.
+// The LEO Agent desktop renderer lives beside the legacy dashboard. If this
+// backend does not serve /desktop (older install), fall back to the dashboard
+// root rather than showing FastAPI's 404 body.
 const DESKTOP_PATH = '/desktop';
 
 function shellUrl(base) {
   try { return new URL(DESKTOP_PATH, base).href; } catch { return base; }
 }
 
-function loadShellPage(health) {
+/** True when `url` answers with a non-error status (HEAD, short timeout). */
+function probeRoute(url, timeoutMs = 1500) {
+  return new Promise((resolve) => {
+    let target;
+    try { target = new URL(url); } catch { resolve(false); return; }
+    const transport = target.protocol === 'https:' ? https : http;
+    const headers = {};
+    if (API_TOKEN) headers.Authorization = `Bearer ${API_TOKEN}`;
+    const request = transport.request(target, { method: 'HEAD', headers }, (response) => {
+      response.resume();
+      resolve(response.statusCode >= 200 && response.statusCode < 400);
+    });
+    request.setTimeout(timeoutMs, () => request.destroy(new Error('probe timed out')));
+    request.on('error', () => resolve(false));
+    request.end();
+  });
+}
+
+async function loadShellPage(health) {
   if (!mainWindow || mainWindow.isDestroyed()) return;
-  if (health.mode === 'online') mainWindow.loadURL(shellUrl(API_URL));
-  else mainWindow.loadURL(offlinePage(health));
+  if (health.mode !== 'online') {
+    mainWindow.loadURL(offlinePage(health));
+    return;
+  }
+  const desktop = shellUrl(API_URL);
+  const target = (await probeRoute(desktop)) ? desktop : API_URL;
+  if (mainWindow && !mainWindow.isDestroyed()) mainWindow.loadURL(target);
 }
 
 async function reloadShell() {
@@ -279,7 +303,7 @@ async function reloadShell() {
   startBackend();
   const health = await waitForHealth();
   startupState = health;
-  loadShellPage(health);
+  void loadShellPage(health);
   setStartupState(health);
   return {
     ok: health.mode === 'online',
@@ -482,7 +506,7 @@ app.whenReady().then(async () => {
   const health = await waitForHealth();
   startupState = health;
   createWindow();
-  loadShellPage(health);
+  void loadShellPage(health);
   setStartupState(health);
   if (health.mode !== 'online') {
     dialog.showMessageBox({

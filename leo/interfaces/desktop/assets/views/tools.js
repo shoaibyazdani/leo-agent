@@ -669,7 +669,7 @@ export function mount(container) {
       return 30;
     }
 
-    function handleError(err) {
+    function handleError(err, pendingSignature = '') {
       const status = Number(err?.status) || 0;
       const detail = err?.detail;
 
@@ -678,7 +678,7 @@ export function mount(container) {
         const match = /approval required:\s*([^\s,;]+)/i.exec(message);
         const approvalId = match ? match[1] : '';
         // Remember only an id the server actually sent.
-        if (approvalId) approvalIds.set(name, approvalId);
+        if (approvalId) approvalIds.set(name, { id: approvalId, signature: pendingSignature });
         resultHost.replaceChildren(approvalCard(message, approvalId));
         return;
       }
@@ -724,7 +724,13 @@ export function mount(container) {
 
       const wasDryRun = dryRun;
       const body = { arguments: args, dry_run: wasDryRun };
-      const approvalId = approvalIds.get(name);
+      // An approval id is bound to the EXACT call it was issued for. Reuse it
+      // only when the arguments (and dry-run flag) are unchanged; otherwise a
+      // retry with edited arguments would present a stale, digest-bound id.
+      const cached = approvalIds.get(name);
+      const signature = JSON.stringify([args, wasDryRun]);
+      const approvalId = cached && cached.signature === signature ? cached.id : '';
+      if (cached && !approvalId) approvalIds.delete(name); // arguments changed
       if (approvalId) body.approval_id = approvalId;
 
       try {
@@ -734,7 +740,7 @@ export function mount(container) {
         renderOutcome(payload, wasDryRun);
       } catch (err) {
         if (disposed || signal.aborted || isAbortError(err)) return;
-        handleError(err);
+        handleError(err, signature);
       } finally {
         executing = false;
         execButton.classList.remove('is-loading');

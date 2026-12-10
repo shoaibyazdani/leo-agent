@@ -620,7 +620,9 @@ export function mount(container) {
       if (previouslyFocused instanceof HTMLElement) previouslyFocused.focus();
       if (typeof onClose === 'function') onClose(reason);
     };
-    scrim.addEventListener('click', close);
+    // Never pass the MouseEvent as `reason`: a truthy value would read as
+    // confirm. A scrim click is the safe dismissal.
+    scrim.addEventListener('click', () => close(false));
     document.addEventListener('keydown', onKey);
 
     sheetHost.append(scrim, sheet);

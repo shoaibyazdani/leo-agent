@@ -132,7 +132,8 @@ function detectPlatform() {
   };
   const bridged = globalThis.leo?.platform;
   if (typeof bridged === 'string' && bridged) return normalize(bridged);
-  const ua = navigator.userAgentData?.platform;
+  // User-Agent Client Hints exposes `platforms` (an array), not `platform`.
+  const ua = navigator.userAgentData?.platforms?.[0]?.platform ?? navigator.userAgentData?.platform;
   if (typeof ua === 'string' && ua) return normalize(ua);
   return normalize(navigator.platform);
 }

@@ -304,7 +304,8 @@ export function mount(container) {
     autocomplete: 'off',
     spellcheck: 'false',
   });
-  const applyButton = el('button', { class: 'btn btn--primary', type: 'button' }, iconSpan('filter'), 'Apply');
+  // type="submit": the form's submit handler is what applies the filters.
+  const applyButton = el('button', { class: 'btn btn--primary', type: 'submit' }, iconSpan('filter'), 'Apply');
   const clearButton = el('button', { class: 'btn btn--plain', type: 'button' }, 'Clear');
 
   const filterForm = el('form', { class: 'ev-filters', role: 'search' },

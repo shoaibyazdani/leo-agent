@@ -131,6 +131,10 @@ function pendingCount(value) {
   return 0;
 }
 
+// Mirrors the server limit (leo/integrations/attachments.py MAX_BYTES) so an
+// oversized file is skipped before it is read into memory.
+const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024;
+
 /** FileReader -> base64 (the data-URL prefix is stripped). */
 function readFileBase64(file) {
   return new Promise((resolve, reject) => {
@@ -731,11 +735,13 @@ export function mount(container) {
   function queueAnswerRender() {
     if (!run || run.renderQueued) return;
     run.renderQueued = true;
+    // Capture THIS run: if a new run starts before the frame fires, the
+    // callback must render the captured run's buffer, not the new one's.
+    const target = run;
     // Coalesce token deltas into one markdown render per frame.
     requestAnimationFrame(() => {
-      if (!run) return;
-      run.renderQueued = false;
-      if (run.answerEl) run.answerEl.innerHTML = renderMarkdownLite(run.answerBuffer);
+      target.renderQueued = false;
+      if (target.answerEl) target.answerEl.innerHTML = renderMarkdownLite(target.answerBuffer);
       scrollToBottom();
     });
   }
@@ -876,7 +882,7 @@ export function mount(container) {
 
   function handleErrorEvent(event) {
     const message = String(event?.message || 'The run failed.');
-    thread.append(noticeNode(message, { kind: 'danger', retry: lastTurn ? () => void send() : null }));
+    thread.append(noticeNode(message, { kind: 'danger', retry: lastTurn ? () => retryLastTurn() : null }));
     toasts.show(message, { kind: 'danger' });
     if (run) sealRun('failed');
   }
@@ -955,13 +961,22 @@ export function mount(container) {
 
   // ---- send / stop ---------------------------------------------------------------
   async function send() {
-    if (streaming) return;
+    if (streaming || disposed) return;
     const text = textarea.value.trim();
-    if (!text || disposed) return;
+    if (!text) return;
+    replayTurn({ text, attachmentIds: attached.map((a) => a.id).filter(Boolean) });
+  }
+
+  /** Retry: resend the last turn even though the composer is now empty. */
+  function retryLastTurn() {
+    if (streaming || disposed || !lastTurn) return;
+    replayTurn({ text: lastTurn.text, attachmentIds: [...lastTurn.attachmentIds] });
+  }
+
+  /** Shared by send and retry: echo the turn, then start the stream. */
+  function replayTurn({ text, attachmentIds }) {
     hidePalette();
     stickToBottom = true;
-
-    const attachmentIds = attached.map((a) => a.id).filter(Boolean);
     lastTurn = { text, attachmentIds: [...attachmentIds] };
 
     if (!activeConversationId) thread.replaceChildren();
@@ -1001,7 +1016,7 @@ export function mount(container) {
         } else {
           thread.append(noticeNode(err?.message || 'The stream failed.', {
             kind: 'danger',
-            retry: lastTurn ? () => void send() : null,
+            retry: lastTurn ? () => retryLastTurn() : null,
           }));
           toasts.show(err?.message || 'The stream failed.', { kind: 'danger' });
         }
@@ -1101,6 +1116,15 @@ export function mount(container) {
     const files = Array.from(fileList || []);
     if (!files.length) return;
     for (const file of files) {
+      // Check size before reading: an oversized file would be fully read and
+      // base64-encoded only to be rejected by the server's 10 MB limit.
+      if (Number.isFinite(Number(file.size)) && Number(file.size) > MAX_ATTACHMENT_BYTES) {
+        toasts.show(
+          `${file.name || 'File'}: too large (max ${formatBytes(MAX_ATTACHMENT_BYTES)})`,
+          { kind: 'warning' },
+        );
+        continue;
+      }
       try {
         const { data, mime } = await readFileBase64(file);
         const record = await post('/attachments', {
