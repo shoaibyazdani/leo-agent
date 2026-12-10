@@ -1,5 +1,5 @@
-/* Tools view (tools.js). Tokens only: no raw colors, no blur here - cards and
- * the detail panel reuse the shared surfaces from components.css. */
+/* Tools view (src/views/tools.tsx). Tokens only: no raw colors, no blur here -
+ * cards and the detail panel reuse the shared surfaces from components.css. */
 
 .tools-view {
   display: flex;
@@ -83,6 +83,12 @@
   display: flex;
   flex-direction: column;
   gap: var(--l-space-2);
+}
+
+/* A full-width empty/error block spans the catalog column instead of shrinking
+ * to its icon's width the way a flex item would. */
+.tl-catalog > .empty {
+  width: 100%;
 }
 
 .tl-card {

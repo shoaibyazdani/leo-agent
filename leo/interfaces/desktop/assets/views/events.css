@@ -1,6 +1,6 @@
-/* Events view (events.js). Tokens only: no raw colors, no blur - cards are
- * already surfaces from components.css. Layout is a single scrolling column:
- * live feed, history, durability. */
+/* Events view (src/views/events.tsx): live feed, paged history with filters,
+ * and the durability panel. Tokens only: no raw colors. The glass cards are
+ * the Liquid Glass component's own surface; everything inside is plain CSS. */
 
 .events-view {
   display: flex;
@@ -9,16 +9,20 @@
   padding-bottom: var(--l-space-6);
 }
 
-.ev-icon {
-  display: inline-flex;
-  align-items: center;
-}
-.ev-icon svg {
-  width: 16px;
-  height: 16px;
+/* Every icon in this view follows the text it sits beside. */
+.events-view svg {
+  width: 1em;
+  height: 1em;
 }
 
 /* ------------------------------------------------------------ live feed */
+
+/* GlassCard carries no padding of its own: the old .card had 16px. */
+.ev-live {
+  display: flex;
+  flex-direction: column;
+  padding: var(--l-space-4);
+}
 
 .ev-live__head {
   display: flex;
@@ -34,6 +38,7 @@
   min-width: 0;
 }
 
+/* The dot pulses only while the feed is connected; motion-gated below. */
 .ev-live.is-live .status-dot::before {
   background-color: var(--color-accent);
   animation: leo-pulse 1.6s var(--l-ease-out) infinite;
@@ -84,6 +89,7 @@
   gap: var(--l-space-2);
 }
 
+/* The glass field is inline-flex; let the two filters share the row. */
 .ev-filter__input {
   flex: 1 1 160px;
   min-width: 120px;
@@ -202,7 +208,7 @@
   overflow-wrap: anywhere;
 }
 
-/* Subtle enter for a live row; reduced-motion below replaces it. */
+/* Subtle enter for the newest live row; reduced-motion below replaces it. */
 .ev-row--enter {
   animation: ev-row-in var(--l-dur-base) var(--l-ease-spring) both;
 }
@@ -304,17 +310,13 @@
   gap: var(--l-space-2);
   margin-top: var(--l-space-4);
 }
-.ev-pager[hidden] {
-  display: none;
-}
 
 /* ------------------------------------------------------------ durability */
 
-.ev-durability__head {
+.ev-durability {
   display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--l-space-3);
+  flex-direction: column;
+  padding: var(--l-space-4);
 }
 
 .ev-stats {
@@ -369,27 +371,6 @@
   min-height: 16px;
   font: var(--font-footnote);
   color: var(--color-text-secondary);
-}
-
-/* ------------------------------------------------------------- skeletons */
-
-.ev-skeleton {
-  padding: var(--l-space-3);
-  border: 1px solid var(--color-hairline);
-  border-radius: var(--radius-card);
-}
-.ev-skeleton__line {
-  margin: 0;
-}
-.ev-skeleton__line + .ev-skeleton__line {
-  margin-top: var(--l-space-2);
-}
-.ev-skeleton__line--short {
-  width: 45%;
-}
-
-.ev-error {
-  padding: var(--l-space-6) var(--l-space-4);
 }
 
 /* --------------------------------------------------------------- motion */

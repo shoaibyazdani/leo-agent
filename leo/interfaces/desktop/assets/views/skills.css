@@ -1,4 +1,5 @@
-/* Skills view (skills.js). Tokens only: no raw colors, no blur. */
+/* Skills view (src/views/skills.tsx): catalog, detail panel and run sheet.
+ * Tokens only: no raw colors, no blur. */
 
 .skills-view {
   display: flex;
@@ -387,6 +388,12 @@
   color: var(--color-text);
   white-space: pre-wrap;
   overflow-wrap: anywhere;
+}
+
+.sk-result__waiting {
+  margin: 0;
+  font: var(--font-footnote);
+  color: var(--color-text-secondary);
 }
 
 .sk-result__pending {

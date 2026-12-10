@@ -1,5 +1,6 @@
-/* Settings view (settings.js). Tokens only: no raw colors, no blur here - the
- * grouped cards are solid elevated surfaces from components.css. */
+/* Settings view (src/views/settings.tsx). Tokens only: no raw colors, no blur
+ * here - the grouped cards are solid elevated surfaces from components.css.
+ * Section headers come from the shared .view-section primitive. */
 
 .settings-view {
   display: flex;
@@ -10,39 +11,6 @@
 }
 
 /* ------------------------------------------------------------- sections */
-
-.settings-section {
-  display: flex;
-  flex-direction: column;
-  gap: var(--l-space-3);
-}
-
-.settings-section__header {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: var(--l-space-3);
-}
-
-.settings-section__heading {
-  display: flex;
-  flex-direction: column;
-  gap: var(--l-space-1);
-  min-width: 0;
-}
-
-.settings-section__title {
-  margin: 0;
-  font: var(--font-headline);
-  letter-spacing: var(--tracking-title);
-  color: var(--color-text);
-}
-
-.settings-section__hint {
-  margin: 0;
-  font: var(--font-footnote);
-  color: var(--color-text-secondary);
-}
 
 .settings-section__body {
   display: flex;
@@ -234,10 +202,6 @@
 .settings-skeleton__value {
   width: 20%;
   margin: 0;
-}
-
-.settings-error .empty__hint {
-  color: var(--color-text-secondary);
 }
 
 /* -------------------------------------------------------- responsive */
