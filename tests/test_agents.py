@@ -791,6 +791,75 @@ async def test_two_level_delegation_records_the_real_tool_depth(scoped_engine):
     assert captured == [1]
 
 
+async def test_nested_handler_delegation_stamps_each_levels_scoped_depth(scoped_engine):
+    """Every delegation level stamps its own depth on handler-issued calls.
+
+    A top-level handler runs at depth 0, the handler it delegates to at depth 1
+    and the next one at depth 2. Each level executes a tool through its own
+    ``ScopedTools``, so the stamp must come from that scope's depth -- handler
+    agents never pass through the model tool loop that also stamps a call.
+    """
+    from leo.contracts import ToolCall, ToolSpec, TurnContext, turn_context
+
+    env = scoped_engine
+
+    async def probe(args, ctx):
+        return {"seen": ctx.get("agent_depth")}
+
+    env.executor.registry.register(
+        ToolSpec(name="depth_probe", description="probe", category="utility"), probe
+    )
+
+    captured: list[int] = []
+    scoped_depths: dict[str, int] = {}
+
+    async def run_probe(level: str, scoped) -> None:
+        scoped_depths[level] = scoped.depth
+        with turn_context(TurnContext(principal="chat", source="agent")):
+            await scoped.execute(
+                ToolCall(name="depth_probe", arguments={}, actor=f"agent:{level}")
+            )
+
+    async def level_two(objective, context):
+        await run_probe("level2", context["tools"])
+        return {"output": "level2", "evidence": evidence("level2")}
+
+    async def level_one(objective, context):
+        await run_probe("level1", context["tools"])
+        await context["delegate"]("level two work", agent_id="level2")
+        return {"output": "level1", "evidence": evidence("level1")}
+
+    async def top(objective, context):
+        await run_probe("top", context["tools"])
+        await context["delegate"]("level one work", agent_id="level1")
+        return {"output": "top", "evidence": evidence("top")}
+
+    for agent_id in ("level1", "level2"):
+        await env.registry.register(
+            AgentSpec(
+                id=agent_id, name=agent_id.title(), purpose="nested depth probe",
+                tool_permissions=["utility"], capabilities=["delegation"],
+            ),
+            replace=True,
+        )
+    env.engine.set_handler("general", top)
+    env.engine.set_handler("level1", level_one)
+    env.engine.set_handler("level2", level_two)
+
+    original_execute = env.executor.execute
+
+    async def recording_execute(call, *args, **kwargs):
+        if call.name == "depth_probe":
+            captured.append(int(getattr(call, "agent_depth", 0) or 0))
+        return await original_execute(call, *args, **kwargs)
+
+    env.executor.execute = recording_execute
+    result = await env.engine.delegate("root work", agent_id="general")
+    assert result.success, result.error
+    assert scoped_depths == {"top": 0, "level1": 1, "level2": 2}
+    assert captured == [0, 1, 2]
+
+
 # ----------------------------------------------------------------------
 # Final verification fixes: tool rounds, concrete evidence, capability routing
 # ----------------------------------------------------------------------

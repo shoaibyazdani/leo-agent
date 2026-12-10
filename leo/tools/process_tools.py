@@ -65,19 +65,63 @@ _SECRET_ENV_MARKERS = (
     "TOKEN", "SECRET", "PASSWORD", "PASSWD", "API_KEY", "APIKEY", "CREDENTIAL",
     "PRIVATE_KEY", "ACCESS_KEY", "SESSION_KEY",
 )
-# Kept out of the child environment even when it is inherited: the LEO
-# credential key would let a child process decrypt the integration store.
-# Never inherited by a background process: these carry authority over LEO
-# itself (the API token is accepted as full access by the local API), so a
-# model-started process must not be able to read them and act as a trusted
-# holder. The integration store key is dropped for the same reason.
-_DENIED_INHERITED = frozenset({
-    "LEO_CREDENTIALS_KEY",
+
+# LEO's own credentials: these carry authority over LEO itself (the API and
+# gateway tokens are accepted as full access by the local API and gateway), so
+# a model-started process must not be able to read them and act as a trusted
+# holder. The credential store key is here because it would let a child
+# decrypt the integration store; the WhatsApp bridge, node and webhook tokens
+# are the rest of the authority-bearing set the code reads from the env.
+LEO_CREDENTIAL_ENV: tuple[str, ...] = (
     "LEO_API_TOKEN",
-    "ANTHROPIC_AUTH_TOKEN",
-    "OPENAI_API_KEY",
-    "OPENCODE_ZEN_API_KEY",
-})
+    "LEO_CREDENTIALS_KEY",
+    "LEO_GATEWAY_TOKEN",
+    "LEO_GATEWAY_TICKET",
+    "LEO_WHATSAPP_BRIDGE_TOKEN",
+    "LEO_NODE_TOKEN",
+    "LEO_WEBHOOK_SECRET",
+)
+
+
+def _provider_key_envs() -> list[str]:
+    """Every provider api-key env name the model presets know about."""
+    from ..models.presets import PRESETS
+
+    names = {preset.get("api_key_env") for preset in PRESETS.values()}
+    names.update(
+        env for preset in PRESETS.values()
+        for env in (preset.get("extra_header_env") or {}).values()
+    )
+    return sorted(name for name in names if name)
+
+
+def _channel_credential_envs() -> list[str]:
+    """Every SECRET environment name the channel adapters read."""
+    from ..integrations.channels.specs import FieldKind, channel_specs
+
+    names: set[str] = set()
+    for spec in channel_specs().values():
+        names.update(field.name for field in spec.fields if field.kind is FieldKind.SECRET)
+    return sorted(names)
+
+
+def credential_env_names() -> frozenset[str]:
+    """All environment names the app reads as a credential.
+
+    One list, derived from the same sources that actually consume the values
+    (model presets, channel adapter specs, LEO's own tokens), so the child
+    environment denylist cannot drift from what the app knows. Computed once
+    and cached: the inputs are static code metadata.
+    """
+    global _CREDENTIAL_ENV_CACHE
+    if _CREDENTIAL_ENV_CACHE is None:
+        _CREDENTIAL_ENV_CACHE = frozenset(
+            (*LEO_CREDENTIAL_ENV, *_provider_key_envs(), *_channel_credential_envs())
+        )
+    return _CREDENTIAL_ENV_CACHE
+
+
+_CREDENTIAL_ENV_CACHE: frozenset[str] | None = None
 
 
 def _is_secret_name(name: str) -> bool:
@@ -220,7 +264,7 @@ def _child_env(extra: Mapping[str, Any] | None) -> tuple[dict[str, str], list[st
     only after their names are validated. Values are never returned to the
     caller, only the names.
     """
-    env = {key: value for key, value in os.environ.items() if key not in _DENIED_INHERITED}
+    env = {key: value for key, value in os.environ.items() if key not in credential_env_names()}
     names: list[str] = []
     if not extra:
         return env, names
@@ -637,5 +681,6 @@ __all__ = [
     "MAX_TRACKED_PROCESSES",
     "MAX_LOG_CHARS",
     "MAX_LOG_LINES",
+    "credential_env_names",
     "reset_process_table",
 ]

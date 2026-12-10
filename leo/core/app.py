@@ -32,6 +32,7 @@ from ..events import Event, EventBus
 from ..integrations.attachments import AttachmentStore
 from ..logging import configure_logging, get_logger
 from ..models import compaction
+from ..models.answer_stream import sanitize_answer_text, sanitize_stream
 from ..models.dsml import (
     contains_dsml,
     dsml_index,
@@ -5998,7 +5999,13 @@ class LeoApp:
                 # Some gateways return a tool call as DSML markup in the text
                 # instead of a native tool_use block. Recover those calls and
                 # strip the markup so it is executed, never shown as an answer.
+                # Parsing runs before sanitizing: a reasoning marker inside a
+                # tool argument must not truncate the tool-call block.
                 content, dsml_calls = extract_dsml_tool_calls(content)
+                # Inline reasoning and chat-template tokens are model
+                # plumbing, never an answer: strip them before the text is
+                # persisted, delivered or replayed.
+                content = sanitize_answer_text(content)
                 response_calls = list(response.tool_calls)
                 if dsml_calls and not response_calls:
                     response_calls = dsml_calls
@@ -6766,9 +6773,24 @@ class LeoApp:
                 dsml_seen = False
                 reason_tail = ""
                 round_reasoning_seen = False
-                chunks = _guarded_chunks(
+                # The live view is sanitized per fragment: the text channel is
+                # untrusted and can carry inline think blocks or chat-template
+                # tokens. It drops empty fragments and never emits an
+                # unterminated reasoning block, so raw model output cannot loop
+                # into a chat. The raw channel is also kept: the authoritative
+                # content is sanitized once as a whole, where a block whose
+                # opener the template consumed can still be recognized.
+                raw_text: list[str] = []
+
+                async def _record_raw(source: AsyncIterator[StreamChunk]) -> AsyncIterator[StreamChunk]:
+                    async for item in source:
+                        if str(getattr(item, "kind", "text") or "text") == "text":
+                            raw_text.append(str(getattr(item, "text", "") or ""))
+                        yield item
+
+                chunks = sanitize_stream(_record_raw(_guarded_chunks(
                     typed_stream(request) if callable(typed_stream) else _text_only_chunks(request)
-                )
+                )))
                 async for chunk in chunks:
                     cancellation_guard()  # (a) inside the async chunk loop
                     delta = str(getattr(chunk, "text", "") or "")
@@ -6843,13 +6865,25 @@ class LeoApp:
                     display="summary" if selection.get("show") else "hidden",
                     message_id=conversation_id,
                 )
-                content = "".join(pieces) or self._redact(self.router.last_stream_content)
+                # Only this call's own text is an answer. Falling back to the
+                # router's last-stream view let an empty round (a hidden
+                # reasoning-only reply) surface the previous turn's answer as
+                # the reply to the current question. The raw text channel is
+                # sanitized as a whole here, so reasoning that leaked inline
+                # (with or without its opening tag) never becomes the answer.
+                content = (
+                    self._redact("".join(raw_text)) if raw_text else "".join(pieces)
+                )
                 # A DSML tool-call block is model plumbing, not an answer: keep
                 # the calls, drop the markup, and deliver any clean text after it
-                # that was held back while the block streamed.
+                # that was held back while the block streamed. Parsing runs
+                # before sanitizing so a reasoning marker inside a tool
+                # argument cannot truncate the block.
                 content, dsml_calls = extract_dsml_tool_calls(content)
+                content = sanitize_answer_text(content)
                 if dsml_seen and held:
                     trailing, _ = extract_dsml_tool_calls("".join(held))
+                    trailing = sanitize_answer_text(trailing)
                     if trailing:
                         await reporter.stream(trailing)
                         yield ev(type="message.delta", delta=trailing,
@@ -7077,7 +7111,9 @@ class LeoApp:
             ]
             # A tool round ending the budget is not an answer even when the
             # model emitted narration; a blank answer is never "completed".
-            content = self._merge_carried_replies(content, carried_replies)
+            content = sanitize_answer_text(
+                self._merge_carried_replies(content, carried_replies)
+            )
             final_status, content = self._final_answer(
                 content, pending_names,
                 done_names=[str(item.get("name") or "") for item in tool_results],

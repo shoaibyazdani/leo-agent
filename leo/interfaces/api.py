@@ -1986,9 +1986,12 @@ async def get_recall_setting(conversation_id: str) -> dict[str, Any]:
 
 @api.post("/memory/recall")
 async def set_recall_setting(
-    conversation_id: str, req: RecallSettingRequest
+    conversation_id: str, req: RecallSettingRequest, request: Request
 ) -> dict[str, Any]:
     """Set or clear (``enabled=null``) recall for one conversation."""
+    # A mutating route on the loopback bind: reject drive-by browser posts the
+    # same way the approval and export routes do.
+    _require_decision_origin(request)
     conversation_id = _recall_conversation_id(conversation_id)
     app = get_app()
     try:

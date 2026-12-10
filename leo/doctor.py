@@ -18,19 +18,64 @@ from urllib.parse import quote
 
 import yaml
 
+from . import service_control
 from .config import Settings
 from .models.catalog import probe_provider
-from .onboarding_wizard import (
-    default_env_file,
-    load_env_file,
-    restart_service,
-    service_status,
-)
+from .onboarding_wizard import default_env_file, load_env_file
 
+# Credentials each channel adapter needs, by the adapter's own channel name.
+# ``whatsapp`` is the Meta Cloud API adapter; ``whatsapp_web`` is the local
+# device-link bridge, which carries no credentials of its own (the linked
+# session is the transport). A channel not listed here needs no env credential.
 _CHANNEL_CREDENTIALS = {
     "telegram": ("TELEGRAM_BOT_TOKEN",),
     "whatsapp": ("WHATSAPP_CLOUD_TOKEN", "WHATSAPP_PHONE_NUMBER_ID"),
+    "whatsapp_web": (),
 }
+
+
+def _service_status() -> dict[str, Any]:
+    """The installed service's state, from the scope-aware service control.
+
+    ``service_control`` asks the system manager first and ``--user`` second, so
+    a system-level unit (the shipped template) is found exactly like a user
+    unit. ``ok`` is False only when the unit is known and not running; an
+    unknown unit is reported as such rather than as a stopped service.
+    """
+    snapshot = service_control.status()
+    scope = snapshot.as_dict().get("scope")
+    where = f" ({scope} scope)" if scope else ""
+    if snapshot.running:
+        detail = f"{snapshot.name} running{where}, pid {snapshot.pid}"
+    elif scope is None:
+        detail = (
+            f"no unit named {snapshot.name or service_control.DEFAULT_SYSTEMD_UNIT} "
+            "found in the system or user manager"
+            if snapshot.manager == "systemd"
+            else f"{snapshot.name or snapshot.manager}: {snapshot.detail or 'not loaded'}"
+        )
+    else:
+        detail = f"{snapshot.name} not running{where} ({snapshot.detail or 'unknown'})"
+    return {
+        "ok": snapshot.running,
+        "active": snapshot.running,
+        "manager": snapshot.manager,
+        "scope": scope,
+        "detail": detail,
+    }
+
+
+def _restart_service() -> dict[str, Any]:
+    """Safe repair for a stopped service: restart the detected unit."""
+    report = service_control.restart()
+    return {
+        "ok": bool(report.get("restarted")),
+        "detail": (
+            "service restarted"
+            if report.get("restarted")
+            else f"restart failed: {report.get('error') or 'unknown error'}"
+        ),
+    }
 
 
 @dataclass
@@ -96,7 +141,33 @@ def _keys_check(settings: Settings, env_file: Path) -> _Check:
     return _Check("keys", run)
 
 
+def _catalog_unavailable(detail: str) -> bool:
+    """True when a probe failure is the catalog *metadata*, not inference.
+
+    A 404 on ``/models`` says the provider has no model-list endpoint (or the
+    base URL points past it); chat completions can still work on the same
+    endpoint. Authentication, unreachable and rate-limit failures are about
+    the connection itself, so they remain real failures.
+    """
+    text = str(detail or "").lower()
+    return "catalog endpoint unavailable" in text or "catalog returned no json" in text
+
+
 def _provider_check(settings: Settings, probe: Callable[..., Any]) -> _Check:
+    """Inference readiness of the default provider, separate from its catalog.
+
+    The probe only reads the model catalog, so its verdict is one of three
+    things -- not two:
+
+    * inference reachable (the key is accepted): PASS;
+    * inference reachable but the catalog endpoint 404s: PASS, with the
+      catalog reported unavailable. The model list is metadata; a working
+      default model must not be blamed for it, and switching the default on
+      that basis would be wrong;
+    * authentication rejected / unreachable / rate limited: FAIL, because
+      that is the connection inference itself would use.
+    """
+
     def run() -> tuple[bool, str]:
         name = settings.models.default
         provider = settings.models.providers.get(name)
@@ -111,6 +182,14 @@ def _provider_check(settings: Settings, probe: Callable[..., Any]) -> _Check:
             provider.base_url, api_key=key, kind=provider.kind,
             timeout=float(provider.timeout_seconds or 8.0),
         )
+        if _catalog_unavailable(verdict.detail):
+            # The model-list endpoint is metadata, not inference. Report it as
+            # unavailable and keep the default model: recommending a switch on
+            # a 404 would move a working setup onto a worse fallback.
+            return True, (
+                f"{name}: inference configured; catalog metadata unavailable "
+                f"({verdict.detail}) -- not a model failure"
+            )
         if not verdict.ok:
             return False, f"{name}: {verdict.detail}"
         return True, f"{name}: key accepted ({verdict.detail})"
@@ -187,19 +266,56 @@ def _db_check(settings: Settings) -> _Check:
     return _Check("database", run, repair)
 
 
-def _service_check(status: Callable[..., dict[str, Any]]) -> _Check:
+def _service_check(
+    status: Callable[..., dict[str, Any]],
+    repair_service: Callable[..., dict[str, Any]] | None = None,
+) -> _Check:
     def run() -> tuple[bool, str]:
         current = status()
         return bool(current.get("ok")), str(current.get("detail", "unknown service state"))
 
     def repair() -> tuple[bool, str]:
-        restarted = restart_service()
+        restarted = (repair_service or _restart_service)()
         return bool(restarted.get("ok")), str(restarted.get("detail", "restart failed"))
 
     return _Check("service", run, repair)
 
 
-def _channels_check(settings: Settings) -> _Check:
+def _whatsapp_bridge_ready() -> bool:
+    """Whether the local device-link bridge is in use (ready and linked).
+
+    The bridge is a separate opt-in process, so its readiness is read offline
+    from the pinned files it needs (Node plus its dependencies) and from a
+    linked session -- never by launching it. A bridge that is linked and ready
+    is the transport for ``whatsapp_web``; the Cloud API adapter
+    (``whatsapp``) is the only WhatsApp sender that needs WHATSAPP_CLOUD_TOKEN.
+    """
+    try:
+        from .integrations.whatsapp_link import bridge_status
+
+        report = bridge_status()
+    except Exception:  # noqa: BLE001 - an unreadable bridge is "not in use"
+        return False
+    return bool(report.get("ready")) and bool(report.get("linked"))
+
+
+def _channels_check(
+    settings: Settings, bridge: Callable[[], bool] | None = None,
+) -> _Check:
+    """Credential readiness per active channel, for the adapter actually used.
+
+    A WhatsApp policy can be served by two different adapters: the Meta Cloud
+    API one (needs WHATSAPP_CLOUD_TOKEN + WHATSAPP_PHONE_NUMBER_ID) or the local
+    device-link bridge (``whatsapp_web``, which carries no credentials -- the
+    linked session is the transport). Checking the Cloud token against a bridge
+    deployment fails a working setup, so the bridge in use is resolved first.
+
+    When neither can be determined the row reports *unknown* (ok, with a WARN
+    detail) rather than failing: doctor must not assert a missing credential it
+    could not attribute to the running adapter.
+    """
+    bridge_probe = bridge or _whatsapp_bridge_ready
+
     def run() -> tuple[bool, str]:
         policies = settings.channels.policies
         active = {
@@ -209,8 +325,22 @@ def _channels_check(settings: Settings) -> _Check:
         if not active:
             return True, "no external channels configured"
         problems: list[str] = []
+        unknown: list[str] = []
         ok: list[str] = []
+        bridge_ready = bridge_probe() if "whatsapp" in active else False
         for name, policy in sorted(active.items()):
+            if name == "whatsapp":
+                if bridge_ready:
+                    ok.append("whatsapp (web bridge)")
+                    continue
+                if not (os.getenv("WHATSAPP_CLOUD_TOKEN") or "").strip() and not (
+                    os.getenv("WHATSAPP_PHONE_NUMBER_ID") or ""
+                ).strip():
+                    unknown.append(
+                        "whatsapp: no Cloud API token and the local bridge is not "
+                        "linked/ready; cannot tell which adapter will serve"
+                    )
+                    continue
             for env_name in _CHANNEL_CREDENTIALS.get(name, ()):
                 if not (os.getenv(env_name) or "").strip():
                     problems.append(f"{name}: missing {env_name}")
@@ -222,6 +352,8 @@ def _channels_check(settings: Settings) -> _Check:
                     ok.append(name)
         if problems:
             return False, "; ".join(problems)
+        if unknown:
+            return True, "WARN " + "; ".join(unknown)
         return True, f"channels verified (names only): {', '.join(ok)}"
 
     return _Check("channels", run)
@@ -272,7 +404,9 @@ def run_diagnostics(
     fix: bool = False,
     probe: Callable[..., Any] | None = None,
     service: Callable[..., dict[str, Any]] | None = None,
+    service_repair: Callable[..., dict[str, Any]] | None = None,
     config_source: Callable[[], Settings] | None = None,
+    bridge: Callable[[], bool] | None = None,
 ) -> list[CheckResult]:
     """Run every check once; with ``fix``, retry only safely repaired rows."""
     path = Path(config_path or os.getenv("LEO_CONFIG", "leo.yaml")).expanduser().resolve()
@@ -284,15 +418,15 @@ def run_diagnostics(
         os.environ.setdefault(name, value)
 
     checker = probe or probe_provider
-    status = service or service_status
+    status = service or _service_status
     checks = [
         _config_check(config_source or (lambda: Settings.load(path)), path),
         _keys_check(settings, env),
         _provider_check(settings, checker),
         _models_check(settings, path),
         _db_check(settings),
-        _service_check(status),
-        _channels_check(settings),
+        _service_check(status, service_repair),
+        _channels_check(settings, bridge),
         _stt_check(settings),
     ]
     results: list[CheckResult] = []

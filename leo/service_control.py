@@ -1,10 +1,18 @@
 """Owner-facing control of the installed LEO service.
 
-The gateway runs under whatever supervisor the host uses: a systemd user unit
-on Linux (see ``deploy/leo-agent@.service``) or a launchd LaunchAgent on macOS
-(installed by ``leo onboard``). This module is the single place that talks to
-that supervisor, so a chat tool, a slash command and the CLI all report the
-same truth instead of each guessing a unit name.
+The gateway runs under whatever supervisor the host uses: a systemd unit on
+Linux or a launchd LaunchAgent on macOS (installed by ``leo onboard``). This
+module is the single place that talks to that supervisor, so a chat tool, a
+slash command and the CLI all report the same truth instead of each guessing a
+unit name.
+
+A systemd unit may live in either scope. The shipped ``deploy/leo-agent@.service``
+is a system unit (``/etc/systemd/system``, enabled with ``sudo systemctl``),
+while ``leo onboard`` installs a user unit (``~/.config/systemd/user``). Asking
+the wrong manager returns an empty answer -- ``systemctl --user show`` reports
+nothing for a system unit -- which used to read as "not running" everywhere.
+The scope is therefore detected once per operation (see :func:`detect_scope`)
+and the same manager is used for status, logs and restart.
 
 Only fixed, supervisor-specific argv is ever run: the unit/label comes from the
 operator's environment or a fixed default, never from model input, and no
@@ -43,11 +51,17 @@ Runner = Callable[..., "subprocess.CompletedProcess[str]"]
 
 @dataclass(frozen=True)
 class ServiceTarget:
-    """What to control, and with which supervisor."""
+    """What to control, and with which supervisor.
+
+    ``user_scope`` is the systemd manager the unit belongs to: ``True`` for
+    ``systemctl --user`` (``~/.config/systemd/user``), ``False`` for the system
+    manager (``/etc/systemd/system``). ``None`` means the scope was not
+    determined. It is ignored for launchd.
+    """
 
     manager: str  # "systemd" | "launchd" | "none"
     name: str  # unit or LaunchAgent label
-    user_scope: bool = True
+    user_scope: bool | None = True
 
 
 @dataclass
@@ -103,6 +117,20 @@ def _launchd_label() -> str:
     return (os.getenv("LEO_LAUNCHD_LABEL") or "").strip() or DEFAULT_LAUNCHD_LABEL
 
 
+def _scope_override() -> bool | None:
+    """An operator's explicit scope choice, or None to detect it.
+
+    ``LEO_SERVICE_SCOPE`` accepts ``system``/``user``; anything else (unset,
+    a typo) falls through to detection rather than silently picking a scope.
+    """
+    value = (os.getenv("LEO_SERVICE_SCOPE") or "").strip().lower()
+    if value == "system":
+        return False
+    if value == "user":
+        return True
+    return None
+
+
 def resolve_target(platform: str | None = None) -> ServiceTarget:
     """Pick the supervisor for this host, or ``none`` where there is none.
 
@@ -115,23 +143,90 @@ def resolve_target(platform: str | None = None) -> ServiceTarget:
     if platform is None:
         override = (os.getenv("LEO_SERVICE_MANAGER") or "").strip().lower()
         if override == "systemd":
-            return ServiceTarget("systemd", _systemd_unit())
+            return ServiceTarget("systemd", _systemd_unit(), _scope_override())
         if override == "launchd":
             return ServiceTarget("launchd", _launchd_label())
         platform = sys.platform
     if platform.startswith("linux"):
-        return ServiceTarget("systemd", _systemd_unit())
+        return ServiceTarget("systemd", _systemd_unit(), _scope_override())
     if platform == "darwin":
         return ServiceTarget("launchd", _launchd_label())
     return ServiceTarget("none", "")
 
 
+# Properties one `systemctl show` answers and every scope-aware caller reuses.
+_SHOW_PROPERTIES = (
+    "LoadState", "ActiveState", "MainPID", "FragmentPath",
+    "ActiveEnterTimestamp", "ExecMainStartTimestamp", "NRestarts",
+)
+
+
+def _systemctl(*args: str, user_scope: bool = True) -> list[str]:
+    return ["systemctl", "--user", *args] if user_scope else ["systemctl", *args]
+
+
+def _systemd_show(
+    runner: Runner, unit: str, *, user_scope: bool, properties: Sequence[str] = _SHOW_PROPERTIES,
+) -> dict[str, str]:
+    """Query one manager for ``unit`` and parse ``Key=Value`` output.
+
+    An unknown unit is answered with ``LoadState=not-found`` (and an empty
+    ``FragmentPath``), so a caller can tell "this manager does not know the
+    unit" from "the unit is loaded but stopped".
+    """
+    args: list[str] = ["show", unit]
+    for name in properties:
+        args.extend(("-p", name))
+    done = _run(_systemctl(*args, user_scope=user_scope), runner)
+    props: dict[str, str] = {}
+    for line in _text(done.stdout).splitlines():
+        key, sep, value = line.partition("=")
+        if sep:
+            props[key.strip()] = value.strip()
+    return props
+
+
+def _unit_known(props: dict[str, str]) -> bool:
+    """True when a manager actually knows the unit (loaded, not ``not-found``)."""
+    load_state = str(props.get("LoadState") or "").strip().lower()
+    if load_state:
+        return load_state != "not-found"
+    # Older systemd may omit LoadState; a FragmentPath or an active state is
+    # still evidence the unit exists.
+    return bool(props.get("FragmentPath")) or bool(props.get("ActiveState"))
+
+
+def detect_scope(
+    runner: Runner, target: ServiceTarget | None = None, *, platform: str | None = None,
+) -> ServiceTarget:
+    """Resolve which systemd manager owns ``target``'s unit.
+
+    The system manager is asked first, then ``--user``: the deployed template
+    is a system unit, and a user unit is only found in its own manager. An
+    explicit ``LEO_SERVICE_SCOPE`` (or the target's already-set ``user_scope``)
+    wins without asking. launchd and ``none`` hosts are returned unchanged.
+
+    When neither manager knows the unit, ``user_scope`` stays ``None`` so
+    callers report "not found", not a false scope.
+    """
+    current = target or resolve_target(platform)
+    if current.manager != "systemd":
+        return current
+    if current.user_scope is not None:
+        return current
+    props = _systemd_show(runner, current.name, user_scope=False,
+                          properties=("LoadState", "FragmentPath"))
+    if _unit_known(props):
+        return ServiceTarget(current.manager, current.name, False)
+    props = _systemd_show(runner, current.name, user_scope=True,
+                          properties=("LoadState", "FragmentPath"))
+    if _unit_known(props):
+        return ServiceTarget(current.manager, current.name, True)
+    return ServiceTarget(current.manager, current.name, None)
+
+
 # ---------------------------------------------------------------------------
 # Supervisor argv (fixed, never model-controlled)
-
-
-def _systemctl(*args: str) -> list[str]:
-    return ["systemctl", "--user", *args]
 
 
 def _launchctl(*args: str) -> list[str]:
@@ -168,24 +263,13 @@ def _text(value: Any) -> str:
 
 
 def _systemd_show_properties(runner: Runner, target: ServiceTarget) -> dict[str, str]:
-    done = _run(
-        _systemctl(
-            "show",
-            target.name,
-            "-p", "ActiveState",
-            "-p", "MainPID",
-            "-p", "ActiveEnterTimestamp",
-            "-p", "ExecMainStartTimestamp",
-            "-p", "NRestarts",
-        ),
-        runner,
+    # The scope was already detected by the caller; query the same manager.
+    return _systemd_show(
+        runner, target.name,
+        user_scope=bool(target.user_scope),
+        properties=("ActiveState", "MainPID", "ActiveEnterTimestamp",
+                    "ExecMainStartTimestamp", "NRestarts"),
     )
-    props: dict[str, str] = {}
-    for line in _text(done.stdout).splitlines():
-        key, sep, value = line.partition("=")
-        if sep:
-            props[key.strip()] = value.strip()
-    return props
 
 
 def _parse_systemd_timestamp(value: str) -> float | None:
@@ -228,7 +312,14 @@ def _status_systemd(runner: Runner, target: ServiceTarget) -> ServiceSnapshot:
         ),
         version=__version__,
         detail=state or "unknown",
-        extra={"restarts": props.get("NRestarts", "")},
+        extra={
+            "restarts": props.get("NRestarts", ""),
+            # Which manager answered: "system" or "user" (None when the unit was
+            # found in neither). Callers print it so a "not running" claim can
+            # be traced to a scope instead of being asserted blindly.
+            "scope": None if target.user_scope is None
+            else ("user" if target.user_scope else "system"),
+        },
     )
 
 
@@ -301,7 +392,7 @@ def status(runner: Runner | None = None, *, platform: str | None = None) -> Serv
     service's own facts, read from the supervisor.
     """
     run = runner or subprocess.run
-    target = resolve_target(platform)
+    target = detect_scope(run, resolve_target(platform))
     if target.manager == "systemd":
         snapshot = _status_systemd(run, target)
     elif target.manager == "launchd":
@@ -319,9 +410,16 @@ def status(runner: Runner | None = None, *, platform: str | None = None) -> Serv
 # Logs
 
 
+def _journalctl(unit: str, lines: int, *, user_scope: bool) -> list[str]:
+    argv = ["journalctl"]
+    if user_scope:
+        argv.append("--user")
+    return [*argv, "-u", unit, "-n", str(lines), "--no-pager"]
+
+
 def _systemd_logs(runner: Runner, target: ServiceTarget, lines: int) -> dict[str, Any]:
     done = _run(
-        ["journalctl", "--user", "-u", target.name, "-n", str(lines), "--no-pager"],
+        _journalctl(target.name, lines, user_scope=bool(target.user_scope)),
         runner,
     )
     return {
@@ -330,6 +428,8 @@ def _systemd_logs(runner: Runner, target: ServiceTarget, lines: int) -> dict[str
         "lines": _text(done.stdout).splitlines()[-lines:],
         "returncode": done.returncode,
         "error": _text(done.stderr).strip() or None,
+        "scope": None if target.user_scope is None
+        else ("user" if target.user_scope else "system"),
     }
 
 
@@ -397,7 +497,7 @@ def logs(
         count = DEFAULT_LOG_LINES
     count = max(1, min(count, MAX_LOG_LINES))
     run = runner or subprocess.run
-    target = resolve_target(platform)
+    target = detect_scope(run, resolve_target(platform))
     if target.manager == "systemd":
         return _systemd_logs(run, target, count)
     if target.manager == "launchd":
@@ -413,14 +513,19 @@ def logs(
 
 
 def _stop_systemd(runner: Runner, target: ServiceTarget, timeout: float) -> tuple[bool, str]:
-    done = _run(_systemctl("stop", target.name), runner, timeout=timeout + 10)
+    done = _run(
+        _systemctl("stop", target.name, user_scope=bool(target.user_scope)),
+        runner, timeout=timeout + 10,
+    )
     if done.returncode != 0:
         return False, f"systemctl stop failed: {_text(done.stderr).strip() or done.returncode}"
     return True, "stop requested"
 
 
 def _start_systemd(runner: Runner, target: ServiceTarget) -> tuple[bool, str]:
-    done = _run(_systemctl("start", target.name), runner)
+    done = _run(
+        _systemctl("start", target.name, user_scope=bool(target.user_scope)), runner
+    )
     if done.returncode != 0:
         return False, f"systemctl start failed: {_text(done.stderr).strip() or done.returncode}"
     return True, "start requested"
@@ -462,7 +567,7 @@ def restart(
     starting a second copy.
     """
     run = runner or subprocess.run
-    target = resolve_target(platform)
+    target = detect_scope(run, resolve_target(platform))
     if target.manager == "none":
         return {
             "manager": "none", "name": "", "restarted": False,
@@ -586,6 +691,7 @@ __all__ = [
     "MAX_LOG_LINES",
     "ServiceSnapshot",
     "ServiceTarget",
+    "detect_scope",
     "logs",
     "resolve_target",
     "restart",

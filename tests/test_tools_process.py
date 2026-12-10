@@ -179,6 +179,42 @@ async def test_start_rejects_secret_env_names(env):
     assert "abc" not in (result.error or "")
 
 
+def test_credential_env_names_cover_every_known_source():
+    """The denylist is derived, not hand-maintained, so it cannot drift."""
+    from leo.integrations.channels.specs import FieldKind, channel_specs
+    from leo.models.presets import PRESETS
+
+    names = process_tools.credential_env_names()
+    for preset in PRESETS.values():
+        if preset.get("api_key_env"):
+            assert preset["api_key_env"] in names, preset["api_key_env"]
+    for channel, spec in channel_specs().items():
+        for field in spec.fields:
+            if field.kind is FieldKind.SECRET:
+                assert field.name in names, f"{channel}:{field.name}"
+    for name in process_tools.LEO_CREDENTIAL_ENV:
+        assert name in names
+
+
+async def test_child_env_excludes_every_credential(env, monkeypatch):
+    """Each known credential name is planted in the parent env and must vanish.
+
+    Parameterized over the derived list rather than a hardcoded count: a new
+    provider key or channel secret is covered the moment it is declared.
+    """
+    names = sorted(process_tools.credential_env_names())
+    assert names, "credential list must not be empty"
+    for name in names:
+        monkeypatch.setenv(name, "planted-secret-value")
+    monkeypatch.setenv("LEO_TEST_HARMLESS", "kept")
+
+    child_env, _ = process_tools._child_env(None)
+
+    leaked = [name for name in names if name in child_env]
+    assert leaked == [], f"credential env names leaked to the child: {leaked}"
+    assert child_env.get("LEO_TEST_HARMLESS") == "kept"
+
+
 # ---------------------------------------------------------------- bounds
 
 

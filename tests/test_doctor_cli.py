@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import subprocess
 from typing import Any
 
 import yaml
@@ -67,7 +68,7 @@ def _healthy_environment(tmp_path: Any, monkeypatch: Any) -> tuple[Any, Any]:
 
 def test_doctor_reports_one_pass_row_per_check(tmp_path: Any, monkeypatch: Any) -> None:
     config, env_file = _healthy_environment(tmp_path, monkeypatch)
-    monkeypatch.setattr("leo.doctor.service_status", lambda: {"ok": True, "detail": "unit service active"})
+    monkeypatch.setattr("leo.doctor._service_status", lambda: {"ok": True, "detail": "unit service active"})
     monkeypatch.setattr(
         "leo.doctor.probe_provider",
         lambda *a, **k: ProbeResult(True, "key accepted"),
@@ -90,7 +91,7 @@ def test_doctor_names_failures_and_exits_nonzero(tmp_path: Any, monkeypatch: Any
     # Point at the (absent) file so the operator's real ~/.config/leo/env cannot
     # supply the credentials this test asserts are missing.
     monkeypatch.setenv("LEO_ENV_FILE", str(env_file))
-    monkeypatch.setattr("leo.doctor.service_status", lambda: {"ok": False, "detail": "unit service stopped"})
+    monkeypatch.setattr("leo.doctor._service_status", lambda: {"ok": False, "detail": "unit service stopped"})
     monkeypatch.setattr(
         "leo.doctor.probe_provider",
         lambda *a, **k: ProbeResult(False, "authentication rejected (HTTP 401)"),
@@ -119,8 +120,8 @@ def test_doctor_fix_repairs_directories_and_restarts_service(tmp_path: Any, monk
         calls["restart"] += 1
         return {"ok": True, "detail": "unit service restarted"}
 
-    monkeypatch.setattr("leo.doctor.service_status", status)
-    monkeypatch.setattr("leo.doctor.restart_service", restart)
+    monkeypatch.setattr("leo.doctor._service_status", status)
+    monkeypatch.setattr("leo.doctor._restart_service", restart)
     monkeypatch.setattr(
         "leo.doctor.probe_provider",
         lambda *a, **k: ProbeResult(True, "key accepted"),
@@ -193,7 +194,7 @@ def test_doctor_env_file_option_reads_that_file(tmp_path: Any, monkeypatch: Any)
     )
     monkeypatch.delenv(KEY_NAME, raising=False)
     monkeypatch.setenv("LEO_ENV_FILE", str(tmp_path / "missing-default-env"))
-    monkeypatch.setattr("leo.doctor.service_status", lambda: {"ok": True, "detail": "unit service active"})
+    monkeypatch.setattr("leo.doctor._service_status", lambda: {"ok": True, "detail": "unit service active"})
     monkeypatch.setattr(
         "leo.doctor.probe_provider",
         lambda *a, **k: ProbeResult(True, "key accepted"),
@@ -218,7 +219,7 @@ def test_doctor_keys_pass_from_process_env_without_an_env_file(
     monkeypatch.setenv(KEY_NAME, "unit-doctor-key")
     monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "unit-telegram-token")
     monkeypatch.setenv("LEO_ENV_FILE", str(tmp_path / "missing-default-env"))
-    monkeypatch.setattr("leo.doctor.service_status", lambda: {"ok": True, "detail": "unit service active"})
+    monkeypatch.setattr("leo.doctor._service_status", lambda: {"ok": True, "detail": "unit service active"})
     monkeypatch.setattr(
         "leo.doctor.probe_provider",
         lambda *a, **k: ProbeResult(True, "key accepted"),
@@ -237,3 +238,144 @@ def test_doctor_json_rejects_report_only_options(tmp_path: Any) -> None:
         result = CliRunner().invoke(cli_mod.cli, ["doctor", "--json", *extra])
         assert result.exit_code == 2, result.output
         assert "does not accept" in result.stdout
+
+
+# --------------------------------------------------------------------------- provider vs catalog
+
+
+def test_catalog_404_is_not_reported_as_provider_unavailable(
+    tmp_path: Any, monkeypatch: Any
+) -> None:
+    """A metadata 404 must not fail the provider row nor suggest a model switch."""
+    config, env_file = _healthy_environment(tmp_path, monkeypatch)
+    results = run_diagnostics(
+        cli_mod.Settings.load(str(config)),
+        config_path=config, env_file=env_file,
+        probe=lambda *a, **k: ProbeResult(
+            True, "catalog endpoint unavailable (HTTP 404)", ()
+        ),
+        service=lambda: {"ok": True, "detail": "unit service active"},
+    )
+    provider = next(item for item in results if item.name == "provider")
+    assert provider.ok
+    assert "catalog metadata unavailable" in provider.detail
+    assert "not a model failure" in provider.detail
+    # The working default is kept: no suggestion to switch model/provider.
+    assert "switch" not in provider.detail.lower()
+    assert "fallback" not in provider.detail.lower()
+    assert "unavailable" in provider.detail and "HTTP 404" in provider.detail
+
+
+def test_authentication_rejection_still_fails_the_provider_row(
+    tmp_path: Any, monkeypatch: Any
+) -> None:
+    config, env_file = _healthy_environment(tmp_path, monkeypatch)
+    results = run_diagnostics(
+        cli_mod.Settings.load(str(config)),
+        config_path=config, env_file=env_file,
+        probe=lambda *a, **k: ProbeResult(False, "authentication rejected (HTTP 401)"),
+        service=lambda: {"ok": True, "detail": "unit service active"},
+    )
+    provider = next(item for item in results if item.name == "provider")
+    assert not provider.ok
+    assert "authentication rejected" in provider.detail
+
+
+# --------------------------------------------------------------------------- channels
+
+
+def _whatsapp_config(tmp_path: Any) -> Any:
+    path = tmp_path / "leo.yaml"
+    path.write_text(yaml.safe_dump({
+        "paths": {"data": str(tmp_path / "data")},
+        "models": {"default": "mock", "providers": {"mock": {"kind": "mock", "model": "mock-1"}}},
+        "channels": {"policies": {"whatsapp": {"mode": "allowlist", "allow": ["12345"]}}},
+    }))
+    return path
+
+
+def test_whatsapp_bridge_in_use_does_not_require_the_cloud_token(
+    tmp_path: Any, monkeypatch: Any
+) -> None:
+    """The linked bridge is the transport; the Cloud token is the other adapter."""
+    monkeypatch.delenv("WHATSAPP_CLOUD_TOKEN", raising=False)
+    monkeypatch.delenv("WHATSAPP_PHONE_NUMBER_ID", raising=False)
+    config = _whatsapp_config(tmp_path)
+    results = run_diagnostics(
+        cli_mod.Settings.load(str(config)),
+        config_path=config, env_file=tmp_path / "missing-env",
+        probe=lambda *a, **k: ProbeResult(True, "offline"),
+        service=lambda: {"ok": True, "detail": "unit service active"},
+        bridge=lambda: True,
+    )
+    channels = next(item for item in results if item.name == "channels")
+    assert channels.ok
+    assert "missing WHATSAPP_CLOUD_TOKEN" not in channels.detail
+
+
+def test_whatsapp_cloud_token_is_still_required_without_a_bridge(
+    tmp_path: Any, monkeypatch: Any
+) -> None:
+    monkeypatch.delenv("WHATSAPP_CLOUD_TOKEN", raising=False)
+    monkeypatch.setenv("WHATSAPP_PHONE_NUMBER_ID", "123")
+    config = _whatsapp_config(tmp_path)
+    results = run_diagnostics(
+        cli_mod.Settings.load(str(config)),
+        config_path=config, env_file=tmp_path / "missing-env",
+        probe=lambda *a, **k: ProbeResult(True, "offline"),
+        service=lambda: {"ok": True, "detail": "unit service active"},
+        bridge=lambda: False,
+    )
+    channels = next(item for item in results if item.name == "channels")
+    assert not channels.ok
+    assert "missing WHATSAPP_CLOUD_TOKEN" in channels.detail
+
+
+def test_whatsapp_undeterminable_adapter_is_reported_unknown_not_failed(
+    tmp_path: Any, monkeypatch: Any
+) -> None:
+    monkeypatch.delenv("WHATSAPP_CLOUD_TOKEN", raising=False)
+    monkeypatch.delenv("WHATSAPP_PHONE_NUMBER_ID", raising=False)
+    config = _whatsapp_config(tmp_path)
+    results = run_diagnostics(
+        cli_mod.Settings.load(str(config)),
+        config_path=config, env_file=tmp_path / "missing-env",
+        probe=lambda *a, **k: ProbeResult(True, "offline"),
+        service=lambda: {"ok": True, "detail": "unit service active"},
+        bridge=lambda: False,
+    )
+    channels = next(item for item in results if item.name == "channels")
+    assert channels.ok
+    assert channels.detail.startswith("WARN")
+    assert "cannot tell which adapter" in channels.detail
+
+
+# --------------------------------------------------------------------------- service scope
+
+
+def test_doctor_service_row_finds_a_system_scope_unit(monkeypatch: Any) -> None:
+    """An active system unit must not be reported as "no service unit installed"."""
+    from leo import service_control
+
+    class FakeSystemd:
+        def __call__(self, argv: list[str], **kwargs: Any) -> Any:
+            if argv[:1] == ["systemctl"] and "show" in argv:
+                return subprocess.CompletedProcess(
+                    argv, 0,
+                    "LoadState=loaded\nActiveState=active\nMainPID=4321\n"
+                    "FragmentPath=/etc/systemd/system/leo-agent@user.service\n",
+                    "",
+                )
+            return subprocess.CompletedProcess(argv, 1, "", "unexpected")
+
+    monkeypatch.setattr(service_control.subprocess, "run", FakeSystemd())
+    monkeypatch.setattr(service_control.sys, "platform", "linux")
+    monkeypatch.setenv("LEO_SERVICE_UNIT", "leo-agent@user.service")
+    monkeypatch.delenv("LEO_SERVICE_SCOPE", raising=False)
+    from leo.doctor import _service_status
+
+    result = _service_status()
+    assert result["ok"] is True
+    assert result["scope"] == "system"
+    assert "running" in result["detail"]
+    assert "no service unit installed" not in result["detail"]

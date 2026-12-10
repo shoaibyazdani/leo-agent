@@ -246,8 +246,8 @@ async def test_pagination_filters_and_summary_counts(transcript_dir: Path) -> No
     assert summary["total"] == 12
     assert summary["completed"] == 5
     assert summary["recent"] == 7
-    assert summary["recent_window_seconds"] == 90
-    assert "not a live heartbeat" in summary["provenance_note"]
+    assert summary["recent_window_seconds"] == activity.RECENT_SECONDS
+    assert "not a per-process heartbeat" in summary["provenance_note"]
     assert summary["total_findings"] == 5
     assert summary["total_fixes"] == 5
 
@@ -319,7 +319,7 @@ async def test_api_routes_and_page(transcript_dir: Path, monkeypatch: pytest.Mon
         assert payload["total"] == 1
         assert payload["agents"][0]["agent_id"] == "api-agent"
         assert payload["limit"] == 1
-        assert payload["recent_window_seconds"] == 90
+        assert payload["recent_window_seconds"] == activity.RECENT_SECONDS
         assert payload["agents"][0]["trust"] == "owner-verified"
         assert payload["agents"][0]["source_kind"] == "local-transcript"
         bounded = await client.get("/agent-activity?limit=1000")
@@ -339,7 +339,7 @@ async def test_api_routes_and_page(transcript_dir: Path, monkeypatch: pytest.Mon
         assert str(transcript_dir) not in page.text
 
 
-async def test_recent_state_uses_short_mtime_window_and_is_not_a_liveness_claim(
+async def test_recent_state_uses_configured_window_and_is_not_a_liveness_claim(
     transcript_dir: Path,
 ) -> None:
     _write_transcript(
@@ -348,7 +348,7 @@ async def test_recent_state_uses_short_mtime_window_and_is_not_a_liveness_claim(
     )
     _write_transcript(
         transcript_dir, "aaaaging.output", agent_id="aging",
-        prompt="Fix the CLI.", age_seconds=300,
+        prompt="Fix the CLI.", age_seconds=900,
     )
     await activity.sync_agent_activity()
     rows = {row["agent_id"]: row for row in (await activity.list_activity())["agents"]}
@@ -356,9 +356,76 @@ async def test_recent_state_uses_short_mtime_window_and_is_not_a_liveness_claim(
     assert rows["aging"]["status"] == "idle"
     assert rows["fresh"]["status_basis"].startswith("mtime-only")
     assert rows["aging"]["status_basis"].startswith("mtime-only")
-    assert activity.RECENT_SECONDS == 90
-    assert "not a live heartbeat" in activity.PROVENANCE_NOTE
+    assert activity.RECENT_SECONDS == 300
+    assert (await activity.list_activity())["recent_window_seconds"] == activity.RECENT_SECONDS
+    assert "not a per-process heartbeat" in activity.PROVENANCE_NOTE
     assert "no heartbeat or PID" in activity.STATUS_BASIS_MTIME_ONLY
+
+
+async def test_recent_window_is_configurable_and_bounded(
+    transcript_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A stale transcript is excluded, a recent one included, at any window."""
+    _write_transcript(
+        transcript_dir, "aaaold.output", agent_id="old",
+        prompt="Fix the CLI.", age_seconds=600,
+    )
+    _write_transcript(
+        transcript_dir, "aaanew.output", agent_id="new",
+        prompt="Fix the CLI.", age_seconds=30,
+    )
+    monkeypatch.setenv("LEO_AGENTS_ACTIVITY_RECENT_SECONDS", "120")
+    assert activity.recent_seconds() == 120
+    await activity.sync_agent_activity()
+    rows = {row["agent_id"]: row for row in (await activity.list_activity())["agents"]}
+    assert rows["old"]["status"] == "idle"  # excluded: older than the window
+    assert rows["new"]["status"] == "recent"  # included: inside the window
+    assert (await activity.list_activity())["recent_window_seconds"] == 120
+
+    # The window is clamped: absurd values cannot mark everything recent.
+    monkeypatch.setenv("LEO_AGENTS_ACTIVITY_RECENT_SECONDS", "99999999")
+    assert activity.recent_seconds() == activity._MAX_RECENT_SECONDS
+    monkeypatch.setenv("LEO_AGENTS_ACTIVITY_RECENT_SECONDS", "1")
+    assert activity.recent_seconds() == activity._MIN_RECENT_SECONDS
+    monkeypatch.setenv("LEO_AGENTS_ACTIVITY_RECENT_SECONDS", "not-a-number")
+    assert activity.recent_seconds() == activity.RECENT_SECONDS
+
+
+async def _record_run(agent_id: str, *, started_at: str, status: str = "running") -> None:
+    from leo.agents.registry import AgentRegistry
+
+    await AgentRegistry().record_run(
+        agent_id, status=status, started_at=started_at, result={"output": "x"}
+    )
+
+
+async def test_live_in_memory_run_shows_as_active(transcript_dir: Path) -> None:
+    """An agent executing right now is listed even with no transcript at all."""
+    await _record_run("live-agent", started_at=datetime.now(timezone.utc).isoformat())
+    result = await activity.sync_agent_activity()
+    assert result["live"] == 1
+    rows = {row["agent_id"]: row for row in (await activity.list_activity())["agents"]}
+    assert rows["live-agent"]["status"] == "recent"
+    assert rows["live-agent"]["status_basis"] == activity.STATUS_BASIS_LIVE_RUN
+    assert rows["live-agent"]["source_kind"] == "live-run"
+    summary = await activity.activity_summary()
+    assert summary["recent"] == 1
+
+    # Once the run finishes the row is not resurrected by the next sync.
+    from leo import db
+
+    await db.execute("UPDATE agent_runs SET status='completed'")
+    await activity.sync_agent_activity()
+    assert (await activity.list_activity())["agents"] == []
+
+
+async def test_old_running_row_is_not_reported_as_live(transcript_dir: Path) -> None:
+    """A crash-orphaned ``running`` row outside the window is not activity."""
+    stale = (datetime.now(timezone.utc) - timedelta(hours=5)).isoformat()
+    await _record_run("orphan", started_at=stale)
+    result = await activity.sync_agent_activity()
+    assert result["live"] == 0
+    assert (await activity.list_activity())["agents"] == []
 
 
 async def test_untrusted_transcript_roots_and_files_are_refused(
