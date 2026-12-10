@@ -23,30 +23,57 @@ class FakeSystemd:
     """Answers systemctl show/stop/start/journalctl and flips state on start.
 
     ``stubborn`` keeps the service "running" after a stop, to exercise the
-    bounded wait.
+    bounded wait. ``scope`` is the manager the unit lives in: ``"user"``
+    answers only ``systemctl --user``, ``"system"`` only plain ``systemctl``,
+    and the other manager reports the unit as not-found (as systemd does).
+
+    With ``active=False`` the unit is still loaded (``inactive``); with
+    ``installed=False`` no manager knows it at all.
     """
 
-    def __init__(self, *, pid: int = 4321, stubborn: bool = False, active: bool = True) -> None:
+    def __init__(
+        self, *, pid: int = 4321, stubborn: bool = False, active: bool = True,
+        scope: str = "user", installed: bool = True,
+    ) -> None:
         self.pid = pid
         self.active = active
         self.stubborn = stubborn
+        self.scope = scope
+        self.installed = installed
         self.calls: list[list[str]] = []
+
+    def _manager(self, argv: list[str]) -> str | None:
+        if argv[:2] == ["systemctl", "--user"]:
+            return "user"
+        if argv[:1] == ["systemctl"]:
+            return "system"
+        return None
 
     def __call__(self, argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess:
         self.calls.append(list(argv))
         argv = list(argv)
-        if argv[:2] == ["systemctl", "--user"]:
-            verb = argv[2]
+        scope = self._manager(argv)
+        if scope is not None:
+            verb = argv[2] if scope == "user" else argv[1]
+            knows_unit = self.installed and scope == self.scope
             if verb == "show":
+                if not knows_unit:
+                    return _completed(
+                        argv, stdout="LoadState=not-found\nActiveState=inactive\nMainPID=0\n"
+                        "FragmentPath=\n",
+                    )
                 state = "active" if self.active else "inactive"
                 pid = self.pid if self.active else 0
                 return _completed(
                     argv,
                     stdout=(
-                        f"ActiveState={state}\nMainPID={pid}\n"
+                        f"LoadState=loaded\nActiveState={state}\nMainPID={pid}\n"
+                        "FragmentPath=/etc/systemd/system/leo-agent.service\n"
                         "ActiveEnterTimestamp=\nNRestarts=2\n"
                     ),
                 )
+            if not knows_unit:
+                return _completed(argv, code=5, stderr=f"Unit {argv[-1]} not found.")
             if verb == "stop":
                 if not self.stubborn:
                     self.active = False
@@ -56,6 +83,10 @@ class FakeSystemd:
                 self.pid += 1
                 return _completed(argv)
         if argv[0] == "journalctl":
+            if self.scope == "system" and "--user" in argv:
+                return _completed(argv, code=1, stderr="no user journal")
+            if self.scope == "user" and "--user" not in argv:
+                return _completed(argv, code=1, stderr="no system journal")
             return _completed(argv, stdout="line one\nline two\nline three\n")
         return _completed(argv, code=1, stderr="unexpected argv")
 
@@ -95,7 +126,7 @@ def test_target_resolves_each_platform(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("LEO_SERVICE_UNITS", raising=False)
     monkeypatch.setenv("LEO_SERVICE_UNIT", "leo-agent@alice.service")
     assert service_control.resolve_target("linux") == service_control.ServiceTarget(
-        "systemd", "leo-agent@alice.service"
+        "systemd", "leo-agent@alice.service", None
     )
     assert service_control.resolve_target("darwin") == service_control.ServiceTarget(
         "launchd", "com.leo.agent"
@@ -108,14 +139,60 @@ def test_target_resolves_each_platform(monkeypatch: pytest.MonkeyPatch) -> None:
 
 def test_systemd_status_reports_pid_state_and_version(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("LEO_SERVICE_UNIT", raising=False)
-    fake = FakeSystemd(pid=4321)
+    fake = FakeSystemd(pid=4321, scope="user")
     snap = service_control.status(fake, platform="linux")
     assert snap.running is True
     assert snap.pid == 4321
     assert snap.version == service_control.__version__
     assert snap.name == service_control.DEFAULT_SYSTEMD_UNIT
-    # Fixed argv: show the unit, never a shell.
-    assert fake.calls[0][:3] == ["systemctl", "--user", "show"]
+    # The system manager is asked first (the deployed template is a system
+    # unit), then --user; the show for the detected scope is fixed argv.
+    assert fake.calls[0][:3] == ["systemctl", "show", service_control.DEFAULT_SYSTEMD_UNIT]
+    assert any(call[:3] == ["systemctl", "--user", "show"] for call in fake.calls)
+    assert snap.as_dict()["scope"] == "user"
+
+
+def test_systemd_status_reads_a_system_unit_from_the_system_manager() -> None:
+    # The deployed leo-agent@.service is a system unit. `systemctl --user`
+    # knows nothing about it, which used to be reported as "not running".
+    fake = FakeSystemd(pid=4321, scope="system")
+    snap = service_control.status(fake, platform="linux")
+    assert snap.running is True
+    assert snap.pid == 4321
+    assert snap.as_dict()["scope"] == "system"
+    show_calls = [call for call in fake.calls if call[1:2] == ["show"] or call[2:3] == ["show"]]
+    # Every show after detection targets the system manager, never --user.
+    assert show_calls[-1][:2] == ["systemctl", "show"]
+
+
+def test_unknown_unit_is_reported_as_not_found_in_neither_scope() -> None:
+    fake = FakeSystemd(installed=False)
+    snap = service_control.status(fake, platform="linux")
+    assert snap.running is False
+    assert snap.as_dict()["scope"] is None
+
+
+def test_scope_detection_prefers_the_system_manager_when_both_know_it() -> None:
+    class BothScopes(FakeSystemd):
+        def __call__(self, argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess:
+            done = super().__call__(argv, **kwargs)
+            if argv[1:2] == ["show"] and "LoadState=not-found" in done.stdout:
+                return _completed(argv, stdout="LoadState=loaded\nFragmentPath=/etc/x.service\n")
+            return done
+
+    fake = BothScopes(scope="user")
+    target = service_control.detect_scope(fake, service_control.ServiceTarget("systemd", "x.service", None))
+    assert target.user_scope is False
+
+
+def test_explicit_scope_override_skips_detection(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("LEO_SERVICE_SCOPE", "user")
+    fake = FakeSystemd(scope="system")
+    snap = service_control.status(fake, platform="linux")
+    # Nothing is queried at the system manager: the operator said --user.
+    assert all(call[:2] != ["systemctl", "show"] for call in fake.calls)
+    assert snap.as_dict()["scope"] == "user"
+    monkeypatch.delenv("LEO_SERVICE_SCOPE", raising=False)
 
 
 def test_systemd_status_inactive_has_no_pid() -> None:
@@ -134,6 +211,13 @@ def test_launchd_status_reports_pid() -> None:
     assert snap.manager == "launchd"
 
 
+def test_launchd_is_not_scope_probed() -> None:
+    # Scope detection is systemd-only: no systemctl is run on macOS.
+    fake = FakeLaunchd(pid=777)
+    service_control.status(fake, platform="darwin")
+    assert not any(call[0] == "systemctl" for call in fake.calls)
+
+
 # --------------------------------------------------------------------------- logs
 
 
@@ -141,6 +225,18 @@ def test_systemd_logs_tails_bounded_window() -> None:
     result = service_control.logs(2, FakeSystemd(), platform="linux")
     assert result["lines"] == ["line two", "line three"]
     assert result["manager"] == "systemd"
+    assert result["scope"] == "user"
+
+
+def test_systemd_logs_of_a_system_unit_do_not_pass_user() -> None:
+    # journalctl --user reads an empty user journal for a system unit: the
+    # log tail used to be blank for exactly that reason.
+    fake = FakeSystemd(scope="system")
+    result = service_control.logs(3, fake, platform="linux")
+    assert result["lines"] == ["line one", "line two", "line three"]
+    assert result["scope"] == "system"
+    journal = next(call for call in fake.calls if call[0] == "journalctl")
+    assert journal[:2] == ["journalctl", "-u"]
 
 
 def test_logs_clamps_line_count() -> None:

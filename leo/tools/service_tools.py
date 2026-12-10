@@ -5,9 +5,10 @@ observe; ``service_restart`` asks for a HIGH-risk approval, refuses every
 unattended or delegated turn before that approval can be parked, and then
 delegates a graceful, bounded stop-and-start to :mod:`leo.service_control`.
 
-The supervisor (systemd user unit or launchd LaunchAgent) and its unit name
-come from the operator's environment or a fixed default -- never from model
-input -- and no command is ever passed through a shell.
+The supervisor (systemd unit or launchd LaunchAgent), the systemd scope the
+unit lives in and the unit name come from the operator's environment or are
+detected -- never from model input -- and no command is ever passed through a
+shell.
 """
 
 from __future__ import annotations
