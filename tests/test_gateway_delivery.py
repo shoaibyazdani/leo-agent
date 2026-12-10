@@ -605,8 +605,9 @@ async def test_interrupt_commands_are_handled_at_admission_not_in_the_outbox():
     gateway = make_gateway()
     seen: list[tuple[str, str]] = []
 
-    async def handler(conversation_id: str, text: str) -> None:
+    async def handler(conversation_id: str, text: str, payload: dict) -> bool:
         seen.append((conversation_id, text))
+        return False
 
     gateway.set_interrupt_handler(lambda text: text.strip() == "/stop", handler)
     admitted = await gateway.receive(msg(text="/stop"))
@@ -618,6 +619,26 @@ async def test_interrupt_commands_are_handled_at_admission_not_in_the_outbox():
         (admitted["conversation_id"],),
     )
     assert row is not None and row["text"] == "/stop"
+
+
+async def test_inline_interrupt_retires_the_admitted_row():
+    """A command fully handled at admission must not run again from the outbox."""
+    gateway = make_gateway()
+    handled: list[str] = []
+
+    async def handler(conversation_id: str, text: str, payload: dict) -> bool:
+        handled.append(text)
+        return True
+
+    gateway.set_interrupt_handler(lambda text: text.strip().startswith("/steer"), handler)
+    admitted = await gateway.receive(msg(text="/steer focus on Lahore"))
+
+    assert handled == ["/steer focus on Lahore"]
+    row = await db.fetchone(
+        "SELECT status FROM gateway_outbox WHERE conversation_id=?",
+        (admitted["conversation_id"],),
+    )
+    assert row is not None and row["status"] == "processed"
 
 
 # ------------------------------------------------- 7. Phase 8 local/none delivery

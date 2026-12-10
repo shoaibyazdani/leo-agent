@@ -2872,7 +2872,7 @@ async def goal_command(ctx: CommandContext) -> CommandResult:
         if goal is None:
             latest = await goals.latest(conversation)
             if latest is None:
-                return _summary(ctx, "goal", "No standing goal in this conversation.",
+                return _summary(ctx, "goal", "No standing goal in this conversation. Operator goals live in /goals.",
                                 {"goal": None})
             return _summary(
                 ctx, "goal",
@@ -2880,6 +2880,12 @@ async def goal_command(ctx: CommandContext) -> CommandResult:
                 {"goal": _dump(latest), "live": False},
             )
         return _summary(ctx, "goal", _goal_line(goal), {"goal": _dump(goal), "live": True})
+    if sub in ("pause", "resume", "clear", "cancel"):
+        if await goals.status(conversation) is None:
+            raise ValueError(
+                "this conversation has no active standing goal; operator goals "
+                "are managed with /goals (try /goals list)"
+            )
     if sub == "pause":
         goal = await goals.pause(conversation)
         await _audit(ctx, "slash.goal.pause", goal.id, "goal paused via slash")
@@ -2963,12 +2969,23 @@ async def goals_command(ctx: CommandContext) -> CommandResult:
     )
     if sub in ("list", "ls"):
         status = ctx.option("--status")
-        records = await goals.list(
-            scope="operator", status=status, limit=_token_limit(ctx)
+        # Handles are positions in the full operator list - the same view the
+        # resolver addresses - so filtering or truncating for display can
+        # never renumber them.
+        everything = await goals.list(
+            scope="operator", limit=goals.OPERATOR_HANDLE_LIMIT
         )
+        numbered = list(enumerate(everything, start=1))
+        if status:
+            numbered = [
+                (index, goal) for index, goal in numbered
+                if str(getattr(goal.status, "value", goal.status)) == status
+            ]
+        numbered = numbered[: _token_limit(ctx)]
+        records = [goal for _, goal in numbered]
         lines = "\n".join(
-            f"{goal.id} [{getattr(goal.status, 'value', goal.status)}] {goal.text}"
-            for goal in records
+            f"#{index} {goal.id[:12]} [{getattr(goal.status, 'value', goal.status)}] {goal.text}"
+            for index, goal in numbered
         )
         message = f"{len(records)} operator goals" + (f"\n{lines}" if lines else "")
         return _summary(ctx, "goals", message, {
@@ -2977,9 +2994,7 @@ async def goals_command(ctx: CommandContext) -> CommandResult:
         })
     if sub in ("show", "get", "status"):
         goal_id = ctx.require(1, "goal id")
-        goal = await goals.get(goal_id)
-        if goal is None:
-            raise ValueError(f"unknown goal: {goal_id}")
+        goal = await goals.resolve_operator(goal_id)
         scope = getattr(goal.scope, "value", goal.scope)
         plan = "\n".join(
             f"{index}. {item}" for index, item in enumerate(goal.criteria, start=1)
@@ -3004,7 +3019,8 @@ async def goals_command(ctx: CommandContext) -> CommandResult:
         await _audit(ctx, "slash.goals.create", goal.id, "operator goal created via slash")
         return _summary(ctx, "goals", _goal_line(goal), {"goal": _dump(goal)})
     if sub in ("pause", "resume", "complete"):
-        goal_id = ctx.require(1, "goal id")
+        resolved = await goals.resolve_operator(ctx.require(1, "goal id"))
+        goal_id = resolved.id
         if sub == "pause":
             goal = await goals.pause_goal(goal_id)
         elif sub == "resume":
@@ -3014,7 +3030,8 @@ async def goals_command(ctx: CommandContext) -> CommandResult:
         await _audit(ctx, f"slash.goals.{sub}", goal.id, f"operator goal {sub} via slash")
         return _summary(ctx, "goals", f"{sub}: {goal.text}", {"goal": _dump(goal)})
     if sub == "judge":
-        goal_id = ctx.require(1, "goal id")
+        resolved = await goals.resolve_operator(ctx.require(1, "goal id"))
+        goal_id = resolved.id
         decision = await goals.judge_goal(goal_id, transcript=ctx.rest(2).strip())
         goal = await goals.get(goal_id)
         await _audit(ctx, "slash.goals.judge", goal_id, "operator goal judged via slash")
@@ -3026,8 +3043,8 @@ async def goals_command(ctx: CommandContext) -> CommandResult:
              "continuation": continuation},
         )
     raise ValueError(
-        "usage: /goals [list|show <id>|new <text>|pause <id>|resume <id>|"
-        "complete <id>|judge <id> [transcript]]"
+        "usage: /goals [list|show <id|#n|prefix|text>|new <text>|"
+        "pause <id|#n|prefix|text>|resume <...>|complete <...>|judge <...> [transcript]]"
     )
 
 

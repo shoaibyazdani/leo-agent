@@ -53,6 +53,11 @@ def _clamp(value: Any, low: int, high: int, default: int) -> int:
 class GoalService:
     """Create, inspect, pause, resume, clear and judge conversation goals."""
 
+    # The operator list a chat handle (#n) addresses. One bound shared by the
+    # resolver and the /goals list so the printed number always means the same
+    # goal, whatever a display filter hides.
+    OPERATOR_HANDLE_LIMIT = 200
+
     def __init__(
         self,
         settings: Any,
@@ -369,6 +374,49 @@ class GoalService:
         return updated
 
     # ----------------------------------------------- operator (id-addressed)
+    async def resolve_operator(self, token: str) -> GoalRecord:
+        """Resolve a human-addressable handle to one operator goal.
+
+        Accepts, in order: a 1-based position in the latest ``/goals`` list
+        (``2`` or ``#2``), an exact goal id, a unique id prefix, or a unique
+        case-insensitive text match. Ambiguity is an error that lists the
+        candidates with their handles, never a silent guess.
+        """
+        text = str(token or "").strip()
+        if not text:
+            raise ValueError("missing goal id")
+        records = await self.list(scope="operator", limit=self.OPERATOR_HANDLE_LIMIT)
+        if not records:
+            raise ValueError("no operator goals")
+        numbered = text.lstrip("#")
+        if numbered.isdigit():
+            index = int(numbered)
+            if 1 <= index <= len(records):
+                return records[index - 1]
+            raise ValueError(
+                f"goal #{index} is not in the latest list ({len(records)} goals)"
+            )
+        for record in records:
+            if record.id == text:
+                return record
+        prefix = [record for record in records if record.id.startswith(text)]
+        if len(prefix) == 1:
+            return prefix[0]
+        matches = [
+            record for record in records if text.lower() in str(record.text).lower()
+        ]
+        if len(matches) == 1:
+            return matches[0]
+        candidates = prefix or matches
+        if candidates:
+            listing = "; ".join(
+                f"#{index} {record.id[:12]} {record.text[:40]}"
+                for index, record in enumerate(records, start=1)
+                if record in candidates
+            )
+            raise ValueError(f"ambiguous goal {text!r}: {listing}")
+        raise ValueError(f"unknown goal: {text}")
+
     async def pause_goal(
         self, goal_id: str, reason: str = "paused by operator"
     ) -> GoalRecord:
@@ -527,9 +575,12 @@ class GoalService:
             f"Continue toward the standing goal: {goal.text}\n\n"
             f"Acceptance criteria:\n{criteria}\n\n"
             f"Previous judge note: {goal.last_reason or 'no reason recorded'}\n\n"
-            "Take the next concrete step now. Do not restate the goal: do the work, "
-            "verify it, and report what changed. A separate judge decides whether "
-            "the goal is achieved."
+            "Take the next concrete step now. This is an ordinary turn in the "
+            "conversation, with the same tools as any other turn (web search, "
+            "browser, shell, files): if the next step needs fresh information, "
+            "fetch it instead of assuming it is unavailable. Do not restate the "
+            "goal: do the work, verify it, and report what changed. A separate "
+            "judge decides whether the goal is achieved."
         )
 
     async def _transcript(self, conversation_id: str) -> str:
