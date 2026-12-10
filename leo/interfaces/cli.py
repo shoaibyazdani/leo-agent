@@ -606,7 +606,13 @@ def ask(
 def _start_chat(conversation: str | None) -> None:
     from .tui import run_tui
 
-    raise typer.Exit(run_tui(ready(), conversation))
+    # Set before ready(): configure_logging runs during app init and mutes
+    # the console handler while the TUI owns the terminal.
+    os.environ["LEO_TUI"] = "1"
+    try:
+        raise typer.Exit(run_tui(ready(), conversation))
+    finally:
+        os.environ.pop("LEO_TUI", None)
 
 
 @cli.command("chat")
