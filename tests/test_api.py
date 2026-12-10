@@ -2009,6 +2009,44 @@ async def test_chat_request_memory_recall_flag_reaches_the_turn(
     assert any(m.name == "memory" for m in seen[1].messages)
 
 
+async def test_recall_post_rejects_cross_origin(
+    offline_app: LeoApp, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """POST /memory/recall is a mutating loopback route: no drive-by browsers.
+
+    A foreign Origin (or a cross-site fetch) is rejected before the setting is
+    written; a same-origin request and a non-browser client (no Origin header)
+    are still accepted.
+    """
+    transport = httpx.ASGITransport(app=api_module.api)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        params = {"conversation_id": "conv_csrf"}
+        foreign = await client.post(
+            "/memory/recall", params=params, json={"enabled": False},
+            headers={"origin": "https://evil.example"},
+        )
+        assert foreign.status_code == 403
+        cross_site = await client.post(
+            "/memory/recall", params=params, json={"enabled": False},
+            headers={"origin": "http://test", "sec-fetch-site": "cross-site"},
+        )
+        assert cross_site.status_code == 403
+        # Nothing was written by the rejected requests.
+        untouched = await client.get("/memory/recall", params=params)
+        assert untouched.json()["conversation"] is None
+
+        allowed = await client.post(
+            "/memory/recall", params=params, json={"enabled": False},
+            headers={"origin": "http://localhost:5173"},
+        )
+        assert allowed.status_code == 200 and allowed.json()["enabled"] is False
+        # Non-browser clients send neither header and keep working.
+        plain = await client.post(
+            "/memory/recall", params=params, json={"enabled": None}
+        )
+        assert plain.status_code == 200
+
+
 async def test_recall_setting_routes_round_trip(
     offline_app: LeoApp, monkeypatch: pytest.MonkeyPatch
 ) -> None:

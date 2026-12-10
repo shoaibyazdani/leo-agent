@@ -28,6 +28,7 @@ model_app = typer.Typer(help="Model providers and usage")
 agent_app = typer.Typer(help="Specialized agents")
 service_app = typer.Typer(help="Inspect and restart the LEO service", no_args_is_help=True)
 whatsapp_app = typer.Typer(help="WhatsApp device linking", no_args_is_help=True)
+maintenance_app = typer.Typer(help="Durable-state housekeeping", no_args_is_help=True)
 cli.add_typer(task_app, name="task")
 cli.add_typer(skill_app, name="skill")
 cli.add_typer(memory_app, name="memory")
@@ -36,6 +37,7 @@ cli.add_typer(model_app, name="model")
 cli.add_typer(agent_app, name="agent")
 cli.add_typer(service_app, name="service")
 cli.add_typer(whatsapp_app, name="whatsapp")
+cli.add_typer(maintenance_app, name="maintenance")
 
 console = Console()
 _state: dict[str, Any] = {}
@@ -110,7 +112,17 @@ def ready() -> LeoApp:
 
 
 def run(coro: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
-    return asyncio.run(coro(*args, **kwargs))
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(coro(*args, **kwargs))
+    # Only tests (or an embedding host) call a Typer command from inside a
+    # running loop; ``asyncio.run`` refuses to nest, so drive the coroutine on
+    # a private loop in a worker thread instead of failing the command.
+    import concurrent.futures
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        return pool.submit(asyncio.run, coro(*args, **kwargs)).result()
 
 
 def show(data: Any) -> None:
@@ -1358,6 +1370,55 @@ def whatsapp_serve(
     show(result.as_dict())
     if result.as_dict()["state"] != "connected":
         raise typer.Exit(1)
+
+
+_MAINTENANCE_TABLES = ("events", "event_deliveries", "event_outbox", "tasks", "messages", "model_usage")
+
+
+@maintenance_app.command("status")
+def maintenance_status() -> None:
+    """Report retention windows and current table sizes (read-only)."""
+    from .. import db
+
+    async def _collect() -> dict[str, Any]:
+        settings = Settings.load()
+        cfg = settings.storage
+        sizes: dict[str, int] = {}
+        for table in _MAINTENANCE_TABLES:
+            try:
+                row = await db.fetchone(f"SELECT COUNT(*) AS n FROM {table}")  # noqa: S608 - fixed names
+            except Exception:  # noqa: BLE001 - a missing table is simply zero
+                row = None
+            sizes[table] = int(row["n"] or 0) if row is not None else 0
+        return {
+            "policy": {
+                "event_days": cfg.event_days,
+                "delivery_days": cfg.delivery_days,
+                "task_days": cfg.task_days,
+                "task_payload_chars": cfg.task_payload_chars,
+                "tool_content_days": cfg.tool_content_days,
+                "tool_content_chars": cfg.tool_content_chars,
+                "tool_keep_recent_turns": cfg.tool_keep_recent_turns,
+                "usage_days": cfg.usage_days,
+                "scheduled": bool(cfg.retention_enabled),
+                "cron": cfg.retention_cron,
+            },
+            "rows": sizes,
+            "total_rows": sum(sizes.values()),
+        }
+
+    with _handle_errors("maintenance status"):
+        show(run(_collect))
+
+
+@maintenance_app.command("retention")
+def maintenance_retention() -> None:
+    """Run the retention pass now and print the per-table counts."""
+    from ..maintenance import run_retention
+
+    with _handle_errors("maintenance retention"):
+        report = run(run_retention, Settings.load())
+    show(report.as_dict())
 
 
 @cli.command("events")
