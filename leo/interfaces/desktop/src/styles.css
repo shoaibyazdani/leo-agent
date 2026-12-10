@@ -1,0 +1,34 @@
+/* Renderer styles: Tailwind 4 utilities plus the LEO design system.
+ *
+ * The vendored Liquid Glass components are Tailwind class-based and bring
+ * their own glass rules; the LEO tokens, shell layout and view styles are
+ * plain CSS in assets/, imported below so there is exactly one stylesheet.
+ * Only the token files hold raw colour values.
+ */
+
+@import "tailwindcss";
+
+/* Every source file that may use utility classes. */
+@source "./";
+
+@import "../assets/tokens.css";
+@import "../assets/glass.css";
+@import "../assets/base.css";
+@import "../assets/components.css";
+@import "../assets/shell.css";
+@import "../assets/views/shared.css";
+@import "../assets/views/chat.css";
+@import "../assets/views/tasks.css";
+@import "../assets/views/agents.css";
+@import "../assets/views/skills.css";
+@import "../assets/views/memory.css";
+@import "../assets/views/models.css";
+@import "../assets/views/tools.css";
+@import "../assets/views/approvals.css";
+@import "../assets/views/integrations.css";
+@import "../assets/views/events.css";
+@import "../assets/views/settings.css";
+
+@theme {
+  --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Inter, system-ui, sans-serif;
+}

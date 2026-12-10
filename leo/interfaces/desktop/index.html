@@ -5,100 +5,15 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="color-scheme" content="dark light">
   <title>LEO Agent</title>
-  <!-- Inline SVG favicon: a local mark with no extra request (the browser
-       otherwise asks for /favicon.ico and logs a 404). -->
+  <!-- Inline SVG favicon: a local mark with no extra request. -->
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23a78bfa'/%3E%3Cpath d='M11 9v14h10' stroke='%23fff' stroke-width='3' fill='none' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
   <!-- Root-absolute asset URLs: the shell is served at /desktop, so relative
-       paths would resolve against the wrong directory. -->
-  <link rel="stylesheet" href="/desktop/assets/tokens.css">
-  <link rel="stylesheet" href="/desktop/assets/glass.css">
-  <link rel="stylesheet" href="/desktop/assets/base.css">
-  <link rel="stylesheet" href="/desktop/assets/components.css">
-  <link rel="stylesheet" href="/desktop/assets/app.css">
-  <script type="module" src="/desktop/assets/app.js"></script>
+       paths would resolve against the wrong directory. The renderer is a
+       React bundle (assets/app/) built by `node build.mjs`. -->
+  <link rel="stylesheet" href="/desktop/assets/app/styles.css">
 </head>
 <body>
-  <a class="skip-link" href="#main">Skip to content</a>
-
-  <div class="ambient" aria-hidden="true"></div>
-
-  <div class="titlebar glass glass--thin" id="titlebar">
-    <button type="button" class="icon-btn" id="sidebar-toggle"
-            aria-label="Toggle sidebar" aria-expanded="true" data-icon="sidebar"></button>
-    <span class="titlebar__title">LEO Agent</span>
-    <span class="titlebar__spacer"></span>
-    <button type="button" class="icon-btn" id="theme-toggle"
-            aria-label="Switch theme" data-icon="sun"></button>
-  </div>
-
-  <aside class="sidebar glass glass--thin" aria-label="Primary">
-    <nav class="sidebar__nav scroll" aria-label="Views">
-      <a class="nav-item" href="#/chat" data-view="chat" aria-current="page">
-        <span class="nav-item__icon" data-icon="chat" aria-hidden="true"></span>
-        <span class="nav-item__label">Chat</span>
-      </a>
-      <a class="nav-item" href="#/tasks" data-view="tasks">
-        <span class="nav-item__icon" data-icon="tasks" aria-hidden="true"></span>
-        <span class="nav-item__label">Tasks</span>
-      </a>
-      <a class="nav-item" href="#/agents" data-view="agents">
-        <span class="nav-item__icon" data-icon="agents" aria-hidden="true"></span>
-        <span class="nav-item__label">Agents</span>
-      </a>
-      <a class="nav-item" href="#/skills" data-view="skills">
-        <span class="nav-item__icon" data-icon="skills" aria-hidden="true"></span>
-        <span class="nav-item__label">Skills</span>
-      </a>
-      <a class="nav-item" href="#/memory" data-view="memory">
-        <span class="nav-item__icon" data-icon="memory" aria-hidden="true"></span>
-        <span class="nav-item__label">Memory</span>
-      </a>
-      <a class="nav-item" href="#/models" data-view="models">
-        <span class="nav-item__icon" data-icon="models" aria-hidden="true"></span>
-        <span class="nav-item__label">Models</span>
-      </a>
-      <a class="nav-item" href="#/tools" data-view="tools">
-        <span class="nav-item__icon" data-icon="tools" aria-hidden="true"></span>
-        <span class="nav-item__label">Tools</span>
-      </a>
-      <a class="nav-item" href="#/approvals" data-view="approvals">
-        <span class="nav-item__icon" data-icon="approvals" aria-hidden="true"></span>
-        <span class="nav-item__label">Approvals</span>
-      </a>
-      <a class="nav-item" href="#/integrations" data-view="integrations">
-        <span class="nav-item__icon" data-icon="integrations" aria-hidden="true"></span>
-        <span class="nav-item__label">Integrations</span>
-      </a>
-      <a class="nav-item" href="#/events" data-view="events">
-        <span class="nav-item__icon" data-icon="events" aria-hidden="true"></span>
-        <span class="nav-item__label">Events</span>
-      </a>
-      <a class="nav-item" href="#/settings" data-view="settings">
-        <span class="nav-item__icon" data-icon="settings" aria-hidden="true"></span>
-        <span class="nav-item__label">Settings</span>
-      </a>
-    </nav>
-    <div class="sidebar__footer">
-      <button type="button" class="health" id="health-indicator" data-state="checking"
-              aria-label="Check LEO service status">
-        <span class="status-dot" aria-hidden="true"></span>
-        <span class="health__text" role="status">Checking…</span>
-      </button>
-    </div>
-  </aside>
-
-  <main class="main" id="main" tabindex="-1">
-    <header class="view-header">
-      <h1 id="view-title">Chat</h1>
-      <div class="view-header__actions" id="view-actions"></div>
-    </header>
-    <div class="view scroll" id="view" tabindex="-1"></div>
-  </main>
-
-  <div class="toast-region" id="toast-region" aria-live="polite" aria-atomic="false"></div>
-
-  <noscript>
-    <p class="noscript">LEO Agent needs JavaScript enabled to run.</p>
-  </noscript>
+  <div id="root"></div>
+  <script type="module" src="/desktop/assets/app/main.js"></script>
 </body>
 </html>
