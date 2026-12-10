@@ -91,7 +91,7 @@ def test_installers_bootstrap_a_pinned_uv_binary() -> None:
     assert "sha256" in SHELL_INSTALLER.lower()
     assert "Get-FileHash" in PS_INSTALLER
     # The pin is the invariant; uv's verb changed to `venv --clear --python`.
-    assert "--python 3.12" in SHELL_INSTALLER
+    assert "venv --clear --python 3.12" in SHELL_INSTALLER
     assert "venv --python 3.12" in PS_INSTALLER
 
 

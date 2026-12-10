@@ -299,7 +299,7 @@ def test_onboard_advanced_menus_keep_the_full_catalog_and_many_fallbacks(
         "advanced", catalog_models[0], "m-1", "m-2", "done", "none-model", "none",
     ])
 
-    def fake_select(prompt: str, options: tuple[str, ...], default: str) -> str:
+    def fake_select(prompt: str, options: tuple[str, ...], default: str = None, **_: Any) -> str:
         seen[prompt] = tuple(options)
         return next(answers)
 
@@ -319,6 +319,36 @@ def test_onboard_advanced_menus_keep_the_full_catalog_and_many_fallbacks(
     assert providers["openrouter-fallback-2"]["model"] == "m-2"
     # A vision id that merely starts with "none" is not the skip sentinel.
     assert providers["openrouter-vision"]["model"] == "none-model"
+
+
+def test_quick_mode_also_offers_the_model_picker(tmp_path: Any, monkeypatch: Any) -> None:
+    """The model list is a first-class step, not an advanced-only extra."""
+    catalog_models = ("m-0", "m-1")
+    monkeypatch.setattr(
+        "leo.models.catalog.fetch_catalog",
+        lambda *a, **k: CatalogResult(True, models=catalog_models, detail="unit"),
+    )
+    monkeypatch.setattr("leo.onboarding_wizard.probe_provider", _ok_probe)
+    seen: dict[str, tuple[str, ...]] = {}
+    answers = iter(["m-1", "done", "none (use default)", "none"])
+
+    def fake_select(prompt: str, options: tuple[str, ...], default: Any = None, **_: Any) -> str:
+        if prompt == "Setup mode":
+            return default
+        seen[prompt] = tuple(options)
+        return next(answers)
+
+    monkeypatch.setattr(cli_mod, "select_option", fake_select)
+    cli_mod._state.clear()
+    config = tmp_path / "leo.yaml"
+    result = CliRunner().invoke(cli_mod.cli, [
+        "onboard", "--provider", "openrouter", "--key", FAKE_KEY, "--mode", "quick",
+        "--config", str(config), "--env-file", str(tmp_path / "env"),
+        "--no-service", "--skip-doctor",
+    ])
+    assert result.exit_code == 0, result.output
+    assert seen["Default model"] == catalog_models
+    assert yaml.safe_load(config.read_text())["models"]["providers"]["openrouter"]["model"] == "m-1"
 
 
 def test_channel_without_token_is_rejected_before_writes(tmp_path: Any) -> None:

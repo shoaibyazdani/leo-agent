@@ -249,6 +249,84 @@ def preset_names() -> list[str]:
     return sorted(PRESETS)
 
 
+# Onboarding picker layout: display rows carry a short label and description,
+# and a group row drills into its members. Every preset appears exactly once
+# (inside a group or as a standalone row), so the menu never hides a provider.
+# The ``-compatible`` presets stay reachable through "Other / custom endpoint".
+PROVIDER_GROUPS: tuple[tuple[str, str, str, tuple[str, ...]], ...] = (
+    (
+        "aggregators", "Aggregators",
+        "multi-provider APIs",
+        ("openrouter", "together", "fireworks", "groq", "sambanova", "novita",
+         "hyperbolic", "nvidia", "github-models"),
+    ),
+    (
+        "direct", "Direct APIs",
+        "one provider, first-party",
+        ("anthropic", "openai", "gemini", "deepseek", "mistral", "xai", "qwen",
+         "moonshot", "perplexity", "cerebras", "cohere", "nebius", "lambda",
+         "minimax", "zhipu", "yi"),
+    ),
+    (
+        "local", "Local servers",
+        "runs on this machine",
+        ("ollama", "lmstudio", "llamacpp", "vllm"),
+    ),
+    (
+        "gateways", "Gateways",
+        "subscription routers",
+        ("opencode-go", "opencode-zen"),
+    ),
+    (
+        "custom", "Other / custom endpoint",
+        "any OpenAI- or Anthropic-compatible URL",
+        ("openai-compatible", "anthropic-compatible"),
+    ),
+)
+
+# Short row labels; the preset name stays the stable id underneath.
+PROVIDER_LABELS: dict[str, str] = {
+    "anthropic": "Anthropic",
+    "openai": "OpenAI",
+    "openrouter": "OpenRouter",
+    "opencode-go": "OpenCode Go",
+    "opencode-zen": "OpenCode Zen",
+    "groq": "Groq",
+    "deepseek": "DeepSeek",
+    "mistral": "Mistral",
+    "xai": "xAI",
+    "together": "Together AI",
+    "moonshot": "Moonshot / Kimi",
+    "qwen": "Qwen (DashScope)",
+    "gemini": "Google Gemini",
+    "perplexity": "Perplexity",
+    "fireworks": "Fireworks AI",
+    "cerebras": "Cerebras",
+    "cohere": "Cohere",
+    "sambanova": "SambaNova",
+    "hyperbolic": "Hyperbolic",
+    "novita": "NovitaAI",
+    "nebius": "Nebius",
+    "lambda": "Lambda",
+    "nvidia": "NVIDIA NIM",
+    "zhipu": "Z.ai / GLM",
+    "minimax": "MiniMax",
+    "yi": "01.AI / Yi",
+    "github-models": "GitHub Models",
+    "vllm": "vLLM",
+    "llamacpp": "llama.cpp",
+    "ollama": "Ollama",
+    "lmstudio": "LM Studio",
+    "openai-compatible": "OpenAI-compatible URL",
+    "anthropic-compatible": "Anthropic-compatible URL",
+}
+
+
+def provider_label(name: str) -> str:
+    """Display label for a preset name (falls back to the name itself)."""
+    return PROVIDER_LABELS.get(name, name)
+
+
 def build_provider_entry(
     preset: str,
     model: str,
