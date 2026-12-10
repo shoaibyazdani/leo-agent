@@ -257,7 +257,11 @@ cat > "$launcher" <<LAUNCHER
 repo="$repo_dir"
 env_file="\${LEO_ENV_FILE:-\$HOME/.config/leo/env}"
 if [ -f "\$env_file" ]; then
+    # set -a exports every assignment: a sourced file otherwise sets shell
+    # variables the Python child never sees.
+    set -a
     . "\$env_file"
+    set +a
 fi
 cd "\$repo" || exit 1
 exec "\$repo/.venv/bin/python" -m leo.interfaces.cli "\$@"
