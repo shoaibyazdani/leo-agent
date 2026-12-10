@@ -21,6 +21,29 @@ def _code(text: str) -> str:
     )
 
 
+def test_launcher_exports_the_env_file_it_sources(tmp_path: Path) -> None:
+    """A sourced file sets shell variables; the Python child needs them exported."""
+    if not shutil.which("sh"):
+        return
+    env_file = tmp_path / "env"
+    env_file.write_text("LEO_UNIT_EXPORTED=visible\n", encoding="utf-8")
+    # The same fragment the installer writes into the launcher.
+    script = (
+        f'env_file="{env_file}"\n'
+        'if [ -f "$env_file" ]; then\n'
+        "    set -a\n"
+        '    . "$env_file"\n'
+        "    set +a\n"
+        "fi\n"
+        'exec "$@"\n'
+    )
+    result = subprocess.run(
+        ["sh", "-c", script, "sh", "sh", "-c", 'echo "${LEO_UNIT_EXPORTED:-<unset>}"'],
+        capture_output=True, text=True, env={},
+    )
+    assert result.stdout.strip() == "visible"
+
+
 def test_shell_installer_parses_and_installs_then_onboards() -> None:
     if shutil.which("sh"):
         check = subprocess.run(
