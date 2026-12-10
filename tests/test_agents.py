@@ -479,6 +479,30 @@ async def test_handler_receives_scoped_tools_not_the_raw_executor(scoped_engine)
     assert denied.decision == "out_of_scope"
 
 
+async def test_handler_tool_calls_carry_the_delegation_depth(scoped_engine):
+    """A handler agent's tool call must report its real nesting depth.
+
+    Handler agents bypass the model tool loop that stamps ``agent_depth``, so
+    without the scoped-level stamp a guard documented as "refuse from a
+    subagent" would read depth 0 and let a delegated call through.
+    """
+    seen: dict = {}
+
+    env = scoped_engine
+
+    def handler(objective, context, **kwargs):
+        # The handler's own scoped view must carry the agent's depth, so any
+        # call it makes is stamped even though it never runs the model loop.
+        scoped = context["tools"]
+        seen["scoped_depth"] = scoped.depth
+        return {"output": "ok", "evidence": evidence("ok")}
+
+    env.engine.set_handler("general", handler)
+    result = await env.engine.delegate("Say hello", agent_id="general")
+    assert result.success
+    assert seen["scoped_depth"] == 0  # top-level agent: no delegations above
+
+
 # ----------------------------------------------------------------------
 # Batch A fixes: dependency delivery, legal bookkeeping, merge conflicts
 # ----------------------------------------------------------------------

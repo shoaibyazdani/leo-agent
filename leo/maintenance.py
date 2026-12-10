@@ -181,6 +181,15 @@ async def run_retention(settings: Any) -> RetentionReport:
         )
         page_size, free_pages = await _reclaimable(conn)
 
+    # Per-turn breakdowns are one small row per turn but append forever. This
+    # lives in the single retention pass so the nightly schedule and the
+    # operator's /maintenance retention both bound the table.
+    from .models.breakdown import ContextBreakdownStore
+
+    counts["context_breakdowns"] = await ContextBreakdownStore().prune(
+        keep=int(getattr(cfg, "context_breakdown_rows", 20_000))
+    )
+
     return RetentionReport(
         counts=counts, reclaimed_bytes=page_size * free_pages,
         page_size=page_size, free_pages=free_pages,

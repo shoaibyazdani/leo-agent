@@ -3212,12 +3212,6 @@ class LeoApp:
         cfg = getattr(settings, "storage", Settings().storage)
         report = await run_retention(settings)
         counts = dict(report.counts)
-        # Per-turn breakdowns are small but append forever; keep the newest
-        # rows so the table stays bounded like the rest of durable state.
-        from ..models.breakdown import ContextBreakdownStore
-
-        keep_rows = int(getattr(cfg, "context_breakdown_rows", 20_000))
-        counts["context_breakdowns"] = await ContextBreakdownStore().prune(keep=keep_rows)
         try:
             await self.events.emit(
                 "storage.retention.completed",

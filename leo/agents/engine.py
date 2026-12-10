@@ -333,10 +333,15 @@ class ScopedTools:
     widen its own scope.
     """
 
-    def __init__(self, tools: Any, allow: frozenset[str], agent_id: str) -> None:
+    def __init__(
+        self, tools: Any, allow: frozenset[str], agent_id: str, *, depth: int = 0
+    ) -> None:
         self._tools = tools
         self.allow = allow
         self.agent_id = agent_id
+        # Delegations above this agent, stamped on every call it makes so a
+        # handler-driven tool sees the same trusted depth as the model loop.
+        self.depth = max(0, int(depth))
 
     def specs(self) -> list[Any]:
         """In-scope tool specs, for model advertisement."""
@@ -352,6 +357,15 @@ class ScopedTools:
 
     async def execute(self, call: Any, approval_id: str | None = None) -> Any:
         """Execute an in-scope call; out-of-scope calls are denied and audited."""
+        # Handler agents never pass through the model tool loop that stamps
+        # depth on a call, so stamp it here too. Only an unset depth is filled:
+        # the model loop's own stamp stays authoritative. Trusted engine state,
+        # never model input.
+        if self.depth and getattr(call, "agent_depth", 0) in (0, None):
+            try:
+                call.agent_depth = self.depth
+            except (AttributeError, TypeError):
+                pass
         return await self._tools.execute(call, approval_id=approval_id, scope=self.allow)
 
 
@@ -900,6 +914,7 @@ class AgentEngine:
                 request.context.get(
                     "enabled_toolsets", _UNSET_ENABLED_TOOLSETS
                 ),
+                depth=depth,
             )
             handler_context: dict[str, Any] = {
                 **{
@@ -1088,6 +1103,8 @@ class AgentEngine:
         self,
         spec: AgentSpec,
         enabled_toolsets: Any = _UNSET_ENABLED_TOOLSETS,
+        *,
+        depth: int = 0,
     ) -> ScopedTools | None:
         """The agent's tool view: its declared permissions, deny-by-default.
 
@@ -1120,7 +1137,7 @@ class AgentEngine:
                 )
             }
             allow = frozenset(name for name in keep if name)
-        return ScopedTools(self.tools, allow, spec.id)
+        return ScopedTools(self.tools, allow, spec.id, depth=depth)
 
     @staticmethod
     def _bounded_context(data: Mapping[str, Any], budget: int | None) -> str:

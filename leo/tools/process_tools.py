@@ -36,8 +36,11 @@ from dataclasses import dataclass, field
 from typing import Any, Mapping
 
 from ..contracts import RiskLevel, ToolSpec, new_id
+from ..logging import get_logger
 from .builtins import _safe_path
 from .shell_policy import assess_command, preflight as shell_preflight
+
+_LOG = get_logger("tools.process")
 
 TOOL_NAMES = ("process_start", "process_status", "process_log", "process_stop")
 
@@ -64,7 +67,17 @@ _SECRET_ENV_MARKERS = (
 )
 # Kept out of the child environment even when it is inherited: the LEO
 # credential key would let a child process decrypt the integration store.
-_DENIED_INHERITED = frozenset({"LEO_CREDENTIALS_KEY"})
+# Never inherited by a background process: these carry authority over LEO
+# itself (the API token is accepted as full access by the local API), so a
+# model-started process must not be able to read them and act as a trusted
+# holder. The integration store key is dropped for the same reason.
+_DENIED_INHERITED = frozenset({
+    "LEO_CREDENTIALS_KEY",
+    "LEO_API_TOKEN",
+    "ANTHROPIC_AUTH_TOKEN",
+    "OPENAI_API_KEY",
+    "OPENCODE_ZEN_API_KEY",
+})
 
 
 def _is_secret_name(name: str) -> bool:
@@ -490,8 +503,11 @@ async def process_stop(args: dict[str, Any], ctx: dict[str, Any]) -> Any:
                     if not chunk:
                         break
                     handle.append(chunk.decode("utf-8", errors="replace"))
-            except (asyncio.TimeoutError, asyncio.CancelledError, Exception):  # noqa: BLE001
-                pass
+            except asyncio.CancelledError:
+                # A cancelled turn must actually cancel, not return a result.
+                raise
+            except Exception as exc:  # noqa: BLE001 - final drain is best effort
+                _LOG.debug("final process drain ended", extra={"error": str(exc)})
     return {**_view(handle), "stopped": True, "signal": signal_sent, "signalled": signalled}
 
 
