@@ -58,7 +58,50 @@ def test_friendly_preset_aliases_are_listed_in_the_menu() -> None:
     assert items["go"] is items["opencode-go"]
 
 
-def test_build_entry_requires_model_and_valid_env_name() -> None:
+def test_provider_groups_cover_every_preset_exactly_once() -> None:
+    from leo.models.presets import PROVIDER_GROUPS, provider_label
+
+    listed = [name for *_, members in PROVIDER_GROUPS for name in members]
+    assert sorted(listed) == sorted(PRESETS)
+    assert len(listed) == len(set(listed))
+    assert all(provider_label(name) != name for name in PRESETS)
+
+
+def test_pick_provider_drills_into_a_group(monkeypatch: Any) -> None:
+    from leo.models.presets import PROVIDER_GROUPS
+
+    aggregators = next(m for gid, _l, _d, m in PROVIDER_GROUPS if gid == "aggregators")
+    calls: list[tuple[str, tuple[str, ...]]] = []
+    answers = iter([f"Aggregators ▸ (multi-provider APIs)", "OpenRouter"])
+
+    def fake_select(prompt: str, options: tuple[str, ...], default: Any = None, **_: Any) -> str:
+        calls.append((prompt, tuple(options)))
+        return next(answers)
+
+    monkeypatch.setattr(cli_mod, "select_option", fake_select)
+    assert cli_mod._pick_provider() == "openrouter"
+    assert calls[0][0] == "Provider"
+    assert "Aggregators ▸ (multi-provider APIs)" in calls[0][1]
+    assert calls[1][1] == tuple(
+        __import__("leo.models.presets", fromlist=["provider_label"]).provider_label(n)
+        for n in aggregators
+    )
+
+
+def test_pick_provider_marks_the_current_provider(monkeypatch: Any) -> None:
+    seen: dict[str, Any] = {}
+
+    def fake_select(prompt: str, options: tuple[str, ...], default: Any = None, **_: Any) -> str:
+        seen.setdefault(prompt, default)
+        return default
+
+    monkeypatch.setattr(cli_mod, "select_option", fake_select)
+    assert cli_mod._pick_provider("groq") == "groq"
+    assert seen["Provider"].startswith("Aggregators")
+    assert seen["Aggregators: choose a provider"] == "Groq"
+
+
+
     with pytest.raises(ValueError, match="model id is required"):
         build_provider_entry("openrouter", "  ")
     with pytest.raises(ValueError, match="unknown preset"):

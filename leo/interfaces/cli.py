@@ -53,6 +53,43 @@ def _model_presets() -> dict[str, Any]:
     return items
 
 
+def _pick_provider(current: str | None = None) -> str:
+    """Grouped provider picker: a group row drills into its members.
+
+    Every preset is reachable exactly once. ``current`` (an existing provider
+    or preset) is marked and pre-selected at the top level.
+    """
+    from ..models.presets import PROVIDER_GROUPS, provider_label
+
+    rows = [
+        (group_id, f"{label} ▸ ({desc})", members)
+        for group_id, label, desc, members in PROVIDER_GROUPS
+    ]
+    if current != "custom":
+        rows.append(("custom", "Custom endpoint (enter a base URL)…", ()))
+    labels = tuple(label for _, label, _ in rows)
+    custom_label = "Custom endpoint (enter a base URL)…"
+    default = custom_label if current == "custom" else labels[0]
+    if current:
+        for _, label, members in rows:
+            if current in members:
+                default = label
+                break
+    choice = select_option("Provider", labels, default)
+    group_id, _, members = next(row for row in rows if row[1] == choice)
+    if not members:
+        return "custom"
+    if len(members) == 1:
+        return members[0]
+    member_labels = tuple(provider_label(name) for name in members)
+    picked = select_option(
+        f"{choice.split(' ▸', 1)[0]}: choose a provider",
+        member_labels,
+        provider_label(current) if current in members else member_labels[0],
+    )
+    return members[member_labels.index(picked)]
+
+
 def _settings() -> Settings:
     if "settings" not in _state:
         _state["settings"] = Settings.load()
@@ -297,14 +334,15 @@ def onboard(
         return
     chosen_mode = requested_mode if yes else choose("Setup mode", ("quick", "advanced"), requested_mode)
     presets_ = _model_presets()
-    chosen_provider = provider or (
-        "openrouter"
-        if yes
-        else select_option(
-            "Provider preset", tuple(sorted(presets_)), allow_default=False
-        )
-    )
+    chosen_provider = provider or ("openrouter" if yes else _pick_provider())
     chosen_provider = str(chosen_provider).strip().lower()
+    if chosen_provider == "custom":
+        # A custom endpoint is whichever compatible preset the operator needs.
+        chosen_provider = select_option(
+            "Endpoint type",
+            ("OpenAI-compatible", "Anthropic-compatible"),
+            "OpenAI-compatible",
+        ).split()[0].lower() + "-compatible"
     template = presets_.get(chosen_provider)
     if template is None:
         fail(f"unknown provider preset: {chosen_provider}", code=2)
@@ -321,7 +359,7 @@ def onboard(
     chosen_model = model
     chosen_fallbacks = list(fallback)
     chosen_vision = vision_model
-    if not yes and chosen_mode == "advanced" and not chosen_model:
+    if not yes and not chosen_model:
         headers = dict(template.get("extra_headers") or {})
         for header, var_name in (template.get("extra_header_env") or {}).items():
             header_value = os.getenv(var_name) or env_values.get(var_name)

@@ -28,7 +28,7 @@ def test_shell_installer_parses_and_installs_then_onboards() -> None:
         )
         assert check.returncode == 0, check.stderr
     for marker in (
-        'uname -s', 'venv --python 3.12', 'pip install --python',
+        'uname -s', 'venv --clear --python 3.12', 'pip install --python',
         '.venv/bin/python -m pip install', 'cli init', 'onboard "$@"',
         'cd "\\$repo"', 'LEO_SKIP_ONBOARD', 'uv_base_url', 'sha256sum',
         'archive/refs/heads/main.tar.gz', 'LEO_ARCHIVE_URL',
@@ -90,7 +90,7 @@ def test_installers_bootstrap_a_pinned_uv_binary() -> None:
         assert digest in SHELL_INSTALLER or digest in PS_INSTALLER, digest
     assert "sha256" in SHELL_INSTALLER.lower()
     assert "Get-FileHash" in PS_INSTALLER
-    assert "venv --python 3.12" in SHELL_INSTALLER
+    assert "venv --clear --python 3.12" in SHELL_INSTALLER
     assert "venv --python 3.12" in PS_INSTALLER
 
 
