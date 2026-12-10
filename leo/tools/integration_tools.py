@@ -254,15 +254,23 @@ async def _channel_send(args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, 
     try:
         # Same chat, same topic: when the request came from a forum topic the
         # outbound message must carry its thread, or it lands in the group root
-        # instead of the conversation that asked for it.
+        # instead of the conversation that asked for it. The thread belongs to
+        # ONE chat: sending it with another target (e.g. the operator's private
+        # chat) is rejected by Telegram with "message thread not found".
+        turn = ctx.get("turn_context") if isinstance(ctx, Mapping) else None
         turn_thread = (
             str(turn.get("thread_id") or "").strip()
             if isinstance(turn, Mapping) else ""
         )
+        turn_target = (
+            str(turn.get("target") or "").strip()
+            if isinstance(turn, Mapping) else ""
+        )
+        thread = turn_thread if turn_thread and turn_target == str(target).strip() else None
         result = await gateway.send(
             channel, target, text, subject=args.get("subject"),
             media=args.get("media"), caption=args.get("caption"),
-            thread_id=turn_thread or None,
+            thread_id=thread,
         )
     except GatewayError as exc:
         return await _blocked(ctx, channel, target, f"gateway refused send: {exc}")
