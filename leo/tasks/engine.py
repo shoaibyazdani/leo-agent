@@ -1412,6 +1412,12 @@ class DurableTaskEngine:
         receipts are keyed by ``platform:chat:thread``. Legacy tasks keep the
         old ``{channel: target}`` path and receipt keys.
         """
+        # The worker may have written delivery markers (proactivity gate) after
+        # this object was loaded; the durable row is the only trustworthy view
+        # at delivery time, so re-read it before planning.
+        fresh = await self.get(task.id)
+        if fresh is not None:
+            task = fresh
         payload = (task.metadata or {}).get("schedule_payload")
         planned = isinstance(payload, Mapping) and any(
             isinstance(payload.get(key), list)
@@ -1428,6 +1434,11 @@ class DurableTaskEngine:
             else "result"
         )
         plan, _explicit = task_delivery_plan(payload, lane=lane)
+        if lane == "result" and status in ("failed", "cancelled") and plan.suppressed:
+            # An unconfigured failure lane follows the result targets, but the
+            # proactivity dial only ever silences routine results: a failure
+            # must still reach the operator through those same targets.
+            plan, _explicit = task_delivery_plan(payload, lane="failure")
         delivered: list[dict[str, Any]] = []
         if plan.nowhere:
             reason = plan.describe()

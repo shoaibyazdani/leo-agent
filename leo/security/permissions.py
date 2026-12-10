@@ -958,9 +958,9 @@ class PermissionManagerImpl:
             if resource is None or str(resource).strip() == "":
                 return False
             row = await db.fetchone(
-                "SELECT id FROM approval_grants WHERE action=? AND resource IS ? "
-                "AND revoked_at IS NULL AND expires_at > ? LIMIT 1",
-                (action, resource, now),
+                "SELECT id FROM approval_grants WHERE action=? AND revoked_at IS NULL "
+                "AND expires_at > ? AND (resource IS ? OR resource='*') LIMIT 1",
+                (action, now, resource),
             )
             if row is not None:
                 return True

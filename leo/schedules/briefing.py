@@ -157,6 +157,19 @@ def briefing_create_arguments(request: BriefingRequest) -> dict[str, Any]:
         )
     cadence = str(request.cadence or "daily").strip().lower() or "daily"
     deliver = str(request.deliver or "").strip()
+    if deliver:
+        # Validate the token with the same resolver the schedule compiler uses,
+        # so a typo fails here with usage text instead of inside create().
+        from .delivery import DeliveryResolver
+
+        try:
+            DeliveryResolver().resolve(deliver, lane="result", mode="create", strict=True)
+        except Exception as exc:  # noqa: BLE001 - any resolver rejection is a bad token
+            raise BriefingError(
+                "invalid_briefing_delivery",
+                f"invalid --deliver {deliver!r}: {exc}. "
+                "usage: --deliver local|home|all|<platform>:<chat>[:<thread>]",
+            ) from None
     arguments: dict[str, Any] = {
         "name": str(request.name or "").strip()
         or default_briefing_name(sources, cadence),

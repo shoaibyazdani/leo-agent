@@ -522,6 +522,8 @@
       if (available) {
         this.loadShot({ quiet: true });
         if (currentView === 'agent') this.startBrowserPolling();
+      } else {
+        this.stopBrowserPolling();
       }
     },
 
@@ -568,7 +570,8 @@
     },
 
     async loadShot(options = {}) {
-      if (!this.browser) return;
+      if (!this.browser || this.shotLoading) return;
+      this.shotLoading = true;
       try {
         const response = await call(ROUTES.browserShot, { raw: true });
         const type = String(response.headers.get('content-type') || '').toLowerCase();
@@ -584,6 +587,10 @@
         }
       } catch (error) {
         if (!options.quiet && !isUnavailable(error)) actionError(error);
+      } finally {
+        // One request at a time: a slow screenshot must not pile up behind the
+        // 6s interval or render out of order.
+        this.shotLoading = false;
       }
     },
 

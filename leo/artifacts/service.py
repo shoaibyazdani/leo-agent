@@ -532,22 +532,15 @@ class ArtifactService:
         }
 
     def _not_expired(self, row: Any) -> bool:
-        """Deadline stored on the approval, or the legacy created-at window."""
-        now = self._now()
-        keys = row.keys() if hasattr(row, "keys") else ()
-        stored = row["expires_at"] if "expires_at" in keys else None
-        if stored:
-            try:
-                deadline = datetime.fromisoformat(str(stored))
-                if deadline.tzinfo is None:
-                    deadline = deadline.replace(tzinfo=timezone.utc)
-                return now < deadline
-            except (TypeError, ValueError):
-                return False
+        """Same deadline rule as ``PermissionManager._approval_is_valid``.
+
+        The stored ``expires_at`` is deliberately not consulted: the permission
+        layer judges an approval by its creation time against
+        ``approval_timeout_seconds``, and sharing must not accept what the
+        permission layer would reject (or reject what it would accept).
+        """
         try:
-            created = datetime.fromisoformat(
-                str(row["created_at"] if "created_at" in keys else "")
-            )
+            created = datetime.fromisoformat(str(row["created_at"]))
             if created.tzinfo is None:
                 created = created.replace(tzinfo=timezone.utc)
         except (TypeError, ValueError):
@@ -556,7 +549,7 @@ class ArtifactService:
             getattr(getattr(self.settings, "security", None), "approval_timeout_seconds", 900)
             or 900
         )
-        return now < created + timedelta(seconds=timeout)
+        return self._now() - created <= timedelta(seconds=timeout)
 
     async def _live_share_grant(self, artifact_id: str) -> str | None:
         """A live ``approval_grants`` row scoped to this artifact (or ``*``)."""
@@ -669,6 +662,18 @@ class ArtifactService:
                 raise ArtifactNotFound(artifact_id)
             if row["shared_at"]:
                 return False
+            if grant_id is not None:
+                # The grant was read before this transaction; it may have been
+                # revoked since. Re-check it under the same lock as the stamp.
+                live = await conn.execute(
+                    "SELECT 1 AS live FROM approval_grants WHERE id=? "
+                    "AND revoked_at IS NULL AND expires_at > ?",
+                    (grant_id, self._now_iso()),
+                )
+                if await live.fetchone() is None:
+                    raise ArtifactShareError(
+                        "the approval grant is no longer valid"
+                    )
             if approval_id is not None:
                 # Same one-shot predicate as PermissionManager.consume_approval,
                 # inside this transaction so a failed share rolls it back.
@@ -678,6 +683,14 @@ class ArtifactService:
                     (self._now_iso(), approval_id),
                 )
                 if consumed.rowcount != 1:
+                    # A racing caller may have consumed it and shared already;
+                    # that is success (idempotent), not a spurious 409.
+                    current = await conn.execute(
+                        "SELECT shared_at FROM artifacts WHERE id=?", (artifact_id,)
+                    )
+                    latest = await current.fetchone()
+                    if latest is not None and latest["shared_at"]:
+                        return False
                     raise ArtifactShareError("the approval was already consumed")
             await conn.execute(
                 "UPDATE artifacts SET shared_at=? WHERE id=?",

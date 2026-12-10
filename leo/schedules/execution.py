@@ -756,13 +756,18 @@ class ScheduleExecution:
                 # A retried occurrence that now delivers clears an earlier
                 # suppression marker; redelivery must follow the latest truth.
                 await db.execute(
-                    "UPDATE tasks SET metadata=json_remove(metadata, ?) WHERE id=?",
+                    "UPDATE tasks SET metadata=json_remove(COALESCE(metadata,'{}'), ?) WHERE id=?",
                     (f"$.schedule_payload.{MARKER_KEY}", task_id),
                 )
+            metadata = getattr(task, "metadata", None)
+            if isinstance(metadata, dict):
+                stored = metadata.get("schedule_payload")
+                if isinstance(stored, dict):
+                    stored.pop(MARKER_KEY, None)
             return
         if task_id:
             await db.execute(
-                "UPDATE tasks SET metadata=json_set(metadata, ?, json(?)) WHERE id=?",
+                "UPDATE tasks SET metadata=json_set(COALESCE(metadata,'{}'), ?, json(?)) WHERE id=?",
                 (
                     f"$.schedule_payload.{MARKER_KEY}",
                     json.dumps(marker, ensure_ascii=False),
@@ -772,6 +777,14 @@ class ScheduleExecution:
         metadata = getattr(task, "metadata", None)
         if isinstance(metadata, dict):
             stored = metadata.get("schedule_payload")
+            if isinstance(stored, str):
+                # Keep the in-memory task the engine may re-save in sync with
+                # the row above; a string payload must not swallow the marker.
+                try:
+                    stored = json.loads(stored)
+                except (TypeError, ValueError):
+                    stored = {}
+                metadata["schedule_payload"] = stored
             if isinstance(stored, dict):
                 stored[MARKER_KEY] = marker
         await db.execute(

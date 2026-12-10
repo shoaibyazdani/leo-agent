@@ -487,9 +487,12 @@ async def _preapprove(
         )
     seconds = _preapprove_seconds(metadata)
     try:
+        # ``*`` is the class-wide resource: the policy row is about an action
+        # class, so the minted grant must cover the class, not one path. Shell
+        # grants ignore it and stay bound to the exact arguments digest.
         grant_id = await permissions.grant_session(
             action,
-            resource,
+            "*",
             seconds,
             actor,
             scope=f"policy:{policy_id}" if policy_id else "policy",
