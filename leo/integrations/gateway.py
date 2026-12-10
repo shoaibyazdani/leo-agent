@@ -231,6 +231,13 @@ class Gateway:
         self._conversation_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = (
             weakref.WeakValueDictionary()
         )
+        # Idle backoff for the outbox drain: it persists across drain calls so
+        # an empty outbox escalates 1s -> 2s -> 4s -> 5s instead of restarting,
+        # and a claimed row resets it.
+        self._idle_delay: float = 0.0
+        # Set by inbound admission so an idle drain wakes at once instead of
+        # sleeping out the backoff while a message waits.
+        self._work_event: asyncio.Event = asyncio.Event()
         # Optional app-level hook used by drain_outbox(). Set from the
         # composition root after the agent engine exists.
         self._reply_handler: OutboxHandler | None = None
@@ -600,6 +607,9 @@ class Gateway:
                     extra={"conversation_id": str(interrupt_conversation)[:24], "error": str(exc)},
                 )
         for payload, message in to_publish:
+            # Wake an idle drain: it may be sleeping out its backoff while this
+            # row is already waiting.
+            self._work_event.set()
             await self.events.publish(
                 Event(
                     topic=GATEWAY_MESSAGE_TOPIC,
@@ -1004,6 +1014,10 @@ class Gateway:
         # back to pending for the NEXT drain instead of being retried in a hot
         # loop inside this one.
         attempted: set[str] = set()
+        # Idle backoff: an empty outbox does not need a claim every second.
+        # 1s -> 2s -> 4s -> 5s while there is nothing to do, and the first row
+        # found resets it, so a busy chat is still served at full cadence.
+        idle_delay = 0.0
         while True:
             while claimed and len(inflight) < slot_count:
                 row = claimed.pop(0)
@@ -1015,53 +1029,87 @@ class Gateway:
                     )
                 )
                 inflight[task] = row
-            # Rows still claimed (waiting for a slot) or rows in flight both
-            # mean this drain is not finished.
-            if not inflight and not claimed:
-                break
-            if not inflight:
-                continue
-            done, _pending = await asyncio.wait(
-                inflight, return_when=asyncio.FIRST_COMPLETED,
-                # Wake even while every turn is still running: a new message
-                # must be able to take the next free slot, not wait for the
-                # whole in-flight set to finish.
-                timeout=1.0,
-            )
-            if not done:
-                done = {task for task in inflight if task.done()}
-            for task in done:
-                inflight.pop(task, None)
-                if task.cancelled():
-                    summary["failed"] += 1
-                    continue
-                result = task.result()
-                if isinstance(result, dict):
-                    for key in ("processed", "suppressed", "failed"):
-                        summary[key] += int(result.get(key, 0) or 0)
-                else:
-                    # A row that escaped its own error boundary must not
-                    # stop the rest of the outbox; its row stays retryable.
-                    summary["failed"] += 1
-                    _LOG.warning(
-                        "outbox row task failed",
-                        extra={"error": repr(task.exception())},
-                    )
-            if not claimed:
-                # Refill only when the local queue is empty: overwriting it
-                # would drop rows that were claimed but never started.
-                claimed = await self._claim_outbox(
-                    max(1, min(int(limit), 100)), channel, max_attempts,
-                    exclude=attempted,
+            # Retire finished rows first, so a completed turn frees its slot
+            # before the next claim.
+            if inflight:
+                done, _pending = await asyncio.wait(
+                    inflight, return_when=asyncio.FIRST_COMPLETED,
+                    # Wake even while every turn is still running: a new message
+                    # must be able to take the next free slot, not wait for the
+                    # whole in-flight set to finish.
+                    timeout=1.0,
                 )
-            # Nothing left to claim and every row retired: the outbox is done.
-            # Retiring first and only then re-claiming is what keeps this loop
-            # from spinning on its own in-flight rows.
-            if not claimed and not inflight:
-                break
+                if not done:
+                    done = {task for task in inflight if task.done()}
+                for task in done:
+                    inflight.pop(task, None)
+                    # A completed row is work: the next idle pause starts at 1s.
+                    self._idle_delay = 0.0
+                    if task.cancelled():
+                        summary["failed"] += 1
+                        continue
+                    result = task.result()
+                    if isinstance(result, dict):
+                        for key in ("processed", "suppressed", "failed"):
+                            summary[key] += int(result.get(key, 0) or 0)
+                    else:
+                        # A row that escaped its own error boundary must not
+                        # stop the rest of the outbox; its row stays retryable.
+                        summary["failed"] += 1
+                        _LOG.warning(
+                            "outbox row task failed",
+                            extra={"error": repr(task.exception())},
+                        )
+            if claimed:
+                continue
+            # No local row left: ask the database, then (only if there is
+            # nothing running either) pause before the next ask. The pause is
+            # the idle backoff, and it escalates 1s -> 2s -> 4s -> 5s across
+            # calls because the delay lives on the instance.
+            claimed = await self._claim_outbox(
+                max(1, min(int(limit), 100)), channel, max_attempts,
+                exclude=attempted,
+            )
+            if claimed:
+                idle_delay = 0.0
+                self._idle_delay = 0.0
+                continue
+            if inflight:
+                # Rows are still running; they will free the slots.
+                continue
+            idle_delay = min(
+                5.0, self._idle_delay * 2 if self._idle_delay else 1.0
+            )
+            self._idle_delay = idle_delay
+            await self._wait_for_work(idle_delay)
+            # After the pause, try once more: a message may have arrived.
+            claimed = await self._claim_outbox(
+                max(1, min(int(limit), 100)), channel, max_attempts,
+                exclude=attempted,
+            )
+            if claimed:
+                idle_delay = 0.0
+                self._idle_delay = 0.0
+                continue
+            break
         stats = await self.outbox_stats()
         summary["remaining"] = stats["pending"] + stats["failed"]
         return summary
+
+    async def _wait_for_work(self, delay: float) -> None:
+        """Sleep up to ``delay`` seconds, but wake early when a message arrives.
+
+        The backoff must not add latency to a real message: inbound admission
+        sets ``_work_event``, so an idle drain resumes immediately instead of
+        finishing its 5s nap first.
+        """
+        self._work_event.clear()
+        try:
+            await asyncio.wait_for(self._work_event.wait(), timeout=max(0.0, delay))
+        except asyncio.TimeoutError:
+            pass
+        finally:
+            self._work_event.clear()
 
     async def _drain_outbox_row(
         self,

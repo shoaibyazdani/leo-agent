@@ -1867,6 +1867,44 @@ async def stop_command(ctx: CommandContext) -> CommandResult:
     )
 
 
+async def steer_command(ctx: CommandContext) -> CommandResult:
+    """Queue an operator correction for the turn running in this conversation.
+
+    The correction is durable, so it crosses processes: the running turn claims
+    it atomically before its next model call. This never stops the turn and
+    never touches its in-flight tool calls.
+    """
+    text = ctx.rest().strip()
+    if not text:
+        raise ValueError("usage: /steer <text>")
+    conversation_id = ctx.conversation_id
+    if not conversation_id:
+        raise ValueError("/steer needs a conversation_id in the command context")
+    from ..gateway.steer import enqueue_steer
+
+    steer_id = await enqueue_steer(
+        conversation_id,
+        text,
+        metadata={
+            "source": "slash",
+            "channel": ctx.channel,
+            "principal": ctx.principal,
+        },
+    )
+    await _audit(
+        ctx, "slash.steer", conversation_id,
+        "operator correction queued for the live turn",
+        metadata={"steer_id": steer_id},
+    )
+    await _emit(ctx.app, "chat.steer", conversation_id=conversation_id,
+                steer_id=steer_id)
+    return _summary(
+        ctx, "steer",
+        f"Steer queued ({steer_id}); it lands at the next model step.",
+        {"steer_id": steer_id, "conversation_id": conversation_id},
+    )
+
+
 async def diff_command(ctx: CommandContext) -> CommandResult:
     staged = False
     stat = False
@@ -2911,6 +2949,88 @@ def _goal_line(goal: Any) -> str:
     )
 
 
+async def goals_command(ctx: CommandContext) -> CommandResult:
+    """Manage the operator's global standing-goal list and plan view.
+
+    ``/goal`` is one conversation's goal; ``/goals`` addresses the operator list
+    by id. It never starts a turn: ``judge`` records progress in place, and the
+    continuation story is reported with the result instead of being implied.
+    """
+    goals = _require_service(ctx, "goals")
+    sub = ctx.argv[0].lower() if ctx.argv else "list"
+    continuation = (
+        "manual: judge records progress in place; no turn is enqueued"
+    )
+    if sub in ("list", "ls"):
+        status = ctx.option("--status")
+        records = await goals.list(
+            scope="operator", status=status, limit=_token_limit(ctx)
+        )
+        lines = "\n".join(
+            f"{goal.id} [{getattr(goal.status, 'value', goal.status)}] {goal.text}"
+            for goal in records
+        )
+        message = f"{len(records)} operator goals" + (f"\n{lines}" if lines else "")
+        return _summary(ctx, "goals", message, {
+            "goals": [_dump(goal) for goal in records],
+            "continuation": continuation,
+        })
+    if sub in ("show", "get", "status"):
+        goal_id = ctx.require(1, "goal id")
+        goal = await goals.get(goal_id)
+        if goal is None:
+            raise ValueError(f"unknown goal: {goal_id}")
+        scope = getattr(goal.scope, "value", goal.scope)
+        plan = "\n".join(
+            f"{index}. {item}" for index, item in enumerate(goal.criteria, start=1)
+        ) or "(no plan steps)"
+        return _summary(
+            ctx, "goals",
+            f"{_goal_line(goal)}\nscope: {scope}\nplan:\n{plan}\ncontinuation: {continuation}",
+            {"goal": _dump(goal), "plan": list(goal.criteria),
+             "continuation": continuation},
+        )
+    if sub in ("new", "create", "add"):
+        text = ctx.rest(1).strip()
+        if not text:
+            raise ValueError("usage: /goals new <text>")
+        goal = await goals.create_operator(
+            text,
+            metadata={
+                "channel": ctx.channel, "surface": ctx.surface,
+                "created_by": "slash",
+            },
+        )
+        await _audit(ctx, "slash.goals.create", goal.id, "operator goal created via slash")
+        return _summary(ctx, "goals", _goal_line(goal), {"goal": _dump(goal)})
+    if sub in ("pause", "resume", "complete"):
+        goal_id = ctx.require(1, "goal id")
+        if sub == "pause":
+            goal = await goals.pause_goal(goal_id)
+        elif sub == "resume":
+            goal = await goals.resume_goal(goal_id)
+        else:
+            goal = await goals.complete_goal(goal_id)
+        await _audit(ctx, f"slash.goals.{sub}", goal.id, f"operator goal {sub} via slash")
+        return _summary(ctx, "goals", f"{sub}: {goal.text}", {"goal": _dump(goal)})
+    if sub == "judge":
+        goal_id = ctx.require(1, "goal id")
+        decision = await goals.judge_goal(goal_id, transcript=ctx.rest(2).strip())
+        goal = await goals.get(goal_id)
+        await _audit(ctx, "slash.goals.judge", goal_id, "operator goal judged via slash")
+        return _summary(
+            ctx, "goals",
+            f"done={decision.done} confidence={decision.confidence:.2f}: "
+            f"{decision.reason}",
+            {"goal": _dump(goal), "decision": _dump(decision),
+             "continuation": continuation},
+        )
+    raise ValueError(
+        "usage: /goals [list|show <id>|new <text>|pause <id>|resume <id>|"
+        "complete <id>|judge <id> [transcript]]"
+    )
+
+
 def _criteria_text(criteria: list[str]) -> str:
     if not criteria:
         return "No acceptance criteria."
@@ -3305,6 +3425,61 @@ async def schedule_command(ctx: CommandContext) -> CommandResult:
     )
 
 
+async def briefing_command(ctx: CommandContext) -> CommandResult:
+    """Create an opt-in briefing through the ordinary schedule consent path."""
+    from ..schedules.briefing import BriefingError, BriefingRequest, briefing_create_arguments
+
+    sub = ctx.argv[0].lower() if ctx.argv else "help"
+    usage = (
+        "usage: /briefing create --sources <urls/paths/topics> "
+        "[--cadence daily|weekdays|weekly|hourly] [--at 08:00] "
+        "[--deliver home] [--name brief] [--prompt text] [--timezone tz] [--important]"
+    )
+    if sub in ("help", "usage"):
+        return _summary(ctx, "briefing", usage, {})
+    if sub not in ("create", "add", "new"):
+        raise ValueError(usage)
+    raw_sources = ctx.option("--sources", "--source", "-s")
+    if not raw_sources:
+        raise ValueError(usage)
+    try:
+        arguments = briefing_create_arguments(
+            BriefingRequest(
+                sources=raw_sources,
+                cadence=ctx.option("--cadence", default="daily") or "daily",
+                at=ctx.option("--at", default="08:00") or "08:00",
+                deliver=ctx.option("--deliver"),
+                name=ctx.option("--name"),
+                prompt=ctx.option("--prompt"),
+                important=ctx.has_flag("--important"),
+                timezone=ctx.option("--timezone"),
+            )
+        )
+    except BriefingError as exc:
+        raise ValueError(f"{exc.message} ({exc.code})") from None
+    service = _require_service(ctx, "schedule_service")
+    outcome = await service.create(
+        arguments, actor=ctx.actor, operator=_operator(ctx)
+    )
+    await _audit(
+        ctx,
+        "slash.briefing.create",
+        str(arguments.get("name") or "briefing"),
+        "briefing requested through the schedule consent path",
+        metadata={
+            "schedule_id": outcome.get("schedule_id"),
+            "status": outcome.get("status"),
+            "sources": arguments["briefing"]["sources"],
+        },
+    )
+    return _summary(
+        ctx,
+        "briefing",
+        str(outcome.get("message") or "Briefing requested"),
+        {"outcome": outcome, "arguments": arguments},
+    )
+
+
 async def loop_command(ctx: CommandContext) -> CommandResult:
     """Map /loop onto the durable scheduler, without claiming in-session loops."""
     scheduler = _require_service(ctx, "scheduler")
@@ -3471,8 +3646,6 @@ UNAVAILABLE: tuple[tuple[str, tuple[str, ...], str, str, str], ...] = (
      "No message-level fork or rewind primitive exists in LEO."),
     ("branch", ("fork",), "[--here] [name]", "Branch or fork the current conversation",
      "LEO can create a new conversation (/new) but cannot copy an existing transcript into a branch."),
-    ("steer", ("tell", "s"), "<prompt>", "Inject guidance into a running turn",
-     "Mid-turn text injection is not supported; /stop ends the live turn at its next step."),
     ("queue", ("q",), "<prompt>|list|rm N|clear", "Queue prompts for later turns",
      "LEO has no shared prompt queue; tasks are durable objectives (/tasks create)."),
     ("bg", ("background",), "<prompt>", "Run a prompt in a background session",
@@ -3744,6 +3917,14 @@ def register_builtins(registry: CommandRegistry | None = None) -> CommandRegistr
         risk=RiskLevel.MEDIUM, busy_policy="interrupt",
     ))
     registry.register(_spec(
+        "steer", "Queue guidance for the turn running in this conversation",
+        steer_command, aliases=("tell", "s"), args_hint="<text>", category="session",
+        min_args=1,
+        # "interrupt" means "dispatch inline while a turn is live", not "stop
+        # it": the handler only queues a correction the live turn claims.
+        busy_policy="interrupt",
+    ))
+    registry.register(_spec(
         "diff", "Read workspace git changes through the audited git_diff tool",
         diff_command, args_hint="[--staged] [--stat] [path]", category="development",
     ))
@@ -3825,6 +4006,12 @@ def register_builtins(registry: CommandRegistry | None = None) -> CommandRegistr
         subgoal_command, args_hint="[text|remove N|clear]", category="goals",
         risk=RiskLevel.MEDIUM,
     ))
+    registry.register(_spec(
+        "goals", "List, inspect, create or control operator-scoped standing goals",
+        goals_command,
+        args_hint="[list|show <id>|new <text>|pause <id>|resume <id>|complete <id>|judge <id>]",
+        category="goals", risk=RiskLevel.MEDIUM,
+    ))
 
     # -- approvals (trusted operator only) ----------------------------------
     registry.register(_spec(
@@ -3883,6 +4070,12 @@ def register_builtins(registry: CommandRegistry | None = None) -> CommandRegistr
         "schedule", "Manage durable schedules (interval and cron-lite)",
         schedule_command, aliases=("cron", "schedules"),
         args_hint="[list|add <name> <seconds> <objective>|cron <name> <expr> <objective>|enable|disable|run|remove]",
+        category="automation", risk=RiskLevel.MEDIUM,
+    ))
+    registry.register(_spec(
+        "briefing", "Create an opt-in briefing/digest schedule through the consent path",
+        briefing_command,
+        args_hint="create --sources <urls/paths/topics> [--cadence daily] [--at 08:00] [--deliver home]",
         category="automation", risk=RiskLevel.MEDIUM,
     ))
     registry.register(_spec(

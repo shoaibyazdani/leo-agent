@@ -134,6 +134,9 @@ class ExecutionSpec(CanonicalModel):
     workdir: str | None = None
     attach_to_session: bool = False
     pinned: bool = False
+    # Operator-only: this job's results may interrupt quiet hours and the
+    # proactivity dial. The model can never mark its own output important.
+    important: bool = False
     provider: str | None = None
     model: str | None = None
     base_url: str | None = None

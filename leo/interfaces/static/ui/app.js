@@ -116,23 +116,41 @@
     setTimeout(dismiss, 5000);
   }
 
+  // Response errors keep the HTTP status so callers can tell a missing route
+  // (404/501) from a real failure and degrade instead of throwing at the user.
+  async function responseError(response) {
+    const body = await response.json().catch(() => ({}));
+    if (response.status === 401) toast('API token required — add it in Settings.', 'warn');
+    const detail = typeof body.detail === 'string' ? body.detail : '';
+    const error = new Error(detail || `${response.status} ${response.statusText}`);
+    error.status = response.status;
+    return error;
+  }
+
   async function api(path, options = {}) {
-    const headers = new Headers(options.headers || {});
+    const { raw, ...init } = options;
+    const headers = new Headers(init.headers || {});
     // An explicit token (token validation) must not be replaced by the saved
     // session token.
     if (state.token && !headers.has('Authorization')) headers.set('Authorization', `Bearer ${state.token}`);
-    if (options.body && !headers.has('content-type')) headers.set('content-type', 'application/json');
-    const response = await fetch(path, { ...options, headers });
-    const body = await response.json().catch(() => ({}));
-    if (!response.ok) {
-      if (response.status === 401) toast('API token required — add it in Settings.', 'warn');
-      throw new Error(body.detail || `${response.status} ${response.statusText}`);
+    if (init.body && !headers.has('content-type')) headers.set('content-type', 'application/json');
+    const response = await fetch(path, { ...init, headers });
+    // Raw responses (artifact content, browser screenshots) are read by the
+    // caller instead of being parsed as JSON.
+    if (raw) {
+      if (response.ok) return response;
+      throw await responseError(response);
     }
-    return body;
+    if (!response.ok) throw await responseError(response);
+    return response.json().catch(() => ({}));
   }
 
-  // Shared surface for the conversation module (and future views).
-  window.LEO = { api, toast, get data() { return state.data; } };
+  // Shared surface for the conversation module and runtime-injected views.
+  window.LEO = {
+    api, toast,
+    registerView(name, title, eyebrow) { VIEWS[name] = [title, eyebrow]; },
+    get data() { return state.data; },
+  };
   // Guided onboarding refreshes this view after enabling a channel.
   window.LEO.refresh = () => loadAll();
 
@@ -605,6 +623,8 @@
     $('view-title').textContent = VIEWS[name][0];
     $('view-eyebrow').textContent = VIEWS[name][1];
     document.title = `${VIEWS[name][0]} — LEO`;
+    // Runtime-injected views (ui/wave1.js) load their own data on demand.
+    window.dispatchEvent(new CustomEvent('leo:view', { detail: { view: name } }));
     // The capsule folds secondary sections into "More". Keep it lit while one
     // of those sections is active, and close the popover after a selection.
     const moreBtn = $('nav-more-btn');
@@ -1079,12 +1099,25 @@
     document.head.appendChild(script);
   }
 
+  // ---- wave 1 panels -----------------------------------------------------
+  // index.html is outside the dashboard feature's ownership, so the module
+  // injects its nav entries, views and stylesheet at runtime. A missing module
+  // leaves the rest of the dashboard untouched.
+  function loadWave1() {
+    if (window.LEO_WAVE1 || document.querySelector('script[data-leo-wave1]')) return;
+    const script = document.createElement('script');
+    script.src = '/assets/ui/wave1.js';
+    script.dataset.leoWave1 = '1';
+    document.head.appendChild(script);
+  }
+
   // ---- boot -------------------------------------------------------------
   if (state.compact) $('app').classList.add('app--compact');
   $('compact-toggle').checked = state.compact;
   $('auth-badge').textContent = state.token ? 'token set' : 'no token';
   Object.keys(ENDPOINTS).forEach((key) => loading(key === 'tasks' ? 'task-list' : key === 'agents' ? 'agent-list' : key === 'skills' ? 'skill-list' : key === 'memory' ? 'memory-list' : key === 'usage' ? 'usage-list' : key === 'tools' ? 'tool-list' : key === 'approvals' ? 'approval-list' : key === 'integrations' ? 'integration-list' : key === 'events' ? 'event-list' : null, 2));
   loadOnboarding();
+  loadWave1();
   loadAll().then(() => { schedulePoll(); probeEventStream(); });
   initShellBridge();
 })();

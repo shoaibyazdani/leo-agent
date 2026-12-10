@@ -91,6 +91,19 @@ class GoalStatus(str, Enum):
         return self in {GoalStatus.COMPLETED, GoalStatus.CLEARED}
 
 
+class GoalScope(str, Enum):
+    """Where a standing goal lives.
+
+    ``conversation`` goals belong to one chat and are driven by the post-turn
+    judge/continuation loop. ``operator`` goals belong to the operator's
+    global list: they may reference a conversation for transcript context,
+    but they are never picked up by that chat's loop.
+    """
+
+    CONVERSATION = "conversation"
+    OPERATOR = "operator"
+
+
 class MemoryCategory(str, Enum):
     WORKING = "working"
     EPISODIC = "episodic"
@@ -546,16 +559,19 @@ class TaskRecord(BaseRecord):
 
 
 class GoalRecord(BaseRecord):
-    """One durable standing goal, scoped to a single conversation.
+    """One durable standing goal, either chat-scoped or operator-scoped.
 
     The goal is the *objective*, not a task plan: subgoals/criteria are the
     acceptance checks the judge reasons over. Budgets are persisted with the
     record so a restart resumes the same bounded loop instead of resetting it.
+    ``conversation_id`` is required for ``conversation`` goals and optional for
+    ``operator`` goals, which live in one global list instead of a chat.
     """
 
     id: str = Field(default_factory=lambda: new_id("goal"))
-    conversation_id: str
+    conversation_id: str | None = None
     text: str
+    scope: GoalScope = GoalScope.CONVERSATION
     status: GoalStatus = GoalStatus.ACTIVE
     criteria: list[str] = Field(default_factory=list)
     continuation_count: int = 0

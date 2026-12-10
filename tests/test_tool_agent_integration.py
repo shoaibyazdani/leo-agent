@@ -61,34 +61,37 @@ async def app(monkeypatch: pytest.MonkeyPatch) -> LeoApp:
 async def test_full_tool_roster_is_registered_once(app: LeoApp) -> None:
     names = [spec.name for spec in app.registry.list_specs()]
     assert names and len(names) == len(set(names)), "duplicate tool names"
-    # 33 non-operator registrar modules advertise 99 specs. transcript_search_tools
+    # 35 non-operator registrar modules advertise 102 specs. transcript_search_tools
     # adds the FTS5 conversation_search primitive over the durable transcript.
     # json_query stays withdrawn from the model-callable catalogue because its
     # caller-supplied data/default arguments let a model feed invented numbers
     # back as evidence. web_search_tools adds the Brave-backed search primitive,
     # goal_tools adds get_goal/create_goal/update_goal for standing goals,
-    # speech_tools adds text_to_speech, and service_tools adds the owner-only
-    # service_status/service_restart/service_logs trio.
+    # speech_tools adds text_to_speech and policy_tools adds policy_list/
+    # policy_propose (the model can propose a policy change but never apply it).
     # The remaining rosters are asserted explicitly below.
-    assert len(app.tool_roster) == 35, (
-        "expected the live 35-module tool roster including preview_tools, "
+    assert len(app.tool_roster) == 38, (
+        "expected the live 38-module tool roster including preview_tools, "
         f"http_tools, conversation_tools, edit_tools, vision_tools, "
         f"skill_manage_tools, web_search_tools, transcript_search_tools, "
-        f"goal_tools, speech_tools, service_tools and process_tools; got {sorted(app.tool_roster)}"
+        f"goal_tools, speech_tools, policy_tools, service_tools and process_tools; "
+        f"got {sorted(app.tool_roster)}"
     )
     registrars = {key: value for key, value in app.tool_roster.items() if key != "operator_tools"}
-    assert len(registrars) == 34, sorted(registrars)
+    assert len(registrars) == 37, sorted(registrars)
     assert {
         "preview_tools", "http_tools", "conversation_tools", "edit_tools",
         "vision_tools", "memory_propose_tools", "skill_manage_tools",
-        "web_search_tools", "goal_tools", "speech_tools", "service_tools",
+        "web_search_tools", "goal_tools", "speech_tools", "policy_tools",
+        "artifact_tools", "idea_tools", "service_tools", "process_tools",
     } <= set(registrars)
     # Intentional roster update: 92 advertised non-operator specs -> 96 with
     # the FTS5 transcript search primitive, the three standing-goal tools and
-    # speech_tools' text_to_speech -> 99 with service_tools' owner service trio
-    # -> 106 with process_tools' bounded background process tools and the
-    # durable counter/config additions.
-    assert sum(len(value) for value in registrars.values()) == 106
+    # speech_tools' text_to_speech, -> 98 with policy_tools' two,
+    # -> 102 with artifact_tools and idea_tools, -> 111 with service_tools'
+    # owner trio, process_tools' bounded process tools and the durable-counter
+    # and config additions.
+    assert sum(len(value) for value in registrars.values()) == 112
     # The operator registrar declares 9 specs, but four of them drive the macOS
     # desktop through osascript/screencapture/pbcopy and are only registered on
     # darwin - on any other platform they would be advertised and then fail at
@@ -97,7 +100,7 @@ async def test_full_tool_roster_is_registered_once(app: LeoApp) -> None:
     # computer tools can actually run.
     operator_specs = 9 if sys.platform == "darwin" else 5
     assert len(app.tool_roster["operator_tools"]) == operator_specs
-    assert len(names) == 115 + operator_specs
+    assert len(names) == 121 + operator_specs
     assert "json_query" not in names  # operator/offline only, never model-callable
     assert all(app.tool_roster.values())
     for roster_names in app.tool_roster.values():
@@ -260,19 +263,6 @@ async def test_every_toolset_executes_through_real_executor(
     monkeypatch.setenv("BRAVE_SEARCH_API_KEY", "integration-probe")
     monkeypatch.delenv("LEO_WEB_SEARCH_PRIVATE_TERMS", raising=False)
 
-    # service_tools would query this host's real supervisor; keep the probe
-    # hermetic by answering with a fixed snapshot instead.
-    from leo import service_control
-    from leo.service_control import ServiceSnapshot
-
-    monkeypatch.setattr(
-        service_control, "status",
-        lambda *a, **k: ServiceSnapshot(
-            manager="systemd", name="leo-agent.service", running=True, pid=4242,
-            uptime_seconds=5.0, version="0.1.0", detail="active",
-        ),
-    )
-
     calls: list[tuple[str, dict]] = [
         ("agent_tools", "agent_list", {}),
         ("approval_tools", "approval_list", {}),
@@ -299,7 +289,6 @@ async def test_every_toolset_executes_through_real_executor(
         ("memory_tools", "memory_list", {}),
         ("model_tools", "model_providers", {}),
         ("operator_tools", "browser_extract_text", {"selector": "body"}),
-        ("process_tools", "process_status", {}),
         ("preview_tools", "preview_close", {}),
         ("run_tools", "run_list", {}),
         ("search_tools", "search_all", {"query": "integration"}),
@@ -325,7 +314,11 @@ async def test_every_toolset_executes_through_real_executor(
             "config_path": str(app.settings.resolve(app.settings.paths.workspaces)
                               / "toolset-probe" / "probe-leo.yaml"),
         }),
+        ("policy_tools", "policy_list", {}),
+        ("artifact_tools", "artifact_list", {}),
+        ("idea_tools", "idea_list", {}),
         ("service_tools", "service_status", {}),
+        ("process_tools", "process_status", {}),
     ]
     assert {module for module, _, _ in calls} == set(app.tool_roster)
     # model_add is HIGH risk: exercise its real write path with the gate
@@ -348,7 +341,7 @@ async def test_every_toolset_executes_through_real_executor(
         outputs[module] = result.output
         seen_modules.add(module)
     app.settings.security.high_risk_requires_approval = high_risk_backup
-    assert len(seen_modules) == 35
+    assert len(seen_modules) == 38
     # The added toolsets really ran: a value decoded from the fetched HTTP
     # response, the process-local preview table's close handler, and a real
     # page read from the seeded durable conversation.

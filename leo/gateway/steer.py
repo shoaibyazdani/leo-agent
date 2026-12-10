@@ -1,0 +1,144 @@
+"""Mid-turn steering: durable operator corrections, applied at a safe boundary.
+
+A running turn is the only thing that can apply a correction to itself. The
+API and the ``/steer`` slash command therefore never touch the live request:
+they write a ``turn_steers`` row, and the turn claims it right before its next
+model call. The claim happens inside one ``BEGIN IMMEDIATE`` transaction, so
+two workers racing for the same row cannot both apply it.
+
+The boundary matters as much as the durability. A claim is only ever attempted
+at the top of the model loop, after every tool call of the previous round has
+its result appended: a steer can never land between a ``tool_use`` and its
+``tool_result``, and existing tool results are never reordered.
+
+If the run ends before a pending steer is claimed, the steer is marked
+``cancelled``: no run remains that could apply it, and leaving it pending would
+silently steer some later, unrelated turn.
+"""
+
+from __future__ import annotations
+
+import json
+from typing import Any
+
+from .. import db
+from ..contracts import new_id, utcnow
+
+STEER_PENDING = "pending"
+STEER_APPLIED = "applied"
+STEER_CANCELLED = "cancelled"
+
+# One model boundary consumes a bounded batch; a burst of corrections must not
+# grow a single request without limit.
+DEFAULT_CLAIM_LIMIT = 20
+# A steer rides in every remaining request of its turn, so it is bounded like
+# an ordinary chat message (the HTTP route declares the same cap).
+MAX_STEER_CHARS = 8000
+
+
+def _row(record: Any) -> dict[str, Any]:
+    item = dict(record)
+    raw = item.get("metadata")
+    if isinstance(raw, str):
+        try:
+            parsed = json.loads(raw or "{}")
+        except (TypeError, ValueError):
+            parsed = {}
+        item["metadata"] = parsed if isinstance(parsed, dict) else {}
+    return item
+
+
+async def enqueue_steer(
+    conversation_id: str,
+    content: str,
+    *,
+    run_id: str | None = None,
+    metadata: dict[str, Any] | None = None,
+) -> str:
+    """Record one operator correction. Returns its durable id.
+
+    No turn has to be running: if none is, the next turn claims it before its
+    first model call, which is the same "apply at a boundary" rule.
+    """
+    text = str(content or "").strip()
+    if not text:
+        raise ValueError("steer content must not be empty")
+    if len(text) > MAX_STEER_CHARS:
+        raise ValueError(f"steer content exceeds {MAX_STEER_CHARS} characters")
+    conversation = str(conversation_id or "").strip()
+    if not conversation:
+        raise ValueError("steer needs a conversation id")
+    steer_id = new_id("steer")
+    await db.execute(
+        "INSERT INTO turn_steers(id,conversation_id,run_id,created_at,content,status,metadata) "
+        "VALUES(?,?,?,?,?,?,?)",
+        (steer_id, conversation, run_id or None, utcnow(), text,
+         STEER_PENDING, json.dumps(dict(metadata or {}), default=str)),
+    )
+    return steer_id
+
+
+async def claim_pending_steers(
+    conversation_id: str,
+    *,
+    run_id: str | None = None,
+    limit: int = DEFAULT_CLAIM_LIMIT,
+) -> list[dict[str, Any]]:
+    """Atomically claim this conversation's pending steers, oldest first.
+
+    The select and the status flip share one immediate write transaction, so
+    concurrent claims serialize: exactly one caller receives any given row.
+    """
+    conversation = str(conversation_id or "").strip()
+    if not conversation:
+        return []
+    bounded = max(1, min(int(limit), 100))
+    now = utcnow()
+    async with db.transaction() as conn:
+        cursor = await conn.execute(
+            "SELECT id,content,created_at,metadata FROM turn_steers "
+            "WHERE conversation_id=? AND status=? "
+            "ORDER BY created_at ASC, rowid ASC LIMIT ?",
+            (conversation, STEER_PENDING, bounded),
+        )
+        rows = list(await cursor.fetchall())
+        if not rows:
+            return []
+        ids = [str(row["id"]) for row in rows]
+        placeholders = ",".join("?" for _ in ids)
+        await conn.execute(
+            "UPDATE turn_steers SET status=?, applied_at=?, run_id=COALESCE(?, run_id) "
+            f"WHERE id IN ({placeholders}) AND status=?",
+            (STEER_APPLIED, now, run_id or None, *ids, STEER_PENDING),
+        )
+        return [_row(row) for row in rows]
+
+
+async def cancel_pending_steers(conversation_id: str) -> int:
+    """Mark unclaimed steers cancelled because their run is over.
+
+    Returns how many rows moved. Only ``pending`` rows are touched: a steer the
+    turn already applied is a fact of that run's request and stays applied.
+    """
+    conversation = str(conversation_id or "").strip()
+    if not conversation:
+        return 0
+    cursor = await db.execute(
+        "UPDATE turn_steers SET status=? WHERE conversation_id=? AND status=?",
+        (STEER_CANCELLED, conversation, STEER_PENDING),
+    )
+    return int(getattr(cursor, "rowcount", 0) or 0)
+
+
+async def list_steers(
+    conversation_id: str, *, limit: int = 20
+) -> list[dict[str, Any]]:
+    """Recent steers for a conversation, newest first (bounded)."""
+    bounded = max(1, min(int(limit), 100))
+    rows = await db.fetchall(
+        "SELECT id,conversation_id,run_id,created_at,content,status,applied_at,metadata "
+        "FROM turn_steers WHERE conversation_id=? "
+        "ORDER BY created_at DESC, rowid DESC LIMIT ?",
+        (str(conversation_id or ""), bounded),
+    )
+    return [_row(row) for row in rows]

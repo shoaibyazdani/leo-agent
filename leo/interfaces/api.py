@@ -25,6 +25,7 @@ from pydantic import BaseModel, ConfigDict, Field, StrictInt, field_validator
 
 from .. import db
 from ..contracts import (
+    GoalScope,
     SurfaceCapabilities,
     TurnContext,
     new_id,
@@ -270,7 +271,7 @@ api.add_middleware(
     CORSMiddleware,
     allow_origins=cors_origins(_Settings.load().server.cors_origins),
     allow_credentials=True,
-    allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
+    allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=["Authorization", "Content-Type", "X-Leo-Token"],
     expose_headers=["Content-Type"],
 )
@@ -525,11 +526,44 @@ class ChatStreamRequest(BaseModel):
         return value
 
 
+class SteerRequest(BaseModel):
+    """An operator correction for the turn running in a conversation."""
+
+    content: str = Field(min_length=1, max_length=8000)
+
+    @field_validator("content")
+    @classmethod
+    def _check_content(cls, value: str) -> str:
+        return _validated_text(value, "content")
+
+
 class TaskRequest(BaseModel):
     objective: str
     plan: list[str] | None = None
     dependencies: list[str] | None = None
     owner_agent: str | None = None
+
+
+class GoalCreateRequest(BaseModel):
+    text: str = Field(min_length=1, max_length=4000)
+    # Operator goals are the default for the global surface; a conversation
+    # goal must name its chat and keeps the existing one-live-per-chat rule.
+    scope: str = "operator"
+    conversation_id: str | None = None
+    criteria: list[str] = Field(default_factory=list)
+    max_continuations: int | None = Field(default=None, ge=1, le=20)
+    token_budget: int | None = Field(default=None, ge=1, le=1_000_000)
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+
+class GoalUpdateRequest(BaseModel):
+    # "judge" runs one progress-only pass (never enqueues a turn). Any other
+    # value is a plain edit of the fields below.
+    action: str | None = None
+    text: str | None = Field(default=None, min_length=1, max_length=4000)
+    criteria: list[str] | None = None
+    metadata: dict[str, Any] | None = None
+    transcript: str | None = Field(default=None, max_length=50_000)
 
 
 class MemoryRequest(BaseModel):
@@ -679,6 +713,8 @@ async def health() -> dict[str, Any]:
 async def status(request: Request) -> dict[str, Any]:
     app = get_app()
     authenticated = getattr(request.state, "principal", "") in ("api-token", "event-stream")
+    from ..agents import profile as agent_profile
+
     return {
         "health": await app.health(),
         "pending_approvals": await app.permissions.pending_approvals(),
@@ -692,6 +728,8 @@ async def status(request: Request) -> dict[str, Any]:
         "channel_verification": [
             item for item in _channel_verification() if item["status"] == "degraded"
         ],
+        # Appended for the operator profile: new turns are refused while true.
+        "agent_paused": await agent_profile.is_paused(),
     }
 
 
@@ -770,10 +808,21 @@ def _request_turn(
     )
 
 
+async def _require_turn_admission(app: LeoApp, text: str) -> None:
+    """Map the operator pause to HTTP 409 before a chat turn starts."""
+    from ..agents.profile import AgentPausedError
+
+    try:
+        await app.admit_turn(text)
+    except AgentPausedError as exc:
+        raise HTTPException(409, str(exc)) from exc
+
+
 @api.post("/chat")
 async def chat(request: Request, req: ChatRequest) -> dict[str, Any]:
     if not req.message.strip() and not req.attachments and not req.attachment_ids:
         raise HTTPException(400, "empty message")
+    await _require_turn_admission(get_app(), req.message)
     try:
         combined = list(req.attachments) + [{"id": item} for item in req.attachment_ids]
         # The blocking route cannot wait for a mid-flight card decision, so its
@@ -819,6 +868,7 @@ async def chat_stream(request: Request, req: ChatStreamRequest) -> StreamingResp
     if not req.message.strip() and not req.attachments and not req.attachment_ids:
         raise HTTPException(400, "empty message")
     app = get_app()
+    await _require_turn_admission(app, req.message)
     conversation_id = req.conversation_id
     # An interrupt-class command (/stop) is dispatched inline even while a turn
     # runs. It is not a turn itself, so it neither collides with the active-run
@@ -888,6 +938,46 @@ async def stop_conversation(conversation_id: str) -> dict[str, Any]:
     """
     stopping = await get_app().request_turn_stop(conversation_id, requested_by="dashboard:stop")
     return {"stopping": bool(stopping), "conversation_id": conversation_id}
+
+
+# -- mid-turn steering ------------------------------------------------------
+# A correction is durable, not a second chat turn: the running turn claims it
+# atomically at its next model boundary, so the live request and its tool
+# results are never touched from this route.
+@api.post("/conversations/{conversation_id}/steer", status_code=202)
+async def steer_conversation(
+    request: Request, conversation_id: str, req: SteerRequest
+) -> dict[str, Any]:
+    """Queue an operator correction for the turn running in this conversation."""
+    from ..gateway.steer import enqueue_steer
+
+    if not await db.fetchone("SELECT 1 FROM conversations WHERE id=?", (conversation_id,)):
+        raise HTTPException(404, "conversation not found")
+    if not req.content.strip():
+        raise HTTPException(400, "empty steer")
+    principal = str(getattr(request.state, "principal", "local") or "local")
+    steer_id = await enqueue_steer(
+        conversation_id,
+        req.content,
+        metadata={"source": "api", "principal": principal},
+    )
+    return {"steer_id": steer_id}
+
+
+@api.get("/conversations/{conversation_id}/steers")
+async def list_conversation_steers(
+    request: Request, conversation_id: str, limit: int = 20
+) -> dict[str, Any]:
+    """Recent steers for one conversation, newest first."""
+    from ..gateway.steer import list_steers
+
+    if not await db.fetchone("SELECT 1 FROM conversations WHERE id=?", (conversation_id,)):
+        raise HTTPException(404, "conversation not found")
+    bounded = max(1, min(int(limit), 100))
+    steers = await list_steers(conversation_id, limit=bounded)
+    return sanitize_message_payload(
+        {"conversation_id": conversation_id, "steers": steers}, request
+    )
 
 
 @api.get("/conversations")
@@ -1209,6 +1299,159 @@ async def run_task(task_id: str) -> dict[str, Any]:
     }
 
 
+# -- standing goals: operator list and per-conversation goals -----------------
+# Continuation is explicit in every response so no caller can assume a silent
+# loop: conversation goals keep the bounded post-turn loop, operator goals are
+# only ever advanced by an explicit judge pass (which never enqueues a turn).
+_GOAL_CONTINUATION: dict[str, dict[str, Any]] = {
+    "conversation": {
+        "mode": "post_turn_loop",
+        "auto_continue": True,
+        "detail": (
+            "after a qualifying turn the judge may enqueue one more ordinary "
+            "turn in the goal's conversation, bounded by max_continuations and "
+            "token_budget"
+        ),
+    },
+    "operator": {
+        "mode": "manual_progress",
+        "auto_continue": False,
+        "detail": (
+            "no turn is ever enqueued; PATCH /goals/{id} with action=judge "
+            "records the verdict in place and may complete the goal"
+        ),
+    },
+}
+
+
+def _goal_view(goal: Any) -> dict[str, Any]:
+    data = goal.model_dump(mode="json")
+    scope = str(data.get("scope") or GoalScope.CONVERSATION.value)
+    data["continuation"] = _GOAL_CONTINUATION.get(
+        scope, _GOAL_CONTINUATION[GoalScope.CONVERSATION.value]
+    )
+    return data
+
+
+async def _goal_mutation(awaitable: Any) -> dict[str, Any]:
+    """Map the service's lifecycle errors onto HTTP without inventing state."""
+    try:
+        goal = await awaitable
+    except KeyError:
+        raise HTTPException(404, "goal not found")
+    except ValueError as exc:
+        raise HTTPException(409, str(exc))
+    return {"goal": _goal_view(goal)}
+
+
+@api.get("/goals")
+async def list_goals(
+    scope: str | None = None,
+    status: str | None = None,
+    conversation_id: str | None = None,
+    limit: int = 100,
+) -> dict[str, Any]:
+    if scope is not None and scope not in {item.value for item in GoalScope}:
+        raise HTTPException(400, f"unknown goal scope: {scope!r}")
+    goals = await get_app().goals.list(
+        conversation_id=conversation_id,
+        scope=scope,
+        status=status,
+        limit=_positive_limit(limit, cap=1000, default=100),
+    )
+    return {
+        "goals": [_goal_view(goal) for goal in goals],
+        "continuation": _GOAL_CONTINUATION,
+    }
+
+
+@api.post("/goals")
+async def create_goal(req: GoalCreateRequest) -> dict[str, Any]:
+    try:
+        scope = GoalScope(req.scope)
+    except ValueError:
+        raise HTTPException(400, f"unknown goal scope: {req.scope!r}")
+    app = get_app()
+    try:
+        if scope is GoalScope.CONVERSATION:
+            conversation = str(req.conversation_id or "").strip()
+            if not conversation:
+                raise HTTPException(400, "conversation goals require conversation_id")
+            goal = await app.goals.create(
+                conversation,
+                req.text,
+                criteria=req.criteria,
+                max_continuations=req.max_continuations,
+                token_budget=req.token_budget,
+                metadata=req.metadata,
+            )
+        else:
+            goal = await app.goals.create_operator(
+                req.text,
+                criteria=req.criteria,
+                conversation_id=req.conversation_id,
+                max_continuations=req.max_continuations,
+                token_budget=req.token_budget,
+                metadata=req.metadata,
+            )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    return {"goal": _goal_view(goal)}
+
+
+@api.patch("/goals/{goal_id}")
+async def update_goal(goal_id: str, req: GoalUpdateRequest) -> dict[str, Any]:
+    app = get_app()
+    action = str(req.action or "").strip().lower()
+    if action == "judge":
+        try:
+            decision = await app.goals.judge_goal(
+                goal_id, transcript=req.transcript or ""
+            )
+        except KeyError:
+            raise HTTPException(404, "goal not found")
+        except ValueError as exc:
+            raise HTTPException(409, str(exc))
+        goal = await app.goals.get(goal_id)
+        if goal is None:
+            raise HTTPException(404, "goal not found")
+        return {
+            "goal": _goal_view(goal),
+            "decision": decision.model_dump(mode="json"),
+        }
+    if action not in ("", "show", "get", "edit", "update"):
+        raise HTTPException(400, f"unknown goal action: {action!r}")
+    try:
+        if req.text is not None or req.criteria is not None or req.metadata is not None:
+            goal = await app.goals.update_goal(
+                goal_id, text=req.text, criteria=req.criteria, metadata=req.metadata
+            )
+        else:
+            goal = await app.goals.get(goal_id)
+            if goal is None:
+                raise KeyError(goal_id)
+    except KeyError:
+        raise HTTPException(404, "goal not found")
+    except ValueError as exc:
+        raise HTTPException(409, str(exc))
+    return {"goal": _goal_view(goal)}
+
+
+@api.post("/goals/{goal_id}/pause")
+async def pause_goal(goal_id: str) -> dict[str, Any]:
+    return await _goal_mutation(get_app().goals.pause_goal(goal_id))
+
+
+@api.post("/goals/{goal_id}/resume")
+async def resume_goal(goal_id: str) -> dict[str, Any]:
+    return await _goal_mutation(get_app().goals.resume_goal(goal_id))
+
+
+@api.post("/goals/{goal_id}/complete")
+async def complete_goal(goal_id: str) -> dict[str, Any]:
+    return await _goal_mutation(get_app().goals.complete_goal(goal_id))
+
+
 @api.get("/approvals")
 async def approvals() -> dict[str, Any]:
     pending = await get_app().permissions.pending_approvals()
@@ -1401,6 +1644,93 @@ async def resolve_approval(approval_id: str, req: ApprovalRequest, request: Requ
         raise HTTPException(409, str(exc))
     return decision.model_dump(mode="json")
 
+
+# -- operator action policy ------------------------------------------------
+
+
+class PolicyUpdateRequest(BaseModel):
+    decision: str
+    metadata: dict[str, Any] = Field(default_factory=dict)
+    # Optional evidence: the pending (or already approved) proposal a model
+    # created through policy_propose. It is checked against action/resource
+    # and the proposed decision before the row is applied.
+    approval_id: str | None = None
+    reason: str | None = None
+
+
+@api.get("/policies")
+async def list_action_policies() -> dict[str, Any]:
+    """Read every operator policy row plus the validated vocabulary."""
+    from ..security import policy as action_policy
+
+    return {
+        "policies": await action_policy.list_policies(),
+        "action_classes": [
+            {"name": name, "description": text}
+            for name, text in sorted(action_policy.ACTION_CLASSES.items())
+        ],
+        "decisions": list(action_policy.DECISIONS),
+    }
+
+
+@api.put("/policies/{action_class}")
+async def update_action_policy(
+    action_class: str, req: PolicyUpdateRequest, request: Request
+) -> dict[str, Any]:
+    """Apply one operator policy row (audited) -- the only write path.
+
+    A model proposal is never applied on its own: this route is the operator
+    authority, and it optionally verifies and resolves the approval that was
+    created for the proposal.
+    """
+    from ..security import policy as action_policy
+
+    _require_decision_origin(request)
+    principal = str(getattr(request.state, "principal", "") or "")
+    if principal not in ("local", "api-token"):
+        raise HTTPException(403, "action policies require an operator surface")
+    try:
+        cls = action_policy.validate_action_class(action_class)
+        dec = action_policy.validate_decision(req.decision)
+        metadata = action_policy.validate_metadata(req.metadata)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from None
+
+    if req.approval_id:
+        row = await db.fetchone(
+            "SELECT * FROM approvals WHERE id=?", (req.approval_id,)
+        )
+        if row is None:
+            raise HTTPException(404, "approval not found")
+        if str(row["action"]) != "policy.set" or str(row["resource"]) != cls:
+            raise HTTPException(409, "approval does not authorize this policy change")
+        try:
+            proposal = json.loads(row["metadata"] or "{}")
+        except (TypeError, ValueError):
+            proposal = {}
+        if not isinstance(proposal, dict) or str(
+            proposal.get("policy_decision") or ""
+        ) != dec:
+            raise HTTPException(
+                409, "approval proposal does not match the requested decision"
+            )
+        status = str(row["status"])
+        if status == "pending":
+            try:
+                await get_app().permissions.resolve_approval(
+                    req.approval_id, True, f"operator:{principal}"
+                )
+            except (KeyError, ValueError, PermissionError) as exc:
+                raise HTTPException(409, str(exc)) from None
+        elif status != "approved":
+            raise HTTPException(
+                409, f"approval is {status}, not pending or approved"
+            )
+
+    return await action_policy.set_policy(
+        cls, dec, actor=f"api:{principal}", metadata=metadata,
+        reason=str(req.reason or ""),
+    )
 
 
 @api.post("/operator/tools/{name}/execute")
@@ -2634,6 +2964,273 @@ async def agent_activity_summary(request: Request) -> dict[str, Any]:
         await activity.sync_agent_activity()
     return await activity.activity_summary()
 
+
+# --- Operator agent profile, pause lifecycle and unified activity (wave 1) ---
+# Appended block: one durable profile row, an enforced pause and a read-only
+# timeline over existing tables. No earlier route is modified.
+
+
+class AgentProfileUpdateRequest(BaseModel):
+    """Editable display fields only; the pause flag has its own endpoints."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: str | None = Field(default=None, max_length=80)
+    avatar: str | None = Field(default=None, max_length=512)
+
+
+def _agent_actor(request: Request) -> str:
+    return str(getattr(request.state, "principal", "local") or "local")
+
+
+@api.get("/agent/profile")
+async def agent_profile() -> dict[str, Any]:
+    from ..agents import profile
+
+    return await profile.get_profile()
+
+
+@api.patch("/agent/profile")
+async def update_agent_profile(
+    req: AgentProfileUpdateRequest, request: Request
+) -> dict[str, Any]:
+    from ..agents import profile
+
+    try:
+        return await profile.update_profile(
+            req.model_dump(exclude_unset=True), actor=_agent_actor(request)
+        )
+    except profile.AgentProfileError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@api.post("/agent/profile/pause")
+async def pause_agent(request: Request) -> dict[str, Any]:
+    from ..agents import profile
+
+    return await profile.set_paused(True, actor=_agent_actor(request))
+
+
+@api.post("/agent/profile/resume")
+async def resume_agent(request: Request) -> dict[str, Any]:
+    from ..agents import profile
+
+    return await profile.set_paused(False, actor=_agent_actor(request))
+
+
+@api.get("/agent/activity")
+async def agent_activity_timeline(
+    limit: int = 20, before: str | None = None
+) -> dict[str, Any]:
+    from ..agents import timeline
+
+    if limit < 1:
+        raise HTTPException(400, "limit must be >= 1")
+    try:
+        return await timeline.unified_activity(limit=limit, before=before)
+    except timeline.ActivityCursorError as exc:
+        raise HTTPException(400, str(exc)) from exc
+# --- Ideas inbox (leo/ideas) -------------------------------------------------
+# Generation is a bounded read-only pass that can only insert ideas. Accept is
+# the one action that reaches the chat machinery: it calls the same
+# LeoApp.ask() path as POST /chat and records the conversation it started.
+# Dismiss/snooze are operator decisions, exposed here and never as model tools.
+
+from ..ideas import IdeaGenerator, IdeaService  # noqa: E402
+
+
+class IdeaDismissRequest(BaseModel):
+    reason: str = Field(default="", max_length=500)
+
+
+class IdeaSnoozeRequest(BaseModel):
+    minutes: int = Field(default=60, ge=1, le=60 * 24 * 30)
+
+
+def _ideas_service() -> IdeaService:
+    app = get_app()
+    return IdeaService(app.settings, app.events)
+
+
+def _ideas_generator() -> IdeaGenerator:
+    app = get_app()
+    return IdeaGenerator(
+        app.settings,
+        getattr(app, "router", None),
+        memory=getattr(app, "search", None),
+        goals=getattr(app, "goals", None),
+        events=getattr(app, "events", None),
+    )
+
+
+@api.get("/ideas")
+async def list_ideas(status: str | None = None, limit: int = 100) -> dict[str, Any]:
+    if status is not None and status.lower() == "all":
+        status = None
+    try:
+        ideas = await _ideas_service().list(
+            status=status, limit=_positive_limit(limit, cap=500, default=100)
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return {"ideas": [idea.model_dump(mode="json") for idea in ideas]}
+
+
+@api.post("/ideas/{idea_id}/accept")
+async def accept_idea(idea_id: str, request: Request) -> dict[str, Any]:
+    app = get_app()
+    # Same trusted turn facts as POST /chat: the route decides the surface, the
+    # middleware-authenticated principal decides who is asking.
+    turn = _request_turn(request, surface="api", channel="api")
+
+    async def start(idea: Any) -> str:
+        result = await app.ask(idea.prompt, channel="api", turn=turn)
+        if str(result.get("status") or "") == "error":
+            error = result.get("error") if isinstance(result.get("error"), dict) else {}
+            code = str(error.get("code") or "model_error")[:80]
+            raise HTTPException(502, f"could not start the idea's turn ({code})")
+        return str(result.get("conversation_id") or "")
+
+    try:
+        idea, conversation_id = await _ideas_service().accept(idea_id, start)
+    except LookupError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    return {"idea": idea.model_dump(mode="json"), "conversation_id": conversation_id}
+
+
+@api.post("/ideas/{idea_id}/dismiss")
+async def dismiss_idea(
+    idea_id: str, req: IdeaDismissRequest | None = None
+) -> dict[str, Any]:
+    try:
+        idea = await _ideas_service().dismiss(
+            idea_id, reason=(req.reason if req is not None else "")
+        )
+    except LookupError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    return {"idea": idea.model_dump(mode="json")}
+
+
+@api.post("/ideas/{idea_id}/snooze")
+async def snooze_idea(
+    idea_id: str, req: IdeaSnoozeRequest | None = None
+) -> dict[str, Any]:
+    try:
+        idea = await _ideas_service().snooze(
+            idea_id, minutes=(req.minutes if req is not None else 60)
+        )
+    except LookupError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    return {"idea": idea.model_dump(mode="json")}
+
+
+@api.post("/ideas/generate")
+async def generate_ideas() -> dict[str, Any]:
+    return await _ideas_generator().generate()
+# --- Artifact Library (first-class generated outputs, approval-bound sharing) ---
+# Same middleware auth as every neighboring route. Records never carry the host
+# path to a client; content is served only after the stored path is re-confined.
+
+
+def _artifact_service() -> Any:
+    from ..artifacts import ArtifactService
+
+    app = get_app()
+    return ArtifactService(app.settings, permissions=app.permissions)
+
+
+@api.get("/artifacts")
+async def list_artifacts(
+    conversation_id: str | None = None,
+    task_id: str | None = None,
+    retention: str | None = None,
+    limit: int = 50,
+    offset: int = 0,
+) -> dict[str, Any]:
+    if offset < 0 or offset > 100_000:
+        raise HTTPException(400, "offset must be between 0 and 100000")
+    bounded = _positive_limit(limit, cap=200, default=50)
+    artifacts = await _artifact_service().list(
+        conversation_id=conversation_id,
+        task_id=task_id,
+        retention=retention,
+        limit=bounded,
+        offset=offset,
+    )
+    return {
+        "artifacts": artifacts,
+        "count": len(artifacts),
+        "limit": bounded,
+        "offset": offset,
+    }
+
+
+@api.get("/artifacts/{artifact_id}")
+async def get_artifact(artifact_id: str) -> dict[str, Any]:
+    artifact = await _artifact_service().get(artifact_id)
+    if artifact is None:
+        raise HTTPException(404, "artifact not found")
+    return {"artifact": artifact}
+
+
+@api.get("/artifacts/{artifact_id}/content")
+async def artifact_content(artifact_id: str) -> FileResponse:
+    service = _artifact_service()
+    record = await service.record(artifact_id)
+    if record is None:
+        raise HTTPException(404, "artifact not found")
+    # Re-check confinement, regular-file status, size and symlink swaps now:
+    # the row may be older or tampered with since registration.
+    path = service.resolve_content(record)
+    if path is None:
+        raise HTTPException(404, "artifact content unavailable")
+    return FileResponse(
+        path,
+        media_type=service.safe_mime(record),
+        filename=str(record.get("filename") or "artifact"),
+    )
+
+
+@api.delete("/artifacts/{artifact_id}")
+async def delete_artifact(artifact_id: str) -> dict[str, Any]:
+    result = await _artifact_service().delete(artifact_id)
+    if result is None:
+        raise HTTPException(404, "artifact not found")
+    return result
+
+
+@api.post("/artifacts/{artifact_id}/share")
+async def share_artifact(artifact_id: str, request: Request) -> dict[str, Any]:
+    from ..artifacts import ArtifactNotFound, ArtifactShareError
+
+    principal = str(getattr(request.state, "principal", "local") or "local")
+    try:
+        result = await _artifact_service().share(
+            artifact_id, actor=f"api:{principal}"
+        )
+    except ArtifactNotFound:
+        raise HTTPException(404, "artifact not found")
+    except ArtifactShareError as exc:
+        raise HTTPException(409, str(exc))
+    if not result.get("shared"):
+        raise HTTPException(
+            409,
+            detail={
+                "status": result.get("status", "pending_approval"),
+                "approval_id": result.get("approval_id"),
+                "artifact_id": artifact_id,
+                "message": "sharing requires operator approval; resolve the approval first",
+            },
+        )
+    return result
+
+
 _static = Path(__file__).parent / "static"
 if _static.exists():
     api.mount("/assets", StaticFiles(directory=_static), name="assets")
@@ -2647,3 +3244,60 @@ if _static.exists():
     @api.get("/agent-activity/live")
     async def agent_activity_live() -> FileResponse:
         return FileResponse(_static / "agents-live.html")
+
+
+# --- Browser operator take-over / release (P11) -----------------------------
+# Append-only block for the browser take-over change. The in-process registry
+# lives in leo.integrations.browser; these routes are a thin operator surface
+# over it. The dashboard contract (endpoints and every field) is documented in
+# that module's docstring.
+
+from fastapi.responses import Response as _BrowserPNGResponse  # noqa: E402
+
+from ..integrations import browser as _browser_integration  # noqa: E402
+
+
+def _active_browser_operator() -> Any:
+    operator = _browser_integration.browser_sessions.active_operator()
+    if operator is None:
+        raise HTTPException(404, "no active browser session")
+    return operator
+
+
+@api.get("/browser/session")
+async def browser_session() -> dict[str, Any]:
+    """Active browser session and who controls it (agent or operator)."""
+    return _browser_integration.browser_sessions.snapshot()
+
+
+@api.post("/browser/session/takeover")
+async def browser_session_takeover(request: Request) -> dict[str, Any]:
+    """Pause agent browser actions and hand the page to the operator."""
+    _require_decision_origin(request)
+    operator = _active_browser_operator()
+    try:
+        return await operator.takeover()
+    except _browser_integration.BrowserError as exc:
+        raise HTTPException(409, str(exc)) from exc
+
+
+@api.post("/browser/session/release")
+async def browser_session_release(request: Request) -> dict[str, Any]:
+    """Return browser control to the agent."""
+    _require_decision_origin(request)
+    operator = _active_browser_operator()
+    try:
+        return await operator.release()
+    except _browser_integration.BrowserError as exc:
+        raise HTTPException(409, str(exc)) from exc
+
+
+@api.get("/browser/session/screenshot")
+async def browser_session_screenshot() -> Any:
+    """PNG of the current page, readable by the operator during take-over."""
+    operator = _active_browser_operator()
+    try:
+        data = await operator.operator_screenshot()
+    except _browser_integration.BrowserError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    return _BrowserPNGResponse(content=data, media_type="image/png")

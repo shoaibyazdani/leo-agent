@@ -21,6 +21,7 @@ from typing import Any, Mapping, Sequence
 from urllib.parse import urlsplit
 
 from ..security import netpolicy
+from .briefing import BRIEFING_CONFIG_KEY, BriefingError, validate_briefing_config
 from .clock import Clock, SystemClock
 from .delivery import (
     DeliveryContext,
@@ -75,6 +76,11 @@ MODEL_FIELDS: frozenset[str] = frozenset(
         "pinned",
         "paused",
         "paused_reason",
+        # Briefing template: sources/cadence stored in the schedule config. It
+        # is not advertised on the model tool schema, but the slash command runs
+        # through the same compiler on every surface (a chat create still gets
+        # its consent card; this field grants nothing).
+        "briefing",
         # Legacy handler-compatible aliases, canonicalized into ``monitor``.
         "monitor_script",
         "monitor_url",
@@ -82,7 +88,7 @@ MODEL_FIELDS: frozenset[str] = frozenset(
 )
 
 OPERATOR_FIELDS: frozenset[str] = frozenset(
-    {"provider", "model", "base_url", "grace_minutes", "script_args"}
+    {"provider", "model", "base_url", "grace_minutes", "script_args", "important"}
 )
 
 # Known but non-schedule fields. Rejected with a precise code rather than
@@ -405,6 +411,7 @@ class ScheduleCompiler:
             args, base, operation=operation, allow_pause_edit=allow_pause_edit
         )
         catch_up = self._merged_catch_up(args, base)
+        briefing = self._merged_briefing(args, base)
 
         resolver = DeliveryResolver(delivery_context or self.delivery_context)
         delivery_plan, failure_plan, failure_explicit = self._resolve_delivery_plans(
@@ -418,6 +425,11 @@ class ScheduleCompiler:
             timezone=stored_timezone,
         )
         name = self._merged_name(args, base, prompt, execution)
+        spec_config = dict(base.config) if base else {}
+        if briefing:
+            spec_config[BRIEFING_CONFIG_KEY] = briefing
+        else:
+            spec_config.pop(BRIEFING_CONFIG_KEY, None)
         spec = ScheduleSpec(
             name=name,
             expression=expression,
@@ -432,7 +444,7 @@ class ScheduleCompiler:
             paused=paused,
             paused_reason=paused_reason,
             catch_up=catch_up,
-            config=dict(base.config) if base else {},
+            config=spec_config,
         )
         # Re-scan the effective prompt/name so an unsafe stored record cannot be
         # edited around the preflight.
@@ -825,6 +837,21 @@ class ScheduleCompiler:
             return self._as_bool(value, "catch_up")
         return base.catch_up if base else None
 
+    def _merged_briefing(
+        self, args: Mapping[str, Any], base: ScheduleSpec | None
+    ) -> dict[str, Any] | None:
+        """The briefing template stored in the schedule config."""
+        stored = base.config.get(BRIEFING_CONFIG_KEY) if base else None
+        if "briefing" not in args:
+            return dict(stored) if isinstance(stored, Mapping) else None
+        value = args.get("briefing")
+        if value in (None, {}, ""):
+            return None  # an explicit empty value clears the template
+        try:
+            return validate_briefing_config(value)
+        except BriefingError as exc:
+            raise _fail(exc.code, exc.message, field="briefing") from None
+
     # ------------------------------------------------------------------
     # Execution fields
     # ------------------------------------------------------------------
@@ -940,6 +967,9 @@ class ScheduleCompiler:
             )
         if "grace_minutes" in args:
             data["grace_minutes"] = self._normalize_grace_minutes(args["grace_minutes"])
+        if "important" in args:
+            # Operator-only: a model may never mark its own output important.
+            data["important"] = self._as_bool(args["important"], "important", default=False)
 
         if "pinned" in args:
             pinned = self._as_bool(args["pinned"], "pinned", default=False)
@@ -1564,7 +1594,7 @@ class ScheduleCompiler:
         }
 
     def _semantic_payload(self, spec: ScheduleSpec) -> dict[str, Any]:
-        return {
+        payload = {
             "name": spec.name,
             "schedule": self._schedule_semantic(spec.expression),
             "prompt": spec.prompt,
@@ -1576,6 +1606,12 @@ class ScheduleCompiler:
             "paused_reason": spec.paused_reason,
             "catch_up": spec.catch_up,
         }
+        briefing = spec.config.get(BRIEFING_CONFIG_KEY)
+        if isinstance(briefing, Mapping) and briefing:
+            # Sources change what the brief reads, so they are semantic: an
+            # edit that only touches them is a real change, not a no-op.
+            payload[BRIEFING_CONFIG_KEY] = dict(briefing)
+        return payload
 
     def _config_payload(
         self,
