@@ -58,38 +58,31 @@ def test_friendly_preset_aliases_are_listed_in_the_menu() -> None:
     assert items["go"] is items["opencode-go"]
 
 
-def test_provider_groups_cover_every_preset_exactly_once() -> None:
-    from leo.models.presets import PROVIDER_GROUPS, provider_label
+def test_provider_order_lists_every_preset_once_with_a_description() -> None:
+    from leo.models.presets import PROVIDER_DESCRIPTIONS, PROVIDER_ORDER
 
-    listed = [name for *_, members in PROVIDER_GROUPS for name in members]
-    assert sorted(listed) == sorted(PRESETS)
-    assert len(listed) == len(set(listed))
-    assert all(provider_label(name) != name for name in PRESETS)
+    assert sorted(PROVIDER_ORDER) == sorted(PRESETS)
+    assert len(PROVIDER_ORDER) == len(set(PROVIDER_ORDER))
+    assert all(PROVIDER_DESCRIPTIONS.get(name) for name in PRESETS)
 
 
-def test_pick_provider_drills_into_a_group(monkeypatch: Any) -> None:
-    from leo.models.presets import PROVIDER_GROUPS
-
-    aggregators = next(m for gid, _l, _d, m in PROVIDER_GROUPS if gid == "aggregators")
+def test_pick_provider_drills_into_vendor_siblings(monkeypatch: Any) -> None:
     calls: list[tuple[str, tuple[str, ...]]] = []
-    answers = iter([f"Aggregators ▸ (multi-provider APIs)", "OpenRouter"])
+    answers = iter(["OpenCode (Go subscription or Zen pay-as-you-go)", "OpenCode Zen (Curated models, pay-as-you-go)"])
 
     def fake_select(prompt: str, options: tuple[str, ...], default: Any = None, **_: Any) -> str:
         calls.append((prompt, tuple(options)))
         return next(answers)
 
     monkeypatch.setattr(cli_mod, "select_option", fake_select)
-    assert cli_mod._pick_provider() == "openrouter"
+    assert cli_mod._pick_provider() == "opencode-zen"
     assert calls[0][0] == "Provider (Esc: back)"
-    assert "Aggregators ▸ (multi-provider APIs)" in calls[0][1]
-    assert calls[1][1] == tuple(
-        __import__("leo.models.presets", fromlist=["provider_label"]).provider_label(n)
-        for n in aggregators
-    )
+    assert calls[0][1][0] == "OpenCode (Go subscription or Zen pay-as-you-go)"
+    assert calls[1][1][0].startswith("OpenCode Go")
 
 
 def test_pick_provider_escape_in_a_group_goes_back_to_the_list(monkeypatch: Any) -> None:
-    answers = iter(["Aggregators ▸ (multi-provider APIs)", "", "Local servers ▸ (runs on this machine)", "Ollama"])
+    answers = iter(["OpenCode (Go subscription or Zen pay-as-you-go)", "", "Ollama (Local server (no key))"])
 
     def fake_select(prompt: str, options: tuple[str, ...], default: Any = None, **_: Any) -> str:
         return next(answers)
@@ -113,9 +106,9 @@ def test_pick_provider_marks_the_current_provider(monkeypatch: Any) -> None:
         return default
 
     monkeypatch.setattr(cli_mod, "select_option", fake_select)
-    assert cli_mod._pick_provider("groq") == "groq"
-    assert seen["Provider (Esc: back)"].startswith("Aggregators")
-    assert seen["Aggregators: choose a provider (Esc: back)"] == "Groq"
+    assert cli_mod._pick_provider("opencode-zen") == "opencode-zen"
+    assert seen["Provider (Esc: back)"].startswith("OpenCode")
+    assert seen["OpenCode: choose an endpoint (Esc: back)"].startswith("OpenCode Zen")
 
 
 
