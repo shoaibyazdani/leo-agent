@@ -203,6 +203,9 @@ def test_router_serves_shell_and_assets() -> None:
     shell = client.get("/desktop")
     assert shell.status_code == 200
     assert shell.headers.get("cache-control") == "no-cache"
+    # The shell probes this route with HEAD before loading it: a 405 there
+    # sends the app to the legacy dashboard instead.
+    assert client.head("/desktop").status_code == 200
     assert "/desktop/assets/app/main.js" in shell.text
     assert client.get("/desktop/assets/tokens.css").status_code == 200
     # No path parameter exists, so traversal is just an unknown asset.
