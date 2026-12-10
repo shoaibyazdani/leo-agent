@@ -537,10 +537,29 @@ async def _claim_loop(
                 except Exception as exc:  # a broken turn must not stop the worker
                     _LOG.warning("turn failed", extra={"admission_id": admission_id,
                                                        "error": str(exc)})
-                    try:
-                        await client.fail(admission_id, f"{type(exc).__name__}: {exc}")
-                    except (httpx.HTTPError, GatewayClientError):
-                        pass
+                    from ..agents.profile import AgentPausedError
+
+                    if isinstance(exc, AgentPausedError):
+                        # Paused is an operator state, not a broken turn: answer
+                        # the channel so it is distinguishable from silence.
+                        try:
+                            await client.complete(
+                                admission_id,
+                                "I'm paused, so I didn't run that. Resume me from "
+                                "the dashboard (POST /agent/profile/resume) and send it again.",
+                                str(admission.get("conversation_id") or ""),
+                                principal=str(admission.get("principal") or "") or None,
+                                thread_id=str(admission.get("thread_id") or "") or None,
+                                reply_target=str(admission.get("reply_target") or "") or None,
+                            )
+                            answered += 1
+                        except (httpx.HTTPError, GatewayClientError):
+                            pass
+                    else:
+                        try:
+                            await client.fail(admission_id, f"{type(exc).__name__}: {exc}")
+                        except (httpx.HTTPError, GatewayClientError):
+                            pass
                 finally:
                     turn.cancel()
                     await asyncio.gather(turn, return_exceptions=True)

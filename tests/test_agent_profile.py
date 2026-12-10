@@ -289,3 +289,29 @@ async def test_agent_profile_routes_use_the_standard_api_auth(
         assert paused.status_code == 200 and paused.json()["paused"] is True
         resumed = await client.post("/agent/profile/resume", headers=headers)
         assert resumed.status_code == 200 and resumed.json()["paused"] is False
+
+
+async def test_paused_gateway_turn_is_refused_with_a_visible_reply(
+    offline_app: LeoApp,
+) -> None:
+    """A paused agent answers the channel instead of going silent (issue #234)."""
+    await profile.set_paused(True)
+    payload = {
+        "channel": "telegram",
+        "reply_target": "42",
+        "text": "what time is it in Lahore?",
+        "conversation_id": "conv-paused",
+        "message_id": 1,
+    }
+    sent: list[dict] = []
+
+    async def fake_send(channel, target, text, **kwargs):
+        sent.append({"channel": channel, "target": target, "text": text, **kwargs})
+        return {"success": True}
+
+    offline_app.gateway.send = fake_send
+    result = await offline_app._gateway_reply(payload)
+
+    assert result["success"] is True and result["delivered"] is True
+    assert sent and sent[0]["channel"] == "telegram" and sent[0]["target"] == "42"
+    assert "paused" in sent[0]["text"].lower()

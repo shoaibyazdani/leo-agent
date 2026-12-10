@@ -245,7 +245,7 @@ class Gateway:
         # band: the outbox is drained serially, so a queued /stop would only run
         # after the turn it targets. Both hooks are supplied by the app.
         self._interrupt_classifier: Callable[[str], bool] | None = None
-        self._interrupt_handler: Callable[[str, str], Awaitable[None]] | None = None
+        self._interrupt_handler: Callable[[str, str, dict[str, Any]], Awaitable[bool]] | None = None
         if getattr(self.admission, "events", None) is None:
             self.admission.events = self.events
 
@@ -281,14 +281,17 @@ class Gateway:
     def set_interrupt_handler(
         self,
         classifier: Callable[[str], bool] | None,
-        handler: Callable[[str, str], Awaitable[None]] | None,
+        handler: Callable[[str, str, dict[str, Any]], Awaitable[bool]] | None,
     ) -> None:
         """Register the out-of-band hook for interrupt-class commands.
 
         ``classifier`` decides whether an admitted message is an interrupt (for
         LEO: a command whose ``busy_policy`` is ``interrupt``). ``handler`` is
-        called with ``(conversation_id, text)`` after the batch commits, so a
-        mid-turn ``/stop`` never waits behind the serial outbox drain.
+        called with ``(conversation_id, text, payload)`` after the batch
+        commits, so a mid-turn ``/stop`` or ``/steer`` never waits behind the
+        serial outbox drain. Returning ``True`` means the command was fully
+        handled there and its queued outbox row is retired; ``False`` keeps the
+        ordinary turn for the acknowledgement.
         """
         self._interrupt_classifier = classifier
         self._interrupt_handler = handler
@@ -502,7 +505,7 @@ class Gateway:
         await self._ensure_outbox()
         results: list[dict[str, Any]] = []
         to_publish: list[tuple[dict[str, Any], NormalizedMessage]] = []
-        interrupts: list[tuple[str, str]] = []
+        interrupts: list[tuple[str, str, dict[str, Any]]] = []
         async with db.transaction() as conn:
             for item in prepared:
                 message = item.message
@@ -517,12 +520,6 @@ class Gateway:
                         results.append({**prior, "duplicate": True})
                         continue
                 conversation_id = await self._conversation_in(conn, message.channel, item.subject)
-                if (
-                    self._interrupt_handler is not None
-                    and self._interrupt_classifier is not None
-                    and self._interrupt_classifier(message.text)
-                ):
-                    interrupts.append((conversation_id, message.text))
                 reply_target = message.reply_target
                 metadata = {
                     "channel": message.channel,
@@ -576,6 +573,14 @@ class Gateway:
                     "attachments": list(item.attachment_ids),
                     "duplicate": False,
                 }
+                if (
+                    self._interrupt_handler is not None
+                    and self._interrupt_classifier is not None
+                    and self._interrupt_classifier(message.text)
+                ):
+                    # The handler receives the admitted payload so it can
+                    # retire this row when it fully handles the command inline.
+                    interrupts.append((conversation_id, message.text, payload))
                 encoded = _dump(payload)
                 await conn.execute(
                     "INSERT INTO gateway_outbox("
@@ -598,15 +603,27 @@ class Gateway:
         # Interrupts fire after the commit and outside the write transaction:
         # the handler writes its own durable row, and a second writer inside the
         # transaction would deadlock against SQLite's single writer.
-        for interrupt_conversation, interrupt_text in interrupts:
+        retired: set[str] = set()
+        for interrupt_conversation, interrupt_text, interrupt_payload in interrupts:
             try:
-                await self._interrupt_handler(interrupt_conversation, interrupt_text)  # type: ignore[misc]
+                handled = bool(await self._interrupt_handler(  # type: ignore[misc]
+                    interrupt_conversation, interrupt_text, interrupt_payload
+                ))
             except Exception as exc:  # noqa: BLE001 - the admitted row must survive
                 _LOG.warning(
                     "interrupt command handling failed",
                     extra={"conversation_id": str(interrupt_conversation)[:24], "error": str(exc)},
                 )
+                handled = False
+            if handled:
+                outbox_id = str(interrupt_payload.get("outbox_id") or "")
+                if outbox_id and await self.retire_outbox(outbox_id):
+                    retired.add(outbox_id)
         for payload, message in to_publish:
+            if str(payload.get("outbox_id") or "") in retired:
+                # Handled inline: the row has nothing left to run, so do not
+                # wake the drain for it.
+                continue
             # Wake an idle drain: it may be sleeping out its backoff while this
             # row is already waiting.
             self._work_event.set()
@@ -867,6 +884,22 @@ class Gateway:
                 + " SET status=?, last_error=?, last_result=?, processed_at=?, updated_at=? WHERE id=?",
                 (status, error, encoded, processed_at, utcnow(), outbox_id),
             )
+
+    async def retire_outbox(self, outbox_id: str) -> bool:
+        """Retire a still-pending row handled out of band (interrupt dispatch).
+
+        Only a pending row is retired: if a drain already claimed it, this
+        returns False and the ordinary path owns it.
+        """
+        now = utcnow()
+        async with db.transaction() as conn:
+            cursor = await conn.execute(
+                "UPDATE " + GATEWAY_OUTBOX_TABLE
+                + " SET status='processed', processed_at=?, updated_at=? "
+                "WHERE id=? AND status='pending'",
+                (now, now, outbox_id),
+            )
+            return int(getattr(cursor, "rowcount", 0) or 0) == 1
 
     async def pending_outbox(self, *, channel: str | None = None, limit: int = 100) -> list[dict[str, Any]]:
         """Read-only view of admitted messages still awaiting a reply turn."""

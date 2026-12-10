@@ -433,7 +433,8 @@ async def test_goals_slash_command_lists_shows_and_controls(mock_settings):
         listed = await call("/goals")
         assert listed.status is CommandStatus.OK
         assert "operator goals" in listed.message
-        assert goal.id in listed.message
+        # The list prints a human handle (#1 + short id), not the full 32-char id.
+        assert "#1" in listed.message and goal.id[:12] in listed.message
 
         shown = await call(f"/goals show {goal.id}")
         assert shown.status is CommandStatus.OK
