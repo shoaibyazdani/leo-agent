@@ -764,6 +764,9 @@ export function mount(container) {
     if (anchor && anchor.parentNode === thread) thread.insertBefore(panel.details, anchor);
     else thread.append(panel.details);
     run.reasoning = panel;
+    // The buffer belongs to the panel: a fresh panel starts empty, even on the
+    // same (sealed) run object, so no previous segment's text is prepended.
+    run.reasoningBuffer = '';
     scrollToBottom();
     return panel;
   }
