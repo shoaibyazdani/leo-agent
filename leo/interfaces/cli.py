@@ -404,8 +404,11 @@ def onboard(
         os.getenv(env_name) if env_name else None
     ) or (env_values.get(env_name) if env_name else None)
     if not yes and not secret and template.get("api_key_env"):
+        from ..models.presets import provider_label
+
         secret = typer.prompt(
-            f"API key for {env_name} (hidden; stored only in the env file)",
+            f"API key for {provider_label(chosen_provider)} "
+            f"(stored as {env_name}; hidden, saved only in the env file)",
             hide_input=True,
         )
     chosen_model = model
