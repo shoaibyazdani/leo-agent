@@ -5,13 +5,14 @@ from __future__ import annotations
 import asyncio
 import base64
 import binascii
+import inspect
 import json
 import math
 import os
 import re
 import sys
 from collections import deque
-from collections.abc import Iterable, Mapping
+from collections.abc import Awaitable, Callable, Iterable, Mapping
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, AsyncIterator
@@ -40,6 +41,7 @@ from ..models.provider import CHARS_PER_TOKEN, ModelEmptyOutputError, ModelError
 from ..models.overflow import is_context_overflow
 from ..models.router import FINAL_ANSWER_ONLY_INSTRUCTION
 from ..security import ApprovalRequired, PermissionManagerImpl
+from ..security.approval_cards import presenting_cards_via
 from ..security.permissions import arguments_digest, reason_is_trustable
 from ..security.notifier import ApprovalNotifier
 from ..security.risk_policy import assess_call
@@ -322,6 +324,21 @@ class _PinnedModelProvider:
         else:
             pinned.model = self._pinned
         return await self._router.complete(pinned)
+
+
+def _send_accepts_keyword(send: Any, keyword: str) -> bool:
+    """True when the concrete sender takes *keyword* (or ``**kwargs``).
+
+    The base adapter's ``send`` is the real signature; a channel that only
+    accepts ``(target, text)`` must not be handed a keyword it cannot take.
+    """
+    try:
+        params = inspect.signature(send).parameters
+    except (TypeError, ValueError):
+        return False
+    if keyword in params:
+        return True
+    return any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
 
 
 def _task_is_shutting_down() -> bool:
@@ -2229,21 +2246,56 @@ class LeoApp:
         attachment_id = record.get("id") if isinstance(record, dict) else None
         return str(attachment_id) if attachment_id else None
 
-    async def _channel_interrupt(self, conversation_id: str, text: str) -> None:
+    async def _channel_interrupt(
+        self, conversation_id: str, text: str, payload: Mapping[str, Any] | None = None
+    ) -> bool:
         """Handle an interrupt-class command that arrived on a channel.
 
-        Called by the gateway at admission time (out of band from the serial
-        outbox), so ``/stop`` reaches the running turn instead of waiting behind
-        it. The admitted message still becomes a normal outbox row afterwards, so
-        the user gets the usual "Stopping" acknowledgement.
+        Called by the gateway at admission time, out of band from the serial
+        outbox. Returns True when the command is fully handled here, so the
+        gateway retires its queued row instead of running it after the turn.
+
+        Only a stop command ends the live turn. Anything else (``/steer``) has
+        the same inline effect the TUI gets by dispatching a busy command: the
+        correction is queued durably and the running turn claims it at its next
+        model boundary, without touching its in-flight tool calls.
         """
-        await self.request_turn_stop(conversation_id, requested_by="channel:stop")
-        await self.events.emit(
-            "chat.stop_requested",
-            conversation_id=conversation_id,
-            channel="gateway",
-            command=str(text or "")[:80],
-        )
+        from ..commands import parse
+
+        parsed = parse(text)
+        spec = None
+        if parsed is not None and not parsed.error and parsed.name:
+            spec, _ = self.commands.resolve(parsed.name)
+        if spec is None:
+            return False
+        if spec.name == "stop":
+            await self.request_turn_stop(conversation_id, requested_by="channel:stop")
+            await self.events.emit(
+                "chat.stop_requested",
+                conversation_id=conversation_id,
+                channel="gateway",
+                command=str(text or "")[:80],
+            )
+            return False
+        if spec.name == "steer":
+            correction = " ".join(str(part) for part in parsed.argv).strip()
+            if not correction:
+                return False
+            from ..gateway.steer import enqueue_steer
+
+            steer_id = await enqueue_steer(
+                conversation_id,
+                correction,
+                metadata={
+                    "source": "channel-interrupt",
+                    "channel": str((payload or {}).get("channel") or ""),
+                },
+            )
+            await self.events.emit(
+                "chat.steer", conversation_id=conversation_id, steer_id=steer_id
+            )
+            return True
+        return False
 
     def _live_reporter(self, channel: str) -> ProgressReporter | None:
         """A per-turn reporter that owns the answer text, when configured.
@@ -2263,6 +2315,74 @@ class LeoApp:
         reporter = ProgressReporter(self.gateway, self.settings)
         reporter.enable_live(True)
         return reporter
+
+    def _in_process_card_presenter(
+        self, channel: str, target: str
+    ) -> Callable[[str, str], Awaitable[bool]] | None:
+        """Deliver a schedule card with its keyboard from this process.
+
+        Returns None when this channel cannot carry a card (the capability
+        check in ``present_schedule_card`` is the authority; this is the
+        transport half). The send bypasses ``Gateway.send`` on purpose, as the
+        notifier does: a card is a consequence of an already-approved HIGH
+        action, and re-entering authorization here would create an approval
+        for the approval card itself. Delivery is confirmed by the adapter's
+        own result, so ``shown_at`` is only recorded for a card that really
+        reached the chat.
+        """
+        adapter = self.gateway.adapters.get(str(channel))
+        send = getattr(adapter, "send", None)
+        if not callable(send) or not _send_accepts_keyword(send, "reply_markup"):
+            # A sender with no keyboard parameter cannot carry a decision card.
+            return None
+        if not surface_capabilities(channel).can_present_card:
+            return None
+
+        async def present(approval_id: str, surface: str) -> bool:
+            from ..security.approval_buttons import build_schedule_keyboard
+            from ..security.approval_cards import schedule_card_text
+
+            card = await self.permissions.get_schedule_card(approval_id)
+            if card is None or str(card.status or "") != "pending":
+                return False
+            text = schedule_card_text(card)
+            keyboard = build_schedule_keyboard(
+                card.approval_id,
+                approval_kind=card.kind,
+                choices=card.choices,
+                choice_labels=card.choice_labels,
+                deny_only=card.deny_only,
+            )
+            extra: dict[str, Any] = {"reply_markup": keyboard}
+            if str(channel) == "telegram" and _send_accepts_keyword(
+                adapter.send, "plain_text"
+            ):
+                # Literal English: a card body is never Markdown-interpreted.
+                extra["plain_text"] = True
+            thread_id = card.origin_thread_id
+            if (
+                thread_id
+                and getattr(adapter, "supports_threaded_text", False)
+                and _send_accepts_keyword(adapter.send, "thread_id")
+            ):
+                # A forum topic is part of the destination, and only a channel
+                # that declares threaded text may be trusted with it.
+                extra["thread_id"] = str(thread_id)
+            try:
+                result = await adapter.send(str(target), text, **extra)
+            except Exception as exc:  # noqa: BLE001 - no transport, no shown_at
+                _LOG.warning(
+                    "schedule card delivery failed",
+                    extra={
+                        "approval_id": approval_id,
+                        "channel": channel,
+                        "error": type(exc).__name__,
+                    },
+                )
+                return False
+            return bool(isinstance(result, Mapping) and result.get("success", True))
+
+        return present
 
     async def _ask_streamed_reply(
         self,
@@ -2340,6 +2460,14 @@ class LeoApp:
                 "reason": "missing channel or reply target",
             }
         subject = payload.get("subject") or str(target)
+        # A single-process server owns the channel adapters itself, so the
+        # schedule-card flow has a real transport right here. Without this
+        # presenter ``present_schedule_card`` only stamps shown_at: the
+        # notifier's buttonless copy is then the sole delivery, and the model
+        # is told a card with buttons was shown when none was sent. The
+        # split-worker deployment registers the equivalent over the gateway
+        # RPC; this is the same contract for an in-process turn.
+        card_presenter = self._in_process_card_presenter(channel, str(target))
         # A gateway payload is durable admission state written by the transport,
         # not a model- or request-body-supplied identity. Build the trusted turn
         # from it so the brain's tools see the real sender and thread.
@@ -2393,6 +2521,7 @@ class LeoApp:
         # A configured chat channel streams the answer into the same card that
         # shows the work. Everything else keeps the blocking ask path.
         live_reporter = self._live_reporter(channel)
+        from ..agents.profile import AgentPausedError
         turn_kwargs: dict[str, Any] = {
             "channel": channel,
             "subject": str(subject),
@@ -2407,18 +2536,25 @@ class LeoApp:
             "persist_user": ingress_row_id is None,
             "persisted_user_row_id": ingress_row_id,
         }
-        if live_reporter is None:
-            answer = await self.ask(
-                text + reply_context,
-                reply_to=payload.get("reply_ref"),
-                **turn_kwargs,
-            )
-        else:
-            answer = await self._ask_streamed_reply(
-                text + reply_context,
-                reporter=live_reporter,
-                **turn_kwargs,
-            )
+        with presenting_cards_via(card_presenter):
+            if live_reporter is None:
+                try:
+                    answer = await self.ask(
+                        text + reply_context,
+                        reply_to=payload.get("reply_ref"),
+                        **turn_kwargs,
+                    )
+                except AgentPausedError:
+                    answer = self._paused_reply(payload)
+            else:
+                try:
+                    answer = await self._ask_streamed_reply(
+                        text + reply_context,
+                        reporter=live_reporter,
+                        **turn_kwargs,
+                    )
+                except AgentPausedError:
+                    answer = self._paused_reply(payload)
         # The outbox id is the stable idempotency key: a retried drain can
         # replay the same external send without delivering it twice.
         idempotency_key = payload.get("idempotency_key") or payload.get("outbox_id")
@@ -2466,6 +2602,25 @@ class LeoApp:
             "status": "sent", "success": True, "delivered": True,
             "duplicate": bool(sent.get("duplicate", False)) if isinstance(sent, dict) else False,
             "conversation_id": answer.get("conversation_id"), "send": sent,
+        }
+
+    @staticmethod
+    def _paused_reply(payload: Mapping[str, Any]) -> dict[str, Any]:
+        """A delivered refusal for a turn refused by the pause lifecycle.
+
+        A paused agent is an operator state, not a broken transport: answer
+        the inbound message so the channel shows why nothing ran instead of
+        retrying the row into silence.
+        """
+        return {
+            "conversation_id": str(payload.get("conversation_id") or ""),
+            "content": (
+                "I'm paused, so I didn't run that. Resume me from the "
+                "dashboard (POST /agent/profile/resume) and send it again."
+            ),
+            "status": "paused",
+            "tool_results": [],
+            "tool_calls_pending": [],
         }
 
     # ---- public operations -------------------------------------------------

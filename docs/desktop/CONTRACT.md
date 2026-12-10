@@ -9,9 +9,12 @@ brief wins only for that slice's files; everything shared here is binding.
 - **Electron** shell in `desktop/`, extending the existing hardened
   `main.js`/`preload.js` (sandboxed renderer, context isolation, CSP, IPC
   allowlist, localhost-only backend).
-- **Renderer**: plain HTML + CSS + ES modules, no framework, no bundler, no
-  npm runtime dependencies. Served by LEO's FastAPI from the new package
+- **Renderer**: React 19 + Tailwind CSS 4 on the Liquid Glass UI components
+  (vendored verbatim under `src/components/liquid-glass`, MIT), bundled by
+  esbuild into one static file. Served by LEO's FastAPI from the package
   `leo/interfaces/desktop/` at `/desktop`, assets at `/desktop/assets`.
+  The build lives in `leo/interfaces/desktop/build.mjs`
+  (`node build.mjs`; output in `assets/app/` is generated and git-ignored).
 - The renderer talks to the LEO API on the same origin (`/health`,
   `/chat/stream`, …) exactly like the existing dashboard does. No direct
   filesystem or credential access.
@@ -164,28 +167,43 @@ leo/interfaces/desktop/
   __init__.py             route owner
   routes.py               route owner (FastAPI router + static mounts)
   index.html              layout owner
+  build.mjs               build owner (esbuild bundle + Tailwind CSS)
+  package.json            build owner (renderer dependencies)
+  tsconfig.json           build owner
+  src/
+    main.tsx              entry owner (mounts the shell)
+    styles.css            design owner (Tailwind entry importing assets/)
+    shell/Shell.tsx       shell owner (titlebar, sidebar, routing, health)
+    shell/ViewContext.tsx shell owner (toast channel, header actions)
+    shell/primitives.tsx  design owner (section, empty/error/loading, badge, stat, field)
+    lib/api.ts            platform owner (typed fetch wrapper, SSE parser)
+    lib/format.ts         platform owner (dates, bytes, tones)
+    lib/markdown.tsx      platform owner (safe markdown-lite as React nodes)
+    lib/icons.tsx         design owner (icon set)
+    lib/useApi.ts         platform owner (request hook)
+    lib/useHashRoute.ts   platform owner (hash routing)
+    lib/bridge.ts         platform owner (preload bridge types)
+    components/liquid-glass/  vendored verbatim (MIT) - never edited
+    views/chat.tsx|css    chat owner
+    views/tasks.tsx|css   tasks owner
+    views/agents.tsx|css  agents owner
+    views/skills.tsx|css  skills owner
+    views/memory.tsx|css  memory owner
+    views/models.tsx|css  models owner
+    views/tools.tsx|css   tools owner
+    views/approvals.tsx|css approvals owner
+    views/integrations.tsx|css integrations owner
+    views/events.tsx|css  events owner
+    views/settings.tsx|css settings owner
   assets/
     tokens.css            design owner
     glass.css             design owner
     base.css              design owner
     components.css        design owner
-    app.css               layout owner (shell layout, sidebar, titlebar)
-    icons.js              design owner (inline SVG icon set)
-    lib/api.js            platform owner (typed fetch wrapper, SSE parser)
-    lib/format.js         platform owner (dates, bytes, markdown-lite)
-    lib/store.js          platform owner (view state, routing, toasts)
-    app.js                platform owner (bootstrap, router, sidebar)
-    views/chat.js|css     chat owner
-    views/tasks.js|css    tasks owner
-    views/agents.js|css   agents owner
-    views/skills.js|css   skills owner
-    views/memory.js|css   memory owner
-    views/models.js|css   models owner
-    views/tools.js|css    tools owner
-    views/approvals.js|css approvals owner
-    views/integrations.js|css integrations owner
-    views/events.js|css   events owner
-    views/settings.js|css settings owner
+    shell.css             layout owner (shell layout, sidebar, titlebar)
+    views/shared.css      design owner (shared view primitives)
+    views/<view>.css      per-view styles, imported by src/styles.css
+    app/                  generated bundle - git-ignored, never edited
 docs/desktop/
   CONTRACT.md             this file (foundation)
   DESIGN_BRIEF.md         foundation

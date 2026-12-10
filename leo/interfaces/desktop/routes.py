@@ -22,9 +22,13 @@ _INDEX = _DESKTOP_DIR / "index.html"
 router = APIRouter()
 
 
-@router.get("", include_in_schema=False)
+@router.api_route("", methods=["GET", "HEAD"], include_in_schema=False)
 async def desktop_index() -> FileResponse:
     """Serve the renderer shell.
+
+    HEAD is accepted as well as GET: the desktop shell probes this route with
+    a HEAD request before deciding to load it (falling back to the dashboard
+    otherwise), and a GET-only route answers that probe with a 405.
 
     The HTML references unversioned asset URLs, so it must always be
     revalidated: a stale document must never run against newer modules.

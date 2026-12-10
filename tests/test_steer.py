@@ -304,3 +304,32 @@ async def test_steer_api_requires_auth_and_404s_unknown_conversations(monkeypatc
         assert [item["id"] for item in listed.json()["steers"]] == [steer_id]
         # Listing is a read: the queued row is still pending for the live turn.
         assert (await list_steers(CONV))[0]["status"] == "pending"
+
+
+async def test_channel_interrupt_steers_without_stopping_the_turn() -> None:
+    """The gateway interrupt path queues /steer; it must not end the live turn.
+
+    Issue #234: every interrupt-class command requested a turn stop, so a
+    channel /steer killed the turn it was meant to correct. Only /stop stops;
+    /steer queues the correction and is retired inline by the gateway.
+    """
+    app = await _app()
+    try:
+        payload = {"channel": "telegram", "outbox_id": "outbox-steer-interrupt"}
+        assert await app._channel_interrupt(
+            CONV, "/steer focus on Lahore only", payload
+        ) is True
+        rows = await list_steers(CONV)
+        assert rows and rows[0]["content"] == "focus on Lahore only"
+        assert await db.fetchone(
+            "SELECT 1 FROM turn_cancels WHERE conversation_id=?", (CONV,)
+        ) is None
+
+        # /stop keeps the stop path (and its outbox row for the ack).
+        assert await app._channel_interrupt(CONV, "/stop", payload) is False
+        row = await db.fetchone(
+            "SELECT requested_by FROM turn_cancels WHERE conversation_id=?", (CONV,)
+        )
+        assert row is not None and row["requested_by"] == "channel:stop"
+    finally:
+        await app.shutdown()
