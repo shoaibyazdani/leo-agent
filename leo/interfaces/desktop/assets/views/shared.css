@@ -57,6 +57,13 @@
   white-space: nowrap;
 }
 
+/* The dot is drawn by the .status-dot__dot child (React tree), not by a
+ * ::before pseudo-element as the legacy stylesheet did: one dot, whose colour
+ * follows data-tone. */
+.status-dot::before {
+  content: none;
+}
+
 .status-dot__dot {
   flex: none;
   width: 8px;
