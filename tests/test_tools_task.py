@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from types import SimpleNamespace
 
@@ -16,7 +17,10 @@ from leo.tasks.engine import DurableTaskEngine
 from leo.tools import ToolExecutorImpl, ToolRegistry
 from leo.tools import task_tools
 
-EXPECTED = ["task_create", "task_list", "task_status", "task_progress", "task_cancel", "task_result"]
+EXPECTED = [
+    "task_create", "task_list", "task_status", "task_progress", "task_cancel", "task_result",
+    "task_blocked", "task_continue",
+]
 
 
 @pytest.fixture
@@ -67,10 +71,12 @@ async def test_register_typed_specs(env):
         "task_create": RiskLevel.MEDIUM, "task_list": RiskLevel.LOW,
         "task_status": RiskLevel.LOW, "task_progress": RiskLevel.LOW,
         "task_cancel": RiskLevel.MEDIUM, "task_result": RiskLevel.LOW,
+        "task_blocked": RiskLevel.LOW, "task_continue": RiskLevel.MEDIUM,
     }
     for name in ("task_status", "task_cancel", "task_result"):
         schema = env.registry.get(name).spec.input_schema
         assert schema["required"] == ["task_id"]
+    assert env.registry.get("task_continue").spec.input_schema["required"] == ["task_id", "reason"]
     assert env.registry.get("task_create").spec.input_schema["required"] == ["objective"]
 
 
@@ -417,3 +423,91 @@ async def test_owned_toolsets_register_with_no_duplicate_names():
     assert len(registry.list_specs()) == len(seen)
     assert "approval_resolve" not in seen
     assert "webhook_sign" not in seen
+
+
+# ------------------------------------------------------- blocked/continue
+
+
+async def _blocked(env, objective="needs decision"):
+    task = await env.engine.create(objective, idempotency_key=f"k-{objective}")
+    await env.engine.transition(task.id, TaskStatus.READY)
+    await env.engine.transition(task.id, TaskStatus.RUNNING)
+    await env.engine.checkpoint(task.id, {"sent": "email"})
+    restarted = DurableTaskEngine(env.settings, EventBus())
+    by_id = {row.id: row for row in await restarted.recover_interrupted()}
+    env.engine = restarted
+    return restarted, by_id[task.id]
+
+
+async def test_task_blocked_lists_recovered_tasks_read_only(env):
+    restarted, blocked = await _blocked(env)
+    result = await _run(env, "task_blocked", {"limit": 10})
+    assert result.success, result.error
+    entries = result.output["tasks"]
+    entry = next(item for item in entries if item["task_id"] == blocked.id)
+    assert entry["status"] == "blocked"
+    assert "recovered after interruption" in entry["reason"]
+    assert entry["age_seconds"] >= 0
+    assert (await restarted.get(blocked.id)).status is TaskStatus.BLOCKED
+
+    # An empty limit is bounded by the schema.
+    invalid = await _run(env, "task_blocked", {"limit": 0})
+    assert not invalid.success
+
+
+async def test_task_continue_refuses_without_a_registered_worker(env):
+    restarted, blocked = await _blocked(env)
+    result = await _run(env, "task_continue", {"task_id": blocked.id, "reason": "manual"})
+    assert not result.success
+    assert (await restarted.get(blocked.id)).status is TaskStatus.BLOCKED
+
+
+async def test_task_continue_runs_worker_records_audit_and_refuses_terminal(env):
+    restarted, blocked = await _blocked(env, "tool continue")
+    runs: list[str] = []
+
+    async def worker(record, engine):
+        runs.append(record.id)
+        await engine.complete(record.id, "done", [{"kind": "check"}])
+
+    restarted.register_worker("*", worker)
+    # Bind the tools to the restarted engine so the registered worker is the
+    # one the continuation resolves (the fallback engine is a fresh instance).
+    registry = ToolRegistry()
+    task_tools.register(registry, {"tasks": restarted})
+    executor = ToolExecutorImpl(registry, env.permissions, env.events, env.settings)
+
+    async def run_bound(name, arguments):
+        return await executor.execute(ToolCall(name=name, arguments=arguments, actor="operator:cli"))
+
+    result = await run_bound(
+        "task_continue", {"task_id": blocked.id, "reason": "operator verified"}
+    )
+    assert result.success, result.error
+    # The tool dispatches continuation in the background and returns the
+    # continued state; the worker itself settles shortly afterwards.
+    assert result.output["status"] in {"blocked", "ready", "running", "completed"}
+    for _ in range(100):
+        if runs and (await restarted.get(blocked.id)).status is TaskStatus.COMPLETED:
+            break
+        await asyncio.sleep(0.01)
+    assert runs == [blocked.id]
+    assert (await restarted.get(blocked.id)).status is TaskStatus.COMPLETED
+    stored = await restarted.get(blocked.id)
+    assert stored.metadata["continued_by"] == "operator:cli"
+    for _ in range(100):
+        row = await db.fetchone(
+            "SELECT actor, action, decision FROM audit_log "
+            "WHERE action='task.continue' AND resource=?",
+            (blocked.id,),
+        )
+        if row is not None and row["decision"] != "requested":
+            break
+        await asyncio.sleep(0.01)
+    assert row["actor"] == "operator:cli"
+    assert row["decision"] == "allowed"
+
+    # A terminal task is refused; the worker does not run again.
+    again = await run_bound("task_continue", {"task_id": blocked.id, "reason": "again"})
+    assert not again.success
+    assert runs == [blocked.id]

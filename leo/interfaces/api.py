@@ -419,6 +419,18 @@ class ChatRequest(BaseModel):
     conversation_id: str | None = None
     attachments: list[Any] = Field(default_factory=list)
     attachment_ids: list[str] = Field(default_factory=list)
+    # Per-request memory-recall opt-out. Omitted (null) means "no request
+    # choice": fall through to the conversation setting, then the global
+    # default. ``false`` skips recall for this request only; nothing stored is
+    # changed. It is not persisted, so the next request recalls normally.
+    memory_recall: bool | None = Field(
+        default=None,
+        description=(
+            "Set false to skip automatic memory recall for this request only. "
+            "Omit to use the conversation setting or the global default. Stored "
+            "memory and settings are never modified."
+        ),
+    )
 
     @field_validator("message")
     @classmethod
@@ -490,6 +502,14 @@ class ChatStreamRequest(BaseModel):
     conversation_id: str | None = None
     attachments: list[dict[str, Any]] = Field(default_factory=list)
     attachment_ids: list[str] = Field(default_factory=list)
+    # Same per-request opt-out as ChatRequest.memory_recall.
+    memory_recall: bool | None = Field(
+        default=None,
+        description=(
+            "Set false to skip automatic memory recall for this request only. "
+            "Omit to use the conversation setting or the global default."
+        ),
+    )
 
     @field_validator("message")
     @classmethod
@@ -816,7 +836,7 @@ async def chat(request: Request, req: ChatRequest) -> dict[str, Any]:
         )
         result = await get_app().ask(
             req.message, req.channel, req.subject, req.conversation_id, combined,
-            turn=turn,
+            turn=turn, memory_recall=req.memory_recall,
         )
     except Exception as exc:  # noqa: BLE001 - boundary must never leak a 500/raw traceback
         code = str(getattr(exc, "code", None) or type(exc).__name__)[:80]
@@ -875,7 +895,7 @@ async def chat_stream(request: Request, req: ChatStreamRequest) -> StreamingResp
             )
             async for event in app.ask_stream(
                 req.message, req.channel, req.subject, req.conversation_id,
-                combined, turn=turn,
+                combined, turn=turn, memory_recall=req.memory_recall,
             ):
                 # tool.finished echoes tool results, which can contain a live
                 # preview URL. A browser without the API token must not be able
@@ -1916,6 +1936,67 @@ async def search_memory(q: str, limit: int = 10) -> dict[str, Any]:
     return {"results": [m.model_dump(mode="json") for m in results]}
 
 
+class RecallSettingRequest(BaseModel):
+    # ``null`` clears the per-conversation override so the global default
+    # applies again; true/false pins one value for this conversation.
+    enabled: bool | None = None
+
+
+def _recall_conversation_id(conversation_id: str) -> str:
+    """Apply the same conversation-id rule as the chat request body.
+
+    The setting is a durable ``kv`` key, so a control character or an
+    unbounded string must be a 400 here rather than a stored key.
+    """
+    try:
+        checked = ChatRequest._check_conversation_id(conversation_id)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    if not checked:
+        raise HTTPException(400, "conversation_id must not be empty")
+    return checked
+
+
+@api.get("/memory/recall")
+async def get_recall_setting(conversation_id: str) -> dict[str, Any]:
+    """The per-conversation recall setting plus the effective decision.
+
+    ``conversation`` is the stored override (null when unset); ``enabled`` and
+    ``source`` are what a turn in this conversation would use right now
+    (request > conversation > global).
+    """
+    conversation_id = _recall_conversation_id(conversation_id)
+    app = get_app()
+    decision = await app._recall_decision(None, conversation_id)
+    return {
+        "conversation_id": conversation_id,
+        "conversation": decision.get("conversation"),
+        "enabled": decision["enabled"],
+        "source": decision.get("source"),
+        "global": decision.get("global"),
+    }
+
+
+@api.post("/memory/recall")
+async def set_recall_setting(
+    conversation_id: str, req: RecallSettingRequest
+) -> dict[str, Any]:
+    """Set or clear (``enabled=null``) recall for one conversation."""
+    conversation_id = _recall_conversation_id(conversation_id)
+    app = get_app()
+    try:
+        await app.recall_state.set(conversation_id, req.enabled)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    decision = await app._recall_decision(None, conversation_id)
+    return {
+        "conversation_id": conversation_id,
+        "conversation": decision.get("conversation"),
+        "enabled": decision["enabled"],
+        "source": decision.get("source"),
+    }
+
+
 @api.get("/models/usage")
 async def model_usage() -> dict[str, Any]:
     return {"usage": await get_app().router.usage_report()}
@@ -2120,14 +2201,36 @@ async def metrics(
     after: str | None = None,
     before: str | None = None,
     limit: int = 500,
+    cursor: str | None = None,
+    cursor_metrics: str | None = None,
+    cursor_model_usage: str | None = None,
+    cursor_tool_calls: str | None = None,
 ) -> dict[str, Any]:
-    """Durable metrics with optional keyset windowing (``?after=``/``?before=``).
+    """Durable metrics with optional keyset windowing and pagination cursors.
 
-    The bounds are exclusive ISO-8601 timestamps applied to each section's own
-    timestamp column; a bad one is a 400, not a silently ignored filter.
+    ``after``/``before`` are exclusive ISO-8601 bounds. ``cursor`` applies to
+    every section; ``cursor_<section>`` overrides it for one section. Each
+    section's ``next_cursors`` entry in the response is an opaque token for
+    the following page, or null once that section is exhausted. A bad bound or
+    cursor is a 400, never a silently ignored filter or a full scan.
+
+    A cursor encodes only the keyset position ``(timestamp, id)`` of one
+    section, not the window: re-send the same ``after``/``before`` bounds with
+    the cursor on every later page, or the pages will silently disagree about
+    which rows they cover. Cursors are positional hints, not tamper-proof or
+    auth-bearing tokens: they are validated for shape and section, but a
+    caller must still be authorized for the endpoint, and a hand-crafted
+    cursor can only reposition the scan, never widen its filters.
     """
+    cursors = {
+        "metrics": cursor_metrics or cursor,
+        "model_usage": cursor_model_usage or cursor,
+        "tool_calls": cursor_tool_calls or cursor,
+    }
     try:
-        return await get_app().metrics(after=after, before=before, limit=limit)
+        return await get_app().metrics(
+            after=after, before=before, limit=limit, cursors=cursors
+        )
     except ValueError as exc:
         raise HTTPException(400, str(exc))
 

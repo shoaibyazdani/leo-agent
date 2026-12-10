@@ -8,9 +8,9 @@ narrative changelog.
 - Provider-independent agent platform: streaming chat in the dashboard and in
   the terminal (`leo chat`), durable tasks, layered memory, specialist agents,
   native tools and skills, approvals with audit, integrations adapters.
-- Measured from the live `LeoApp.initialize()` composition root: 116
-  registered tools on Linux (120 on macOS, which adds the four `computer_*`
-  operator tools), 51 available slash commands (129 registered slash
+- Measured from the live `LeoApp.initialize()` composition root: 126
+  registered tools on Linux (130 on macOS, which adds the four `computer_*`
+  operator tools), 52 available slash commands (130 registered slash
   commands in total) and 24 specialist agents.
 - Agent-managed skills: `skill_manage` creates documentation-only skills
   (no executable handler) with a fresh-read requirement, a 60-character
@@ -51,6 +51,12 @@ narrative changelog.
   a verbatim recent tail. `/compact [focus] [--preview|--clear]` runs it
   manually; automatic compaction triggers at a configurable share of the
   context budget. The transcript is never rewritten.
+- Per-turn token breakdown: each turn's assembled input is split into system
+  prompt, tool specs, memory, skills index, history and user message as an
+  explicit characters/4 ESTIMATE (never a provider tokenizer count). Rows are
+  stored in the `context_breakdowns` table (bounded by retention) with their
+  outcome, so failed turns are excluded from p95. Read them with
+  `leo model breakdown` or the `context_breakdown` tool (mean/p95 per part).
 - Vision: image attachments route to providers that declare the `vision`
   capability and reach the model as image content blocks.
 - Autonomous memory learning: notes derived from the operator's own durable

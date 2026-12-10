@@ -26,6 +26,7 @@ from .instructions import (
 )
 from .intent import MemoryIntent, classify_memory_intent
 from .recall import format_recall, provenance_line
+from .recall_state import RecallState
 from .secrets import (
     assert_memory_safe,
     contains_secret,
@@ -59,6 +60,7 @@ __all__ = [
     "MemoryIntent",
     "MemorySearch",
     "MemoryStore",
+    "RecallState",
     "RetrievalMetrics",
     "StandingInstruction",
     "assert_memory_safe",

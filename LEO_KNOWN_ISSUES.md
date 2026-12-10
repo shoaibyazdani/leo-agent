@@ -150,9 +150,19 @@ Details and evidence: deep research synthesis.
   single-user local-first agent, a `LEO_API_TOKEN` holder is fully trusted,
   and this is now stated explicitly in `LEO_SECURITY.md`. Do not expose a
   token to mutually untrusted users. Remaining partial gaps: `/events` and
-  `/metrics` expose totals/caps but no keyset pagination cursor; tool-call
-  counters are per-process and non-durable; memory recall has no per-request
-  opt-out yet.
+  `/metrics` expose totals/caps but no keyset pagination cursor; memory recall
+  has no per-request opt-out yet. Tool-call counters are no longer one of the
+  gaps: they are persisted per tool/scope in `tool_counters` (see the
+  limitations section).
+
+- **Memory recall now has a per-request opt-out** (previously a partial gap):
+  `memory_recall: false` on the API request / turn options (or
+  `leo ask --no-memory-recall`), plus a per-conversation setting
+  (`/memory recall-enabled`, `GET|POST /memory/recall`) and the global
+  `context.recall_enabled` default. Precedence is request > conversation >
+  global; a request opt-out is never persisted and never mutates stored memory.
+  It disables automatic recall memory only: standing instructions and the
+  explicit `memory_search` tool are unaffected.
 
 - **Design decisions, documented not hidden**: agent isolation is
   cooperative (worktrees for files, no process/network/DB sandbox).
@@ -206,7 +216,11 @@ Details and evidence: deep research synthesis.
   semantic model; a real embedder can be injected.
 - Memory search scores candidates in Python; suitable for modest volumes, not a
   large-scale vector index.
-- Tool-call counters are per-process; a restart resets in-memory counters.
+- Tool-call counters are durable per tool/actor scope (`tool_counters`,
+  upserted by the executor), and `/metrics` reports their totals across
+  restarts. The in-memory cache behind `/health` is hydrated once at startup,
+  so it does not see another live worker's increments until this process
+  restarts; `/metrics` reads SQLite and does.
 - The browser operator validates DNS at the operator layer; Chromium and
   Playwright's API-request stack still perform their own resolution at fetch
   time (see the residual-risk note above).
@@ -216,9 +230,18 @@ Details and evidence: deep research synthesis.
   (`cryptography`/`PyNaCl`), not installed by default.
 - Integration factory "isolation" is cooperative (restricted view, separate
   thread, timeout), not an OS-level sandbox.
-- Scheduler has no distributed lock; run one scheduler per database.
+- The scheduler holds a database-backed single-instance lease, so a second
+  scheduler on the same SQLite database is refused at startup (or fires
+  nothing if it loses the lease). It is not a distributed lock across separate
+  databases or hosts: run one scheduler per database. Run `/schedule status`
+  to see the current holder.
 - Recovery never replays workers by design; interrupted tasks become READY or
-  BLOCKED for explicit continuation.
+  BLOCKED for explicit continuation. `leo task blocked` (and `/tasks blocked`,
+  `task_blocked`) lists them with reason, last error, attempts and age, and
+  `leo task continue <id> --reason ...` (and `/tasks continue`, `task_continue`)
+  resumes one with a new worker run, recording the actor and reason on the task
+  and in `audit_log`. Continuation refuses active or terminal tasks and needs a
+  registered worker; nothing is replayed implicitly.
 - No Docker available, so OS-level sandboxing is not used; path/permission
   checks and audit logs are the enforcement boundary.
 - Research findings on upstream ecosystems are timestamped 2026-11-18 and can

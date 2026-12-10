@@ -22,7 +22,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable, Mapping
 
-from .. import db
+from .. import db, maintenance
 from ..config import Settings
 from ..contracts import MemoryCategory, MemoryKind, RiskLevel, ToolCall, new_id, utcnow
 from ..security.permissions import ApprovalRequired
@@ -2672,6 +2672,34 @@ async def memory_command(ctx: CommandContext) -> CommandResult:
             f"{counts['skipped']} already present or too short",
             counts,
         )
+    if sub in ("recall-enabled", "recall_enabled", "auto-recall", "auto_recall"):
+        # Per-conversation recall setting. It only affects recall for this
+        # chat; no memory is deleted and the global default is untouched.
+        action = ctx.argv[1].lower() if len(ctx.argv) > 1 else "status"
+        state = getattr(ctx.app, "recall_state", None)
+        if state is None:
+            raise ValueError("memory recall state is not available in this runtime")
+        decision = await ctx.app._recall_decision(None, ctx.conversation_id)
+        if action in ("on", "enable", "enabled", "true"):
+            await state.set(ctx.conversation_id, True)
+            decision = await ctx.app._recall_decision(None, ctx.conversation_id)
+            await _audit(ctx, "slash.memory.recall", "on", "enabled recall for this conversation")
+        elif action in ("off", "disable", "disabled", "false"):
+            await state.set(ctx.conversation_id, False)
+            decision = await ctx.app._recall_decision(None, ctx.conversation_id)
+            await _audit(ctx, "slash.memory.recall", "off", "disabled recall for this conversation")
+        elif action in ("clear", "reset", "default"):
+            await state.set(ctx.conversation_id, None)
+            decision = await ctx.app._recall_decision(None, ctx.conversation_id)
+            await _audit(ctx, "slash.memory.recall", "clear", "cleared the conversation recall setting")
+        elif action not in ("status", "show"):
+            raise ValueError("usage: /memory recall-enabled [on|off|clear|status]")
+        verb = "on" if decision["enabled"] else "off"
+        return _summary(
+            ctx, "memory",
+            f"Memory recall is {verb} (source: {decision.get('source')})",
+            {"recall": decision},
+        )
     if sub == "add":
         words, options = _kv(ctx.argv[1:])
         # Option values are consumed by ctx.option separately; remove them from
@@ -2719,7 +2747,10 @@ async def memory_command(ctx: CommandContext) -> CommandResult:
                      risk=RiskLevel.HIGH)
         await _emit(ctx.app, "slash.memory.forgotten", memory_id=memory_id, actor=ctx.actor)
         return _summary(ctx, "memory", f"Forgot memory {memory_id}", {"memory_id": memory_id, "deleted": True})
-    raise ValueError(f"unknown /memory subcommand {sub!r}; try list, search, get, add, forget")
+    raise ValueError(
+        f"unknown /memory subcommand {sub!r}; try list, search, get, add, forget, "
+        "recall-enabled"
+    )
 
 
 async def remember_command(ctx: CommandContext) -> CommandResult:
@@ -2785,7 +2816,44 @@ async def tasks_command(ctx: CommandContext) -> CommandResult:
         await _audit(ctx, "slash.tasks.run", task_id, "task run via slash")
         return _summary(ctx, "tasks", f"Task {task_id}: {finished.status.value}",
                         {"task": _dump(finished)})
-    raise ValueError(f"unknown /tasks subcommand {sub!r}; try list, create, status, cancel, run")
+    if sub in ("blocked", "ready", "needs-attention"):
+        limit = _token_limit(ctx)
+        entries = await tasks.blocked_tasks(limit=limit)
+        return _summary(
+            ctx, "tasks", f"{len(entries)} blocked/ready tasks", {"tasks": entries, "limit": limit}
+        )
+    if sub in ("continue", "resume", "retry"):
+        # Resuming a recovered task can replay side effects: operators only.
+        if not _operator(ctx):
+            return CommandResult.denied(
+                "tasks", "only an operator may continue a recovered task"
+            )
+        task_id = ctx.require(1, "task id")
+        reason = (ctx.option("--reason") or "").strip()
+        if not reason:
+            raise ValueError("usage: /tasks continue <id> --reason <why> [--wait]")
+        worker = await tasks.resolve_worker(task_id)
+        if worker is None:
+            return CommandResult.unsupported(
+                "tasks", f"No worker registered for task {task_id}; continuation never replays implicitly."
+            )
+        finished = await tasks.continue_task(
+            task_id,
+            actor=ctx.actor,
+            reason=reason,
+            worker=worker,
+            wait=ctx.has_flag("--wait"),
+        )
+        await _audit(
+            ctx, "slash.tasks.continue", task_id, reason,
+            risk=RiskLevel.MEDIUM,
+            metadata={"status": finished.status.value, "wait": ctx.has_flag("--wait")},
+        )
+        return _summary(ctx, "tasks", f"Task {task_id}: {finished.status.value}",
+                        {"task": _dump(finished)})
+    raise ValueError(
+        f"unknown /tasks subcommand {sub!r}; try list, blocked, create, status, cancel, run, continue"
+    )
 
 
 async def goal_command(ctx: CommandContext) -> CommandResult:
@@ -3193,6 +3261,61 @@ async def insights_command(ctx: CommandContext) -> CommandResult:
     return _summary(ctx, "insights", f"{len(usage)} model calls, {len(tasks)} tasks", data)
 
 
+async def maintenance_command(ctx: CommandContext) -> CommandResult:
+    """/maintenance [status|retention]: durable-state housekeeping.
+
+    ``retention`` runs the same pruning the nightly schedule runs and reports
+    the counts per table; ``status`` only reports the configured windows and
+    current table sizes, so inspecting never deletes anything.
+    """
+    sub = ctx.argv[0].lower() if ctx.argv else "status"
+    settings = getattr(ctx.app, "settings", Settings())
+    cfg = settings.storage
+    if sub in ("status", "show"):
+        sizes: dict[str, int] = {}
+        for table in ("events", "event_deliveries", "event_outbox", "tasks", "messages", "model_usage"):
+            try:
+                row = await db.fetchone(f"SELECT COUNT(*) AS n FROM {table}")  # noqa: S608 - fixed names
+            except Exception:  # noqa: BLE001 - a missing table is simply zero
+                row = None
+            sizes[table] = int(row["n"] or 0) if row is not None else 0
+        data = {
+            "policy": {
+                "event_days": cfg.event_days,
+                "delivery_days": cfg.delivery_days,
+                "task_days": cfg.task_days,
+                "task_payload_chars": cfg.task_payload_chars,
+                "tool_content_days": cfg.tool_content_days,
+                "tool_content_chars": cfg.tool_content_chars,
+                "tool_keep_recent_turns": cfg.tool_keep_recent_turns,
+                "usage_days": cfg.usage_days,
+                "scheduled": bool(cfg.retention_enabled),
+                "cron": cfg.retention_cron,
+            },
+            "rows": sizes,
+        }
+        return _summary(
+            ctx, "maintenance",
+            f"Retention: events>{cfg.event_days}d, deliveries>{cfg.delivery_days}d, "
+            f"terminal tasks>{cfg.task_days}d, tool output>{cfg.tool_content_days}d "
+            f"(keeping {cfg.tool_keep_recent_turns} recent turns). "
+            f"{sum(sizes.values())} rows stored. Run /maintenance retention to prune.",
+            data,
+        )
+    if sub not in ("retention", "prune", "run"):
+        raise ValueError("usage: /maintenance [status|retention]")
+    report = await maintenance.run_retention(settings)
+    counts = report.as_dict()
+    message = (
+        "Retention pruned "
+        f"{counts['events']} events, {counts['deliveries']} deliveries, "
+        f"{counts['outbox']} outbox rows, {counts['usage']} usage rows; "
+        f"compacted {counts['tasks']} tasks and {counts['messages']} tool rows. "
+        f"~{report.reclaimed_bytes} bytes reclaimable (VACUUM is not run live)."
+    )
+    return _summary(ctx, "maintenance", message, counts)
+
+
 # ---------------------------------------------------------------------------
 # scheduling and channels
 
@@ -3210,6 +3333,31 @@ async def schedule_command(ctx: CommandContext) -> CommandResult:
     if sub in ("list", "ls"):
         items = await scheduler.list_schedules()
         return _summary(ctx, "schedule", f"{len(items)} schedules", {"schedules": items})
+    if sub in ("status", "lease", "lock"):
+        # Which scheduler owns this database, plus the schedules it would
+        # fire: status is the operator overview, not only the lease. A stale
+        # lease is reported as reclaimable rather than as a live holder.
+        lease = await scheduler.lease.status()
+        items = await scheduler.list_schedules()
+        if lease["owner"] is None:
+            message = "scheduler lease: free (no scheduler has claimed this database)"
+        elif lease["held"]:
+            who = "this process" if lease["held_by_me"] else lease["owner"]
+            message = (
+                f"scheduler lease: held by {who} "
+                f"({lease['expires_in_seconds']:.0f}s left)"
+            )
+        else:
+            message = (
+                f"scheduler lease: stale lease from {lease['owner']} "
+                "(reclaimable on the next scheduler start)"
+            )
+        return _summary(
+            ctx,
+            "schedule",
+            f"{message}; {len(items)} schedules",
+            {"lease": lease, "schedules": items},
+        )
     if sub in ("add", "create", "interval"):
         name = _schedule_name(ctx)
         seconds = ctx.require(2, "interval seconds")
@@ -3271,7 +3419,10 @@ async def schedule_command(ctx: CommandContext) -> CommandResult:
             f"Removed schedule {name} and retired its pending runs",
             {"deleted": name, **retired},
         )
-    raise ValueError(f"unknown /schedule subcommand {sub!r}; try list, add, cron, enable, disable, run, remove")
+    raise ValueError(
+        f"unknown /schedule subcommand {sub!r}; try list, status, add, cron, "
+        "enable, disable, run, remove"
+    )
 
 
 async def briefing_command(ctx: CommandContext) -> CommandResult:
@@ -3817,8 +3968,9 @@ def register_builtins(registry: CommandRegistry | None = None) -> CommandRegistr
 
     # -- memory --------------------------------------------------------------
     registry.register(_spec(
-        "memory", "List, search, get, add or forget durable memories",
-        memory_command, args_hint="[list|search <q>|get <id>|add <text>|forget <id>]",
+        "memory", "List, search, get, add or forget durable memories; toggle recall",
+        memory_command,
+        args_hint="[list|search <q>|get <id>|add <text>|forget <id>|recall-enabled on|off|clear]",
         args=(ArgumentSpec("subcommand", "memory operation", variadic=True),),
         category="memory", risk=RiskLevel.MEDIUM,
     ))
@@ -3831,7 +3983,7 @@ def register_builtins(registry: CommandRegistry | None = None) -> CommandRegistr
     # -- tasks, agents, tools ------------------------------------------------
     registry.register(_spec(
         "tasks", "List, create, inspect, cancel or run durable tasks",
-        tasks_command, aliases=("task",), args_hint="[list|create <objective>|status <id>|cancel <id>|run <id>]",
+        tasks_command, aliases=("task",), args_hint="[list|blocked|create <objective>|status <id>|cancel <id>|run <id>|continue <id> --reason <why>]",
         category="tasks",
     ))
     registry.register(_spec(
@@ -3887,7 +4039,9 @@ def register_builtins(registry: CommandRegistry | None = None) -> CommandRegistr
         category="observability",
     ))
     registry.register(_spec(
-        "metrics", "Show LEO metrics, model usage and tool call counters",
+        "metrics",
+        "Show LEO metrics, model usage and tool call counters; pages carry "
+        "next_cursors (positional hints, re-send after/before bounds with them)",
         metrics_command, category="observability",
     ))
     registry.register(_spec(
@@ -3902,6 +4056,13 @@ def register_builtins(registry: CommandRegistry | None = None) -> CommandRegistr
     registry.register(_spec(
         "insights", "Summarize local usage counters",
         insights_command, args_hint="[days]", category="observability",
+    ))
+    registry.register(_spec(
+        "maintenance",
+        "Durable-state housekeeping: retention policy, row counts, or a pruning run",
+        maintenance_command, aliases=("retain",), args_hint="[status|retention]",
+        category="observability", admin_only=True,
+        args=(ArgumentSpec("subcommand", "status or retention", variadic=True),),
     ))
 
     # -- scheduling and integrations ----------------------------------------
@@ -3942,7 +4103,7 @@ def register_builtins(registry: CommandRegistry | None = None) -> CommandRegistr
                   "approvals_mode", "memory_review", "plan", "review"},
         "maintenance": {"init", "insights_upload", "reload", "reload-mcp", "reload-skills",
                         "update", "restart", "pause", "start", "discard", "answer", "topic",
-                        "sethome", "platform", "handoff", "autoprune", "codex-runtime", "egress",
+                        "sethome", "platform", "handoff", "codex-runtime", "egress",
                         "profile", "snapshot"},
         "integrations": {"login", "subscription", "topup", "wake", "pet", "hatch",
                          "skin", "theme", "plugins", "bundles", "curator", "moa", "blueprint",

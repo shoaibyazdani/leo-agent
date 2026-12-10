@@ -333,10 +333,15 @@ class ScopedTools:
     widen its own scope.
     """
 
-    def __init__(self, tools: Any, allow: frozenset[str], agent_id: str) -> None:
+    def __init__(
+        self, tools: Any, allow: frozenset[str], agent_id: str, *, depth: int = 0
+    ) -> None:
         self._tools = tools
         self.allow = allow
         self.agent_id = agent_id
+        # Delegations above this agent, stamped on every call it makes so a
+        # handler-driven tool sees the same trusted depth as the model loop.
+        self.depth = max(0, int(depth))
 
     def specs(self) -> list[Any]:
         """In-scope tool specs, for model advertisement."""
@@ -352,6 +357,15 @@ class ScopedTools:
 
     async def execute(self, call: Any, approval_id: str | None = None) -> Any:
         """Execute an in-scope call; out-of-scope calls are denied and audited."""
+        # Handler agents never pass through the model tool loop that stamps
+        # depth on a call, so stamp it here too. Only an unset depth is filled:
+        # the model loop's own stamp stays authoritative. Trusted engine state,
+        # never model input.
+        if self.depth and getattr(call, "agent_depth", 0) in (0, None):
+            try:
+                call.agent_depth = self.depth
+            except (AttributeError, TypeError):
+                pass
         return await self._tools.execute(call, approval_id=approval_id, scope=self.allow)
 
 
@@ -900,6 +914,7 @@ class AgentEngine:
                 request.context.get(
                     "enabled_toolsets", _UNSET_ENABLED_TOOLSETS
                 ),
+                depth=depth,
             )
             handler_context: dict[str, Any] = {
                 **{
@@ -907,6 +922,8 @@ class AgentEngine:
                     if key not in RESERVED_DELEGATION_KEYS
                 },
                 "correlation_id": correlation_id,
+                # Delegations above this agent: 0 at the top level, 1 for its
+                # child. Tool calls made by this agent carry the same value.
                 "depth": depth,
                 "shared_state": shared,
                 "task_id": actual_task_id,
@@ -1086,6 +1103,8 @@ class AgentEngine:
         self,
         spec: AgentSpec,
         enabled_toolsets: Any = _UNSET_ENABLED_TOOLSETS,
+        *,
+        depth: int = 0,
     ) -> ScopedTools | None:
         """The agent's tool view: its declared permissions, deny-by-default.
 
@@ -1118,7 +1137,7 @@ class AgentEngine:
                 )
             }
             allow = frozenset(name for name in keep if name)
-        return ScopedTools(self.tools, allow, spec.id)
+        return ScopedTools(self.tools, allow, spec.id, depth=depth)
 
     @staticmethod
     def _bounded_context(data: Mapping[str, Any], budget: int | None) -> str:
@@ -1285,10 +1304,22 @@ class AgentEngine:
                 if parent_source in {"scheduled", "schedule", "unattended"}
                 else "agent"
             )
+            # Record the real nesting depth on the call. A tool that must not
+            # run from a subagent reads this trusted field instead of inferring
+            # delegation from a principal (which a child inherits unchanged).
+            # ``depth`` counts delegations above this agent: the top-level run a
+            # human started has depth 0, its child 1, its grandchild 2. The tool
+            # call belongs to this agent, so it carries exactly that depth --
+            # adding one here would report a first-level child as depth 2.
+            try:
+                nesting = int((context or {}).get("depth", 0) or 0)
+            except (TypeError, ValueError):
+                nesting = 0
             nested_provenance = {
                 "source": nested_source,
                 "origin": f"agent:{spec.id}",
                 "principal": getattr(turn, "principal", None) if turn else None,
+                "agent_depth": max(0, nesting),
                 "conversation_id": (
                     getattr(turn, "conversation_id", None) if turn else None
                 ),

@@ -1,0 +1,641 @@
+"""Background process tools: start, status, log and stop tracked subprocesses.
+
+A background process is a real local subprocess launched with
+``asyncio.create_subprocess_exec`` and tracked in one bounded, in-process
+:class:`ProcessTable`. Every command goes through the same policy as the
+``shell`` tool before it can spawn:
+
+* :func:`leo.tools.shell_policy.preflight` runs first (hardline blocklist,
+  deny globs, disabled shell), so a forbidden command never starts;
+* the registered spec is ``RiskLevel.MEDIUM`` at minimum and
+  :func:`leo.tools.shell_policy.assess_command` raises (never lowers) that
+  tier, so a dangerous command still needs the executor's approval;
+* the working directory is confined to the configured allowed roots with the
+  same resolver the filesystem tools use.
+
+State is deliberately small and bounded:
+
+* at most :data:`MAX_TRACKED_PROCESSES` handles are kept, so a model that
+  loops on ``process_start`` cannot exhaust pids, file descriptors or memory;
+  exited processes are reaped and evicted before a running one is touched;
+* each process keeps only a rolling tail of at most
+  :data:`MAX_LOG_CHARS` characters of combined stdout/stderr;
+* environment values supplied at start are never echoed back: status and log
+  output name variables only and report their values as redacted.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import shlex
+import signal
+import time
+from collections import OrderedDict
+from dataclasses import dataclass, field
+from typing import Any, Mapping
+
+from ..contracts import RiskLevel, ToolSpec, new_id
+from ..logging import get_logger
+from .builtins import _safe_path
+from .shell_policy import assess_command, preflight as shell_preflight
+
+_LOG = get_logger("tools.process")
+
+TOOL_NAMES = ("process_start", "process_status", "process_log", "process_stop")
+
+# Bounded state. Exited processes are evicted first; only then is a live one
+# refused, so a busy agent cannot silently lose a process it still needs.
+MAX_TRACKED_PROCESSES = 16
+MAX_LOG_CHARS = 64 * 1024
+MAX_LOG_LINES = 500
+DEFAULT_LOG_LINES = 100
+MAX_ENV_VARS = 32
+MAX_ENV_VALUE_CHARS = 4096
+MAX_COMMAND_CHARS = 8192
+STOP_GRACE_SECONDS = 3.0
+# After the direct child exits, a grandchild that inherited the output pipe can
+# keep it open forever. The reader gets this long to reach EOF before the pipe
+# is closed underneath it, so the exit is never held hostage by such a holder.
+DRAIN_GRACE_SECONDS = 1.0
+
+# Environment names whose values are secrets regardless of what the caller
+# passes. process_start refuses to accept these through the model tool at all.
+_SECRET_ENV_MARKERS = (
+    "TOKEN", "SECRET", "PASSWORD", "PASSWD", "API_KEY", "APIKEY", "CREDENTIAL",
+    "PRIVATE_KEY", "ACCESS_KEY", "SESSION_KEY",
+)
+# Kept out of the child environment even when it is inherited: the LEO
+# credential key would let a child process decrypt the integration store.
+# Never inherited by a background process: these carry authority over LEO
+# itself (the API token is accepted as full access by the local API), so a
+# model-started process must not be able to read them and act as a trusted
+# holder. The integration store key is dropped for the same reason.
+_DENIED_INHERITED = frozenset({
+    "LEO_CREDENTIALS_KEY",
+    "LEO_API_TOKEN",
+    "ANTHROPIC_AUTH_TOKEN",
+    "OPENAI_API_KEY",
+    "OPENCODE_ZEN_API_KEY",
+})
+
+
+def _is_secret_name(name: str) -> bool:
+    upper = name.upper()
+    return any(marker in upper for marker in _SECRET_ENV_MARKERS)
+
+
+@dataclass
+class ProcessHandle:
+    """One tracked background process and its bounded rolling output."""
+
+    id: str
+    command: str
+    cwd: str
+    argv: list[str]
+    env_names: list[str]
+    proc: asyncio.subprocess.Process
+    started_at: float
+    exited_at: float | None = None
+    exit_code: int | None = None
+    log: str = ""
+    log_chars: int = 0  # total characters ever written (tail is kept only)
+    reader: asyncio.Task[Any] | None = field(default=None, repr=False)
+    # The child's stdout transport, kept so the pipe can be closed after the
+    # child exits even when a grandchild still holds the write end open.
+    transport: Any = field(default=None, repr=False)
+
+    def append(self, chunk: str) -> None:
+        self.log_chars += len(chunk)
+        self.log += chunk
+        if len(self.log) > MAX_LOG_CHARS:
+            self.log = self.log[-MAX_LOG_CHARS:]
+
+    @property
+    def running(self) -> bool:
+        return self.exit_code is None and self.exited_at is None
+
+    def uptime(self) -> float:
+        end = self.exited_at if self.exited_at is not None else time.monotonic()
+        return max(0.0, end - self.started_at)
+
+
+class ProcessTable:
+    """Bounded, ordered map of tracked processes (insertion order = age)."""
+
+    def __init__(self, max_processes: int = MAX_TRACKED_PROCESSES) -> None:
+        self.max_processes = max(1, int(max_processes))
+        self._items: "OrderedDict[str, ProcessHandle]" = OrderedDict()
+
+    def __len__(self) -> int:
+        return len(self._items)
+
+    def get(self, process_id: str) -> ProcessHandle | None:
+        key = str(process_id or "")
+        if not key:
+            return None
+        handle = self._items.get(key)
+        if handle is not None:
+            return handle
+        # Prefix matching is best effort, like a short session id: it only
+        # works while exactly one tracked id starts with the key, and tracked
+        # processes churn, so a prefix that resolves now may become ambiguous
+        # (or point at a different process) later. Callers should keep and use
+        # the full id; an ambiguous prefix is reported as unknown rather than
+        # guessing one process.
+        matches = [h for name, h in self._items.items() if name.startswith(key)]
+        return matches[0] if len(matches) == 1 else None
+
+    def list(self) -> list[ProcessHandle]:
+        self.reap()
+        return list(self._items.values())
+
+    def reap(self) -> int:
+        """Drop exited processes whose reader has finished; return the count."""
+        self.refresh()
+        gone = [
+            key for key, handle in self._items.items()
+            if not handle.running and (handle.reader is None or handle.reader.done())
+        ]
+        for key in gone:
+            self._items.pop(key, None)
+        return len(gone)
+
+    def refresh(self) -> None:
+        """Record exits observed by the OS for every tracked process."""
+        for handle in self._items.values():
+            if handle.running and handle.proc.returncode is not None:
+                handle.exit_code = handle.proc.returncode
+                handle.exited_at = handle.exited_at or time.monotonic()
+
+    def claim_slot(self) -> str | None:
+        """Make room for one more process; return a refusal reason or None."""
+        self.reap()
+        if len(self._items) < self.max_processes:
+            return None
+        # Full of live processes: refuse rather than evict something running.
+        running = sum(1 for handle in self._items.values() if handle.running)
+        return (
+            f"process limit reached ({len(self._items)}/{self.max_processes} tracked, "
+            f"{running} running); stop one with process_stop first"
+        )
+
+    def add(self, handle: ProcessHandle) -> None:
+        self._items[handle.id] = handle
+
+    def remove(self, process_id: str) -> ProcessHandle | None:
+        return self._items.pop(process_id, None)
+
+
+# One table per event loop keeps async tests isolated from each other; the
+# composition root simply uses whichever loop is running.
+_TABLES: dict[Any, ProcessTable] = {}
+
+
+def _table(ctx: Mapping[str, Any] | None = None) -> ProcessTable:
+    services = (ctx or {}).get("services") if isinstance(ctx, Mapping) else None
+    injected = services.get("processes") if isinstance(services, Mapping) else None
+    if isinstance(injected, ProcessTable):
+        return injected
+    loop = asyncio.get_running_loop()
+    table = _TABLES.get(loop)
+    if table is None:
+        # Prune tables whose loop is gone so a long-lived host stays bounded.
+        for dead in [key for key in _TABLES if key.is_closed()]:
+            _TABLES.pop(dead, None)
+        table = ProcessTable()
+        _TABLES[loop] = table
+    return table
+
+
+def reset_process_table() -> None:
+    """Test hook: forget every table so the next call starts clean."""
+    _TABLES.clear()
+
+
+def _child_env(extra: Mapping[str, Any] | None) -> tuple[dict[str, str], list[str]]:
+    """Build the child environment, returning (env, accepted variable names).
+
+    Inherited values are passed through untouched; extra variables are added
+    only after their names are validated. Values are never returned to the
+    caller, only the names.
+    """
+    env = {key: value for key, value in os.environ.items() if key not in _DENIED_INHERITED}
+    names: list[str] = []
+    if not extra:
+        return env, names
+    if len(extra) > MAX_ENV_VARS:
+        raise ValueError(f"env accepts at most {MAX_ENV_VARS} variables")
+    for raw_name, raw_value in extra.items():
+        name = str(raw_name)
+        if not name or not name.replace("_", "a").isalnum() or not name[0].isalpha():
+            raise ValueError(f"invalid environment variable name: {name[:64]!r}")
+        if _is_secret_name(name):
+            raise PermissionError(
+                f"environment variable {name} looks like a secret; "
+                "the process tools never accept credentials"
+            )
+        value = str(raw_value)
+        if len(value) > MAX_ENV_VALUE_CHARS:
+            raise ValueError(f"environment variable {name} exceeds {MAX_ENV_VALUE_CHARS} characters")
+        if "\x00" in value:
+            raise ValueError(f"environment variable {name} contains a NUL byte")
+        env[name] = value
+        names.append(name)
+    return env, names
+
+
+def _record_exit(handle: ProcessHandle) -> None:
+    """Mark the handle exited from the direct child's returncode, if observed."""
+    if handle.proc.returncode is not None:
+        handle.exit_code = handle.proc.returncode
+        handle.exited_at = handle.exited_at or time.monotonic()
+
+
+def _retire_output_pipe(handle: ProcessHandle) -> None:
+    """Close the child's stdout transport so a lingering grandchild cannot pin it.
+
+    The read side is ours; closing it feeds EOF to the stream and releases the
+    descriptor even when an orphaned descendant still holds the write end.
+    """
+    transport = handle.transport
+    if transport is None:
+        return
+    try:
+        transport.close()
+    except Exception:  # noqa: BLE001 - pipe teardown is best effort
+        pass
+
+
+async def _drain(handle: ProcessHandle) -> None:
+    """Copy combined output until the direct child exits, keeping the bounded tail.
+
+    EOF is not the exit signal: a grandchild that inherited stdout can outlive
+    the child and keep the pipe open forever. The direct child's returncode is
+    authoritative. Once it is observed, whatever is already buffered is read,
+    the reader waits at most :data:`DRAIN_GRACE_SECONDS` for more output, and
+    then the pipe is closed underneath it so the slot is never pinned.
+    """
+    stream = handle.proc.stdout
+    if stream is None:
+        try:
+            await handle.proc.wait()
+        except (asyncio.CancelledError, Exception):  # noqa: BLE001
+            pass
+        _record_exit(handle)
+        return
+    read = asyncio.ensure_future(stream.read(4096))
+    try:
+        while True:
+            done, _ = await asyncio.wait(
+                {read}, timeout=DRAIN_GRACE_SECONDS, return_when=asyncio.FIRST_COMPLETED
+            )
+            if not done:
+                # No output for a grace period. Keep waiting only while the
+                # direct child is alive; once it exits, a grandchild holding
+                # the pipe open must not keep this reader blocked.
+                if handle.proc.returncode is None:
+                    continue
+                break
+            chunk = read.result()
+            if not chunk:
+                break
+            handle.append(chunk.decode("utf-8", errors="replace"))
+            read = asyncio.ensure_future(stream.read(4096))
+    except (asyncio.CancelledError, Exception):  # noqa: BLE001 - reader must never crash the loop
+        pass
+    finally:
+        read.cancel()
+        # The direct child is the exit signal; never await proc.wait() here,
+        # because that can be delayed by descendants that keep running.
+        _record_exit(handle)
+        _retire_output_pipe(handle)
+
+
+def _view(handle: ProcessHandle) -> dict[str, Any]:
+    """Status projection; environment values are always redacted."""
+    return {
+        "process_id": handle.id,
+        "command": handle.command,
+        "cwd": handle.cwd,
+        "pid": handle.proc.pid,
+        "state": "running" if handle.running else "exited",
+        "exit_code": handle.exit_code,
+        "uptime_seconds": round(handle.uptime(), 3),
+        "env": {name: "[REDACTED]" for name in handle.env_names},
+        "log_chars": handle.log_chars,
+    }
+
+
+async def process_start(args: dict[str, Any], ctx: dict[str, Any]) -> Any:
+    """Start one policy-checked background process and return its id."""
+    command = args.get("command")
+    if not isinstance(command, str) or not command.strip():
+        raise ValueError("command must be a non-empty string")
+    if len(command) > MAX_COMMAND_CHARS:
+        raise ValueError(f"command exceeds {MAX_COMMAND_CHARS} characters")
+    settings = ctx["settings"]
+    # Same policy entry point the executor applies to this tool name, so a
+    # direct handler call cannot start what an executor call would deny. The
+    # tier from assess_command is enforced by the executor's approval gate.
+    violation = shell_preflight("process_start", {"command": command}, settings)
+    if violation:
+        raise PermissionError(violation)
+    assess_command(command, settings)
+
+    cwd = _safe_path(args.get("cwd") or ctx.get("workdir") or str(settings.root), ctx)
+    if not cwd.is_dir():
+        raise ValueError(f"cwd is not a directory: {cwd}")
+    env, env_names = _child_env(args.get("env"))
+
+    try:
+        argv = shlex.split(command)
+    except ValueError as exc:
+        raise ValueError(f"invalid command: {exc}") from exc
+    if not argv:
+        raise ValueError("command must be a non-empty string")
+
+    table = _table(ctx)
+    refusal = table.claim_slot()
+    if refusal:
+        raise RuntimeError(refusal)
+
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *argv,
+            cwd=str(cwd),
+            env=env,
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.STDOUT,
+            # Own session/process group, so process_stop can signal every
+            # descendant the command spawns, not just the direct child.
+            start_new_session=True,
+        )
+    except FileNotFoundError as exc:
+        raise FileNotFoundError(
+            f"command not found: {argv[0]!r} (check the executable name or use its full path)"
+        ) from exc
+    except PermissionError as exc:
+        raise PermissionError(
+            f"not permitted to execute {argv[0]!r}: {exc.strerror or exc}"
+        ) from exc
+    except OSError as exc:
+        raise OSError(
+            f"could not start {argv[0]!r}: {exc.strerror or exc}"
+        ) from exc
+    handle = ProcessHandle(
+        id=new_id("proc"),
+        command=command,
+        cwd=str(cwd),
+        argv=argv,
+        env_names=env_names,
+        proc=proc,
+        started_at=time.monotonic(),
+        transport=proc._transport.get_pipe_transport(1),
+    )
+    table.add(handle)
+    handle.reader = asyncio.create_task(_drain(handle))
+    return _view(handle)
+
+
+async def process_status(args: dict[str, Any], ctx: dict[str, Any]) -> Any:
+    """Report running/exited, exit code and uptime for one process or all."""
+    table = _table(ctx)
+    process_id = args.get("process_id")
+    if process_id:
+        handle = table.get(str(process_id))
+        if handle is None:
+            raise LookupError(f"unknown process: {process_id}")
+        table.refresh()
+        return _view(handle)
+    table.reap()
+    return {
+        "processes": [_view(handle) for handle in table.list()],
+        "count": len(table),
+        "limit": table.max_processes,
+    }
+
+
+async def process_log(args: dict[str, Any], ctx: dict[str, Any]) -> Any:
+    """Return the last N lines of one process's bounded, redacted output."""
+    table = _table(ctx)
+    handle = table.get(str(args.get("process_id") or ""))
+    if handle is None:
+        raise LookupError(f"unknown process: {args.get('process_id')}")
+    table.refresh()
+    try:
+        lines = int(args.get("lines", DEFAULT_LOG_LINES))
+    except (TypeError, ValueError):
+        lines = DEFAULT_LOG_LINES
+    lines = max(1, min(lines, MAX_LOG_LINES))
+    all_lines = handle.log.splitlines()
+    tail = all_lines[-lines:]
+    return {
+        "process_id": handle.id,
+        "state": "running" if handle.running else "exited",
+        "exit_code": handle.exit_code,
+        "lines": tail,
+        "returned": len(tail),
+        "total_lines": len(all_lines),
+        "truncated": len(all_lines) > len(tail) or handle.log_chars > len(handle.log),
+        # Env values are never stored in the log; the child sees them only.
+        "env": {name: "[REDACTED]" for name in handle.env_names},
+    }
+
+
+def _signal_group(pid: int, sig: int) -> str:
+    """Signal the process group led by ``pid``; fall back to the process alone.
+
+    process_start spawns each child with ``start_new_session=True``, so the
+    child's pid is also its process-group id and signalling the group reaches
+    every descendant the command spawned (a shell pipeline, a server's
+    workers), which signalling the direct child alone would leave running.
+    Returns which target was signalled, for the tool result.
+    """
+    try:
+        os.killpg(os.getpgid(pid), sig)
+        return "process group"
+    except (ProcessLookupError, PermissionError):
+        # The group (or leader) is already gone; fall back to the direct child,
+        # which may still exist if the leader changed groups.
+        try:
+            os.kill(pid, sig)
+            return "process"
+        except ProcessLookupError:
+            return "none"
+
+
+async def process_stop(args: dict[str, Any], ctx: dict[str, Any]) -> Any:
+    """Terminate a tracked process tree (SIGTERM, then SIGKILL after a grace period)."""
+    table = _table(ctx)
+    handle = table.get(str(args.get("process_id") or ""))
+    if handle is None:
+        raise LookupError(f"unknown process: {args.get('process_id')}")
+    table.refresh()
+    if not handle.running:
+        return {**_view(handle), "stopped": False, "reason": "process already exited"}
+    proc = handle.proc
+    pid = proc.pid
+    signalled = _signal_group(pid, signal.SIGTERM)
+    try:
+        await asyncio.wait_for(proc.wait(), timeout=STOP_GRACE_SECONDS)
+        signal_sent = "SIGTERM"
+    except asyncio.TimeoutError:
+        _signal_group(pid, signal.SIGKILL)
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=STOP_GRACE_SECONDS)
+        except asyncio.TimeoutError:
+            # An unkillable child (D state) must not hang the tool forever.
+            pass
+        signal_sent = "SIGKILL"
+    table.refresh()
+    if handle.reader is not None:
+        try:
+            await asyncio.wait_for(handle.reader, timeout=STOP_GRACE_SECONDS)
+        except (asyncio.TimeoutError, asyncio.CancelledError):
+            handle.reader.cancel()
+        # Whatever the reader left buffered is still readable from the stream.
+        if handle.proc.stdout is not None:
+            try:
+                while True:
+                    chunk = await asyncio.wait_for(handle.proc.stdout.read(4096), timeout=1.0)
+                    if not chunk:
+                        break
+                    handle.append(chunk.decode("utf-8", errors="replace"))
+            except asyncio.CancelledError:
+                # A cancelled turn must actually cancel, not return a result.
+                raise
+            except Exception as exc:  # noqa: BLE001 - final drain is best effort
+                _LOG.debug("final process drain ended", extra={"error": str(exc)})
+    return {**_view(handle), "stopped": True, "signal": signal_sent, "signalled": signalled}
+
+
+def _schema(properties: dict[str, Any], required: tuple[str, ...] = ()) -> dict[str, Any]:
+    return {
+        "type": "object",
+        "properties": properties,
+        "required": list(required),
+        "additionalProperties": False,
+    }
+
+
+_PROCESS_ID = {"type": "string", "minLength": 1, "maxLength": 200}
+
+_SPECS: tuple[tuple[ToolSpec, Any], ...] = (
+    (
+        ToolSpec(
+            name="process_start",
+            description=(
+                "Start ONE background process (no shell) and return its process_id. "
+                "The command must pass the same shell policy as the shell tool; "
+                "dangerous commands need approval. cwd is confined to the workspace. "
+                "env adds at most 32 non-secret variables (values are never echoed). "
+                f"At most {MAX_TRACKED_PROCESSES} processes are tracked; output keeps "
+                f"the last {MAX_LOG_CHARS} characters."
+            ),
+            category="process",
+            risk=RiskLevel.MEDIUM,
+            permissions=["process:run"],
+            # Spawning is a one-shot side effect: one approval authorizes one
+            # spawn, so a replayed call cannot start the same command twice.
+            consume_approval=True,
+            input_schema=_schema(
+                {
+                    "command": {"type": "string", "minLength": 1, "maxLength": MAX_COMMAND_CHARS},
+                    "cwd": {"type": "string", "minLength": 1},
+                    "env": {
+                        "type": "object",
+                        "maxProperties": MAX_ENV_VARS,
+                        "additionalProperties": {"type": "string", "maxLength": MAX_ENV_VALUE_CHARS},
+                    },
+                },
+                ("command",),
+            ),
+            resource_field="cwd",
+        ),
+        process_start,
+    ),
+    (
+        ToolSpec(
+            name="process_status",
+            description=(
+                "Report running/exited state, exit code and uptime for one tracked "
+                "process (a unique id prefix is accepted best effort; prefer the "
+                "full id) or list all tracked processes. "
+                "Environment values are always redacted."
+            ),
+            category="process",
+            risk=RiskLevel.LOW,
+            permissions=["process:read"],
+            input_schema=_schema({"process_id": _PROCESS_ID}),
+            resource_field="",
+        ),
+        process_status,
+    ),
+    (
+        ToolSpec(
+            name="process_log",
+            description=(
+                "Return the last N lines (default 100, max 500) of one tracked "
+                "process's combined stdout/stderr. The retained log is a bounded tail."
+            ),
+            category="process",
+            risk=RiskLevel.LOW,
+            permissions=["process:read"],
+            input_schema=_schema(
+                {
+                    "process_id": _PROCESS_ID,
+                    "lines": {"type": "integer", "minimum": 1, "maximum": MAX_LOG_LINES},
+                },
+                ("process_id",),
+            ),
+            resource_field="",
+        ),
+        process_log,
+    ),
+    (
+        ToolSpec(
+            name="process_stop",
+            description=(
+                "Stop one tracked process and everything it spawned (its process "
+                "group): SIGTERM, then SIGKILL after a short grace period. Reports "
+                "the final state and signal used."
+            ),
+            category="process",
+            risk=RiskLevel.MEDIUM,
+            permissions=["process:run"],
+            # Stopping is also one-shot: one approval, one kill.
+            consume_approval=True,
+            input_schema=_schema({"process_id": _PROCESS_ID}, ("process_id",)),
+            resource_field="",
+        ),
+        process_stop,
+    ),
+)
+
+
+def register(registry: Any, services: Any = None) -> list[str]:
+    """Register the background process toolset and return its names in order."""
+    registered: list[str] = []
+    for spec, implementation in _SPECS:
+        async def handler(args: dict[str, Any], ctx: dict[str, Any], _impl=implementation) -> Any:
+            return await _impl(args, ctx)
+
+        try:
+            registry.register(spec, handler)
+        except ValueError:
+            continue
+        registered.append(spec.name)
+    return registered
+
+
+__all__ = [
+    "register",
+    "TOOL_NAMES",
+    "ProcessTable",
+    "MAX_TRACKED_PROCESSES",
+    "MAX_LOG_CHARS",
+    "MAX_LOG_LINES",
+    "reset_process_table",
+]

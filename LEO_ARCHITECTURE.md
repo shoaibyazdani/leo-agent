@@ -38,7 +38,8 @@ SQLite tables: `tasks`, `task_checkpoints`, `memory_items`, `memory_links`,
 `agent_runs`, `skills`, `skill_history`, `skill_files`, `skill_usage`,
 `tool_calls`, `schedules`, `schedule_proposals`, `schedule_tombstones`,
 `schedule_migration_blockers`,
-`integrations`, `approvals`, `approval_grants`, `audit_log`, `events`, `metrics`, `kv`.
+`integrations`, `approvals`, `approval_grants`, `audit_log`, `events`, `metrics`,
+`tool_counters`, `kv`.
 
 ## Provider independence
 

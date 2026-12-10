@@ -24,7 +24,7 @@ from ..models.context import ContextOptimizer
 from ..models.provider import CHARS_PER_TOKEN, estimate_tokens
 from .conversation_scope import current_conversation
 
-TOOL_NAMES = ("context_stats", "token_estimate", "context_preview")
+TOOL_NAMES = ("context_stats", "token_estimate", "context_preview", "context_breakdown")
 
 _TOKEN_METHOD = "characters/4 estimate (not a provider tokenizer count)"
 _CONTEXT_KEYS = ("context", "context_optimizer", "optimizer", "context_service")
@@ -331,8 +331,49 @@ async def context_preview(args: dict[str, Any], ctx: dict[str, Any]) -> dict[str
     }
 
 
+async def context_breakdown(args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
+    """Per-turn input-token breakdown by part over recorded turns.
+
+    Reads the sibling ``context_breakdowns`` table (written once per turn) and
+    returns newest-first rows plus mean/p95 per part. Every number is a
+    characters/4 ESTIMATE of the assembled prompt, never a provider count.
+    """
+    from ..models.breakdown import ContextBreakdownStore, TOKEN_METHOD
+
+    services = _services(ctx)
+    # Validate an injected optimizer the same way the other context tools do,
+    # even though this tool reads stored rows rather than re-optimizing.
+    _optimizer(ctx, services)
+    store = ContextBreakdownStore()
+    conversation_id = _bound_conversation(args, ctx)
+    if conversation_id is None:
+        # Recorded breakdowns are per-conversation; an unbound caller must
+        # never fall back to reading every conversation's rows.
+        raise ValueError(
+            "context_breakdown requires a bound conversation in the tool context "
+            "(ctx['conversation_id'] or ctx['correlation_id'])"
+        )
+    since = str(args.get("since") or "").strip() or None
+    limit = int(args.get("limit", 20))
+    rows = await store.rows(
+        conversation_id=conversation_id, since=since, limit=limit
+    )
+    return {
+        "success": True,
+        "source": "db:context_breakdowns",
+        "conversation_id": conversation_id,
+        "count": len(rows),
+        "turns": [row.as_dict() for row in rows],
+        "aggregate": await store.aggregate(
+            conversation_id=conversation_id, since=since
+        ),
+        "token_method": TOKEN_METHOD,
+        "estimated": True,
+    }
+
+
 def register(registry: Any, services: Any = None) -> list[str]:
-    """Register the three context tools and return their names.
+    """Register the context tools and return their names.
 
     ``services`` is accepted for the standard toolset signature; the concrete
     optimizer and messages are resolved from each call's ``ctx['services']``,
@@ -397,6 +438,26 @@ def register(registry: Any, services: Any = None) -> list[str]:
             ),
             context_preview,
         ),
+        (
+            ToolSpec(
+                name="context_breakdown",
+                description=(
+                    "Per-turn input-token breakdown by prompt part over recorded "
+                    "turns (characters/4 estimate, never a provider count)."
+                ),
+                category="context",
+                risk=RiskLevel.LOW,
+                permissions=["context:read"],
+                input_schema=_schema({
+                    "conversation_id": _CONVERSATION_ID,
+                    "since": {"type": "string", "minLength": 1, "maxLength": 40},
+                    "limit": _LIMIT,
+                }),
+                resource_field="",
+                supports_dry_run=True,
+            ),
+            context_breakdown,
+        ),
     ]
     registered: list[str] = []
     for spec, handler in definitions:
@@ -414,4 +475,5 @@ __all__ = [
     "context_stats",
     "token_estimate",
     "context_preview",
+    "context_breakdown",
 ]

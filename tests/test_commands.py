@@ -473,6 +473,51 @@ async def test_tasks_lifecycle_is_durable(registry, app):
     assert bad_status.status is CommandStatus.ERROR
 
 
+async def test_tasks_blocked_lists_and_continue_requires_reason(registry, app):
+    created = await call(registry, app, "/tasks create stranded work")
+    task_id = created.data["task"]["id"]
+    # Put the row where recovery would leave an interrupted task.
+    from leo.contracts import TaskStatus
+
+    await app.tasks.transition(task_id, TaskStatus.READY)
+    await app.tasks.transition(task_id, TaskStatus.BLOCKED, note="needs a decision")
+
+    blocked = await call(registry, app, "/tasks blocked")
+    assert blocked.status is CommandStatus.OK
+    entry = next(item for item in blocked.data["tasks"] if item["task_id"] == task_id)
+    assert entry["status"] == "blocked"
+    assert entry["attempts"] == 0
+    assert entry["age_seconds"] is not None
+
+    # Continuation is operator-only: a chat principal is refused even with a reason.
+    denied = await call(
+        registry,
+        app,
+        f'/tasks continue {task_id} --reason "operator verified side effects"',
+        principal="user:42",
+        surface="chat",
+    )
+    assert denied.status is CommandStatus.DENIED
+    assert (await db.fetchone("SELECT status FROM tasks WHERE id=?", (task_id,)))["status"] == "blocked"
+
+    # Continuation is explicit: a reason is mandatory, and the slash record is audited.
+    without_reason = await call(registry, app, f"/tasks continue {task_id}")
+    assert without_reason.status is CommandStatus.ERROR
+    continued = await call(
+        registry,
+        app,
+        f'/tasks continue {task_id} --reason "operator verified side effects" --wait',
+    )
+    assert continued.status is CommandStatus.OK
+    row = await db.fetchone("SELECT status, metadata FROM tasks WHERE id=?", (task_id,))
+    assert row["status"] != "blocked"
+    assert "operator verified side effects" in row["metadata"]
+    audit = await db.fetchone(
+        "SELECT actor FROM audit_log WHERE action='slash.tasks.continue' AND resource=?", (task_id,)
+    )
+    assert audit is not None
+
+
 async def test_agents_list_status_and_unknown_delegate(registry, app):
     listed = await call(registry, app, "/agents list")
     assert listed.status is CommandStatus.OK and listed.data["agents"]
@@ -646,6 +691,36 @@ async def test_schedule_cron_loop_toggle_trigger_and_remove(registry, app):
     assert (await db.fetchone("SELECT name FROM schedules WHERE name='nightly'")) is None
     audit = await db.fetchall("SELECT action FROM audit_log WHERE action LIKE 'slash.schedule%'")
     assert audit
+
+
+async def test_schedule_status_reports_the_lease_holder(registry, app):
+    """/schedule status is the operator overview: lease holder and schedules."""
+    free = await call(registry, app, "/schedule status")
+    assert free.status is CommandStatus.OK
+    assert free.data["lease"]["held"] is False
+    assert free.data["lease"]["owner"] is None
+    names = [item["name"] for item in free.data["schedules"]]
+
+    # Status must keep listing the schedules, not only the lease.
+    added = await call(registry, app, "/schedule add status-check 600 write report")
+    assert added.status is CommandStatus.OK
+
+    await app.scheduler.start_lease()
+    try:
+        held = await call(registry, app, "/schedule status")
+        assert held.status is CommandStatus.OK
+        assert held.data["lease"]["held"] is True
+        assert held.data["lease"]["held_by_me"] is True
+        assert "held by this process" in held.message
+        held_names = [item["name"] for item in held.data["schedules"]]
+        assert held_names == [*names, "status-check"]
+        assert f"{len(held_names)} schedules" in held.message
+    finally:
+        await app.scheduler.stop_lease()
+
+    released = await call(registry, app, "/schedule status")
+    assert released.data["lease"]["owner"] is None
+    assert [item["name"] for item in released.data["schedules"]] == [*names, "status-check"]
 
 
 async def test_schedule_remove_retires_pending_runs_and_accepts_the_id(registry, app):

@@ -70,25 +70,28 @@ async def test_full_tool_roster_is_registered_once(app: LeoApp) -> None:
     # speech_tools adds text_to_speech and policy_tools adds policy_list/
     # policy_propose (the model can propose a policy change but never apply it).
     # The remaining rosters are asserted explicitly below.
-    assert len(app.tool_roster) == 36, (
-        "expected the live 36-module tool roster including preview_tools, "
+    assert len(app.tool_roster) == 38, (
+        "expected the live 38-module tool roster including preview_tools, "
         f"http_tools, conversation_tools, edit_tools, vision_tools, "
         f"skill_manage_tools, web_search_tools, transcript_search_tools, "
-        f"goal_tools, speech_tools and policy_tools; got {sorted(app.tool_roster)}"
+        f"goal_tools, speech_tools, policy_tools, service_tools and process_tools; "
+        f"got {sorted(app.tool_roster)}"
     )
     registrars = {key: value for key, value in app.tool_roster.items() if key != "operator_tools"}
-    assert len(registrars) == 35, sorted(registrars)
+    assert len(registrars) == 37, sorted(registrars)
     assert {
         "preview_tools", "http_tools", "conversation_tools", "edit_tools",
         "vision_tools", "memory_propose_tools", "skill_manage_tools",
         "web_search_tools", "goal_tools", "speech_tools", "policy_tools",
-        "artifact_tools", "idea_tools",
+        "artifact_tools", "idea_tools", "service_tools", "process_tools",
     } <= set(registrars)
     # Intentional roster update: 92 advertised non-operator specs -> 96 with
     # the FTS5 transcript search primitive, the three standing-goal tools and
     # speech_tools' text_to_speech, -> 98 with policy_tools' two,
-    # -> 102 with artifact_tools and idea_tools.
-    assert sum(len(value) for value in registrars.values()) == 102
+    # -> 102 with artifact_tools and idea_tools, -> 111 with service_tools'
+    # owner trio, process_tools' bounded process tools and the durable-counter
+    # and config additions.
+    assert sum(len(value) for value in registrars.values()) == 112
     # The operator registrar declares 9 specs, but four of them drive the macOS
     # desktop through osascript/screencapture/pbcopy and are only registered on
     # darwin - on any other platform they would be advertised and then fail at
@@ -97,7 +100,7 @@ async def test_full_tool_roster_is_registered_once(app: LeoApp) -> None:
     # computer tools can actually run.
     operator_specs = 9 if sys.platform == "darwin" else 5
     assert len(app.tool_roster["operator_tools"]) == operator_specs
-    assert len(names) == 111 + operator_specs
+    assert len(names) == 121 + operator_specs
     assert "json_query" not in names  # operator/offline only, never model-callable
     assert all(app.tool_roster.values())
     for roster_names in app.tool_roster.values():
@@ -314,6 +317,8 @@ async def test_every_toolset_executes_through_real_executor(
         ("policy_tools", "policy_list", {}),
         ("artifact_tools", "artifact_list", {}),
         ("idea_tools", "idea_list", {}),
+        ("service_tools", "service_status", {}),
+        ("process_tools", "process_status", {}),
     ]
     assert {module for module, _, _ in calls} == set(app.tool_roster)
     # model_add is HIGH risk: exercise its real write path with the gate
@@ -336,7 +341,7 @@ async def test_every_toolset_executes_through_real_executor(
         outputs[module] = result.output
         seen_modules.add(module)
     app.settings.security.high_risk_requires_approval = high_risk_backup
-    assert len(seen_modules) == 36
+    assert len(seen_modules) == 38
     # The added toolsets really ran: a value decoded from the fetched HTTP
     # response, the process-local preview table's close handler, and a real
     # page read from the seeded durable conversation.

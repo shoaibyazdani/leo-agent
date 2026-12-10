@@ -486,6 +486,10 @@ class ContextConfig(BaseModel):
     max_message_chars: int = Field(default=12_000, ge=0)
     tool_output_chars: int = Field(default=2_000, ge=0)
     max_memories: int = Field(default=5, ge=0)
+    # Global default for automatic memory recall. A per-request flag or a
+    # per-conversation setting overrides it; ``false`` skips recall everywhere
+    # without deleting anything.
+    recall_enabled: bool = True
     compact: bool = True
     min_memory_score: float = Field(default=0.0, ge=0.0)
     protect_head_messages: int = Field(default=2, ge=0, le=50)
@@ -604,6 +608,15 @@ class StorageConfig(BaseModel):
     # Old tool output is data, not conversation: cap it after this window.
     tool_content_days: int = Field(default=30, ge=1, le=3650)
     tool_content_chars: int = Field(default=4_000, ge=500, le=100_000)
+    # The newest turns stay verbatim regardless of age: a session being read
+    # right now must never lose the tool results it is about to reuse.
+    tool_keep_recent_turns: int = Field(default=40, ge=0, le=10_000)
+    # model_usage is a counter, not evidence; 0 keeps it forever.
+    usage_days: int = Field(default=365, ge=0, le=36_500)
+
+    # Per-turn token breakdowns are one small row per turn; keep the newest
+    # rows and drop the rest so the table stays bounded.
+    context_breakdown_rows: int = Field(default=20_000, ge=100, le=1_000_000)
 
 
 class ArtifactsConfig(BaseModel):
@@ -817,6 +830,10 @@ class AutomationConfig(BaseModel):
     recovery_on_startup: bool = True
     max_concurrent_tasks: int = 4
     default_task_timeout_seconds: int = 3600
+    # One scheduler per database by default. When another process holds the
+    # scheduler lease, ``False`` keeps the brain (gateway, outbox, dashboard)
+    # running without scheduling; ``True`` refuses to start at all.
+    require_lease: bool = False
     # Conditional scheduling guidance only. ``off`` removes the hint without
     # changing any tool, card or grant; ``create`` is an opt-in for a later
     # evaluation campaign and never bypasses consent.
@@ -1337,8 +1354,8 @@ class Settings(BaseModel):
             ],
             "context": [
                 "max_message_chars", "tool_output_chars", "max_memories", "compact",
-                "min_memory_score", "protect_head_messages", "protect_head_tokens",
-                "protect_tail_messages", "protect_tail_tokens",
+                "recall_enabled", "min_memory_score", "protect_head_messages",
+                "protect_head_tokens", "protect_tail_messages", "protect_tail_tokens",
             ],
             "stall_guard": ["enabled", "max_nudges", "max_reply_chars", "tail_chars"],
             "updates": ["channel", "auto_check", "check_interval_hours"],
