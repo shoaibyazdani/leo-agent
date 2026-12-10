@@ -190,17 +190,29 @@ def _printable(text: str) -> str:
     )
 
 
-def _numbered(prompt: str, options: Sequence[str], index: int) -> str:
-    """Fallback for non-interactive terminals: type a number or the value."""
+def _numbered(
+    prompt: str, options: Sequence[str], index: int | None
+) -> str:
+    """Fallback for non-interactive terminals: type a number or the value.
+
+    ``index`` is None when the caller gave no default: an empty answer then
+    re-asks instead of silently selecting the first option.
+    """
     print(_printable(prompt))
     for number, option in enumerate(options, start=1):
         print(f"  {number}. {_printable(option)}")
     while True:
+        hint = f" [{index + 1}]" if index is not None else ""
         try:
-            answer = input(f"Select 1-{len(options)} [{index + 1}]: ").strip()
+            answer = input(f"Select 1-{len(options)}{hint}: ").strip()
         except EOFError:
+            if index is None:
+                raise
             return options[index]
         if not answer:
+            if index is None:
+                print(f"Choose 1-{len(options)}.")
+                continue
             return options[index]
         if answer.isdigit() and 1 <= int(answer) <= len(options):
             return options[int(answer) - 1]
@@ -215,22 +227,30 @@ def select(
     default: str | None = None,
     *,
     visible: int = _MAX_VISIBLE,
+    allow_default: bool = True,
 ) -> str:
     """Pick one option with Up/Down (or j/k), Home/End and Enter.
 
     Escape or q cancels back to the default. Returns the chosen string.
+    With ``allow_default=False`` there is no implicit choice: Enter does
+    nothing until the operator moves the selection, so a keyed follow-up
+    prompt can never fire for a provider nobody picked.
     """
     items = [str(item) for item in options]
     if not items:
         raise ValueError("select needs at least one option")
     index = items.index(default) if default in items else 0
+    if not allow_default:
+        default = None
+        index = -1  # nothing highlighted until the operator moves
     if not interactive() or not _enable_windows_vt():
-        return _numbered(prompt, items, index)
+        return _numbered(prompt, items, index if index >= 0 else None)
 
     size = max(1, min(int(visible), len(items)))
 
     def bounds() -> tuple[int, int]:
-        start = max(0, min(index - size // 2, len(items) - size))
+        anchor = index if index >= 0 else 0
+        start = max(0, min(anchor - size // 2, len(items) - size))
         return start, start + size
 
     def render(first: bool) -> None:
@@ -251,19 +271,21 @@ def select(
         while True:
             key = _read_key()
             if key in ("up", "k"):
-                index = (index - 1) % len(items)
+                index = (len(items) - 1) if index <= 0 else index - 1
             elif key in ("down", "j"):
-                index = (index + 1) % len(items)
+                index = 0 if index < 0 else (index + 1) % len(items)
             elif key == "home":
                 index = 0
             elif key == "end":
                 index = len(items) - 1
             elif key == "enter":
-                break
+                if index >= 0:
+                    break
             elif key in ("escape", "q"):
                 if default in items:
                     index = items.index(default)
-                break
+                if index >= 0:
+                    break
             else:
                 continue
             render(first=False)
@@ -273,8 +295,9 @@ def select(
         sys.stdout.write(f"\x1b[{size + 1}A")
         for _ in range(size + 1):
             sys.stdout.write("\r\x1b[2K\n")
+        chosen = items[index] if index >= 0 else ""
         sys.stdout.write(
-            f"\x1b[{size + 1}A\r\x1b[2K{_printable(prompt)}: {_printable(items[index])}\n"
+            f"\x1b[{size + 1}A\r\x1b[2K{_printable(prompt)}: {_printable(chosen)}\n"
         )
         sys.stdout.flush()
     return items[index]

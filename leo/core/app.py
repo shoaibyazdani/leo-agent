@@ -2246,21 +2246,56 @@ class LeoApp:
         attachment_id = record.get("id") if isinstance(record, dict) else None
         return str(attachment_id) if attachment_id else None
 
-    async def _channel_interrupt(self, conversation_id: str, text: str) -> None:
+    async def _channel_interrupt(
+        self, conversation_id: str, text: str, payload: Mapping[str, Any] | None = None
+    ) -> bool:
         """Handle an interrupt-class command that arrived on a channel.
 
-        Called by the gateway at admission time (out of band from the serial
-        outbox), so ``/stop`` reaches the running turn instead of waiting behind
-        it. The admitted message still becomes a normal outbox row afterwards, so
-        the user gets the usual "Stopping" acknowledgement.
+        Called by the gateway at admission time, out of band from the serial
+        outbox. Returns True when the command is fully handled here, so the
+        gateway retires its queued row instead of running it after the turn.
+
+        Only a stop command ends the live turn. Anything else (``/steer``) has
+        the same inline effect the TUI gets by dispatching a busy command: the
+        correction is queued durably and the running turn claims it at its next
+        model boundary, without touching its in-flight tool calls.
         """
-        await self.request_turn_stop(conversation_id, requested_by="channel:stop")
-        await self.events.emit(
-            "chat.stop_requested",
-            conversation_id=conversation_id,
-            channel="gateway",
-            command=str(text or "")[:80],
-        )
+        from ..commands import parse
+
+        parsed = parse(text)
+        spec = None
+        if parsed is not None and not parsed.error and parsed.name:
+            spec, _ = self.commands.resolve(parsed.name)
+        if spec is None:
+            return False
+        if spec.name == "stop":
+            await self.request_turn_stop(conversation_id, requested_by="channel:stop")
+            await self.events.emit(
+                "chat.stop_requested",
+                conversation_id=conversation_id,
+                channel="gateway",
+                command=str(text or "")[:80],
+            )
+            return False
+        if spec.name == "steer":
+            correction = " ".join(str(part) for part in parsed.argv).strip()
+            if not correction:
+                return False
+            from ..gateway.steer import enqueue_steer
+
+            steer_id = await enqueue_steer(
+                conversation_id,
+                correction,
+                metadata={
+                    "source": "channel-interrupt",
+                    "channel": str((payload or {}).get("channel") or ""),
+                },
+            )
+            await self.events.emit(
+                "chat.steer", conversation_id=conversation_id, steer_id=steer_id
+            )
+            return True
+        return False
 
     def _live_reporter(self, channel: str) -> ProgressReporter | None:
         """A per-turn reporter that owns the answer text, when configured.
@@ -2486,6 +2521,7 @@ class LeoApp:
         # A configured chat channel streams the answer into the same card that
         # shows the work. Everything else keeps the blocking ask path.
         live_reporter = self._live_reporter(channel)
+        from ..agents.profile import AgentPausedError
         turn_kwargs: dict[str, Any] = {
             "channel": channel,
             "subject": str(subject),
@@ -2502,17 +2538,23 @@ class LeoApp:
         }
         with presenting_cards_via(card_presenter):
             if live_reporter is None:
-                answer = await self.ask(
-                    text + reply_context,
-                    reply_to=payload.get("reply_ref"),
-                    **turn_kwargs,
-                )
+                try:
+                    answer = await self.ask(
+                        text + reply_context,
+                        reply_to=payload.get("reply_ref"),
+                        **turn_kwargs,
+                    )
+                except AgentPausedError:
+                    answer = self._paused_reply(payload)
             else:
-                answer = await self._ask_streamed_reply(
-                    text + reply_context,
-                    reporter=live_reporter,
-                    **turn_kwargs,
-                )
+                try:
+                    answer = await self._ask_streamed_reply(
+                        text + reply_context,
+                        reporter=live_reporter,
+                        **turn_kwargs,
+                    )
+                except AgentPausedError:
+                    answer = self._paused_reply(payload)
         # The outbox id is the stable idempotency key: a retried drain can
         # replay the same external send without delivering it twice.
         idempotency_key = payload.get("idempotency_key") or payload.get("outbox_id")
@@ -2560,6 +2602,25 @@ class LeoApp:
             "status": "sent", "success": True, "delivered": True,
             "duplicate": bool(sent.get("duplicate", False)) if isinstance(sent, dict) else False,
             "conversation_id": answer.get("conversation_id"), "send": sent,
+        }
+
+    @staticmethod
+    def _paused_reply(payload: Mapping[str, Any]) -> dict[str, Any]:
+        """A delivered refusal for a turn refused by the pause lifecycle.
+
+        A paused agent is an operator state, not a broken transport: answer
+        the inbound message so the channel shows why nothing ran instead of
+        retrying the row into silence.
+        """
+        return {
+            "conversation_id": str(payload.get("conversation_id") or ""),
+            "content": (
+                "I'm paused, so I didn't run that. Resume me from the "
+                "dashboard (POST /agent/profile/resume) and send it again."
+            ),
+            "status": "paused",
+            "tool_results": [],
+            "tool_calls_pending": [],
         }
 
     # ---- public operations -------------------------------------------------

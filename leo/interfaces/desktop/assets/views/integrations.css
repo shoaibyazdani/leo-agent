@@ -1,16 +1,19 @@
-/* Integrations view - connected channels and the enable catalog. */
+/* Integrations view - connected channels and the enable catalog.
+ *
+ * Layout only: the page frame (padding, max width) comes from .view-body, so
+ * this file does not repeat it. All colours are semantic tokens. */
 
 .integrations {
   display: flex;
   flex-direction: column;
-  gap: var(--space-lg, var(--l-space-6));
-  padding: var(--l-space-6);
-  max-width: 1100px;
+  gap: var(--l-space-3);
 }
 
 .integrations__tabs {
   align-self: flex-start;
 }
+
+/* ---- Notice (enable / disable feedback) ---- */
 
 .integrations__notice {
   margin: 0;
@@ -19,9 +22,6 @@
   font: var(--font-subhead);
   background: var(--color-info-soft);
   color: var(--color-text);
-}
-.integrations__notice:empty {
-  display: none;
 }
 .integrations__notice--success {
   background: var(--color-success-soft);
@@ -33,19 +33,7 @@
   background: var(--color-warning-soft);
 }
 
-.integrations__section {
-  display: flex;
-  flex-direction: column;
-  gap: var(--l-space-3);
-}
-
-.integrations__heading {
-  margin: 0;
-  font: var(--font-subhead);
-  color: var(--color-text-secondary);
-  text-transform: uppercase;
-  letter-spacing: 0.06em;
-}
+/* ---- Channel grids ---- */
 
 .integrations__grid {
   display: grid;
@@ -84,6 +72,8 @@
   font: var(--font-footnote);
 }
 
+/* ---- Metadata list ---- */
+
 .integrations__meta {
   display: grid;
   grid-template-columns: max-content 1fr;
@@ -107,28 +97,43 @@
   gap: var(--l-space-2);
 }
 
+/* ---- Per-card result line (verify outcome) ---- */
+
 .integrations__result {
   margin: 0;
   min-height: 1.2em;
   font: var(--font-footnote);
   color: var(--color-text-secondary);
 }
-.integrations__result[data-tone="success"] {
+.integrations__result[data-tone='success'] {
   color: var(--color-success);
 }
-.integrations__result[data-tone="warning"] {
+.integrations__result[data-tone='warning'] {
   color: var(--color-warning);
 }
-.integrations__result[data-tone="danger"] {
+.integrations__result[data-tone='danger'] {
   color: var(--color-danger);
 }
 
-.integrations__skeleton {
+/* Loading placeholder: one card-sized block per row. */
+.integrations__skeleton-stack .skeleton {
   height: 132px;
   border-radius: var(--radius-card);
 }
 
 /* ---- Enable sheet ---- */
+
+/* The overlay takes no pointer events itself; the scrim and the sheet do, so
+ * the page behind the scrim still scrolls only where the sheet is not. */
+.integrations__overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 70;
+  pointer-events: none;
+}
+.integrations__overlay > * {
+  pointer-events: auto;
+}
 
 .integrations__sheet {
   position: fixed;
@@ -138,7 +143,7 @@
   height: fit-content;
   max-height: calc(100vh - 96px);
   overflow: auto;
-  z-index: 30;
+  z-index: 71;
   display: flex;
   flex-direction: column;
   gap: var(--l-space-4);
@@ -170,4 +175,11 @@
 .integrations__sheet-foot {
   display: flex;
   justify-content: flex-end;
+}
+
+/* Reduce Motion: the sheet still appears, without the pop. */
+@media (prefers-reduced-motion: reduce) {
+  .integrations__sheet {
+    animation: none;
+  }
 }
