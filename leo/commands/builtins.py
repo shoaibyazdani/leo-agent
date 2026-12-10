@@ -22,7 +22,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable, Mapping
 
-from .. import db
+from .. import db, maintenance
 from ..config import Settings
 from ..contracts import MemoryCategory, MemoryKind, RiskLevel, ToolCall, new_id, utcnow
 from ..security.permissions import ApprovalRequired
@@ -385,6 +385,12 @@ def _model_picker(
         nav.append({"text": "Next \u2192", "callback_data": f"mdl:pg:{page + 1}"})
     if nav:
         rows.append(nav)
+    # Cancel is always last and always present: a picker left open holds the
+    # operator's attention until it is dismissed, and there was no way to
+    # dismiss it without choosing a model. The token is one no model button
+    # can produce (a model's payload is always "mdl:<name>"), so a provider
+    # literally named "close" stays selectable.
+    rows.append([{"text": "\u2716 Cancel", "callback_data": "mdl:__cancel__"}])
     return {"inline_keyboard": rows}
 
 
@@ -1861,6 +1867,44 @@ async def stop_command(ctx: CommandContext) -> CommandResult:
     )
 
 
+async def steer_command(ctx: CommandContext) -> CommandResult:
+    """Queue an operator correction for the turn running in this conversation.
+
+    The correction is durable, so it crosses processes: the running turn claims
+    it atomically before its next model call. This never stops the turn and
+    never touches its in-flight tool calls.
+    """
+    text = ctx.rest().strip()
+    if not text:
+        raise ValueError("usage: /steer <text>")
+    conversation_id = ctx.conversation_id
+    if not conversation_id:
+        raise ValueError("/steer needs a conversation_id in the command context")
+    from ..gateway.steer import enqueue_steer
+
+    steer_id = await enqueue_steer(
+        conversation_id,
+        text,
+        metadata={
+            "source": "slash",
+            "channel": ctx.channel,
+            "principal": ctx.principal,
+        },
+    )
+    await _audit(
+        ctx, "slash.steer", conversation_id,
+        "operator correction queued for the live turn",
+        metadata={"steer_id": steer_id},
+    )
+    await _emit(ctx.app, "chat.steer", conversation_id=conversation_id,
+                steer_id=steer_id)
+    return _summary(
+        ctx, "steer",
+        f"Steer queued ({steer_id}); it lands at the next model step.",
+        {"steer_id": steer_id, "conversation_id": conversation_id},
+    )
+
+
 async def diff_command(ctx: CommandContext) -> CommandResult:
     staged = False
     stat = False
@@ -2628,6 +2672,34 @@ async def memory_command(ctx: CommandContext) -> CommandResult:
             f"{counts['skipped']} already present or too short",
             counts,
         )
+    if sub in ("recall-enabled", "recall_enabled", "auto-recall", "auto_recall"):
+        # Per-conversation recall setting. It only affects recall for this
+        # chat; no memory is deleted and the global default is untouched.
+        action = ctx.argv[1].lower() if len(ctx.argv) > 1 else "status"
+        state = getattr(ctx.app, "recall_state", None)
+        if state is None:
+            raise ValueError("memory recall state is not available in this runtime")
+        decision = await ctx.app._recall_decision(None, ctx.conversation_id)
+        if action in ("on", "enable", "enabled", "true"):
+            await state.set(ctx.conversation_id, True)
+            decision = await ctx.app._recall_decision(None, ctx.conversation_id)
+            await _audit(ctx, "slash.memory.recall", "on", "enabled recall for this conversation")
+        elif action in ("off", "disable", "disabled", "false"):
+            await state.set(ctx.conversation_id, False)
+            decision = await ctx.app._recall_decision(None, ctx.conversation_id)
+            await _audit(ctx, "slash.memory.recall", "off", "disabled recall for this conversation")
+        elif action in ("clear", "reset", "default"):
+            await state.set(ctx.conversation_id, None)
+            decision = await ctx.app._recall_decision(None, ctx.conversation_id)
+            await _audit(ctx, "slash.memory.recall", "clear", "cleared the conversation recall setting")
+        elif action not in ("status", "show"):
+            raise ValueError("usage: /memory recall-enabled [on|off|clear|status]")
+        verb = "on" if decision["enabled"] else "off"
+        return _summary(
+            ctx, "memory",
+            f"Memory recall is {verb} (source: {decision.get('source')})",
+            {"recall": decision},
+        )
     if sub == "add":
         words, options = _kv(ctx.argv[1:])
         # Option values are consumed by ctx.option separately; remove them from
@@ -2675,7 +2747,10 @@ async def memory_command(ctx: CommandContext) -> CommandResult:
                      risk=RiskLevel.HIGH)
         await _emit(ctx.app, "slash.memory.forgotten", memory_id=memory_id, actor=ctx.actor)
         return _summary(ctx, "memory", f"Forgot memory {memory_id}", {"memory_id": memory_id, "deleted": True})
-    raise ValueError(f"unknown /memory subcommand {sub!r}; try list, search, get, add, forget")
+    raise ValueError(
+        f"unknown /memory subcommand {sub!r}; try list, search, get, add, forget, "
+        "recall-enabled"
+    )
 
 
 async def remember_command(ctx: CommandContext) -> CommandResult:
@@ -2741,7 +2816,44 @@ async def tasks_command(ctx: CommandContext) -> CommandResult:
         await _audit(ctx, "slash.tasks.run", task_id, "task run via slash")
         return _summary(ctx, "tasks", f"Task {task_id}: {finished.status.value}",
                         {"task": _dump(finished)})
-    raise ValueError(f"unknown /tasks subcommand {sub!r}; try list, create, status, cancel, run")
+    if sub in ("blocked", "ready", "needs-attention"):
+        limit = _token_limit(ctx)
+        entries = await tasks.blocked_tasks(limit=limit)
+        return _summary(
+            ctx, "tasks", f"{len(entries)} blocked/ready tasks", {"tasks": entries, "limit": limit}
+        )
+    if sub in ("continue", "resume", "retry"):
+        # Resuming a recovered task can replay side effects: operators only.
+        if not _operator(ctx):
+            return CommandResult.denied(
+                "tasks", "only an operator may continue a recovered task"
+            )
+        task_id = ctx.require(1, "task id")
+        reason = (ctx.option("--reason") or "").strip()
+        if not reason:
+            raise ValueError("usage: /tasks continue <id> --reason <why> [--wait]")
+        worker = await tasks.resolve_worker(task_id)
+        if worker is None:
+            return CommandResult.unsupported(
+                "tasks", f"No worker registered for task {task_id}; continuation never replays implicitly."
+            )
+        finished = await tasks.continue_task(
+            task_id,
+            actor=ctx.actor,
+            reason=reason,
+            worker=worker,
+            wait=ctx.has_flag("--wait"),
+        )
+        await _audit(
+            ctx, "slash.tasks.continue", task_id, reason,
+            risk=RiskLevel.MEDIUM,
+            metadata={"status": finished.status.value, "wait": ctx.has_flag("--wait")},
+        )
+        return _summary(ctx, "tasks", f"Task {task_id}: {finished.status.value}",
+                        {"task": _dump(finished)})
+    raise ValueError(
+        f"unknown /tasks subcommand {sub!r}; try list, blocked, create, status, cancel, run, continue"
+    )
 
 
 async def goal_command(ctx: CommandContext) -> CommandResult:
@@ -2834,6 +2946,88 @@ def _goal_line(goal: Any) -> str:
         f"tokens {goal.tokens_used}/{goal.token_budget}"
         + (f", {len(goal.criteria)} criteria" if goal.criteria else "")
         + ")"
+    )
+
+
+async def goals_command(ctx: CommandContext) -> CommandResult:
+    """Manage the operator's global standing-goal list and plan view.
+
+    ``/goal`` is one conversation's goal; ``/goals`` addresses the operator list
+    by id. It never starts a turn: ``judge`` records progress in place, and the
+    continuation story is reported with the result instead of being implied.
+    """
+    goals = _require_service(ctx, "goals")
+    sub = ctx.argv[0].lower() if ctx.argv else "list"
+    continuation = (
+        "manual: judge records progress in place; no turn is enqueued"
+    )
+    if sub in ("list", "ls"):
+        status = ctx.option("--status")
+        records = await goals.list(
+            scope="operator", status=status, limit=_token_limit(ctx)
+        )
+        lines = "\n".join(
+            f"{goal.id} [{getattr(goal.status, 'value', goal.status)}] {goal.text}"
+            for goal in records
+        )
+        message = f"{len(records)} operator goals" + (f"\n{lines}" if lines else "")
+        return _summary(ctx, "goals", message, {
+            "goals": [_dump(goal) for goal in records],
+            "continuation": continuation,
+        })
+    if sub in ("show", "get", "status"):
+        goal_id = ctx.require(1, "goal id")
+        goal = await goals.get(goal_id)
+        if goal is None:
+            raise ValueError(f"unknown goal: {goal_id}")
+        scope = getattr(goal.scope, "value", goal.scope)
+        plan = "\n".join(
+            f"{index}. {item}" for index, item in enumerate(goal.criteria, start=1)
+        ) or "(no plan steps)"
+        return _summary(
+            ctx, "goals",
+            f"{_goal_line(goal)}\nscope: {scope}\nplan:\n{plan}\ncontinuation: {continuation}",
+            {"goal": _dump(goal), "plan": list(goal.criteria),
+             "continuation": continuation},
+        )
+    if sub in ("new", "create", "add"):
+        text = ctx.rest(1).strip()
+        if not text:
+            raise ValueError("usage: /goals new <text>")
+        goal = await goals.create_operator(
+            text,
+            metadata={
+                "channel": ctx.channel, "surface": ctx.surface,
+                "created_by": "slash",
+            },
+        )
+        await _audit(ctx, "slash.goals.create", goal.id, "operator goal created via slash")
+        return _summary(ctx, "goals", _goal_line(goal), {"goal": _dump(goal)})
+    if sub in ("pause", "resume", "complete"):
+        goal_id = ctx.require(1, "goal id")
+        if sub == "pause":
+            goal = await goals.pause_goal(goal_id)
+        elif sub == "resume":
+            goal = await goals.resume_goal(goal_id)
+        else:
+            goal = await goals.complete_goal(goal_id)
+        await _audit(ctx, f"slash.goals.{sub}", goal.id, f"operator goal {sub} via slash")
+        return _summary(ctx, "goals", f"{sub}: {goal.text}", {"goal": _dump(goal)})
+    if sub == "judge":
+        goal_id = ctx.require(1, "goal id")
+        decision = await goals.judge_goal(goal_id, transcript=ctx.rest(2).strip())
+        goal = await goals.get(goal_id)
+        await _audit(ctx, "slash.goals.judge", goal_id, "operator goal judged via slash")
+        return _summary(
+            ctx, "goals",
+            f"done={decision.done} confidence={decision.confidence:.2f}: "
+            f"{decision.reason}",
+            {"goal": _dump(goal), "decision": _dump(decision),
+             "continuation": continuation},
+        )
+    raise ValueError(
+        "usage: /goals [list|show <id>|new <text>|pause <id>|resume <id>|"
+        "complete <id>|judge <id> [transcript]]"
     )
 
 
@@ -3067,6 +3261,61 @@ async def insights_command(ctx: CommandContext) -> CommandResult:
     return _summary(ctx, "insights", f"{len(usage)} model calls, {len(tasks)} tasks", data)
 
 
+async def maintenance_command(ctx: CommandContext) -> CommandResult:
+    """/maintenance [status|retention]: durable-state housekeeping.
+
+    ``retention`` runs the same pruning the nightly schedule runs and reports
+    the counts per table; ``status`` only reports the configured windows and
+    current table sizes, so inspecting never deletes anything.
+    """
+    sub = ctx.argv[0].lower() if ctx.argv else "status"
+    settings = getattr(ctx.app, "settings", Settings())
+    cfg = settings.storage
+    if sub in ("status", "show"):
+        sizes: dict[str, int] = {}
+        for table in ("events", "event_deliveries", "event_outbox", "tasks", "messages", "model_usage"):
+            try:
+                row = await db.fetchone(f"SELECT COUNT(*) AS n FROM {table}")  # noqa: S608 - fixed names
+            except Exception:  # noqa: BLE001 - a missing table is simply zero
+                row = None
+            sizes[table] = int(row["n"] or 0) if row is not None else 0
+        data = {
+            "policy": {
+                "event_days": cfg.event_days,
+                "delivery_days": cfg.delivery_days,
+                "task_days": cfg.task_days,
+                "task_payload_chars": cfg.task_payload_chars,
+                "tool_content_days": cfg.tool_content_days,
+                "tool_content_chars": cfg.tool_content_chars,
+                "tool_keep_recent_turns": cfg.tool_keep_recent_turns,
+                "usage_days": cfg.usage_days,
+                "scheduled": bool(cfg.retention_enabled),
+                "cron": cfg.retention_cron,
+            },
+            "rows": sizes,
+        }
+        return _summary(
+            ctx, "maintenance",
+            f"Retention: events>{cfg.event_days}d, deliveries>{cfg.delivery_days}d, "
+            f"terminal tasks>{cfg.task_days}d, tool output>{cfg.tool_content_days}d "
+            f"(keeping {cfg.tool_keep_recent_turns} recent turns). "
+            f"{sum(sizes.values())} rows stored. Run /maintenance retention to prune.",
+            data,
+        )
+    if sub not in ("retention", "prune", "run"):
+        raise ValueError("usage: /maintenance [status|retention]")
+    report = await maintenance.run_retention(settings)
+    counts = report.as_dict()
+    message = (
+        "Retention pruned "
+        f"{counts['events']} events, {counts['deliveries']} deliveries, "
+        f"{counts['outbox']} outbox rows, {counts['usage']} usage rows; "
+        f"compacted {counts['tasks']} tasks and {counts['messages']} tool rows. "
+        f"~{report.reclaimed_bytes} bytes reclaimable (VACUUM is not run live)."
+    )
+    return _summary(ctx, "maintenance", message, counts)
+
+
 # ---------------------------------------------------------------------------
 # scheduling and channels
 
@@ -3084,6 +3333,31 @@ async def schedule_command(ctx: CommandContext) -> CommandResult:
     if sub in ("list", "ls"):
         items = await scheduler.list_schedules()
         return _summary(ctx, "schedule", f"{len(items)} schedules", {"schedules": items})
+    if sub in ("status", "lease", "lock"):
+        # Which scheduler owns this database, plus the schedules it would
+        # fire: status is the operator overview, not only the lease. A stale
+        # lease is reported as reclaimable rather than as a live holder.
+        lease = await scheduler.lease.status()
+        items = await scheduler.list_schedules()
+        if lease["owner"] is None:
+            message = "scheduler lease: free (no scheduler has claimed this database)"
+        elif lease["held"]:
+            who = "this process" if lease["held_by_me"] else lease["owner"]
+            message = (
+                f"scheduler lease: held by {who} "
+                f"({lease['expires_in_seconds']:.0f}s left)"
+            )
+        else:
+            message = (
+                f"scheduler lease: stale lease from {lease['owner']} "
+                "(reclaimable on the next scheduler start)"
+            )
+        return _summary(
+            ctx,
+            "schedule",
+            f"{message}; {len(items)} schedules",
+            {"lease": lease, "schedules": items},
+        )
     if sub in ("add", "create", "interval"):
         name = _schedule_name(ctx)
         seconds = ctx.require(2, "interval seconds")
@@ -3145,7 +3419,65 @@ async def schedule_command(ctx: CommandContext) -> CommandResult:
             f"Removed schedule {name} and retired its pending runs",
             {"deleted": name, **retired},
         )
-    raise ValueError(f"unknown /schedule subcommand {sub!r}; try list, add, cron, enable, disable, run, remove")
+    raise ValueError(
+        f"unknown /schedule subcommand {sub!r}; try list, status, add, cron, "
+        "enable, disable, run, remove"
+    )
+
+
+async def briefing_command(ctx: CommandContext) -> CommandResult:
+    """Create an opt-in briefing through the ordinary schedule consent path."""
+    from ..schedules.briefing import BriefingError, BriefingRequest, briefing_create_arguments
+
+    sub = ctx.argv[0].lower() if ctx.argv else "help"
+    usage = (
+        "usage: /briefing create --sources <urls/paths/topics> "
+        "[--cadence daily|weekdays|weekly|hourly] [--at 08:00] "
+        "[--deliver home] [--name brief] [--prompt text] [--timezone tz] [--important]"
+    )
+    if sub in ("help", "usage"):
+        return _summary(ctx, "briefing", usage, {})
+    if sub not in ("create", "add", "new"):
+        raise ValueError(usage)
+    raw_sources = ctx.option("--sources", "--source", "-s")
+    if not raw_sources:
+        raise ValueError(usage)
+    try:
+        arguments = briefing_create_arguments(
+            BriefingRequest(
+                sources=raw_sources,
+                cadence=ctx.option("--cadence", default="daily") or "daily",
+                at=ctx.option("--at", default="08:00") or "08:00",
+                deliver=ctx.option("--deliver"),
+                name=ctx.option("--name"),
+                prompt=ctx.option("--prompt"),
+                important=ctx.has_flag("--important"),
+                timezone=ctx.option("--timezone"),
+            )
+        )
+    except BriefingError as exc:
+        raise ValueError(f"{exc.message} ({exc.code})") from None
+    service = _require_service(ctx, "schedule_service")
+    outcome = await service.create(
+        arguments, actor=ctx.actor, operator=_operator(ctx)
+    )
+    await _audit(
+        ctx,
+        "slash.briefing.create",
+        str(arguments.get("name") or "briefing"),
+        "briefing requested through the schedule consent path",
+        metadata={
+            "schedule_id": outcome.get("schedule_id"),
+            "status": outcome.get("status"),
+            "sources": arguments["briefing"]["sources"],
+        },
+    )
+    return _summary(
+        ctx,
+        "briefing",
+        str(outcome.get("message") or "Briefing requested"),
+        {"outcome": outcome, "arguments": arguments},
+    )
 
 
 async def loop_command(ctx: CommandContext) -> CommandResult:
@@ -3314,8 +3646,6 @@ UNAVAILABLE: tuple[tuple[str, tuple[str, ...], str, str, str], ...] = (
      "No message-level fork or rewind primitive exists in LEO."),
     ("branch", ("fork",), "[--here] [name]", "Branch or fork the current conversation",
      "LEO can create a new conversation (/new) but cannot copy an existing transcript into a branch."),
-    ("steer", ("tell", "s"), "<prompt>", "Inject guidance into a running turn",
-     "Mid-turn text injection is not supported; /stop ends the live turn at its next step."),
     ("queue", ("q",), "<prompt>|list|rm N|clear", "Queue prompts for later turns",
      "LEO has no shared prompt queue; tasks are durable objectives (/tasks create)."),
     ("bg", ("background",), "<prompt>", "Run a prompt in a background session",
@@ -3587,6 +3917,14 @@ def register_builtins(registry: CommandRegistry | None = None) -> CommandRegistr
         risk=RiskLevel.MEDIUM, busy_policy="interrupt",
     ))
     registry.register(_spec(
+        "steer", "Queue guidance for the turn running in this conversation",
+        steer_command, aliases=("tell", "s"), args_hint="<text>", category="session",
+        min_args=1,
+        # "interrupt" means "dispatch inline while a turn is live", not "stop
+        # it": the handler only queues a correction the live turn claims.
+        busy_policy="interrupt",
+    ))
+    registry.register(_spec(
         "diff", "Read workspace git changes through the audited git_diff tool",
         diff_command, args_hint="[--staged] [--stat] [path]", category="development",
     ))
@@ -3630,8 +3968,9 @@ def register_builtins(registry: CommandRegistry | None = None) -> CommandRegistr
 
     # -- memory --------------------------------------------------------------
     registry.register(_spec(
-        "memory", "List, search, get, add or forget durable memories",
-        memory_command, args_hint="[list|search <q>|get <id>|add <text>|forget <id>]",
+        "memory", "List, search, get, add or forget durable memories; toggle recall",
+        memory_command,
+        args_hint="[list|search <q>|get <id>|add <text>|forget <id>|recall-enabled on|off|clear]",
         args=(ArgumentSpec("subcommand", "memory operation", variadic=True),),
         category="memory", risk=RiskLevel.MEDIUM,
     ))
@@ -3644,7 +3983,7 @@ def register_builtins(registry: CommandRegistry | None = None) -> CommandRegistr
     # -- tasks, agents, tools ------------------------------------------------
     registry.register(_spec(
         "tasks", "List, create, inspect, cancel or run durable tasks",
-        tasks_command, aliases=("task",), args_hint="[list|create <objective>|status <id>|cancel <id>|run <id>]",
+        tasks_command, aliases=("task",), args_hint="[list|blocked|create <objective>|status <id>|cancel <id>|run <id>|continue <id> --reason <why>]",
         category="tasks",
     ))
     registry.register(_spec(
@@ -3666,6 +4005,12 @@ def register_builtins(registry: CommandRegistry | None = None) -> CommandRegistr
         "subgoal", "Add, list, remove or clear acceptance criteria on the active goal",
         subgoal_command, args_hint="[text|remove N|clear]", category="goals",
         risk=RiskLevel.MEDIUM,
+    ))
+    registry.register(_spec(
+        "goals", "List, inspect, create or control operator-scoped standing goals",
+        goals_command,
+        args_hint="[list|show <id>|new <text>|pause <id>|resume <id>|complete <id>|judge <id>]",
+        category="goals", risk=RiskLevel.MEDIUM,
     ))
 
     # -- approvals (trusted operator only) ----------------------------------
@@ -3694,7 +4039,9 @@ def register_builtins(registry: CommandRegistry | None = None) -> CommandRegistr
         category="observability",
     ))
     registry.register(_spec(
-        "metrics", "Show LEO metrics, model usage and tool call counters",
+        "metrics",
+        "Show LEO metrics, model usage and tool call counters; pages carry "
+        "next_cursors (positional hints, re-send after/before bounds with them)",
         metrics_command, category="observability",
     ))
     registry.register(_spec(
@@ -3710,12 +4057,25 @@ def register_builtins(registry: CommandRegistry | None = None) -> CommandRegistr
         "insights", "Summarize local usage counters",
         insights_command, args_hint="[days]", category="observability",
     ))
+    registry.register(_spec(
+        "maintenance",
+        "Durable-state housekeeping: retention policy, row counts, or a pruning run",
+        maintenance_command, aliases=("retain",), args_hint="[status|retention]",
+        category="observability", admin_only=True,
+        args=(ArgumentSpec("subcommand", "status or retention", variadic=True),),
+    ))
 
     # -- scheduling and integrations ----------------------------------------
     registry.register(_spec(
         "schedule", "Manage durable schedules (interval and cron-lite)",
         schedule_command, aliases=("cron", "schedules"),
         args_hint="[list|add <name> <seconds> <objective>|cron <name> <expr> <objective>|enable|disable|run|remove]",
+        category="automation", risk=RiskLevel.MEDIUM,
+    ))
+    registry.register(_spec(
+        "briefing", "Create an opt-in briefing/digest schedule through the consent path",
+        briefing_command,
+        args_hint="create --sources <urls/paths/topics> [--cadence daily] [--at 08:00] [--deliver home]",
         category="automation", risk=RiskLevel.MEDIUM,
     ))
     registry.register(_spec(
@@ -3743,7 +4103,7 @@ def register_builtins(registry: CommandRegistry | None = None) -> CommandRegistr
                   "approvals_mode", "memory_review", "plan", "review"},
         "maintenance": {"init", "insights_upload", "reload", "reload-mcp", "reload-skills",
                         "update", "restart", "pause", "start", "discard", "answer", "topic",
-                        "sethome", "platform", "handoff", "autoprune", "codex-runtime", "egress",
+                        "sethome", "platform", "handoff", "codex-runtime", "egress",
                         "profile", "snapshot"},
         "integrations": {"login", "subscription", "topup", "wake", "pet", "hatch",
                          "skin", "theme", "plugins", "bundles", "curator", "moa", "blueprint",

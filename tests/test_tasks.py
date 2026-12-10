@@ -1294,3 +1294,237 @@ async def test_worker_failure_payload_does_not_fail_an_already_completed_row(env
     assert result.status is TaskStatus.COMPLETED
     assert "the answer" in str(result.result)
     assert not any("cannot fail terminal task" in error for error in result.errors)
+
+
+# ----------------------------------------------------------------------
+# Explicit continuation of recovered tasks
+# ----------------------------------------------------------------------
+async def _blocked_task(env, objective="needs a decision"):
+    """A task stranded in BLOCKED the way recovery leaves it: with signals."""
+    task = await _running(env, objective, idempotency_key=f"ext-{objective}")
+    await env.engine.checkpoint(task.id, {"sent": "email"})
+    restarted = DurableTaskEngine(env.settings, env.events)
+    by_id = {row.id: row for row in await restarted.recover_interrupted()}
+    return restarted, by_id[task.id]
+
+
+async def test_blocked_listing_projects_reason_error_attempts_and_age(env):
+    running = await _running(env, "stranded", idempotency_key="external-send")
+    await env.engine.checkpoint(running.id, {"sent": "email"})
+    await db.execute(
+        "UPDATE tasks SET retry_count=2, errors=? WHERE id=?",
+        (json.dumps(["worker exploded"]), running.id),
+    )
+    restarted = DurableTaskEngine(env.settings, EventBus())
+    recovered = {row.id: row for row in await restarted.recover_interrupted()}
+    assert recovered[running.id].status is TaskStatus.BLOCKED
+
+    entries = await restarted.blocked_tasks()
+    entry = next(item for item in entries if item["task_id"] == running.id)
+    assert entry["status"] == "blocked"
+    assert "recovered after interruption" in entry["reason"]
+    assert entry["last_error"] == "worker exploded"
+    assert entry["attempts"] == 2
+    assert entry["age_seconds"] is not None and entry["age_seconds"] >= 0
+    # Listing is read-only: the row is untouched and no worker ran.
+    assert (await restarted.get(running.id)).status is TaskStatus.BLOCKED
+
+
+async def test_continue_blocked_task_runs_a_new_worker_and_records_who_and_why(env):
+    restarted, blocked = await _blocked_task(env)
+    assert blocked.status is TaskStatus.BLOCKED
+    runs: list[str] = []
+
+    async def worker(record, engine):
+        runs.append(record.id)
+        await engine.complete(record.id, "resumed", [{"kind": "check"}])
+
+    finished = await restarted.continue_task(
+        blocked.id,
+        actor="operator:alice",
+        reason="side effects verified by hand",
+        worker=worker,
+        wait=True,
+    )
+    assert runs == [blocked.id]
+    assert finished.status is TaskStatus.COMPLETED
+    stored = await restarted.get(blocked.id)
+    assert stored.metadata["continued_by"] == "operator:alice"
+    assert stored.metadata["continuation_reason"] == "side effects verified by hand"
+    assert stored.metadata["continuation"][-1]["actor"] == "operator:alice"
+    assert any(h["event"] == "continued" for h in stored.history)
+
+
+async def test_continue_writes_a_durable_audit_row(env):
+    restarted, blocked = await _blocked_task(env)
+
+    async def worker(record, engine):
+        await engine.complete(record.id, "done", [{"kind": "check"}])
+
+    await restarted.continue_task(
+        blocked.id, actor="operator:bob", reason="manual check", worker=worker, wait=True
+    )
+    row = await db.fetchone(
+        "SELECT * FROM audit_log WHERE action='task.continue' AND resource=? ORDER BY id DESC",
+        (blocked.id,),
+    )
+    assert row is not None
+    assert row["actor"] == "operator:bob"
+    assert row["decision"] == "allowed"
+    assert row["reason"] == "manual check"
+    assert json.loads(row["metadata"])["from_status"] == "blocked"
+
+
+@pytest.mark.parametrize("terminal", [TaskStatus.COMPLETED, TaskStatus.FAILED, TaskStatus.CANCELLED])
+async def test_continue_refuses_terminal_tasks(env, terminal):
+    task = await env.engine.create("already over")
+    if terminal is TaskStatus.COMPLETED:
+        await env.engine.complete(task.id, "done", [{"kind": "check"}])
+    elif terminal is TaskStatus.FAILED:
+        await env.engine.fail(task.id, "gave up")
+    else:
+        await env.engine.cancel(task.id)
+    ran = False
+
+    async def worker(record, engine):
+        nonlocal ran
+        ran = True
+
+    with pytest.raises(ValueError, match="terminal"):
+        await env.engine.continue_task(task.id, actor="op", reason="try", worker=worker)
+    assert ran is False
+
+
+async def test_continue_refuses_active_tasks(env):
+    active = await _running(env, "still working")
+    ran = False
+
+    async def worker(record, engine):
+        nonlocal ran
+        ran = True
+
+    with pytest.raises(ValueError, match="active"):
+        await env.engine.continue_task(active.id, actor="op", reason="try", worker=worker)
+    assert ran is False
+
+
+async def test_continue_requires_actor_and_reason(env):
+    _, blocked = await _blocked_task(env)
+
+    async def worker(record, engine):  # pragma: no cover - must not run
+        raise AssertionError("worker must not run")
+
+    with pytest.raises(ValueError, match="actor"):
+        await env.engine.continue_task(blocked.id, actor=" ", reason="why", worker=worker)
+    with pytest.raises(ValueError, match="reason"):
+        await env.engine.continue_task(blocked.id, actor="op", reason="", worker=worker)
+
+
+async def test_continue_without_worker_refuses_instead_of_replaying(env):
+    restarted, blocked = await _blocked_task(env)
+    with pytest.raises(ValueError, match="no worker registered"):
+        await restarted.continue_task(blocked.id, actor="op", reason="why")
+    assert (await restarted.get(blocked.id)).status is TaskStatus.BLOCKED
+
+
+async def test_no_automatic_replay_after_recovery(env):
+    """Recovery and dispatch never start a worker for a BLOCKED task on their own."""
+    runs: list[str] = []
+    restarted, blocked = await _blocked_task(env)
+
+    async def worker(record, engine):
+        runs.append(record.id)
+
+    restarted.register_worker("*", worker)  # would run if anything dispatched it
+    assert await restarted.dispatch_ready() == []
+    assert runs == []
+    current = await restarted.get(blocked.id)
+    assert current.status is TaskStatus.BLOCKED
+    assert "continued_by" not in current.metadata
+
+
+async def test_blocked_listing_never_reports_an_empty_reason(env):
+    task = await env.engine.create("no signals yet")
+    await env.engine.transition(task.id, TaskStatus.READY)
+    task = await env.engine.transition(task.id, TaskStatus.BLOCKED, note="waiting for capacity")
+
+    entries = await env.engine.blocked_tasks()
+    entry = next(item for item in entries if item["task_id"] == task.id)
+    assert entry["reason"] == "waiting for capacity"
+
+
+async def test_continue_audits_requested_then_failed_when_worker_raises(env):
+    restarted, blocked = await _blocked_task(env)
+    seen_before_run: list[str] = []
+
+    async def worker(record, engine):
+        row = await db.fetchone(
+            "SELECT decision FROM audit_log WHERE action='task.continue' AND resource=? "
+            "ORDER BY id DESC",
+            (record.id,),
+        )
+        seen_before_run.append(row["decision"])
+        raise RuntimeError("worker exploded")
+
+    finished = await restarted.continue_task(
+        blocked.id, actor="operator:alice", reason="try again", worker=worker, wait=True
+    )
+    assert finished.status is TaskStatus.FAILED
+    # The row said "requested" while the run was in flight...
+    assert seen_before_run == ["requested"]
+    # ...and only the settled outcome is recorded afterwards.
+    row = await db.fetchone(
+        "SELECT decision FROM audit_log WHERE action='task.continue' AND resource=? "
+        "ORDER BY id DESC",
+        (blocked.id,),
+    )
+    assert row["decision"] == "failed"
+
+
+async def test_continue_without_wait_dispatches_in_the_background(env):
+    restarted, blocked = await _blocked_task(env)
+    runs: list[str] = []
+
+    async def worker(record, engine):
+        runs.append(record.id)
+        await engine.complete(record.id, "resumed", [{"kind": "check"}])
+
+    returned = await restarted.continue_task(
+        blocked.id, actor="operator:alice", reason="background", worker=worker
+    )
+    # The caller's turn is not blocked: the task state comes back immediately.
+    assert returned.status is TaskStatus.BLOCKED
+    assert returned.metadata["continued_by"] == "operator:alice"
+    for _ in range(100):
+        if runs and (await restarted.get(blocked.id)).status is TaskStatus.COMPLETED:
+            break
+        await asyncio.sleep(0.01)
+    assert runs == [blocked.id]
+    assert (await restarted.get(blocked.id)).status is TaskStatus.COMPLETED
+
+
+async def test_continue_loses_the_race_to_a_concurrent_status_change(env):
+    restarted, blocked = await _blocked_task(env)
+    ran = False
+
+    async def worker(record, engine):
+        nonlocal ran
+        ran = True
+
+    # Simulate another writer moving the row after continue_task read it: a CAS
+    # on the inspected status must refuse instead of continuing blindly.
+    original = restarted._write_task
+    calls = 0
+
+    async def racing_write(conn, task, **kwargs):
+        nonlocal calls
+        calls += 1
+        await conn.execute("UPDATE tasks SET status='running', version=version+1 WHERE id=?", (task.id,))
+        return await original(conn, task, **kwargs)
+
+    restarted._write_task = racing_write  # type: ignore[method-assign]
+    with pytest.raises(ValueError, match="changed concurrently"):
+        await restarted.continue_task(
+            blocked.id, actor="op", reason="race", worker=worker, wait=True
+        )
+    assert ran is False

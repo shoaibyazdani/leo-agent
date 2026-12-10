@@ -150,9 +150,19 @@ Details and evidence: deep research synthesis.
   single-user local-first agent, a `LEO_API_TOKEN` holder is fully trusted,
   and this is now stated explicitly in `LEO_SECURITY.md`. Do not expose a
   token to mutually untrusted users. Remaining partial gaps: `/events` and
-  `/metrics` expose totals/caps but no keyset pagination cursor; tool-call
-  counters are per-process and non-durable; memory recall has no per-request
-  opt-out yet.
+  `/metrics` expose totals/caps but no keyset pagination cursor; memory recall
+  has no per-request opt-out yet. Tool-call counters are no longer one of the
+  gaps: they are persisted per tool/scope in `tool_counters` (see the
+  limitations section).
+
+- **Memory recall now has a per-request opt-out** (previously a partial gap):
+  `memory_recall: false` on the API request / turn options (or
+  `leo ask --no-memory-recall`), plus a per-conversation setting
+  (`/memory recall-enabled`, `GET|POST /memory/recall`) and the global
+  `context.recall_enabled` default. Precedence is request > conversation >
+  global; a request opt-out is never persisted and never mutates stored memory.
+  It disables automatic recall memory only: standing instructions and the
+  explicit `memory_search` tool are unaffected.
 
 - **Design decisions, documented not hidden**: agent isolation is
   cooperative (worktrees for files, no process/network/DB sandbox).
@@ -179,10 +189,13 @@ Details and evidence: deep research synthesis.
    Anthropic-compatible endpoint with the `the configured free-tier model` model ID. The gateway
    requires both a bearer token (`ANTHROPIC_AUTH_TOKEN`) and a stable session ID
    in `x-opencode-session`; `leo.yaml` maps that header to the non-secret
-   `LEO_OPENCODE_SESSION` env var via `extra_header_env`. **When the host
-   environment supplies both values, the live provider is available**;
-   otherwise it degrades to mock (the configured `mock` fallback). An earlier real
-   attempt returned HTTP 400 only because the session value was missing then.
+   `LEO_OPENCODE_SESSION` env var via `extra_header_env`. `leo onboard` now
+   mints and persists that session id when it is absent, so the wizard only
+   needs the bearer token; a runtime started without either value still
+   degrades to mock. **When the host environment supplies both values, the
+   live provider is available**; otherwise it degrades to mock (the configured
+   `mock` fallback). An earlier real attempt returned HTTP 400 only because
+   the session value was missing then.
    An earlier run recorded a real-model pass (real calculator/current_time
    tool calls and non-estimated token usage) on a host that supplied them. This
    is a record of that pass, **not a fresh live verification performed for this
@@ -203,7 +216,11 @@ Details and evidence: deep research synthesis.
   semantic model; a real embedder can be injected.
 - Memory search scores candidates in Python; suitable for modest volumes, not a
   large-scale vector index.
-- Tool-call counters are per-process; a restart resets in-memory counters.
+- Tool-call counters are durable per tool/actor scope (`tool_counters`,
+  upserted by the executor), and `/metrics` reports their totals across
+  restarts. The in-memory cache behind `/health` is hydrated once at startup,
+  so it does not see another live worker's increments until this process
+  restarts; `/metrics` reads SQLite and does.
 - The browser operator validates DNS at the operator layer; Chromium and
   Playwright's API-request stack still perform their own resolution at fetch
   time (see the residual-risk note above).
@@ -213,9 +230,18 @@ Details and evidence: deep research synthesis.
   (`cryptography`/`PyNaCl`), not installed by default.
 - Integration factory "isolation" is cooperative (restricted view, separate
   thread, timeout), not an OS-level sandbox.
-- Scheduler has no distributed lock; run one scheduler per database.
+- The scheduler holds a database-backed single-instance lease, so a second
+  scheduler on the same SQLite database is refused at startup (or fires
+  nothing if it loses the lease). It is not a distributed lock across separate
+  databases or hosts: run one scheduler per database. Run `/schedule status`
+  to see the current holder.
 - Recovery never replays workers by design; interrupted tasks become READY or
-  BLOCKED for explicit continuation.
+  BLOCKED for explicit continuation. `leo task blocked` (and `/tasks blocked`,
+  `task_blocked`) lists them with reason, last error, attempts and age, and
+  `leo task continue <id> --reason ...` (and `/tasks continue`, `task_continue`)
+  resumes one with a new worker run, recording the actor and reason on the task
+  and in `audit_log`. Continuation refuses active or terminal tasks and needs a
+  registered worker; nothing is replayed implicitly.
 - No Docker available, so OS-level sandboxing is not used; path/permission
   checks and audit logs are the enforcement boundary.
 - Research findings on upstream ecosystems are timestamped 2026-11-18 and can
@@ -225,8 +251,31 @@ Details and evidence: deep research synthesis.
   variable the shipped `leo.yaml` already uses), so rotating that variable
   affects every provider that names it; `opencode-zen` uses
   `OPENCODE_ZEN_API_KEY`. The preset does not model context window, costs or
-  other transport fields: on a setup re-run those are kept from the existing
-  entry rather than overwritten.
+  other transport fields: on a setup re-run those are kept for the primary,
+  fallback and vision slots rather than overwritten. `LEO_OPENCODE_SESSION` is
+  minted once and written to the private env file when absent; the header value
+  itself is never written to `leo.yaml`.
+- Onboarding menu text is stripped of C0/C1 controls and DEL, but not Unicode
+  format characters: bidi overrides/isolates and zero-width characters in a
+  provider-supplied model id can still reorder or hide menu text. Catalog
+  labels are untrusted display data, not trusted text.
+- The control filter works on code points, so a lone surrogate passes it; on a
+  UTF-8 stdout using `surrogateescape` it re-encodes to the original C1 byte.
+  Malformed provider text can therefore still reach the terminal as a C1
+  control after stripping.
+- On Windows the selector restores the saved console mode at the start of its
+  cleanup, before writing the final erase and choice line: when VT processing
+  was not already enabled, those last escape sequences can print literally.
+  The menu itself is drawn while VT is on.
+- `_preserve_transport` merges top-level fields with `setdefault`, so it is
+  shallow: when the preset provides `extra_headers` (`opencode-go` does),
+  header keys the operator added to an existing entry are dropped on a setup
+  re-run instead of being merged key by key. Fields the preset does not model
+  (context window, costs, timeouts) survive.
+- The reviewed secret-gate exception for `tests/test_model_presets.py` is keyed
+  `*` (whole file) rather than a line number: any future openai-project-key
+  family match anywhere in that file is exempt. The reason is family-limited,
+  so other pattern families are still reported.
 
 ## Non-goals for this milestone
 

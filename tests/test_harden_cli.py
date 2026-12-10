@@ -40,6 +40,31 @@ def _json(result: Any) -> Any:
     return json.loads(result.stdout)
 
 
+def test_ask_no_memory_recall_flag_is_forwarded(monkeypatch: pytest.MonkeyPatch) -> None:
+    """`leo ask --no-memory-recall` passes memory_recall=False for that request only."""
+    from types import SimpleNamespace
+
+    captured: dict[str, Any] = {}
+
+    async def fake_ask(text, channel="cli", subject=None, conversation_id=None,
+                       attachments=None, **kwargs):
+        captured["text"] = text
+        captured["kwargs"] = kwargs
+        return {"content": "ok", "conversation_id": "conv_cli"}
+
+    monkeypatch.setattr(
+        cli_mod, "_app", lambda: SimpleNamespace(ask=fake_ask)
+    )
+    flag = _invoke("ask", "hello", "--no-memory-recall")
+    assert flag.exit_code == 0, flag.output
+    assert captured["kwargs"].get("memory_recall") is False
+
+    captured.clear()
+    plain = _invoke("ask", "hello")
+    assert plain.exit_code == 0, plain.output
+    assert captured["kwargs"].get("memory_recall") is None
+
+
 def _no_token(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("LEO_API_TOKEN", raising=False)
 

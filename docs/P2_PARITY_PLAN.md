@@ -56,7 +56,7 @@ Explicit command, not a silent startup rewrite.
 | `config_get` argument aliases and YAML-path errors | OpenClaw config UX | Planned |
 | Browser readiness check in `leo doctor` + install path | OpenClaw doctor | Planned |
 | Background process tool (`process_start/status/log`) | Hermes `process_manage` | Planned |
-| A real restart/service tool for the owner | OpenClaw daemon UX | Planned |
+| A real restart/service tool for the owner | OpenClaw daemon UX | Done |
 
 **This PR:** the shell aliases alone remove the 77 observed
 `unknown field max_output_tokens/max_bytes` failures.

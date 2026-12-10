@@ -248,6 +248,34 @@ async def _cancel(args: dict[str, Any], ctx: dict[str, Any], services: Any = Non
     return view
 
 
+async def _blocked(args: dict[str, Any], ctx: dict[str, Any], services: Any = None) -> Any:
+    """List recovered tasks that await an explicit operator decision."""
+    engine = _engine(ctx, services)
+    limit = args.get("limit", 100)
+    entries = await engine.blocked_tasks(limit=limit)
+    return {
+        "tasks": entries,
+        "count": len(entries),
+        "limit": limit,
+        "statuses": [TaskStatus.BLOCKED.value, TaskStatus.READY.value],
+    }
+
+
+async def _continue(args: dict[str, Any], ctx: dict[str, Any], services: Any = None) -> Any:
+    """Explicitly resume a BLOCKED/READY task; never an implicit replay."""
+    engine = _engine(ctx, services)
+    task_id = args["task_id"]
+    # The engine's continue_task resolves (and refuses a missing) worker itself;
+    # asking it to resolve first would dispatch a resolved worker that the CAS
+    # re-read may no longer consider continuable.
+    actor = str(ctx.get("actor") or "").strip()
+    if not actor:
+        raise RuntimeError("continuation requires an authenticated actor")
+    # Continuation dispatches in the background and returns the continued state.
+    task = await engine.continue_task(task_id, actor=actor, reason=args["reason"])
+    return _task_view(task)
+
+
 async def _result(args: dict[str, Any], ctx: dict[str, Any], services: Any = None) -> Any:
     engine = _engine(ctx, services)
     task_id = args["task_id"]
@@ -386,6 +414,44 @@ _TOOL_DEFS: list[tuple[ToolSpec, Any]] = [
             resource_field="",
         ),
         _result,
+    ),
+    (
+        ToolSpec(
+            name="task_blocked",
+            description=(
+                "List BLOCKED/READY tasks awaiting an explicit decision, with the recovery "
+                "reason, last error, attempts and age. Read-only: nothing is replayed."
+            ),
+            category="tasks",
+            risk=RiskLevel.LOW,
+            permissions=["tasks:read"],
+            input_schema=_schema({"limit": _OPTIONAL_LIMIT}),
+            resource_field="",
+        ),
+        _blocked,
+    ),
+    (
+        ToolSpec(
+            name="task_continue",
+            description=(
+                "Explicitly resume one BLOCKED/READY task with a new worker run, recording who "
+                "continued it and why. Refuses active or terminal tasks; never replays a worker "
+                "implicitly. The reason is required and durable. The worker is dispatched in the "
+                "background and the continued task state is returned."
+            ),
+            category="tasks",
+            risk=RiskLevel.MEDIUM,
+            permissions=["tasks:write"],
+            input_schema=_schema(
+                {
+                    "task_id": _TASK_ID,
+                    "reason": {"type": "string", "minLength": 1, "maxLength": 500},
+                },
+                ["task_id", "reason"],
+            ),
+            resource_field="",
+        ),
+        _continue,
     ),
 ]
 

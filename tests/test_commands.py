@@ -219,7 +219,7 @@ async def test_medium_risk_policy_denial_is_truthful(registry, app):
 
 
 async def test_unavailable_commands_report_a_reason_instead_of_executing(registry, app):
-    for text in ("/resume", "/retry", "/steer hi"):
+    for text in ("/resume", "/retry"):
         result = await call(registry, app, text)
         assert result.status is CommandStatus.UNSUPPORTED, text
         assert result.code == "unsupported"
@@ -272,7 +272,7 @@ async def test_model_usage_context_and_config_are_read_only(
         for row in listed.data["reply_markup"]["inline_keyboard"]
         for button in row
     ]
-    assert [button["callback_data"] for button in buttons] == ["mdl:mock"]
+    assert [button["callback_data"] for button in buttons] == ["mdl:mock", "mdl:__cancel__"]
     assert buttons[0]["text"].startswith("\u2713")  # current model is ticked
     switched = await call(registry, app, "/model mock")
     assert switched.status is CommandStatus.OK
@@ -473,6 +473,51 @@ async def test_tasks_lifecycle_is_durable(registry, app):
     assert bad_status.status is CommandStatus.ERROR
 
 
+async def test_tasks_blocked_lists_and_continue_requires_reason(registry, app):
+    created = await call(registry, app, "/tasks create stranded work")
+    task_id = created.data["task"]["id"]
+    # Put the row where recovery would leave an interrupted task.
+    from leo.contracts import TaskStatus
+
+    await app.tasks.transition(task_id, TaskStatus.READY)
+    await app.tasks.transition(task_id, TaskStatus.BLOCKED, note="needs a decision")
+
+    blocked = await call(registry, app, "/tasks blocked")
+    assert blocked.status is CommandStatus.OK
+    entry = next(item for item in blocked.data["tasks"] if item["task_id"] == task_id)
+    assert entry["status"] == "blocked"
+    assert entry["attempts"] == 0
+    assert entry["age_seconds"] is not None
+
+    # Continuation is operator-only: a chat principal is refused even with a reason.
+    denied = await call(
+        registry,
+        app,
+        f'/tasks continue {task_id} --reason "operator verified side effects"',
+        principal="user:42",
+        surface="chat",
+    )
+    assert denied.status is CommandStatus.DENIED
+    assert (await db.fetchone("SELECT status FROM tasks WHERE id=?", (task_id,)))["status"] == "blocked"
+
+    # Continuation is explicit: a reason is mandatory, and the slash record is audited.
+    without_reason = await call(registry, app, f"/tasks continue {task_id}")
+    assert without_reason.status is CommandStatus.ERROR
+    continued = await call(
+        registry,
+        app,
+        f'/tasks continue {task_id} --reason "operator verified side effects" --wait',
+    )
+    assert continued.status is CommandStatus.OK
+    row = await db.fetchone("SELECT status, metadata FROM tasks WHERE id=?", (task_id,))
+    assert row["status"] != "blocked"
+    assert "operator verified side effects" in row["metadata"]
+    audit = await db.fetchone(
+        "SELECT actor FROM audit_log WHERE action='slash.tasks.continue' AND resource=?", (task_id,)
+    )
+    assert audit is not None
+
+
 async def test_agents_list_status_and_unknown_delegate(registry, app):
     listed = await call(registry, app, "/agents list")
     assert listed.status is CommandStatus.OK and listed.data["agents"]
@@ -648,6 +693,36 @@ async def test_schedule_cron_loop_toggle_trigger_and_remove(registry, app):
     assert audit
 
 
+async def test_schedule_status_reports_the_lease_holder(registry, app):
+    """/schedule status is the operator overview: lease holder and schedules."""
+    free = await call(registry, app, "/schedule status")
+    assert free.status is CommandStatus.OK
+    assert free.data["lease"]["held"] is False
+    assert free.data["lease"]["owner"] is None
+    names = [item["name"] for item in free.data["schedules"]]
+
+    # Status must keep listing the schedules, not only the lease.
+    added = await call(registry, app, "/schedule add status-check 600 write report")
+    assert added.status is CommandStatus.OK
+
+    await app.scheduler.start_lease()
+    try:
+        held = await call(registry, app, "/schedule status")
+        assert held.status is CommandStatus.OK
+        assert held.data["lease"]["held"] is True
+        assert held.data["lease"]["held_by_me"] is True
+        assert "held by this process" in held.message
+        held_names = [item["name"] for item in held.data["schedules"]]
+        assert held_names == [*names, "status-check"]
+        assert f"{len(held_names)} schedules" in held.message
+    finally:
+        await app.scheduler.stop_lease()
+
+    released = await call(registry, app, "/schedule status")
+    assert released.data["lease"]["owner"] is None
+    assert [item["name"] for item in released.data["schedules"]] == [*names, "status-check"]
+
+
 async def test_schedule_remove_retires_pending_runs_and_accepts_the_id(registry, app):
     """The undo line names the durable id; removing it retires queued runs."""
     added = await call(registry, app, "/schedule add undo-me 3600 check the queue")
@@ -817,18 +892,21 @@ def test_the_model_picker_pages_instead_of_flooding_the_keyboard() -> None:
     }
 
     first = _model_picker(providers, "model-07")["inline_keyboard"]
-    cells = [button for row in first[:-1] for button in row]
+    cells = [button for row in first[:-2] for button in row]
     assert len(cells) == 8
     assert [b["callback_data"] for b in cells] == [f"mdl:model-0{i}" for i in range(8)]
     assert cells[7]["text"].startswith("\u2713")  # current model is ticked
-    assert first[-1] == [{"text": "Next \u2192", "callback_data": "mdl:pg:1"}]
+    assert first[-2] == [{"text": "Next \u2192", "callback_data": "mdl:pg:1"}]
+    # Cancel is always the last row, on every page.
+    assert first[-1] == [{"text": "\u2716 Cancel", "callback_data": "mdl:__cancel__"}]
 
     second = _model_picker(providers, "model-07", page=1)["inline_keyboard"]
-    assert [b["text"] for b in second[-1]] == ["\u2190 Back", "Next \u2192"]
-    assert second[-1][0]["callback_data"] == "mdl:pg:0"
+    assert [b["text"] for b in second[-2]] == ["\u2190 Back", "Next \u2192"]
+    assert second[-2][0]["callback_data"] == "mdl:pg:0"
+    assert second[-1][0]["callback_data"] == "mdl:__cancel__"
 
     last = _model_picker(providers, "model-07", page=3)["inline_keyboard"]
-    assert [b["text"] for b in last[-1]] == ["\u2190 Back"]
+    assert [b["text"] for b in last[-2]] == ["\u2190 Back"]
 
     # an out-of-range page clamps instead of rendering an empty keyboard
     assert _model_picker(providers, "model-07", page=99)["inline_keyboard"] == last

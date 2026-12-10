@@ -108,7 +108,9 @@ async def _seed(conversation_id: str, rows: list[tuple[str, str]]) -> None:
 
 
 async def test_register_typed_specs_and_validation(env):
-    assert list(TOOL_NAMES) == ["context_stats", "token_estimate", "context_preview"]
+    assert list(TOOL_NAMES) == [
+        "context_stats", "token_estimate", "context_preview", "context_breakdown",
+    ]
     assert [spec.name for spec in env.registry.list_specs()] == list(TOOL_NAMES)
     for name in TOOL_NAMES:
         spec = env.registry.get(name).spec
@@ -362,5 +364,73 @@ async def test_messages_are_always_scoped_to_bound_conversation(env):
     assert "OTHER-CONVERSATION-SECRET" not in json.dumps(via_task.output)
 
     unbound = await _run(env, "context_stats", {}, correlation_id=None)
+    assert unbound.success is False
+    assert "bound conversation" in (unbound.error or "").lower()
+
+
+# --------------------------------------------------------------------------- breakdown
+
+
+async def _seed_breakdown(conversation_id: str, parts: list[dict[str, int]]) -> None:
+    from leo.models.breakdown import ContextBreakdown, ContextBreakdownStore
+
+    store = ContextBreakdownStore()
+    for index, value in enumerate(parts):
+        await store.record(
+            ContextBreakdown(parts_chars={k: v * 4 for k, v in value.items()}),
+            conversation_id=conversation_id,
+            turn_id=f"turn-{index}",
+        )
+
+
+async def test_context_breakdown_reports_recorded_turns_and_aggregate(env):
+    await _seed_breakdown(
+        "conv-breakdown",
+        [
+            {"system_prompt": 100, "tool_specs": 40, "memory": 10,
+             "skills_index": 5, "history": 200, "user_message": 3},
+            {"system_prompt": 100, "tool_specs": 50, "memory": 10,
+             "skills_index": 5, "history": 300, "user_message": 3},
+        ],
+    )
+    result = await _run(env, "context_breakdown", {}, correlation_id="conv-breakdown")
+    assert result.success, result.error
+    output = result.output
+    assert output["source"] == "db:context_breakdowns"
+    assert output["conversation_id"] == "conv-breakdown"
+    assert output["count"] == 2
+    assert output["estimated"] is True
+    assert "characters/4" in output["token_method"]
+    assert "not a provider tokenizer count" in output["token_method"]
+    # Newest first.
+    assert [turn["turn_id"] for turn in output["turns"]] == ["turn-1", "turn-0"]
+    for turn in output["turns"]:
+        assert turn["estimated"] is True
+        assert turn["total_tokens"] == sum(turn["parts"].values())
+    aggregate = output["aggregate"]
+    assert aggregate["calls"] == 2
+    assert aggregate["estimated"] is True
+    assert aggregate["parts"]["history"]["mean"] == 250.0
+    assert aggregate["parts"]["history"]["p95"] == 300
+    assert aggregate["parts"]["tool_specs"]["max"] == 50
+    assert aggregate["total"]["max"] == sum(output["turns"][0]["parts"].values())
+
+
+async def test_context_breakdown_scopes_to_bound_conversation(env):
+    await _seed_breakdown("conv-mine", [{"history": 10}])
+    await _seed_breakdown("conv-other", [{"history": 9999}])
+    mine = await _run(env, "context_breakdown", {}, correlation_id="conv-mine")
+    assert mine.success
+    assert mine.output["count"] == 1
+    assert mine.output["aggregate"]["parts"]["history"]["max"] == 10
+
+    mismatched = await _run(
+        env, "context_breakdown", {"conversation_id": "conv-other"},
+        correlation_id="conv-mine",
+    )
+    assert mismatched.success is False
+    assert "does not match" in (mismatched.error or "")
+
+    unbound = await _run(env, "context_breakdown", {}, correlation_id=None)
     assert unbound.success is False
     assert "bound conversation" in (unbound.error or "").lower()

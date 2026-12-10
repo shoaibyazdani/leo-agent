@@ -559,6 +559,19 @@ async def _model_tap(
 ) -> dict[str, Any]:
     """Apply a model chosen from the picker keyboard."""
     name = name.strip()
+    if name == "__cancel__":
+        # Cancel: dismiss the picker in place. The token is reserved (a model
+        # name can never contain it via the picker), so no provider is hidden.
+        # No model is switched and no config is written, so this needs no
+        # admission path either.
+        if chat_id and message_id and hasattr(adapter, "edit_message_text"):
+            await adapter.edit_message_text(
+                chat_id, message_id,
+                "\U0001f4e6 Model picker closed \u2014 nothing changed.",
+                {"inline_keyboard": []},
+            )
+        await reply("")  # stop the tap spinner; the message itself changed
+        return {"ok": True, "closed": True}
     if name.startswith("pg:"):
         # Pagination is a pure re-render, not a config change: edit the SAME
         # message in place with the new page's text + buttons. Queuing a fresh

@@ -26,6 +26,7 @@ grants_app = typer.Typer(help="Session and workspace approval grants")
 approval_app.add_typer(grants_app, name="grants")
 model_app = typer.Typer(help="Model providers and usage")
 agent_app = typer.Typer(help="Specialized agents")
+service_app = typer.Typer(help="Inspect and restart the LEO service", no_args_is_help=True)
 whatsapp_app = typer.Typer(help="WhatsApp device linking", no_args_is_help=True)
 cli.add_typer(task_app, name="task")
 cli.add_typer(skill_app, name="skill")
@@ -33,6 +34,7 @@ cli.add_typer(memory_app, name="memory")
 cli.add_typer(approval_app, name="approval")
 cli.add_typer(model_app, name="model")
 cli.add_typer(agent_app, name="agent")
+cli.add_typer(service_app, name="service")
 cli.add_typer(whatsapp_app, name="whatsapp")
 
 console = Console()
@@ -488,11 +490,22 @@ def configure_cmd(
 
 
 @cli.command()
-def ask(message: str, channel: str = "cli", conversation: str | None = None) -> None:
+def ask(
+    message: str,
+    channel: str = "cli",
+    conversation: str | None = None,
+    no_memory_recall: bool = typer.Option(
+        False, "--no-memory-recall",
+        help="Skip automatic memory recall for this one request (nothing stored changes)",
+    ),
+) -> None:
     """Send a message to LEO."""
     if not message.strip():
         fail("message must not be empty", code=2)
-    show(run(_app().ask, message, channel=channel, conversation_id=conversation))
+    show(run(
+        _app().ask, message, channel=channel, conversation_id=conversation,
+        memory_recall=False if no_memory_recall else None,
+    ))
 
 
 def _start_chat(conversation: str | None) -> None:
@@ -791,6 +804,38 @@ def task_cancel(task_id: str) -> None:
     show({"cancelled": cancelled})
 
 
+@task_app.command("blocked")
+def task_blocked(limit: int = 100) -> None:
+    """List BLOCKED/READY tasks with reason, last error, attempts and age."""
+    show(run(lambda: ready().tasks.blocked_tasks(limit=limit)))
+
+
+@task_app.command("continue")
+def task_continue(
+    task_id: str,
+    reason: str = typer.Option(..., "--reason", help="why this task is resumed"),
+    wait: bool = typer.Option(
+        True, "--wait/--no-wait", help="block until the worker run settles (default for the one-shot CLI)"
+    ),
+) -> None:
+    """Explicitly resume a BLOCKED/READY task with a new worker run."""
+    async def _continue() -> dict:
+        tasks = ready().tasks
+        worker = await tasks.resolve_worker(task_id)
+        if worker is None:
+            raise RuntimeError(
+                f"no worker registered for task {task_id}; continuation never replays implicitly"
+            )
+        task = await tasks.continue_task(
+            task_id, actor="operator:cli", reason=reason, worker=worker, wait=wait
+        )
+        return task.model_dump(mode="json")
+
+    with _handle_errors("task continue"):
+        result = run(_continue)
+    show(result)
+
+
 @skill_app.command("list")
 def skill_list() -> None:
     skills = run(lambda: ready().skills.list())
@@ -800,6 +845,24 @@ def skill_list() -> None:
     for skill in skills:
         table.add_row(str(skill.name), skill.version, skill.category, skill.status, skill.health)
     console.print(table)
+
+
+@skill_app.command("import-dir")
+def skill_import_dir(
+    path: str = typer.Argument(..., help="directory containing one or more SKILL.md packages"),
+    replace: bool = typer.Option(
+        False, "--replace", help="replace a same-named skill whose content differs"
+    ),
+) -> None:
+    """Import SKILL.md packages, recording origin.imported_from for each."""
+    from ..skills.importing import import_directory
+
+    with _handle_errors("skill import-dir"):
+        summary = run(
+            import_directory, ready().skills, path,
+            duplicate_action="replace" if replace else "skip",
+        )
+    show(summary.to_dict())
 
 
 @skill_app.command("run")
@@ -1004,9 +1067,88 @@ def model_usage() -> None:
     show(run(lambda: ready().router.usage_report()))
 
 
+@model_app.command("breakdown")
+def model_breakdown(
+    conversation: str = typer.Option("", "--conversation", help="only this conversation id"),
+    since: str = typer.Option("", "--since", help="only rows at or after this ISO timestamp"),
+    limit: int = typer.Option(20, "--limit", min=1, max=500, help="per-turn rows to print"),
+    aggregate: bool = typer.Option(True, "--aggregate/--no-aggregate", help="print mean/p95 per part"),
+) -> None:
+    """Per-turn input-token breakdown by part (characters/4 ESTIMATE).
+
+    Every number is a local estimate of the assembled prompt, never the
+    provider's tokenizer count. Provider-reported usage stays in
+    `leo model usage`.
+    """
+    from ..models.breakdown import TOKEN_METHOD
+
+    async def _collect() -> dict[str, Any]:
+        app = ready()
+        store = getattr(app, "breakdown_store", None)
+        if store is None:
+            return {"estimated": True, "method": TOKEN_METHOD, "turns": [], "aggregate": {}}
+        rows = await store.rows(
+            conversation_id=conversation or None, since=since or None, limit=limit
+        )
+        payload: dict[str, Any] = {
+            "estimated": True,
+            "method": TOKEN_METHOD,
+            "turns": [row.as_dict() for row in rows],
+        }
+        if aggregate:
+            payload["aggregate"] = await store.aggregate(
+                conversation_id=conversation or None, since=since or None
+            )
+        return payload
+
+    show(run(_collect))
+
+
 @agent_app.command("list")
 def agent_list() -> None:
     show([a.model_dump(mode="json") for a in run(lambda: ready().agent_registry.list())])
+
+
+@service_app.command("status")
+def service_status_command() -> None:
+    """Report the installed service's state, pid, uptime and version."""
+    from ..service_control import status
+
+    show(status().as_dict())
+
+
+@service_app.command("logs")
+def service_logs_command(
+    lines: int = typer.Argument(100, help="how many lines to tail (bounded)"),
+) -> None:
+    """Tail the service log (journalctl on Linux, LaunchAgent files on macOS)."""
+    from ..service_control import logs
+
+    result = logs(lines)
+    for line in result.get("lines") or []:
+        typer.echo(line)
+    if result.get("error"):
+        typer.echo(f"({result['error']})", err=True)
+
+
+@service_app.command("restart")
+def service_restart_command(
+    yes: bool = typer.Option(False, "--yes", "-y", help="skip the confirmation"),
+) -> None:
+    """Gracefully restart the LEO service (stop, bounded wait, start)."""
+    from ..service_control import restart, status
+
+    if not yes:
+        current = status()
+        typer.confirm(
+            f"Restart {current.name or 'the LEO service'}? "
+            f"(currently {'running, pid ' + str(current.pid) if current.running else 'not running'})",
+            abort=True,
+        )
+    report = restart()
+    show(report)
+    if not report.get("restarted"):
+        raise typer.Exit(1)
 
 
 @whatsapp_app.command("link")

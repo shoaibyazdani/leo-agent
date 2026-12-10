@@ -29,6 +29,7 @@ from ..logging import get_logger
 from ..schedules.scan import redact_secrets, scan_text
 from ..security.permissions import ApprovalRequired, PermissionManagerImpl, arguments_digest
 from ..security.risk_policy import assess_call
+from .counters import ToolCounterStore
 from .registry import ToolRegistration, ToolRegistry, _validate_value
 from .shell_policy import preflight as shell_preflight
 
@@ -247,6 +248,7 @@ class ToolExecutorImpl:
         *,
         timeout_seconds: float = DEFAULT_TOOL_TIMEOUT_SECONDS,
         services: Mapping[str, Any] | None = None,
+        counters: ToolCounterStore | None = None,
     ) -> None:
         self.registry = registry
         self.permissions = permissions
@@ -269,6 +271,12 @@ class ToolExecutorImpl:
         # Quotas live in SQLite (tool_quotas), not in this process: restarts and
         # multiple workers see the same counters. Only actually dispatched
         # calls are charged; invalid, denied and dry-run calls stay free.
+        # Call counters (tool_counters) are separate from quotas: every
+        # recorded call, allowed or refused, is counted durably. Sharing one
+        # store across executors in the same process keeps the process view
+        # complete; the SQL upsert keeps the durable view correct across
+        # processes.
+        self.counters = counters or ToolCounterStore()
 
     QUOTA_WINDOW_SECONDS = 60.0
 
@@ -583,6 +591,10 @@ class ToolExecutorImpl:
             "dry_run": dry_run,
             # Trusted internal proof only; never populated from tool arguments.
             "authorization": getattr(call, "authorization", None),
+            # Trusted nesting depth from the agent engine (0 for a human turn).
+            "agent_depth": int(getattr(call, "agent_depth", 0) or 0),
+            "principal": getattr(call, "principal", None),
+            "source": getattr(call, "source", "") or "",
         }
         workdir = getattr(call, "workdir", None)
         if isinstance(workdir, str) and workdir.strip():
@@ -1022,6 +1034,56 @@ class ToolExecutorImpl:
                             if call.name in {"shell", "terminal"} else ""
                         ),
                     )
+                    # >>> PRE-ACTION REVIEW (P7) >>>
+                    # Independent check between the permission decision above
+                    # and any execution (or human wait) below. Static checks
+                    # always run; the model stage is operator-enabled and
+                    # fails closed. Additive-only: a review can deny or
+                    # escalate to a human, never clear an approval the
+                    # permission layer requires, and a valid prior approval or
+                    # grant is not asked about twice.
+                    if not call.dry_run and (
+                        permission_decision.allowed
+                        or permission_decision.requires_approval
+                    ):
+                        from ..security.review_gate import (
+                            PreActionReview,
+                            review_permission_decision,
+                        )
+
+                        gate = getattr(self, "_pre_action_review_gate", None)
+                        if gate is None:
+                            gate = PreActionReview(
+                                self.settings,
+                                events=self.events,
+                                model=self.services.get("router"),
+                                permissions=self.permissions,
+                                redact=self._redact,
+                            )
+                            # Snapshot once: no tool can flip the
+                            # operator-owned switches mid-run.
+                            self._pre_action_review_gate = gate
+                        approval_id, review = await review_permission_decision(
+                            gate,
+                            permission_decision,
+                            approval_id=approval_id,
+                            tool=call.name,
+                            arguments=dict(call.arguments),
+                            risk=risk,
+                            risk_reason=str(risk_reason),
+                            resource=resource,
+                            actor=call.actor,
+                            task_id=task_key,
+                            user_request=getattr(turn, "user_request", None),
+                            source=source,
+                            principal=getattr(turn, "principal", None),
+                        )
+                        # Keep the default-disabled path byte-identical: only a
+                        # real review outcome (or an operator-enabled gate) is
+                        # reflected in tool metadata and audit rows.
+                        if review.verdict != "allow" or gate.enabled:
+                            metadata["pre_action_review"] = review.metadata()
+                    # <<< PRE-ACTION REVIEW (P7) <<<
                     # Hold the turn while a human decides. Without this the turn
                     # ended at ApprovalRequired, so an approval tapped seconds
                     # later had nothing left to authorize: the operator had to
@@ -1194,6 +1256,11 @@ class ToolExecutorImpl:
             )
         except Exception:
             _LOG.exception("failed to persist tool call", extra={"tool": call.name})
+
+        # Aggregate counter beside the per-call audit row. It is bumped for
+        # every recorded outcome (allowed, denied, failed) so it can never
+        # under-report, and a failed write is logged without failing the call.
+        await self.counters.record(call.name, success=success, scope=call.actor)
 
         # One audit row per execution carries the FINAL decision (validated,
         # rate-limited, denied, errored, allowed), not just the pre-flight

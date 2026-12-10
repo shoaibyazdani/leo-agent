@@ -306,7 +306,12 @@ def register(registry: Any, services: Any = None) -> list[str]:
         (
             ToolSpec(
                 name="memory_search",
-                description="Search stored memories by keyword/semantic rank with optional filters.",
+                description=(
+                    "Search stored memories by keyword/semantic rank with optional "
+                    "filters. This is an explicit, model-chosen search; automatic "
+                    "per-turn recall can be skipped with memory_recall=false on the "
+                    "request or a per-conversation setting, which never affects this tool."
+                ),
                 category="memory",
                 risk=RiskLevel.LOW,
                 permissions=["memory:read"],

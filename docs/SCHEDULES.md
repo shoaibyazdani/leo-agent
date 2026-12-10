@@ -334,6 +334,32 @@ regressions:
 | Conditional guidance | absent without an answerable trusted turn or with `proactive_mode: off` | `tests/test_proactive_guidance.py` |
 | Pause/resume | explicit tools with edit consent, bounded reason and no cadence re-anchor | `tests/test_schedule_pause_resume.py` |
 
+## Single-instance scheduler lease
+
+The scheduler fires jobs, so exactly one scheduler may run per database. On
+startup it takes a lease: one `kv` row (`scheduler.lease`) holding an owner id
+(`host:pid:boot-id:nonce`), the acquisition and heartbeat instants, and a
+numeric UTC expiry epoch. Acquisition is a `BEGIN IMMEDIATE` read-then-write,
+so two processes racing for the same lease cannot both win. A stored expiry
+more than an hour in the future is treated as a clock jump and not honoured.
+
+A second scheduler on the same database does not schedule: by default the
+brain (gateway, outbox and API/dashboard) still starts and an explicit warning
+names the holder and the remaining TTL; with `automation.require_lease: true`
+startup is **refused** instead. The holder renews the expiry every TTL/3 while
+it runs (and, at most, once the remaining TTL drops below half) and deletes the
+row on a clean shutdown. A crashed holder stops renewing; after the TTL
+(default 30 s) its lease is stale and the next scheduler start takes it over,
+so a crash never blocks scheduling forever.
+
+The lease is checked on every tick **and every drain**: a holder that lost its
+lease (a long stall or a frozen process) fires nothing and dispatches or
+delivers nothing, because another process may already own it.
+`/schedule status` reports the holder, the time left, or a stale/reclaimable
+lease, plus the schedules it would fire. This is a single-database guard, not
+cluster membership: it assumes schedulers share one SQLite file and roughly
+one wall clock.
+
 ## Migration, rollback and replay
 
 Drain the scheduler and stop workers before migrating. Back up the database
@@ -355,6 +381,62 @@ Rollback after jobs have executed requires restoring the backup or running the
 documented down-migration: older code cannot read `kind=once` rows or the new
 approval-card columns. A feature flag alone is not a rollback. Mixed-version
 split gateways must not claim new schedule rows or present schedule cards.
+
+## Proactivity dial and briefing
+
+The dial is opt-in operator configuration in `automation.proactivity`:
+
+```yaml
+automation:
+  proactivity:
+    mode: normal            # off | important | normal | eager (optional)
+    quiet_hours: {start: "22:00", end: "07:00"}   # optional, local wall clock
+    timezone: Europe/Berlin # optional; defaults to the process clock's zone
+```
+
+An absent or empty block is the shipped default and changes nothing: every
+scheduled result is delivered exactly as before. `automation.proactive_mode`
+remains the model-guidance switch it always was (`off`/`offer`/`create`); the
+dial is a separate delivery decision and never grants or removes consent.
+Setting any dial field opts in; `mode` then defaults to `normal`.
+
+The modes form a ladder from quietest to loudest, applied to a terminal
+scheduled outcome:
+
+- `off`: only a result that needs the operator's decision is delivered.
+- `important`: a decision, or a job the operator marked `important`.
+- `normal`: meaningful changes; an unchanged outcome, a silent no-op and quiet
+  hours are suppressed.
+- `eager`: every completed result outside quiet hours.
+
+The "worth interrupting" gate (`leo/schedules/proactivity.py`) is consulted by
+the scheduled outcome adapter. It never suppresses a result that needs a
+decision (an approval wait, a blocking question, a non-completed status) or a
+result marked `important`. A `reminder` is treated as important because it is
+the operator's own sentence at the time they chose. Quiet hours never suppress
+a decision or an important result; they hold back `normal` and `eager`.
+
+Suppression stores a bounded SHA-256 fingerprint of `(status, normalized text)`
+in the schedule runtime kv (`proactivity_last_delivered`), never the text. A
+suppressed result does not overwrite the last delivered fingerprint, so a
+digest held back by quiet hours is still delivered once the window ends. The
+decision is written to the task's delivery metadata and every suppression
+leaves a durable `audit_log` row (`schedule.delivery_suppressed`) plus the
+existing delivery receipt path. Manual runs are never suppressed.
+
+`important` is an operator-only schedule field; the model cannot mark its own
+output important. `deliver` and `failure_deliver` are unchanged: the failure
+lane is never silenced by the dial.
+
+`/briefing create --sources <urls/paths/topics> [--cadence daily|weekdays|weekly|hourly]
+[--at 08:00] [--deliver home] [--name brief] [--prompt text] [--timezone tz]
+[--important]` is a template, not a new schedule kind. It builds ordinary
+`schedule_create` arguments: the prompt is a briefing prompt, the structured
+sources and cadence live in the schedule config (`briefing.sources`,
+`briefing.cadence`), and the job goes through the same proposal/consent path,
+tiers, delivery resolution and audit as any other schedule. The prompt stays
+editable with the ordinary update path; at run time any source added to the
+config after the prompt was written is appended to the brief.
 
 ## Verification limits
 

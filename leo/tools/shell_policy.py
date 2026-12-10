@@ -29,6 +29,10 @@ from ..config import Settings
 from ..contracts import RiskLevel, RiskReason
 
 SHELL_TOOL = "shell"
+# Starting a background process runs the same command line as the shell tool,
+# so it is subject to the same hardline floor, deny globs and risk tiers.
+PROCESS_TOOL = "process_start"
+_COMMAND_TOOLS = frozenset({SHELL_TOOL, PROCESS_TOOL})
 
 # Always-on floor, mirroring the reference hardline patterns. These deny regardless of
 # --yolo / mode: off and are not routed through the approval UI.
@@ -347,7 +351,7 @@ def _hardline(command: str) -> str | None:
 
 def preflight(tool_name: str, arguments: dict[str, object], settings: Settings) -> str | None:
     """Return a denial reason before permissions/approval, or None."""
-    if tool_name != SHELL_TOOL:
+    if tool_name not in _COMMAND_TOOLS:
         return None
     shell = settings.security
     if not shell.shell_enabled:
@@ -384,7 +388,7 @@ def preflight(tool_name: str, arguments: dict[str, object], settings: Settings) 
 
 def risk(tool_name: str, arguments: dict[str, object], settings: Settings) -> RiskLevel:
     """Per-command risk used by the executor's approval gate (thin wrapper)."""
-    if tool_name != SHELL_TOOL:
+    if tool_name not in _COMMAND_TOOLS:
         return RiskLevel.LOW
     return assess_command(str(arguments.get("command") or ""), settings)[0]
 

@@ -39,6 +39,7 @@ _READ_TOOLS = _UTILITY_TOOLS | frozenset({
     "task_progress", "task_result", "run_list", "run_status", "run_log",
     "conversation_messages", "conversation_export", "config_get",
     "config_sources", "app_health", "context_stats", "context_preview",
+    "context_breakdown",
     "skill_list", "skill_search", "skill_read", "model_providers",
     "model_usage", "metrics_snapshot", "audit_query", "event_query",
 })
@@ -49,7 +50,8 @@ _FILE_TOOLS = frozenset({
 })
 
 _SHELL_TOOLS = frozenset({
-    "shell", "terminal", "calculator", "current_time", "token_estimate",
+    "shell", "terminal", "process_start", "process_status", "process_log",
+    "process_stop", "calculator", "current_time", "token_estimate",
     "git_status", "git_diff", "git_log", "git_show",
 }) | _FILE_TOOLS
 

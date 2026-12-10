@@ -8,9 +8,9 @@ narrative changelog.
 - Provider-independent agent platform: streaming chat in the dashboard and in
   the terminal (`leo chat`), durable tasks, layered memory, specialist agents,
   native tools and skills, approvals with audit, integrations adapters.
-- Measured from the live `LeoApp.initialize()` composition root: 110
-  registered tools on Linux (114 on macOS, which adds the four `computer_*`
-  operator tools), 48 available slash commands (127 registered slash
+- Measured from the live `LeoApp.initialize()` composition root: 126
+  registered tools on Linux (130 on macOS, which adds the four `computer_*`
+  operator tools), 52 available slash commands (130 registered slash
   commands in total) and 24 specialist agents.
 - Agent-managed skills: `skill_manage` creates documentation-only skills
   (no executable handler) with a fresh-read requirement, a 60-character
@@ -51,6 +51,12 @@ narrative changelog.
   a verbatim recent tail. `/compact [focus] [--preview|--clear]` runs it
   manually; automatic compaction triggers at a configurable share of the
   context budget. The transcript is never rewritten.
+- Per-turn token breakdown: each turn's assembled input is split into system
+  prompt, tool specs, memory, skills index, history and user message as an
+  explicit characters/4 ESTIMATE (never a provider tokenizer count). Rows are
+  stored in the `context_breakdowns` table (bounded by retention) with their
+  outcome, so failed turns are excluded from p95. Read them with
+  `leo model breakdown` or the `context_breakdown` tool (mean/p95 per part).
 - Vision: image attachments route to providers that declare the `vision`
   capability and reach the model as image content blocks.
 - Autonomous memory learning: notes derived from the operator's own durable
@@ -69,10 +75,18 @@ narrative changelog.
   Home/End, Enter, Esc/q; windowed for long lists; a numbered prompt when
   stdin/stdout is not a TTY) for setup mode, provider preset, model, fallback,
   vision and channel choices, while secrets keep the hidden free-text prompt.
-  Presets include OpenCode Go (`opencode-go`, LEO's inference gateway) and
-  OpenCode Zen (`opencode-zen`, the separate OpenAI-compatible pay-as-you-go
-  surface), with `opencode`/`go` resolving to `opencode-go`; a setup re-run
-  preserves transport details a preset does not model.
+  A lone ESC no longer blocks: the selector reads the raw fd with a short
+  timeout and parses complete CSI/SS3 sequences (Home/End ending in `~`
+  included), consumes unknown sequences, keeps type-ahead and maps Ctrl-D to
+  cancel. Redraws account for the prompt line, and provider or
+  model text is stripped of C0/C1 controls before rendering. The advanced
+  model menus offer the whole catalog (the selector windows it), repeat the
+  fallback picker, and compare the vision skip option exactly. Presets include
+  OpenCode Go (`opencode-go`, LEO's inference gateway) and OpenCode Zen
+  (`opencode-zen`, the separate OpenAI-compatible pay-as-you-go surface), with
+  `opencode`/`go` resolving to `opencode-go`; `LEO_OPENCODE_SESSION` is minted
+  once and kept in the private env file, and a setup re-run preserves transport
+  details a preset does not model for the primary, fallback and vision slots.
 - `/update` follows a release channel (`stable` = `origin/main`, `dev` = the
   checked-out branch, `extended` = newest stable tag, or an explicit verified
   ref): the bare command reports channel/ref, behind/ahead and incoming

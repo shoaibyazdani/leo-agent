@@ -49,7 +49,16 @@ Set these to match your installation:
 | variable | default | meaning |
 | --- | --- | --- |
 | `LEO_SERVICE_UNIT` | `leo-agent.service` | unit `leo service` and `/restart` drive |
+| `LEO_SERVICE_UNITS` | _(unset)_ | comma-separated units; outranks `LEO_SERVICE_UNIT` for `/restart` |
+| `LEO_SERVICE_MANAGER` | _(auto)_ | force `systemd` or `launchd` (e.g. an unsupervised foreground `leo serve` controlling an installed unit) |
+| `LEO_LAUNCHD_LABEL` | `com.leo.agent` | LaunchAgent label on macOS |
 | `LEO_RESTART_DELAY_SECONDS` | `3` | how long the child waits before restarting |
+
+`leo service status`/`logs`/`restart` read the same variables. The `version`
+they print is the version of the client that asked (`version_source: client`):
+the supervisor does not expose the running unit's package version, so after an
+upgrade check the service's own `/health` (or `leo service logs`) instead of
+assuming it runs the new code.
 
 ## Config is read once, at startup
 

@@ -306,6 +306,21 @@ CREATE TABLE IF NOT EXISTS model_usage (
 );
 CREATE INDEX IF NOT EXISTS idx_usage_ts ON model_usage(ts);
 
+-- Per-turn input-token breakdown by prompt part. Sibling of model_usage so a
+-- provider's reported count and LEO's own characters/4 estimate stay separate.
+-- Every row is an ESTIMATE, never a provider tokenizer count.
+CREATE TABLE IF NOT EXISTS context_breakdowns (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT NOT NULL,
+  conversation_id TEXT, turn_id TEXT,
+  outcome TEXT NOT NULL DEFAULT 'ok',
+  total_tokens INTEGER NOT NULL DEFAULT 0,
+  parts TEXT NOT NULL DEFAULT '{}', parts_chars TEXT NOT NULL DEFAULT '{}',
+  metadata TEXT NOT NULL DEFAULT '{}'
+);
+CREATE INDEX IF NOT EXISTS idx_context_breakdowns_ts ON context_breakdowns(ts);
+CREATE INDEX IF NOT EXISTS idx_context_breakdowns_conversation
+  ON context_breakdowns(conversation_id, id);
+
 CREATE TABLE IF NOT EXISTS conversations (
   id TEXT PRIMARY KEY, channel TEXT NOT NULL, subject TEXT, created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL, metadata TEXT NOT NULL DEFAULT '{}'
@@ -441,6 +456,17 @@ CREATE TABLE IF NOT EXISTS tool_quotas (
   PRIMARY KEY(bucket, window_start)
 );
 
+-- Durable per-tool call counters, one row per tool/actor scope. The executor
+-- upserts them atomically (calls=calls+1) when a call completes or fails, so
+-- /metrics reports totals across restarts instead of a per-process reset.
+-- tool_calls remains the per-call audit trail, and this is its aggregate.
+CREATE TABLE IF NOT EXISTS tool_counters (
+  tool TEXT NOT NULL, scope TEXT NOT NULL DEFAULT 'anonymous',
+  calls INTEGER NOT NULL DEFAULT 0, successes INTEGER NOT NULL DEFAULT 0,
+  failures INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL,
+  PRIMARY KEY(tool, scope)
+);
+
 -- The schedule table stays the one schedule authority. The legacy-compatible
 -- definition is (id, name, kind, expression, payload, enabled, next_run_at,
 -- last_run_at, created_at) while the Phase 1 columns are additive durable state
@@ -504,6 +530,77 @@ CREATE INDEX IF NOT EXISTS idx_metrics_name_ts ON metrics(name, ts);
 
 CREATE TABLE IF NOT EXISTS kv (
   key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL
+);
+
+-- Operator agent profile (wave 1: profile / pause lifecycle / activity).
+-- Exactly one row exists: the CHECK makes a second identity impossible.
+-- `paused` is enforced at turn admission (leo/agents/profile.py), not here.
+CREATE TABLE IF NOT EXISTS agent_profile (
+  id TEXT PRIMARY KEY CHECK (id='operator'),
+  name TEXT NOT NULL,
+  avatar TEXT,
+  paused INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  metadata TEXT NOT NULL DEFAULT '{}'
+);
+
+-- Mid-turn steering: an operator correction queued while a turn runs. A turn
+-- claims pending rows atomically at its next model boundary and applies each
+-- exactly once. Rows still pending when the run ends are cancelled.
+CREATE TABLE IF NOT EXISTS turn_steers (
+  id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL, run_id TEXT,
+  created_at TEXT NOT NULL, content TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'pending', applied_at TEXT,
+  metadata TEXT NOT NULL DEFAULT '{}'
+);
+CREATE INDEX IF NOT EXISTS idx_turn_steers_conversation
+  ON turn_steers(conversation_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_turn_steers_pending
+  ON turn_steers(conversation_id, status, created_at);
+-- Ideas inbox (leo/ideas): proactive suggestions generated from read-only
+-- context. The operator decides, so status is durable and metadata carries
+-- dismissal preferences and snooze deadlines. Added idempotently for every
+-- existing database by the IF NOT EXISTS forms below.
+CREATE TABLE IF NOT EXISTS ideas (
+  id TEXT PRIMARY KEY, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+  origin TEXT NOT NULL, title TEXT NOT NULL, pitch TEXT NOT NULL,
+  prompt TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'new',
+  recurrence TEXT, conversation_id TEXT,
+  metadata TEXT NOT NULL DEFAULT '{}'
+);
+CREATE INDEX IF NOT EXISTS idx_ideas_status ON ideas(status, created_at);
+CREATE INDEX IF NOT EXISTS idx_ideas_origin ON ideas(origin, created_at);
+-- Artifact Library: first-class records for generated outputs. The bytes stay
+-- on disk (never a database blob) and this row is the durable index over them:
+-- path, digest, preview kind, retention class and approval-bound sharing. The
+-- service confines ``path`` to allowed roots both when registering and when
+-- serving content, and only deletes files inside its managed artifact dir.
+CREATE TABLE IF NOT EXISTS artifacts (
+  id TEXT PRIMARY KEY, created_at TEXT NOT NULL, conversation_id TEXT,
+  task_id TEXT, tool_name TEXT, filename TEXT NOT NULL, mime TEXT NOT NULL,
+  path TEXT NOT NULL, size INTEGER NOT NULL DEFAULT 0, sha256 TEXT,
+  preview_kind TEXT, retention TEXT NOT NULL DEFAULT 'default',
+  shared_at TEXT, metadata TEXT NOT NULL DEFAULT '{}'
+);
+CREATE INDEX IF NOT EXISTS idx_artifacts_created ON artifacts(created_at);
+CREATE INDEX IF NOT EXISTS idx_artifacts_conversation ON artifacts(conversation_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_artifacts_task ON artifacts(task_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_artifacts_path ON artifacts(path);
+CREATE INDEX IF NOT EXISTS idx_artifacts_retention ON artifacts(retention, created_at);
+-- The service dedupes identical (path, digest) rows, and the partial unique
+-- index makes that hold under concurrent registrations too (legacy NULL
+-- digests stay allowed multiple times).
+CREATE UNIQUE INDEX IF NOT EXISTS uq_artifacts_path_digest
+  ON artifacts(path, sha256) WHERE sha256 IS NOT NULL;
+-- Operator-editable per-action policy above the risk tiers and grants.
+-- One decision per (action class, scope). Precedence and validation live in
+-- leo/security/policy.py.
+CREATE TABLE IF NOT EXISTS action_policies (
+  id TEXT PRIMARY KEY, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+  action_class TEXT NOT NULL, decision TEXT NOT NULL,
+  scope TEXT NOT NULL DEFAULT 'operator', metadata TEXT NOT NULL DEFAULT '{}',
+  UNIQUE(action_class, scope)
 );
 """
 
@@ -806,6 +903,47 @@ _GATEWAY_ADMISSION_COLUMNS: tuple[tuple[str, str], ...] = (
     ("reply_target", "TEXT"),
 )
 
+# -- standing goals: operator scope ------------------------------------------
+# Goals started conversation-only with a NOT NULL conversation_id. ``scope``
+# now separates a chat's goal from the operator's global list, and the
+# conversation link is optional for operator goals. SQLite cannot drop NOT NULL
+# in place, so a legacy table is rebuilt once; every row is copied and old rows
+# keep their conversation with scope='conversation'. The pass is driven by the
+# observed table shape (not a version marker), wrapped in a savepoint, and is
+# therefore idempotent and crash-safe.
+_GOAL_COLUMNS: tuple[str, ...] = (
+    "id", "conversation_id", "text", "scope", "status", "criteria",
+    "continuation_count", "max_continuations", "token_budget", "tokens_used",
+    "last_reason", "last_confidence", "metadata", "created_at", "updated_at",
+    "completed_at",
+)
+
+_GOALS_SCOPE_DDL = """
+CREATE TABLE goals (
+  id TEXT PRIMARY KEY, conversation_id TEXT, text TEXT NOT NULL,
+  scope TEXT NOT NULL DEFAULT 'conversation',
+  status TEXT NOT NULL DEFAULT 'active', criteria TEXT NOT NULL DEFAULT '[]',
+  continuation_count INTEGER NOT NULL DEFAULT 0,
+  max_continuations INTEGER NOT NULL DEFAULT 0,
+  token_budget INTEGER NOT NULL DEFAULT 0,
+  tokens_used INTEGER NOT NULL DEFAULT 0,
+  last_reason TEXT NOT NULL DEFAULT '', last_confidence REAL NOT NULL DEFAULT 0,
+  metadata TEXT NOT NULL DEFAULT '{}',
+  created_at TEXT NOT NULL, updated_at TEXT NOT NULL, completed_at TEXT
+)
+""".strip()
+
+_GOALS_SCOPE_INDEXES: tuple[str, ...] = (
+    "CREATE INDEX IF NOT EXISTS idx_goals_conversation "
+    "ON goals(conversation_id, status, created_at)",
+    "CREATE INDEX IF NOT EXISTS idx_goals_scope ON goals(scope, status, created_at)",
+    # Only a conversation's own goals are one-live-per-chat; the operator list
+    # may hold many active goals and operator goals never join the chat loop.
+    "CREATE UNIQUE INDEX IF NOT EXISTS uq_goals_one_live_per_conversation "
+    "ON goals(conversation_id) WHERE status IN ('active','paused') "
+    "AND scope='conversation'",
+)
+
 _BLOCKERS_DDL = """
 CREATE TABLE IF NOT EXISTS schedule_migration_blockers (
   id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, name TEXT,
@@ -1040,8 +1178,92 @@ async def _record_blockers(blockers: list[dict[str, str]]) -> None:
             )
 
 
+async def _goals_columns(
+    conn: aiosqlite.Connection, table: str = "goals"
+) -> dict[str, sqlite3.Row]:
+    rows = await (await conn.execute(f"PRAGMA table_info({table})")).fetchall()
+    return {str(row["name"]): row for row in rows}
+
+
+async def _goals_need_rebuild(conn: aiosqlite.Connection) -> bool:
+    """A goals table needs the rebuild until scope exists and the link is nullable."""
+    columns = await _goals_columns(conn)
+    if not columns:
+        return False
+    return "scope" not in columns or bool(columns["conversation_id"]["notnull"])
+
+
+async def _copy_legacy_goals(conn: aiosqlite.Connection) -> None:
+    """Copy goals_legacy into the new-shape goals table, keeping every row."""
+    legacy = await _goals_columns(conn, "goals_legacy")
+    scope = "COALESCE(scope,'conversation')" if "scope" in legacy else "'conversation'"
+    targets = ", ".join(_GOAL_COLUMNS)
+    sources = ", ".join(
+        scope if column == "scope" else column for column in _GOAL_COLUMNS
+    )
+    await conn.execute(
+        f"INSERT OR IGNORE INTO goals({targets}) SELECT {sources} FROM goals_legacy"
+    )
+
+
+async def _migrate_goals(conn: aiosqlite.Connection) -> None:
+    """Make goals operator-scopable without changing any existing row's owner."""
+    await conn.execute("SAVEPOINT goals_scope")
+    try:
+        names = {
+            str(row["name"])
+            for row in await (
+                await conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' "
+                    "AND name IN ('goals','goals_legacy')"
+                )
+            ).fetchall()
+        }
+        if "goals_legacy" in names:
+            # Recovery path for an interrupted rebuild from an older build.
+            if "goals" not in names:
+                await conn.execute("ALTER TABLE goals_legacy RENAME TO goals")
+                names = {"goals"}
+            elif not await _goals_need_rebuild(conn):
+                await _copy_legacy_goals(conn)
+                await conn.execute("DROP TABLE goals_legacy")
+                names = {"goals"}
+            else:  # pragma: no cover - only a hand-edited database gets here
+                raise RuntimeError(
+                    "interrupted goal migration: both a legacy and a current "
+                    "goals table exist; resolve them manually"
+                )
+        if "goals" in names and await _goals_need_rebuild(conn):
+            for name in (
+                "idx_goals_conversation",
+                "uq_goals_one_live_per_conversation",
+                "idx_goals_scope",
+            ):
+                await conn.execute(f"DROP INDEX IF EXISTS {name}")
+            await conn.execute("ALTER TABLE goals RENAME TO goals_legacy")
+            await conn.execute(_GOALS_SCOPE_DDL)
+            await _copy_legacy_goals(conn)
+            await conn.execute("DROP TABLE goals_legacy")
+            for statement in _GOALS_SCOPE_INDEXES:
+                await conn.execute(statement)
+    except BaseException:
+        await conn.execute("ROLLBACK TO SAVEPOINT goals_scope")
+        await conn.execute("RELEASE SAVEPOINT goals_scope")
+        raise
+    await conn.execute("RELEASE SAVEPOINT goals_scope")
+
+
 async def _migrate(conn: aiosqlite.Connection) -> None:
     """Idempotent in-place migrations for databases created before a change."""
+    # Operator agent profile (wave 1): seed the single row here so every
+    # initialized database has one identity even before the first request.
+    # INSERT OR IGNORE keeps later name/avatar/pause edits untouched.
+    await conn.execute(
+        "INSERT OR IGNORE INTO agent_profile"
+        "(id,name,avatar,paused,created_at,updated_at,metadata) "
+        "VALUES('operator','LEO',NULL,0,?,?,'{}')",
+        (_now_iso(), _now_iso()),
+    )
     # Compare-and-swap guard for task rows (durable engine lost-update defence).
     await _add_column(conn, "tasks", "version", "INTEGER NOT NULL DEFAULT 0")
     # Provenance of the manifest itself; older rows predate authored skills
@@ -1058,6 +1280,10 @@ async def _migrate(conn: aiosqlite.Connection) -> None:
     for column, declaration in _GATEWAY_ADMISSION_COLUMNS:
         await _add_column(conn, "gateway_admissions", column, declaration)
 
+    # Standing goals gained an operator scope: conversation_id is nullable and
+    # old rows keep scope='conversation'.
+    await _migrate_goals(conn)
+
     # Memory scoping (#81). Existing rows default to ``user`` scope: most of
     # what LEO stored is about the owner and his work, and nothing is deleted.
     # A ``conversation`` row is only recalled in its own conversation; the
@@ -1065,6 +1291,9 @@ async def _migrate(conn: aiosqlite.Connection) -> None:
     await _add_column(conn, "memory_items", "scope", "TEXT NOT NULL DEFAULT 'user'")
     await _add_column(conn, "memory_items", "conversation_id", "TEXT")
     await _add_column(conn, "memory_items", "person", "TEXT")
+    # Breakdown outcome (ok/failed/cancelled/incomplete). Old rows predate the
+    # column and default to ``ok`` so no existing estimate changes meaning.
+    await _add_column(conn, "context_breakdowns", "outcome", "TEXT NOT NULL DEFAULT 'ok'")
     await _create_index(
         conn,
         "CREATE INDEX IF NOT EXISTS idx_memory_scope "

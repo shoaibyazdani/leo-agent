@@ -447,7 +447,9 @@ async def test_terminal_builtin(builtin_env):
     for command in ("rm -rf /", "echo a; echo b", "curl http://example.com"):
         denied = await _run(env, "terminal", {"command": command})
         assert not denied.success
-        assert "not allowed" in denied.error
+        # The hardline command floor may answer before the shell allowlist
+        # does; both are denials and both name the reason.
+        assert "not allowed" in denied.error or "action policy" in denied.error
 
     escape = await _run(env, "terminal", {"command": "pwd", "cwd": str(env.tmp_path.parent)})
     assert not escape.success and escape.decision == "denied"

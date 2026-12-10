@@ -14,6 +14,7 @@ from ..contracts import TaskRecord, TaskStatus, new_id
 from ..events import Event, EventBus
 from ..logging import get_logger
 from ..schedules.clock import Clock, SystemClock
+from ..schedules.lease import SchedulerLease
 
 _LOG = get_logger("tasks.scheduler")
 
@@ -317,12 +318,22 @@ class Scheduler:
         events: EventBus,
         clock: Clock | None = None,
         execution: Any = None,
+        lease: SchedulerLease | None = None,
     ) -> None:
         self.engine = engine
         self.settings = settings
         self.events = events
         # One injectable clock for registration, ticks and manual triggers.
         self.clock = clock or SystemClock()
+        # Single-instance guard: a second loop on the same database is refused
+        # (or fires nothing once it loses the lease) instead of double-running
+        # jobs. The same clock drives the lease's expiry, so tests are
+        # deterministic.
+        self.lease = lease or SchedulerLease(clock=self.clock)
+        # Only a scheduler that went through the lease lifecycle is gated.
+        # The app always does; a bare Scheduler in a unit test keeps its old
+        # behavior until it opts in with start_lease().
+        self._lease_started = False
         # Optional Phase 6 execution registry. It only *preflights* an
         # occurrence (monitor suppression, worker selection); the engine still
         # owns task creation, execution and delivery.
@@ -335,6 +346,40 @@ class Scheduler:
     def attach_execution(self, execution: Any) -> None:
         """Attach the native execution registry after the app graph is built."""
         self.execution = execution
+
+    # ------------------------------------------------------------------
+    # Single-instance lease
+    # ------------------------------------------------------------------
+    async def start_lease(self) -> Any:
+        """Take the scheduler lease or raise :class:`SchedulerLeaseHeld`.
+
+        Called once by the app before the scheduler loop starts; a second
+        instance on the same database is refused with a clear message rather
+        than running in standby.
+        """
+        record = await self.lease.start()
+        self._lease_started = True
+        return record
+
+    async def stop_lease(self) -> None:
+        """Release the lease on clean shutdown (a crash lets it expire)."""
+        try:
+            await self.lease.stop()
+        finally:
+            # Clear the flag even if the release failed: this instance must not
+            # keep gating ticks/drain on a lease it no longer has.
+            self._lease_started = False
+
+    async def lease_held(self) -> bool:
+        """Whether this instance may act as the database's scheduler.
+
+        A bare scheduler that never called :meth:`start_lease` is unguarded and
+        counts as held (unit tests and embedded use); once it has opted in, the
+        lease must still be ours and unexpired.
+        """
+        if not self._lease_started:
+            return True
+        return await self.lease.ensure_held()
 
     # ------------------------------------------------------------------
     # Registration
@@ -902,6 +947,15 @@ class Scheduler:
         a rollback leaves neither a phantom event nor a second task.
         """
         moment = as_utc(now) if now is not None else self.clock.now()
+        # Only the lease holder fires jobs. A lost/expired lease returns an
+        # empty tick (never an exception); drain() is gated the same way, so a
+        # second scheduler can neither fire nor dispatch this database's jobs.
+        if not await self.lease_held():
+            _LOG.warning(
+                "scheduler tick skipped: lease not held",
+                extra={"owner": self.lease.owner},
+            )
+            return []
         due: list[TaskRecord] = []
         limit = self._concurrency_limit()
         backlog = await self._scheduled_backlog() if limit else 0
@@ -1406,7 +1460,24 @@ class Scheduler:
         endpoints. It delegates all task mutation and delivery receipts to the
         task engine's registered worker/delivery APIs: creating or queueing a
         task NEVER completes it, and this method never calls ``complete``.
+
+        Dispatch is gated on the lease exactly like :meth:`tick`: a scheduler
+        that lost the lease must not adopt or deliver the holder's tasks. The
+        return value keeps its shape with empty work, so callers need no
+        special case.
         """
+        if not await self.lease_held():
+            _LOG.warning(
+                "scheduler drain skipped: lease not held",
+                extra={"owner": self.lease.owner},
+            )
+            return {
+                "recovered_cancellations": [],
+                "dispatch": None,
+                "delivery": None,
+                "redelivered": [],
+                "terminal_events": [],
+            }
         dispatch = getattr(self.engine, "dispatch_ready", None)
         if not callable(dispatch):
             raise RuntimeError("task engine has no registered-worker dispatch API (dispatch_ready)")

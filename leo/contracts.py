@@ -91,6 +91,19 @@ class GoalStatus(str, Enum):
         return self in {GoalStatus.COMPLETED, GoalStatus.CLEARED}
 
 
+class GoalScope(str, Enum):
+    """Where a standing goal lives.
+
+    ``conversation`` goals belong to one chat and are driven by the post-turn
+    judge/continuation loop. ``operator`` goals belong to the operator's
+    global list: they may reference a conversation for transcript context,
+    but they are never picked up by that chat's loop.
+    """
+
+    CONVERSATION = "conversation"
+    OPERATOR = "operator"
+
+
 class MemoryCategory(str, Enum):
     WORKING = "working"
     EPISODIC = "episodic"
@@ -183,6 +196,13 @@ class ToolCall(BaseRecord):
     # It is set only by an internal execution adapter, never from tool
     # arguments, and every consumer still confines the result to allowed roots.
     workdir: str | None = None
+    # Trusted nesting depth: the number of delegations above the agent that
+    # issued this call. A turn the human started is 0, its first-level
+    # subagent 1, that subagent's child 2. Set only by the agent engine from the
+    # agent's own context depth, never from tool arguments, so a tool can refuse
+    # to run inside delegated work without guessing from the principal (which a
+    # child inherits from its parent).
+    agent_depth: int = 0
     # A pre-verified durable approval id set only by a trusted internal caller
     # (the automation specialist after its own gate). It is never read from
     # model arguments, so it cannot be forged through a tool payload.
@@ -343,12 +363,22 @@ class TurnContext(BaseModel):
     origin: str | None = None
     # Provenance class: chat/api/gateway/agent/operator/scheduled/unattended.
     source: str = "chat"
+    # Delegation depth is NOT a turn field: the engine records it on the
+    # ToolCall it builds (see ``ToolCall.agent_depth``), keyed off the agent's
+    # own context depth. tool_fields() deliberately does not carry it, so a
+    # call built here cannot claim a depth it was not given.
     # The operator's own message for this turn, when a live user turn has one.
     # Filled only at an entry point that received it (never from model output,
     # tool results or fetched pages). Generated prompts - goals, schedules,
     # subagent delegations - leave it None, so it can never make a job look
     # user-requested.
     user_request: str | None = None
+    # Per-request memory-recall opt-out. ``None`` means "no request choice"
+    # (fall through to the conversation setting, then the global default);
+    # ``False`` disables recall for this turn only without touching stored
+    # memory or any persisted setting. Set by a trusted entry point from its
+    # own request body, never from model output.
+    memory_recall: bool | None = None
 
     @model_validator(mode="before")
     @classmethod
@@ -529,16 +559,19 @@ class TaskRecord(BaseRecord):
 
 
 class GoalRecord(BaseRecord):
-    """One durable standing goal, scoped to a single conversation.
+    """One durable standing goal, either chat-scoped or operator-scoped.
 
     The goal is the *objective*, not a task plan: subgoals/criteria are the
     acceptance checks the judge reasons over. Budgets are persisted with the
     record so a restart resumes the same bounded loop instead of resetting it.
+    ``conversation_id`` is required for ``conversation`` goals and optional for
+    ``operator`` goals, which live in one global list instead of a chat.
     """
 
     id: str = Field(default_factory=lambda: new_id("goal"))
-    conversation_id: str
+    conversation_id: str | None = None
     text: str
+    scope: GoalScope = GoalScope.CONVERSATION
     status: GoalStatus = GoalStatus.ACTIVE
     criteria: list[str] = Field(default_factory=list)
     continuation_count: int = 0

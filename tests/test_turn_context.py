@@ -385,6 +385,18 @@ async def test_ask_stream_installs_and_resets_the_context(app: LeoApp) -> None:
     assert current_turn_context() is None
 
 
+def test_tool_fields_does_not_carry_a_delegation_depth() -> None:
+    """agent_depth is recorded on the ToolCall by the engine, not the turn.
+
+    A turn is built at an entry point that has no knowledge of how many
+    agents are above it; emitting a depth from here would always be 0 and
+    would silently disagree with the engine's value.
+    """
+    fields = TurnContext(principal="chat", source="chat").tool_fields()
+    assert "agent_depth" not in fields
+    assert "agent_depth" not in TurnContext.model_fields
+
+
 def test_surface_manifest_defaults_to_incapable() -> None:
     from leo.contracts import surface_capabilities
 
