@@ -189,6 +189,22 @@ def test_read_key_parses_raw_terminal_sequences(monkeypatch):
         os.close(slave)
 
 
+def test_enter_without_a_choice_is_ignored_when_default_is_disallowed(monkeypatch):
+    """A menu without a default must not select anything on a bare Enter."""
+    keys = iter(["enter", "down", "down", "enter"])
+    monkeypatch.setattr(prompt, "interactive", lambda: True)
+    monkeypatch.setattr(prompt, "_read_key", lambda: next(keys))
+    assert prompt.select("Pick", ("a", "b", "c"), allow_default=False) == "b"
+
+
+def test_non_interactive_without_default_requires_an_answer(monkeypatch, capsys):
+    monkeypatch.setattr(prompt, "interactive", lambda: False)
+    answers = iter(["", "2"])
+    monkeypatch.setattr("builtins.input", lambda _prompt="": next(answers))
+    assert prompt.select("Pick", ("a", "b"), allow_default=False) == "b"
+    assert "Choose 1-2." in capsys.readouterr().out
+
+
 def test_long_list_is_windowed_and_wraps(monkeypatch, capsys):
     options = tuple(f"opt-{i}" for i in range(40))
     keys = iter(["up", "enter"])  # wraps to the last item
