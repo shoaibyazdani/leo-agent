@@ -300,7 +300,9 @@ def onboard(
     chosen_provider = provider or (
         "openrouter"
         if yes
-        else select_option("Provider preset", tuple(sorted(presets_)), "openrouter")
+        else select_option(
+            "Provider preset", tuple(sorted(presets_)), allow_default=False
+        )
     )
     chosen_provider = str(chosen_provider).strip().lower()
     template = presets_.get(chosen_provider)
