@@ -260,10 +260,42 @@ function offlinePage(state) {
   return `data:text/html;charset=utf-8,${encodeURIComponent(html)}`;
 }
 
-function loadShellPage(health) {
+// The LEO Agent desktop renderer lives beside the legacy dashboard. If this
+// backend does not serve /desktop (older install), fall back to the dashboard
+// root rather than showing FastAPI's 404 body.
+const DESKTOP_PATH = '/desktop';
+
+function shellUrl(base) {
+  try { return new URL(DESKTOP_PATH, base).href; } catch { return base; }
+}
+
+/** True when `url` answers with a non-error status (HEAD, short timeout). */
+function probeRoute(url, timeoutMs = 1500) {
+  return new Promise((resolve) => {
+    let target;
+    try { target = new URL(url); } catch { resolve(false); return; }
+    const transport = target.protocol === 'https:' ? https : http;
+    const headers = {};
+    if (API_TOKEN) headers.Authorization = `Bearer ${API_TOKEN}`;
+    const request = transport.request(target, { method: 'HEAD', headers }, (response) => {
+      response.resume();
+      resolve(response.statusCode >= 200 && response.statusCode < 400);
+    });
+    request.setTimeout(timeoutMs, () => request.destroy(new Error('probe timed out')));
+    request.on('error', () => resolve(false));
+    request.end();
+  });
+}
+
+async function loadShellPage(health) {
   if (!mainWindow || mainWindow.isDestroyed()) return;
-  if (health.mode === 'online') mainWindow.loadURL(API_URL);
-  else mainWindow.loadURL(offlinePage(health));
+  if (health.mode !== 'online') {
+    mainWindow.loadURL(offlinePage(health));
+    return;
+  }
+  const desktop = shellUrl(API_URL);
+  const target = (await probeRoute(desktop)) ? desktop : API_URL;
+  if (mainWindow && !mainWindow.isDestroyed()) mainWindow.loadURL(target);
 }
 
 async function reloadShell() {
@@ -271,7 +303,7 @@ async function reloadShell() {
   startBackend();
   const health = await waitForHealth();
   startupState = health;
-  loadShellPage(health);
+  void loadShellPage(health);
   setStartupState(health);
   return {
     ok: health.mode === 'online',
@@ -370,6 +402,16 @@ function createWindow() {
   mainWindow = new BrowserWindow({
     width: 1280,
     height: 860,
+    minWidth: 900,
+    minHeight: 600,
+    // Liquid-glass titlebar: the renderer draws its own 40px drag region with
+    // room for the macOS traffic lights (inset from the left in app.css).
+    // Windows/Linux keep the native frame so window controls stay familiar.
+    ...(process.platform === 'darwin'
+      ? { titleBarStyle: 'hiddenInset', trafficLightPosition: { x: 16, y: 13 } }
+      : {}),
+    backgroundColor: '#06070b', // matches --color-bg: no white flash before paint
+    show: false,
     webPreferences: {
       nodeIntegration: false,
       contextIsolation: true,
@@ -380,10 +422,12 @@ function createWindow() {
       preload: path.join(__dirname, 'preload.js'),
     },
   });
+  // Show only once the first paint is ready, so the window never flashes empty.
+  mainWindow.once('ready-to-show', () => { if (mainWindow && !mainWindow.isDestroyed()) mainWindow.show(); });
   installNavigationGuards(mainWindow);
   mainWindow.webContents.on('crashed', () => {
     // The renderer is gone; the dialog is the fallback for this event.
-    dialog.showErrorBox('LEO renderer crashed', 'Reload LEO from the menu to continue.');
+    dialog.showErrorBox('LEO Agent renderer crashed', 'Reload LEO Agent from the menu to continue.');
   });
   mainWindow.on('closed', () => { mainWindow = null; });
 }
@@ -404,7 +448,7 @@ function buildApplicationMenu() {
   const template = [];
   if (process.platform === 'darwin') {
     template.push({
-      label: app.name || 'LEO',
+      label: app.name || 'LEO Agent',
       submenu: [
         { role: 'about' },
         { type: 'separator' },
@@ -412,12 +456,12 @@ function buildApplicationMenu() {
         { role: 'hideOthers' },
         { role: 'unhide' },
         { type: 'separator' },
-        { label: 'Quit LEO', accelerator: 'CmdOrCtrl+Q', click: () => app.quit() },
+        { label: 'Quit LEO Agent', accelerator: 'CmdOrCtrl+Q', click: () => app.quit() },
       ],
     });
   }
   template.push({
-    label: 'LEO',
+    label: 'LEO Agent',
     submenu: [
       { label: 'Open Chat', accelerator: 'CmdOrCtrl+1', click: () => menuNavigate('chat') },
       { label: 'Open Tasks', accelerator: 'CmdOrCtrl+2', click: () => menuNavigate('tasks') },
@@ -462,7 +506,7 @@ app.whenReady().then(async () => {
   const health = await waitForHealth();
   startupState = health;
   createWindow();
-  loadShellPage(health);
+  void loadShellPage(health);
   setStartupState(health);
   if (health.mode !== 'online') {
     dialog.showMessageBox({
@@ -478,7 +522,7 @@ app.whenReady().then(async () => {
 });
 
 app.on('render-process-gone', () => {
-  dialog.showErrorBox('LEO renderer stopped', 'Reload LEO from the menu to continue.');
+  dialog.showErrorBox('LEO Agent renderer stopped', 'Reload LEO Agent from the menu to continue.');
 });
 
 app.on('window-all-closed', () => {

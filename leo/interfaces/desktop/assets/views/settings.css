@@ -1,0 +1,266 @@
+/* Settings view (settings.js). Tokens only: no raw colors, no blur here - the
+ * grouped cards are solid elevated surfaces from components.css. */
+
+.settings-view {
+  display: flex;
+  flex-direction: column;
+  gap: var(--l-space-6);
+  max-width: 760px;
+  padding-bottom: var(--l-space-6);
+}
+
+/* ------------------------------------------------------------- sections */
+
+.settings-section {
+  display: flex;
+  flex-direction: column;
+  gap: var(--l-space-3);
+}
+
+.settings-section__header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--l-space-3);
+}
+
+.settings-section__heading {
+  display: flex;
+  flex-direction: column;
+  gap: var(--l-space-1);
+  min-width: 0;
+}
+
+.settings-section__title {
+  margin: 0;
+  font: var(--font-headline);
+  letter-spacing: var(--tracking-title);
+  color: var(--color-text);
+}
+
+.settings-section__hint {
+  margin: 0;
+  font: var(--font-footnote);
+  color: var(--color-text-secondary);
+}
+
+.settings-section__body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--l-space-3);
+}
+
+/* -------------------------------------------------------- inset group */
+
+.settings-group {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--color-hairline);
+  border-radius: var(--radius-card);
+  background-color: var(--color-bg-elevated);
+  overflow: hidden;
+}
+
+/* ---------------------------------------------------------------- rows */
+
+.settings-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--l-space-3);
+  min-height: 40px;
+  padding: var(--l-space-2) var(--l-space-4);
+  font: var(--font-body);
+}
+
+.settings-row + .settings-row {
+  border-top: 1px solid var(--color-hairline);
+}
+
+.settings-row--nested {
+  min-height: 32px;
+  padding-left: var(--l-space-6);
+  font: var(--font-footnote);
+}
+
+.settings-row--stacked {
+  flex-direction: column;
+  align-items: stretch;
+  gap: var(--l-space-1);
+}
+
+.settings-row__label {
+  color: var(--color-text-secondary);
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.settings-row__value {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--l-space-2);
+  color: var(--color-text);
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+  overflow-wrap: anywhere;
+}
+
+.settings-row__note {
+  font: var(--font-footnote);
+  color: var(--color-text-secondary);
+}
+
+/* ----------------------------------------------------------- stat tiles */
+
+.settings-tiles {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(140px, 1fr));
+  gap: var(--l-space-3);
+}
+
+.settings-tile {
+  display: flex;
+  flex-direction: column;
+  gap: var(--l-space-1);
+  padding: var(--l-space-3) var(--l-space-4);
+  border: 1px solid var(--color-hairline);
+  border-radius: var(--radius-card);
+  background-color: var(--color-bg-elevated);
+}
+
+.settings-tile__value {
+  font: var(--font-title);
+  letter-spacing: var(--tracking-title);
+  color: var(--color-text);
+  font-variant-numeric: tabular-nums;
+}
+
+.settings-tile__label {
+  font: var(--font-caption);
+  letter-spacing: var(--tracking-caption);
+  text-transform: uppercase;
+  color: var(--color-text-secondary);
+}
+
+/* ---------------------------------------------------- recent item lists */
+
+.settings-block {
+  display: flex;
+  flex-direction: column;
+  gap: var(--l-space-2);
+}
+
+.settings-block__title {
+  margin: 0;
+  font: var(--font-subhead);
+  color: var(--color-text-secondary);
+}
+
+.settings-recent__item {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--l-space-3);
+  padding: var(--l-space-2) var(--l-space-4);
+  font: var(--font-footnote);
+}
+
+.settings-recent__item + .settings-recent__item {
+  border-top: 1px solid var(--color-hairline);
+}
+
+.settings-recent__name {
+  color: var(--color-text);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.settings-recent__meta {
+  color: var(--color-text-secondary);
+  text-align: right;
+  white-space: nowrap;
+}
+
+/* ------------------------------------------------------------- actions */
+
+.settings-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--l-space-2);
+}
+
+/* ---------------------------------------------------------------- notes */
+
+.settings-note {
+  margin: 0;
+  padding: var(--l-space-3) var(--l-space-4);
+  border-radius: var(--radius-control);
+  background-color: var(--color-bg-elevated);
+  border: 1px solid var(--color-hairline);
+  font: var(--font-footnote);
+  color: var(--color-text-secondary);
+}
+
+.settings-note--danger {
+  border-color: transparent;
+  background-color: var(--color-danger-soft);
+  color: var(--color-danger);
+}
+
+/* ------------------------------------------------------------- icons */
+
+.settings-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: currentColor;
+}
+
+.settings-icon svg {
+  width: 16px;
+  height: 16px;
+}
+
+/* ---------------------------------------------------------- loading */
+
+.settings-skeleton__label {
+  width: 30%;
+  margin: 0;
+}
+
+.settings-skeleton__value {
+  width: 20%;
+  margin: 0;
+}
+
+.settings-error .empty__hint {
+  color: var(--color-text-secondary);
+}
+
+/* -------------------------------------------------------- responsive */
+
+@media (max-width: 640px) {
+  .settings-row {
+    align-items: flex-start;
+    flex-direction: column;
+    gap: var(--l-space-1);
+  }
+
+  .settings-row__value {
+    justify-content: flex-start;
+    text-align: left;
+  }
+
+  .settings-tiles {
+    grid-template-columns: repeat(auto-fill, minmax(120px, 1fr));
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .settings-view * {
+    transition: none;
+  }
+}
