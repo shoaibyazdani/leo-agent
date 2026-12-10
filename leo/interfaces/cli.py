@@ -57,7 +57,8 @@ def _pick_provider(current: str | None = None) -> str:
     """Grouped provider picker: a group row drills into its members.
 
     Every preset is reachable exactly once. ``current`` (an existing provider
-    or preset) is marked and pre-selected at the top level.
+    or preset) is marked and pre-selected at the top level. Returns "" when
+    the operator escapes the top level (the caller decides where back goes).
     """
     from ..models.presets import PROVIDER_GROUPS, provider_label
 
@@ -75,19 +76,27 @@ def _pick_provider(current: str | None = None) -> str:
             if current in members:
                 default = label
                 break
-    choice = select_option("Provider", labels, default)
-    group_id, _, members = next(row for row in rows if row[1] == choice)
-    if not members:
-        return "custom"
-    if len(members) == 1:
-        return members[0]
-    member_labels = tuple(provider_label(name) for name in members)
-    picked = select_option(
-        f"{choice.split(' ▸', 1)[0]}: choose a provider",
-        member_labels,
-        provider_label(current) if current in members else member_labels[0],
-    )
-    return members[member_labels.index(picked)]
+    while True:
+        choice = select_option("Provider (Esc: back)", labels, default, cancellable=True)
+        if not choice:
+            return ""  # the caller goes back one level
+        group_id, _, members = next(row for row in rows if row[1] == choice)
+        if not members:
+            return "custom"
+        if len(members) == 1:
+            return members[0]
+        member_labels = tuple(provider_label(name) for name in members)
+        picked = select_option(
+            f"{choice.split(' ▸', 1)[0]}: choose a provider (Esc: back)",
+            member_labels,
+            provider_label(current) if current in members else member_labels[0],
+            cancellable=True,
+        )
+        if not picked:
+            # Escaped the sub-menu: return to the group list with the same row.
+            default = choice
+            continue
+        return members[member_labels.index(picked)]
 
 
 def _settings() -> Settings:
@@ -332,17 +341,38 @@ def onboard(
     if advanced and quick:
         fail("--quick and --advanced are mutually exclusive", code=2)
         return
-    chosen_mode = requested_mode if yes else choose("Setup mode", ("quick", "advanced"), requested_mode)
     presets_ = _model_presets()
-    chosen_provider = provider or ("openrouter" if yes else _pick_provider())
-    chosen_provider = str(chosen_provider).strip().lower()
-    if chosen_provider == "custom":
-        # A custom endpoint is whichever compatible preset the operator needs.
-        chosen_provider = select_option(
-            "Endpoint type",
-            ("OpenAI-compatible", "Anthropic-compatible"),
-            "OpenAI-compatible",
-        ).split()[0].lower() + "-compatible"
+    # Menus navigate like a normal wizard: Escape in a sub-menu returns to
+    # its parent, Escape at the provider list returns to the mode menu, and
+    # the mode menu quits. Nothing traps the operator in a dead end.
+    chosen_mode = requested_mode
+    chosen_provider = provider or ""
+    if not yes:
+        while True:
+            mode_choice = choose(
+                "Setup mode (Esc: quit)", ("quick", "advanced"), requested_mode
+            )
+            if not mode_choice:
+                console.print("Setup cancelled.")
+                raise typer.Exit(0)
+            chosen_mode = mode_choice
+            picked = provider or _pick_provider()
+            if not picked:
+                continue  # back to the mode menu
+            if picked == "custom":
+                # A custom endpoint is whichever compatible preset is needed.
+                endpoint = select_option(
+                    "Endpoint type (Esc: back)",
+                    ("OpenAI-compatible", "Anthropic-compatible"),
+                    "OpenAI-compatible",
+                    cancellable=True,
+                )
+                if not endpoint:
+                    continue  # back to the provider list
+                picked = endpoint.split()[0].lower() + "-compatible"
+            chosen_provider = picked
+            break
+    chosen_provider = str(chosen_provider or "openrouter").strip().lower()
     template = presets_.get(chosen_provider)
     if template is None:
         fail(f"unknown provider preset: {chosen_provider}", code=2)

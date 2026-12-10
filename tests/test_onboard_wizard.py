@@ -296,10 +296,12 @@ def test_onboard_advanced_menus_keep_the_full_catalog_and_many_fallbacks(
     monkeypatch.setattr("leo.onboarding_wizard.probe_provider", _ok_probe)
     seen: dict[str, tuple[str, ...]] = {}
     answers = iter([
-        "advanced", catalog_models[0], "m-1", "m-2", "done", "none-model", "none",
+        catalog_models[0], "m-1", "m-2", "done", "none-model", "none",
     ])
 
     def fake_select(prompt: str, options: tuple[str, ...], default: str = None, **_: Any) -> str:
+        if prompt.startswith("Setup mode"):
+            return default
         seen[prompt] = tuple(options)
         return next(answers)
 
@@ -333,7 +335,7 @@ def test_quick_mode_also_offers_the_model_picker(tmp_path: Any, monkeypatch: Any
     answers = iter(["m-1", "done", "none (use default)", "none"])
 
     def fake_select(prompt: str, options: tuple[str, ...], default: Any = None, **_: Any) -> str:
-        if prompt == "Setup mode":
+        if prompt.startswith("Setup mode"):
             return default
         seen[prompt] = tuple(options)
         return next(answers)

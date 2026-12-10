@@ -80,12 +80,29 @@ def test_pick_provider_drills_into_a_group(monkeypatch: Any) -> None:
 
     monkeypatch.setattr(cli_mod, "select_option", fake_select)
     assert cli_mod._pick_provider() == "openrouter"
-    assert calls[0][0] == "Provider"
+    assert calls[0][0] == "Provider (Esc: back)"
     assert "Aggregators ▸ (multi-provider APIs)" in calls[0][1]
     assert calls[1][1] == tuple(
         __import__("leo.models.presets", fromlist=["provider_label"]).provider_label(n)
         for n in aggregators
     )
+
+
+def test_pick_provider_escape_in_a_group_goes_back_to_the_list(monkeypatch: Any) -> None:
+    answers = iter(["Aggregators ▸ (multi-provider APIs)", "", "Local servers ▸ (runs on this machine)", "Ollama"])
+
+    def fake_select(prompt: str, options: tuple[str, ...], default: Any = None, **_: Any) -> str:
+        return next(answers)
+
+    monkeypatch.setattr(cli_mod, "select_option", fake_select)
+    assert cli_mod._pick_provider() == "ollama"
+
+
+def test_pick_provider_escape_at_the_top_returns_empty(monkeypatch: Any) -> None:
+    monkeypatch.setattr(
+        cli_mod, "select_option", lambda *a, **k: ""
+    )
+    assert cli_mod._pick_provider() == ""
 
 
 def test_pick_provider_marks_the_current_provider(monkeypatch: Any) -> None:
@@ -97,8 +114,8 @@ def test_pick_provider_marks_the_current_provider(monkeypatch: Any) -> None:
 
     monkeypatch.setattr(cli_mod, "select_option", fake_select)
     assert cli_mod._pick_provider("groq") == "groq"
-    assert seen["Provider"].startswith("Aggregators")
-    assert seen["Aggregators: choose a provider"] == "Groq"
+    assert seen["Provider (Esc: back)"].startswith("Aggregators")
+    assert seen["Aggregators: choose a provider (Esc: back)"] == "Groq"
 
 
 

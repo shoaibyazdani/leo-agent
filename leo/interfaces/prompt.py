@@ -191,26 +191,33 @@ def _printable(text: str) -> str:
 
 
 def _numbered(
-    prompt: str, options: Sequence[str], index: int | None
+    prompt: str, options: Sequence[str], index: int | None, *, cancellable: bool = False
 ) -> str:
     """Fallback for non-interactive terminals: type a number or the value.
 
     ``index`` is None when the caller gave no default: an empty answer then
-    re-asks instead of silently selecting the first option.
+    re-asks instead of silently selecting the first option. With
+    ``cancellable``, ``b`` (or a bare ``q``) goes back and an empty answer
+    with no default returns "" instead of re-asking.
     """
     print(_printable(prompt))
     for number, option in enumerate(options, start=1):
         print(f"  {number}. {_printable(option)}")
     while True:
         hint = f" [{index + 1}]" if index is not None else ""
+        back = " (b: back)" if cancellable else ""
         try:
-            answer = input(f"Select 1-{len(options)}{hint}: ").strip()
+            answer = input(f"Select 1-{len(options)}{hint}{back}: ").strip()
         except EOFError:
             if index is None:
-                raise
+                return "" if cancellable else (_ for _ in ()).throw(EOFError())
             return options[index]
+        if cancellable and answer.lower() in ("b", "back", "q"):
+            return ""
         if not answer:
             if index is None:
+                if cancellable:
+                    return ""
                 print(f"Choose 1-{len(options)}.")
                 continue
             return options[index]
@@ -228,13 +235,15 @@ def select(
     *,
     visible: int = _MAX_VISIBLE,
     allow_default: bool = True,
+    cancellable: bool = False,
 ) -> str:
     """Pick one option with Up/Down (or j/k), Home/End and Enter.
 
     Escape or q cancels back to the default. Returns the chosen string.
     With ``allow_default=False`` there is no implicit choice: Enter does
     nothing until the operator moves the selection, so a keyed follow-up
-    prompt can never fire for a provider nobody picked.
+    prompt can never fire for a provider nobody picked. With ``cancellable``
+    Escape (or b/q) always goes back and returns "".
     """
     items = [str(item) for item in options]
     if not items:
@@ -244,7 +253,9 @@ def select(
         default = None
         index = -1  # nothing highlighted until the operator moves
     if not interactive() or not _enable_windows_vt():
-        return _numbered(prompt, items, index if index >= 0 else None)
+        return _numbered(
+            prompt, items, index if index >= 0 else None, cancellable=cancellable
+        )
 
     size = max(1, min(int(visible), len(items)))
 
@@ -282,6 +293,9 @@ def select(
                 if index >= 0:
                     break
             elif key in ("escape", "q"):
+                if cancellable:
+                    index = -1
+                    break
                 if default in items:
                     index = items.index(default)
                 if index >= 0:
@@ -295,9 +309,9 @@ def select(
         sys.stdout.write(f"\x1b[{size + 1}A")
         for _ in range(size + 1):
             sys.stdout.write("\r\x1b[2K\n")
-        chosen = items[index] if index >= 0 else ""
+        chosen = items[index] if index >= 0 else "(back)"
         sys.stdout.write(
             f"\x1b[{size + 1}A\r\x1b[2K{_printable(prompt)}: {_printable(chosen)}\n"
         )
         sys.stdout.flush()
-    return items[index]
+    return items[index] if index >= 0 else ""
