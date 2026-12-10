@@ -338,3 +338,34 @@ async def test_a_hung_turn_does_not_delay_another_conversation(outbox_db) -> Non
     assert ("end", "hangs") not in events, "the hung turn was allowed to finish"
     assert ("end", "fast") in events
     assert summary["processed"] == 1 and summary["failed"] == 1
+
+
+@pytest.mark.asyncio
+async def test_idle_drain_backs_off_across_calls_and_resets_on_work(
+    outbox_db, monkeypatch,
+) -> None:
+    """An empty outbox escalates 1s -> 2s -> 4s -> 5s across drain calls.
+
+    The first version kept the delay in a local, so every call restarted at
+    1s and the escalation was unreachable. Backoff is only useful when it
+    carries over between calls, and a claimed row must clear it.
+    """
+    gateway = make_gateway(concurrency=1)
+    delays: list[float] = []
+
+    async def fake_wait(delay: float) -> None:
+        delays.append(delay)
+
+    monkeypatch.setattr(gateway, "_wait_for_work", fake_wait)
+
+    async def consumer(payload: dict[str, Any]) -> dict[str, Any]:
+        return {"status": "sent", "success": True, "delivered": True}
+
+    for _ in range(4):
+        await gateway.drain_outbox(consumer, limit=5)
+    assert delays == [1.0, 2.0, 4.0, 5.0], delays
+
+    # A real row resets the escalation instead of the next pause being 5s.
+    await gateway.receive(msg("work", "m-reset"))
+    await gateway.drain_outbox(consumer, limit=5)
+    assert gateway._idle_delay == 1.0, "the pause after work must restart at 1s"
