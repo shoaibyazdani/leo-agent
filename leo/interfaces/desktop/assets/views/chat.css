@@ -1,5 +1,6 @@
-/* Chat view (chat.js). Tokens only: no raw colors, no blur declarations here -
- * the composer and palette borrow their material from glass.css classes. */
+/* Chat view (src/views/chat.tsx). Tokens only: no raw colors, no blur
+ * declarations here - the composer, sidebar and palette borrow their material
+ * from the glass classes in glass.css. */
 
 .chat-view {
   --cv-thread-max: 760px;
@@ -9,8 +10,10 @@
   height: 100%;
   min-height: 0;
   overflow: hidden;
-  /* The view body is padded by .view; the chat owns its full column. */
+  /* The view body is padded by .view-body; the chat owns its full column. */
   margin: calc(-1 * var(--l-space-5, 20px));
+  width: calc(100% + 2 * var(--l-space-5, 20px));
+  max-width: none;
   height: calc(100% + 2 * var(--l-space-5, 20px));
 }
 
@@ -79,11 +82,24 @@
   color: var(--color-danger);
 }
 
-/* One conversation row: title + preview + time/count. */
+/* One conversation row: title + preview + time/count. It carries `.row` for
+ * the shared hover/selected treatment; these rules refine it for density. */
 .cv-conv {
   align-items: flex-start;
+  gap: var(--l-space-2);
   min-height: 0;
   padding: var(--l-space-2) var(--l-space-3);
+  color: var(--color-text);
+  font: var(--font-footnote);
+  text-align: left;
+}
+
+.cv-conv:hover {
+  background-color: var(--color-hover);
+}
+
+.cv-conv[aria-selected='true'] {
+  background-color: var(--color-accent-soft);
 }
 
 .cv-conv__body {
@@ -454,6 +470,7 @@
 
 .cv-approval__actions {
   display: flex;
+  flex-wrap: wrap;
   gap: var(--l-space-2);
 }
 
@@ -548,6 +565,24 @@
 
 .cv-run-status[data-state='cancelled'] {
   color: var(--color-warning);
+}
+
+/* The run's pulse dot: running turns on the accent, a cancelled turn is amber. */
+.cv-run-status .status-dot::before {
+  content: '';
+  width: 8px;
+  height: 8px;
+  border-radius: var(--l-radius-pill);
+  background-color: var(--color-text-tertiary);
+}
+
+.cv-run-status .status-dot.is-running::before {
+  background-color: var(--color-accent);
+  animation: leo-pulse 1.6s var(--l-ease-out) infinite;
+}
+
+.cv-run-status .status-dot.status-dot--warning::before {
+  background-color: var(--color-warning);
 }
 
 /* ---------------------------------------------------------------- composer */
@@ -707,6 +742,11 @@
   background-color: var(--color-accent-soft);
 }
 
+.cv-palette__item[aria-selected='true'] {
+  outline: 1px solid var(--color-accent);
+  outline-offset: -1px;
+}
+
 .cv-palette__name {
   flex: 0 0 auto;
   font-family: var(--l-font-mono);
@@ -798,6 +838,17 @@
 .cv-icon svg {
   width: 16px;
   height: 16px;
+}
+
+/* The composer textarea keeps its own scroll past the growth cap. */
+.cv-composer__input {
+  line-height: 1.5;
+}
+
+/* A suggestion fills the draft, it does not send: keep it a quiet chip. */
+.cv-suggestion:focus-visible {
+  outline: 2px solid var(--color-focus);
+  outline-offset: 2px;
 }
 
 /* ------------------------------------------------------------ responsive */

@@ -1,5 +1,6 @@
-/* Agents view (agents.js). Tokens only: no raw colors, no blur. Panels and
- * cards are already tinted surfaces from components.css. */
+/* Agents view (src/views/agents.tsx). Tokens only: no raw colors, no blur.
+ * Panels and cards are already tinted surfaces from components.css; this file
+ * only lays out the roster, live activity, detail aside and delegate sheet. */
 
 .agents-view {
   display: flex;
@@ -8,51 +9,21 @@
   padding-bottom: var(--l-space-6);
 }
 
-.ag-icon {
-  display: inline-flex;
-  align-items: center;
-}
-
 /* ------------------------------------------------------------- toolbar */
 
 .ag-toolbar {
   display: flex;
   align-items: center;
+  justify-content: flex-end;
   gap: var(--l-space-2);
-}
-
-.ag-toolbar__title {
-  margin: 0;
-  font: var(--font-headline);
-  color: var(--color-text);
-}
-
-.ag-toolbar .btn {
-  margin-left: auto;
 }
 
 /* ------------------------------------------------------------- panels */
 
-.ag-panel {
-  display: flex;
-  flex-direction: column;
-  gap: var(--l-space-3);
-  padding: var(--l-space-4);
-  border: 1px solid var(--color-hairline);
-  border-radius: var(--radius-card);
-  background-color: var(--color-bg-elevated);
-}
-
-.ag-panel__head {
-  display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: var(--l-space-2);
-}
-
 .ag-panel__title {
   margin: 0;
   font: var(--font-subhead);
+  font-weight: 600;
   color: var(--color-text);
 }
 
@@ -71,30 +42,17 @@
   gap: var(--l-space-2);
 }
 
-.ag-summary:empty {
-  display: none;
-}
-
-.ag-stat {
-  display: flex;
-  flex-direction: column;
-  gap: var(--l-space-1);
+/* Dense summary tiles: quieter than the full-width Stat cards. */
+.ag-summary .stat {
   padding: var(--l-space-2) var(--l-space-3);
   border-radius: var(--radius-control);
+  border-color: transparent;
   background-color: var(--color-accent-soft);
 }
 
-.ag-stat__value {
+.ag-summary .stat__value {
   font: var(--font-title);
   font-variant-numeric: tabular-nums;
-  color: var(--color-text);
-}
-
-.ag-stat__label {
-  font: var(--font-caption);
-  letter-spacing: var(--tracking-caption);
-  text-transform: uppercase;
-  color: var(--color-text-secondary);
 }
 
 /* ----------------------------------------------------------- activity */
@@ -141,6 +99,19 @@
   color: var(--color-text);
 }
 
+/* Status dot + its label read as one quiet status pill. */
+.ag-activity__status {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--l-space-1);
+  font: var(--font-footnote);
+  color: var(--color-text-secondary);
+}
+
+.ag-activity__status-label {
+  text-transform: lowercase;
+}
+
 .ag-activity__time,
 .ag-activity__stat {
   font: var(--font-footnote);
@@ -165,12 +136,6 @@
   margin: 0;
   font: var(--font-caption);
   color: var(--color-text-tertiary);
-}
-
-.ag-activity__skeleton {
-  padding: var(--l-space-3);
-  border-radius: var(--radius-control);
-  background-color: var(--color-bg);
 }
 
 /* --------------------------------------------------------------- body */
@@ -305,10 +270,6 @@
   background-color: var(--color-bg-elevated);
 }
 
-.ag-detail[hidden] {
-  display: none;
-}
-
 .ag-detail__head {
   display: flex;
   align-items: flex-start;
@@ -338,7 +299,6 @@
 
 .ag-kv {
   display: grid;
-  grid-template-columns: minmax(96px, max-content) minmax(0, 1fr);
   gap: var(--l-space-1) var(--l-space-3);
   margin: 0;
   font: var(--font-footnote);
@@ -348,6 +308,14 @@
   padding-left: var(--l-space-3);
   border-left: 1px solid var(--color-hairline);
   margin-top: var(--l-space-1);
+}
+
+/* Each entry is a two-column row: key | value. */
+.ag-kv__entry {
+  display: grid;
+  grid-template-columns: minmax(96px, max-content) minmax(0, 1fr);
+  gap: var(--l-space-3);
+  align-items: baseline;
 }
 
 .ag-kv__key {
@@ -408,10 +376,6 @@
 .ag-skeleton__short {
   width: 35%;
   margin-bottom: 0;
-}
-
-.ag-error .empty__hint {
-  color: var(--color-text-secondary);
 }
 
 /* ------------------------------------------------------ delegate sheet */
@@ -480,11 +444,6 @@
 .ag-sheet__outcome--bad {
   background-color: var(--color-warning-soft);
   color: var(--color-warning);
-}
-
-.ag-sheet__error[hidden],
-.ag-sheet__outcome[hidden] {
-  display: none;
 }
 
 @media (prefers-reduced-motion: reduce) {

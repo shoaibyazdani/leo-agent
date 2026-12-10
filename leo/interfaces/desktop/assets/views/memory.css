@@ -1,4 +1,4 @@
-/* Memory view (memory.js). Tokens only: no raw colors, no blur here - the
+/* Memory view (memory.tsx). Tokens only: no raw colors, no blur here - the
  * sheet and cards are already glass/tinted surfaces from components.css. */
 
 .memory-view {
@@ -100,6 +100,11 @@
   font-size: 12px;
 }
 
+.mv-item__toggle:focus-visible {
+  outline: 2px solid var(--color-focus);
+  outline-offset: 2px;
+}
+
 /* Tags are content, not status: quiet pill, no uppercase tracking. */
 .mv-tag {
   display: inline-flex;
@@ -171,7 +176,7 @@
 }
 
 /* Native select inherits .field; give it the same height and a chevron. */
-.sheet--memory select.field {
+.mv-select {
   height: 32px;
   padding-top: 0;
   padding-bottom: 0;
