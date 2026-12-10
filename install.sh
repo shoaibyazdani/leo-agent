@@ -220,7 +220,10 @@ cd "$repo_dir"
 installed=0
 if ensure_uv; then
     echo "→ creating/updating .venv with uv"
-    if "$UV_BIN" venv --python 3.12 .venv && \
+    # --clear makes a re-run deterministic: uv would otherwise ask whether to
+    # replace an existing .venv, and under `curl | sh` it read the answer from
+    # the rest of the installer script.
+    if "$UV_BIN" venv --clear --python 3.12 .venv && \
        "$UV_BIN" pip install --python .venv/bin/python -e .; then
         installed=1
     else
@@ -267,9 +270,22 @@ case ":$PATH:" in
     *) echo "Add $bindir to PATH (e.g. in ~/.zshrc: export PATH=\"$bindir:\$PATH\")" ;;
 esac
 
+# `curl ... | sh` leaves stdin at EOF once the script is read, so the wizard's
+# prompts would abort. Re-attach the user's keyboard through the controlling
+# terminal; with no terminal at all (CI) skip onboarding instead of hanging.
+if [ -t 0 ]; then
+    tty_in=
+elif [ -r /dev/tty ] && (exec 3</dev/tty) 2>/dev/null; then
+    tty_in=/dev/tty
+else
+    tty_in=
+fi
+
 if [ "${LEO_SKIP_ONBOARD:-0}" = "1" ]; then
     echo "→ onboarding skipped; run: leo onboard"
-else
+elif [ -n "$tty_in" ]; then
     echo "→ starting onboarding"
-    exec "$launcher" onboard "$@"
+    exec "$launcher" onboard "$@" <"$tty_in"
+else
+    echo "→ no terminal available; onboarding skipped; run: leo onboard"
 fi
