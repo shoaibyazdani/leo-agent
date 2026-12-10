@@ -249,40 +249,67 @@ def preset_names() -> list[str]:
     return sorted(PRESETS)
 
 
-# Onboarding picker layout: display rows carry a short label and description,
-# and a group row drills into its members. Every preset appears exactly once
-# (inside a group or as a standalone row), so the menu never hides a provider.
-# The ``-compatible`` presets stay reachable through "Other / custom endpoint".
-PROVIDER_GROUPS: tuple[tuple[str, str, str, tuple[str, ...]], ...] = (
-    (
-        "aggregators", "Aggregators",
-        "multi-provider APIs",
-        ("openrouter", "together", "fireworks", "groq", "sambanova", "novita",
-         "hyperbolic", "nvidia", "github-models"),
-    ),
-    (
-        "direct", "Direct APIs",
-        "one provider, first-party",
-        ("anthropic", "openai", "gemini", "deepseek", "mistral", "xai", "qwen",
-         "moonshot", "perplexity", "cerebras", "cohere", "nebius", "lambda",
-         "minimax", "zhipu", "yi"),
-    ),
-    (
-        "local", "Local servers",
-        "runs on this machine",
-        ("ollama", "lmstudio", "llamacpp", "vllm"),
-    ),
-    (
-        "gateways", "Gateways",
-        "subscription routers",
-        ("opencode-go", "opencode-zen"),
-    ),
-    (
-        "custom", "Other / custom endpoint",
-        "any OpenAI- or Anthropic-compatible URL",
-        ("openai-compatible", "anthropic-compatible"),
-    ),
+# Provider picker order (flat, like Hermes' CANONICAL_PROVIDERS): one row per
+# provider, each with a short description. A row drills into members only when
+# a vendor offers sibling endpoints (see PROVIDER_GROUPS). ``current`` rows are
+# marked by the picker, not here.
+PROVIDER_ORDER: tuple[str, ...] = (
+    "opencode-go", "opencode-zen",
+    "openrouter", "anthropic", "openai", "gemini", "xai", "deepseek", "qwen",
+    "moonshot", "mistral", "perplexity", "groq", "together", "fireworks",
+    "cerebras", "cohere", "sambanova", "hyperbolic", "novita", "nebius",
+    "lambda", "nvidia", "zhipu", "minimax", "yi", "github-models",
+    "ollama", "lmstudio", "llamacpp", "vllm",
+    "openai-compatible", "anthropic-compatible",
 )
+
+# Vendor siblings that share one row, exactly like Hermes' PROVIDER_GROUPS:
+# a group appears only when it has more than one member, at the position of
+# its first member. Single-member vendors stay flat rows.
+PROVIDER_GROUPS: tuple[tuple[str, str, str, tuple[str, ...]], ...] = (
+    ("opencode", "OpenCode", "Go subscription or Zen pay-as-you-go",
+     ("opencode-go", "opencode-zen")),
+    ("custom", "Custom endpoint",
+     "any OpenAI- or Anthropic-compatible URL",
+     ("openai-compatible", "anthropic-compatible")),
+)
+
+# One-line descriptions shown next to each row.
+PROVIDER_DESCRIPTIONS: dict[str, str] = {
+    "opencode-go": "Open models subscription",
+    "opencode-zen": "Curated models, pay-as-you-go",
+    "openrouter": "Pay-per-use API aggregator",
+    "anthropic": "Claude via API key",
+    "openai": "api.openai.com, API key",
+    "gemini": "Google Gemini API",
+    "xai": "xAI Grok direct API",
+    "deepseek": "DeepSeek direct API",
+    "qwen": "Qwen Cloud / DashScope",
+    "moonshot": "Moonshot / Kimi API",
+    "mistral": "Mistral direct API",
+    "perplexity": "Perplexity API",
+    "groq": "Fast hosted inference",
+    "together": "Together AI hosted models",
+    "fireworks": "Fireworks AI hosted models",
+    "cerebras": "Cerebras inference",
+    "cohere": "Cohere API",
+    "sambanova": "SambaNova inference",
+    "hyperbolic": "Hyperbolic inference",
+    "novita": "NovitaAI cloud models",
+    "nebius": "Nebius AI Studio",
+    "lambda": "Lambda inference",
+    "nvidia": "NVIDIA NIM",
+    "zhipu": "Z.ai / GLM direct API",
+    "minimax": "MiniMax direct API",
+    "yi": "01.AI / Yi direct API",
+    "github-models": "GitHub Models",
+    "ollama": "Local server (no key)",
+    "lmstudio": "Local desktop server (no key)",
+    "llamacpp": "Local llama.cpp server (no key)",
+    "vllm": "Local vLLM server (no key)",
+    "openai-compatible": "Custom URL, OpenAI format",
+    "anthropic-compatible": "Custom URL, Anthropic Messages format",
+}
 
 # Short row labels; the preset name stays the stable id underneath.
 PROVIDER_LABELS: dict[str, str] = {

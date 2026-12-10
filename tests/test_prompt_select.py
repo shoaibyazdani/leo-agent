@@ -205,6 +205,18 @@ def test_non_interactive_without_default_requires_an_answer(monkeypatch, capsys)
     assert "Choose 1-2." in capsys.readouterr().out
 
 
+def test_cancellable_escape_returns_empty(monkeypatch):
+    monkeypatch.setattr(prompt, "interactive", lambda: True)
+    monkeypatch.setattr(prompt, "_read_key", iter(["escape"]).__next__)
+    assert prompt.select("Pick", ("a", "b"), "a", cancellable=True) == ""
+
+
+def test_non_interactive_back_letter_cancels(monkeypatch):
+    monkeypatch.setattr(prompt, "interactive", lambda: False)
+    monkeypatch.setattr("builtins.input", lambda _prompt="": "b")
+    assert prompt.select("Pick", ("a", "b"), cancellable=True) == ""
+
+
 def test_long_list_is_windowed_and_wraps(monkeypatch, capsys):
     options = tuple(f"opt-{i}" for i in range(40))
     keys = iter(["up", "enter"])  # wraps to the last item

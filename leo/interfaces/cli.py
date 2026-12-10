@@ -54,40 +54,71 @@ def _model_presets() -> dict[str, Any]:
 
 
 def _pick_provider(current: str | None = None) -> str:
-    """Grouped provider picker: a group row drills into its members.
+    """Flat provider picker, like Hermes' ``hermes model``.
 
-    Every preset is reachable exactly once. ``current`` (an existing provider
-    or preset) is marked and pre-selected at the top level.
+    Rows follow ``PROVIDER_ORDER`` with a one-line description; a vendor with
+    sibling endpoints folds into one drill-in row. ``current`` is marked and
+    pre-selected. Returns "" when the operator escapes the top level.
     """
-    from ..models.presets import PROVIDER_GROUPS, provider_label
-
-    rows = [
-        (group_id, f"{label} ▸ ({desc})", members)
-        for group_id, label, desc, members in PROVIDER_GROUPS
-    ]
-    if current != "custom":
-        rows.append(("custom", "Custom endpoint (enter a base URL)…", ()))
-    labels = tuple(label for _, label, _ in rows)
-    custom_label = "Custom endpoint (enter a base URL)…"
-    default = custom_label if current == "custom" else labels[0]
-    if current:
-        for _, label, members in rows:
-            if current in members:
-                default = label
-                break
-    choice = select_option("Provider", labels, default)
-    group_id, _, members = next(row for row in rows if row[1] == choice)
-    if not members:
-        return "custom"
-    if len(members) == 1:
-        return members[0]
-    member_labels = tuple(provider_label(name) for name in members)
-    picked = select_option(
-        f"{choice.split(' ▸', 1)[0]}: choose a provider",
-        member_labels,
-        provider_label(current) if current in members else member_labels[0],
+    from ..models.presets import (
+        PROVIDER_DESCRIPTIONS,
+        PROVIDER_GROUPS,
+        PROVIDER_ORDER,
+        provider_label,
     )
-    return members[member_labels.index(picked)]
+
+    slug_group = {m: g for g, _l, _d, members in PROVIDER_GROUPS for m in members}
+    group_info = {g: (label, desc, members) for g, label, desc, members in PROVIDER_GROUPS}
+    # Rows: (key, display label, members). A group appears at its first member.
+    rows: list[tuple[str, str, tuple[str, ...]]] = []
+    emitted: set[str] = set()
+    for slug in PROVIDER_ORDER:
+        group = slug_group.get(slug)
+        if not group:
+            rows.append((slug, provider_label(slug), ()))
+            continue
+        if group in emitted:
+            continue
+        emitted.add(group)
+        label, _desc, members = group_info[group]
+        present = tuple(m for m in members if m in PROVIDER_ORDER)
+        if len(present) <= 1:
+            rows.append((present[0] if present else slug, provider_label(present[0] if present else slug), ()))
+        else:
+            rows.append((group, label, present))
+
+    def describe(key: str, label: str, members: tuple[str, ...]) -> str:
+        desc = group_info[key][1] if members else PROVIDER_DESCRIPTIONS.get(key, "")
+        return f"{label} ({desc})" if desc else label
+
+    labels = tuple(describe(*row) for row in rows)
+    default = labels[0]
+    for row, label in zip(rows, labels):
+        if current and (current == row[0] or current in row[2]):
+            default = label
+            break
+    while True:
+        choice = select_option("Provider (Esc: back)", labels, default, cancellable=True)
+        if not choice:
+            return ""  # the caller goes back one level
+        key, _label, members = rows[labels.index(choice)]
+        if not members:
+            return key
+        member_labels = tuple(
+            f"{provider_label(m)} ({PROVIDER_DESCRIPTIONS[m]})"
+            if PROVIDER_DESCRIPTIONS.get(m) else provider_label(m)
+            for m in members
+        )
+        picked = select_option(
+            f"{group_info[key][0]}: choose an endpoint (Esc: back)",
+            member_labels,
+            member_labels[members.index(current)] if current in members else member_labels[0],
+            cancellable=True,
+        )
+        if not picked:
+            default = choice  # back to the list, same row highlighted
+            continue
+        return members[member_labels.index(picked)]
 
 
 def _settings() -> Settings:
@@ -332,17 +363,38 @@ def onboard(
     if advanced and quick:
         fail("--quick and --advanced are mutually exclusive", code=2)
         return
-    chosen_mode = requested_mode if yes else choose("Setup mode", ("quick", "advanced"), requested_mode)
     presets_ = _model_presets()
-    chosen_provider = provider or ("openrouter" if yes else _pick_provider())
-    chosen_provider = str(chosen_provider).strip().lower()
-    if chosen_provider == "custom":
-        # A custom endpoint is whichever compatible preset the operator needs.
-        chosen_provider = select_option(
-            "Endpoint type",
-            ("OpenAI-compatible", "Anthropic-compatible"),
-            "OpenAI-compatible",
-        ).split()[0].lower() + "-compatible"
+    # Menus navigate like a normal wizard: Escape in a sub-menu returns to
+    # its parent, Escape at the provider list returns to the mode menu, and
+    # the mode menu quits. Nothing traps the operator in a dead end.
+    chosen_mode = requested_mode
+    chosen_provider = provider or ""
+    if not yes:
+        while True:
+            mode_choice = choose(
+                "Setup mode (Esc: quit)", ("quick", "advanced"), requested_mode
+            )
+            if not mode_choice:
+                console.print("Setup cancelled.")
+                raise typer.Exit(0)
+            chosen_mode = mode_choice
+            picked = provider or _pick_provider()
+            if not picked:
+                continue  # back to the mode menu
+            if picked == "custom":
+                # A custom endpoint is whichever compatible preset is needed.
+                endpoint = select_option(
+                    "Endpoint type (Esc: back)",
+                    ("OpenAI-compatible", "Anthropic-compatible"),
+                    "OpenAI-compatible",
+                    cancellable=True,
+                )
+                if not endpoint:
+                    continue  # back to the provider list
+                picked = endpoint.split()[0].lower() + "-compatible"
+            chosen_provider = picked
+            break
+    chosen_provider = str(chosen_provider or "openrouter").strip().lower()
     template = presets_.get(chosen_provider)
     if template is None:
         fail(f"unknown provider preset: {chosen_provider}", code=2)
@@ -352,8 +404,11 @@ def onboard(
         os.getenv(env_name) if env_name else None
     ) or (env_values.get(env_name) if env_name else None)
     if not yes and not secret and template.get("api_key_env"):
+        from ..models.presets import provider_label
+
         secret = typer.prompt(
-            f"API key for {env_name} (hidden; stored only in the env file)",
+            f"API key for {provider_label(chosen_provider)} "
+            f"(stored as {env_name}; hidden, saved only in the env file)",
             hide_input=True,
         )
     chosen_model = model
