@@ -40,18 +40,47 @@ MAX_REPORT_CHARS = 40_000
 MAX_PROMPT_CHARS = 600
 MAX_ITEM_CHARS = 1_500
 MAX_ITEMS = 60
-# There is no PID or heartbeat in Claude Code task transcripts. Liveness can
-# only be inferred from a very short mtime window, so the state is named
+# There is no PID or heartbeat in Claude Code task transcripts, so a
+# transcript's liveness can only be inferred from its mtime. The window used to
+# be 90 seconds, which made the panel read "all zeros" during real work whenever
+# a transcript was not rewritten every minute and a half. A sane default is a
+# few minutes, and it is configurable (LEO_AGENTS_ACTIVITY_RECENT_SECONDS or
+# agents.activity_recent_seconds in config). The state is still named
 # ``recent`` rather than ``running``: it never claims a live process.
-RECENT_SECONDS = 90
+RECENT_SECONDS = 300
+_MIN_RECENT_SECONDS = 30
+_MAX_RECENT_SECONDS = 24 * 60 * 60
+
+
+def recent_seconds(settings: Any = None) -> int:
+    """The freshness window for a transcript with no final report.
+
+    Precedence: explicit ``settings`` value, then the environment override,
+    then the module default. Bounded so a bad value cannot turn every old
+    transcript into "recent" (or none of them).
+    """
+    value: Any = None
+    agents = getattr(settings, "agents", None) if settings is not None else None
+    if agents is not None:
+        value = getattr(agents, "activity_recent_seconds", None)
+    if value is None:
+        value = os.getenv("LEO_AGENTS_ACTIVITY_RECENT_SECONDS", "").strip() or None
+    try:
+        seconds = int(value) if value is not None else RECENT_SECONDS
+    except (TypeError, ValueError):
+        seconds = RECENT_SECONDS
+    return max(_MIN_RECENT_SECONDS, min(_MAX_RECENT_SECONDS, seconds))
+
 
 STATUSES = ("recent", "completed", "idle")
 STATUS_BASIS_FINAL_REPORT = "final-report"
 STATUS_BASIS_MTIME_ONLY = "mtime-only (no heartbeat or PID available)"
+STATUS_BASIS_LIVE_RUN = "live agent run (in-process)"
 PROVENANCE_NOTE = (
-    "Status is inferred from local transcript files. 'Recent' means the file "
-    "changed in the last 90 seconds; it is not a live heartbeat. Transcripts "
-    "are owner-verified and parsed read-only."
+    "Status is inferred from local transcript files plus live in-process agent "
+    "runs. 'Recent' means a transcript changed inside the freshness window (a "
+    "few minutes by default) or an agent run is executing right now; it is not a "
+    "per-process heartbeat. Transcripts are owner-verified and parsed read-only."
 )
 
 _REDACTORS: tuple[tuple[re.Pattern[str], str], ...] = (
@@ -505,7 +534,9 @@ def _discover(root: Path) -> list[tuple[Path, str]]:
     return sorted(found.items())
 
 
-def _parse_transcript(path: Path, fingerprint: str, source_kind: str) -> dict[str, Any] | None:
+def _parse_transcript(
+    path: Path, fingerprint: str, source_kind: str, *, window: int | None = None
+) -> dict[str, Any] | None:
     """Parse the tail of one transcript. Never executes transcript content."""
     try:
         stat = path.stat()
@@ -579,10 +610,11 @@ def _parse_transcript(path: Path, fingerprint: str, source_kind: str) -> dict[st
             last_seen = stamp
     last_seen = last_seen or _mtime_iso(stat.st_mtime)
 
+    freshness = RECENT_SECONDS if window is None else int(window)
     if final_text:
         status = "completed"
         basis = STATUS_BASIS_FINAL_REPORT
-    elif time.time() - stat.st_mtime <= RECENT_SECONDS:
+    elif time.time() - stat.st_mtime <= freshness:
         status = "recent"
         basis = STATUS_BASIS_MTIME_ONLY
     else:
@@ -655,17 +687,83 @@ def _fingerprint(stat: os.stat_result) -> str:
     return f"{stat.st_mtime_ns}:{stat.st_size}"
 
 
+def _live_started_at(run: dict[str, Any]) -> str:
+    return _iso_timestamp(run.get("started_at")) or ""
+
+
+async def _live_records(limit: int = 100) -> list[dict[str, Any]]:
+    """In-memory agent runs executing right now, as activity records.
+
+    ``agent_runs`` rows are written ``running`` when a run starts and updated
+    when it finishes, so a run still marked ``running`` may be live work -- but
+    it may also be a row left behind by a crash. A row is therefore only called
+    active while its ``started_at`` is inside the freshness window; older
+    orphans are ignored rather than resurrected as activity.
+    """
+    window = recent_seconds()
+    cutoff = time.time() - window
+    try:
+        rows = await db.fetchall(
+            "SELECT agent_id, task_id, started_at FROM agent_runs "
+            "WHERE status = 'running' ORDER BY started_at DESC LIMIT ?",
+            (max(1, int(limit)),),
+        )
+    except Exception:  # noqa: BLE001 - a missing table must not break the panel
+        return []
+    records: list[dict[str, Any]] = []
+    for row in rows:
+        started = _live_started_at(dict(row))
+        try:
+            started_epoch = (
+                datetime.fromisoformat(started).timestamp() if started else 0.0
+            )
+        except ValueError:
+            started_epoch = 0.0
+        if started_epoch < cutoff:
+            continue
+        agent_id = str(row["agent_id"] or "").strip()
+        if not agent_id:
+            continue
+        records.append({
+            "agent_id": agent_id,
+            "role": f"Agent: {agent_id} (live)",
+            "status": "recent",
+            "status_basis": STATUS_BASIS_LIVE_RUN,
+            "source_kind": "live-run",
+            "trust": "owner-verified",
+            "started_at": started,
+            "finished_at": "",
+            "last_activity_at": started,
+            "prompt_excerpt": "",
+            "findings": [],
+            "fixes": [],
+            "test_result": "",
+            "blocker": "",
+            "report_text": "",
+            # No file behind it: a live run is re-derived on every sync.
+            "fingerprint": f"live:{started}",
+        })
+    return records
+
+
 async def sync_agent_activity() -> dict[str, Any]:
-    """Refresh the durable projection from local transcripts (idempotent)."""
+    """Refresh the durable projection from local transcripts and live runs.
+
+    Idempotent: transcript rows are keyed by an mtime/size fingerprint and live
+    rows by their run start time, so an unchanged sync writes nothing.
+    """
     await _ensure_table()
+    window = recent_seconds()
+    live = await _live_records()
     root = transcript_root()
-    if not root.is_dir() or not _owner_trusted(root):
+    trusted = root.is_dir() and _owner_trusted(root)
+    if not trusted and not live:
         return {
             "discovered": 0, "upserted": 0, "unchanged": 0,
-            "removed": 0, "trusted": False,
+            "removed": 0, "trusted": False, "live": 0,
         }
 
-    paths = _discover(root)
+    paths = _discover(root) if trusted else []
     async with _sync_lock:
         parsed: list[dict[str, Any]] = []
         unchanged = 0
@@ -682,7 +780,9 @@ async def sync_agent_activity() -> dict[str, Any]:
                 record = dict(cached)
                 unchanged += 1
             else:
-                record = await asyncio.to_thread(_parse_transcript, path, fingerprint, source_kind)
+                record = await asyncio.to_thread(
+                    _parse_transcript, path, fingerprint, source_kind, window=window
+                )
                 if record:
                     _cache[key] = dict(record)
             if record:
@@ -693,6 +793,12 @@ async def sync_agent_activity() -> dict[str, Any]:
         deduped: dict[str, dict[str, Any]] = {}
         for record in parsed:
             deduped[record["agent_id"]] = record
+        # Live runs are overlaid last: an agent executing right now outranks a
+        # stale transcript for the same id, and the row is dropped again once
+        # the run finishes and the next sync no longer sees it.
+        for record in live:
+            deduped[record["agent_id"]] = record
+            fingerprints[record["agent_id"]] = record["fingerprint"]
 
         now = utcnow()
         async with db.transaction():
@@ -754,7 +860,8 @@ async def sync_agent_activity() -> dict[str, Any]:
             "upserted": upserted,
             "unchanged": unchanged,
             "removed": len(stale),
-            "trusted": True,
+            "trusted": trusted,
+            "live": len(live),
         }
 
 
@@ -837,7 +944,7 @@ async def list_activity(
         "roles": sorted(role_counts),
         "role_counts": role_counts,
         "provenance_note": PROVENANCE_NOTE,
-        "recent_window_seconds": RECENT_SECONDS,
+        "recent_window_seconds": recent_seconds(),
     }
 
 
@@ -866,6 +973,6 @@ async def activity_summary() -> dict[str, Any]:
         "total_findings": findings,
         "total_fixes": fixes,
         "provenance_note": PROVENANCE_NOTE,
-        "recent_window_seconds": RECENT_SECONDS,
+        "recent_window_seconds": recent_seconds(),
         "updated_at": utcnow(),
     }

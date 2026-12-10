@@ -705,6 +705,12 @@ class AgentRuntimeConfig(BaseModel):
     # (read, search, cross-check, answer). Bounded so a loop still cannot run
     # forever.
     max_tool_rounds: int = Field(default=20, ge=1, le=80)
+    # Freshness window for the live agent-activity panel: a transcript with no
+    # final report counts as "recent" while its mtime is inside this window,
+    # and a still-running agent run is treated as live only if it started
+    # inside it. The old fixed 90 seconds made the panel read all zeros during
+    # real work; a few minutes matches how often transcripts are rewritten.
+    activity_recent_seconds: int = Field(default=300, ge=30, le=86400)
 
 
 class LearningConfig(BaseModel):
