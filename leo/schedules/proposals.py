@@ -125,6 +125,9 @@ def schedule_payload(spec: ScheduleSpec) -> dict[str, Any]:
         # Frozen at creation/update time so a later skill edit cannot change
         # what an already-created schedule injects.
         "skill_snapshot": dict(spec.config.get("skill_snapshot") or {}),
+        # The briefing template (sources/cadence) stays inspectable at run
+        # time; the execution adapter appends sources the prompt omits.
+        "briefing": dict(spec.config.get("briefing") or {}),
         "paused": spec.paused,
         "paused_reason": spec.paused_reason,
         "catch_up": spec.catch_up,

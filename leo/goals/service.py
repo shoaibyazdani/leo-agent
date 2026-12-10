@@ -5,6 +5,17 @@ after a turn; it never runs a turn itself. The host supplies an
 ``enqueue_continuation`` callable that routes the follow-up prompt through the
 ordinary chat machinery, so the loop is a chain of durable, individually
 cancellable turns - not a ``while True`` inside one call.
+
+Continuation policy by scope:
+
+* ``conversation`` goals keep the original loop: after each qualifying turn the
+  judge may enqueue one more ordinary turn in that same conversation, bounded
+  by the continuation cap and token budget.
+* ``operator`` goals are never auto-continued. They may link a conversation for
+  transcript context, but they are excluded from that chat's loop. Their only
+  judge path is an explicit :meth:`GoalService.judge_goal` pass, which records
+  the verdict (reason, confidence, token charge) and can complete the goal, but
+  never increments the continuation counter and never enqueues a turn.
 """
 
 from __future__ import annotations
@@ -16,7 +27,7 @@ from typing import Any
 
 from .. import db
 from ..config import GoalsConfig
-from ..contracts import GoalDecision, GoalRecord, GoalStatus, utcnow
+from ..contracts import GoalDecision, GoalRecord, GoalScope, GoalStatus, utcnow
 from ..events import EventBus
 from ..logging import get_logger
 from .judge import GoalJudge
@@ -145,6 +156,40 @@ class GoalService:
             raise RuntimeError(f"goal {goal.id} disappeared during transition")
         return updated
 
+    async def _goal(self, goal_id: str) -> GoalRecord:
+        """One goal by id; ``KeyError`` lets an API map a missing row to 404."""
+        goal = await self.store.get(str(goal_id))
+        if goal is None:
+            raise KeyError(str(goal_id))
+        return goal
+
+    async def _transition_goal(
+        self,
+        goal_id: str,
+        status: GoalStatus,
+        *,
+        allowed: frozenset[GoalStatus],
+        reason: str = "",
+        confidence: float | None = None,
+    ) -> GoalRecord:
+        """Id-addressed transition used by the operator surfaces."""
+        goal = await self._goal(goal_id)
+        if goal.status not in allowed:
+            expected = ", ".join(sorted(item.value for item in allowed))
+            raise ValueError(f"goal is {goal.status.value}; expected {expected}")
+        changes: dict[str, Any] = {
+            "status": status,
+            "last_reason": str(reason)[:500],
+        }
+        if confidence is not None:
+            changes["last_confidence"] = max(0.0, min(1.0, float(confidence)))
+        if status is GoalStatus.COMPLETED:
+            changes["completed_at"] = utcnow()
+        updated = await self.store.update(goal.id, **changes)
+        if updated is None:  # pragma: no cover - row cannot vanish mid-call
+            raise RuntimeError(f"goal {goal.id} disappeared during transition")
+        return updated
+
     # ------------------------------------------------------------------ create
     async def create(
         self,
@@ -205,6 +250,52 @@ class GoalService:
         )
         return stored
 
+    async def create_operator(
+        self,
+        text: str,
+        *,
+        criteria: Sequence[Any] | None = None,
+        conversation_id: str | None = None,
+        max_continuations: int | None = None,
+        token_budget: int | None = None,
+        metadata: Mapping[str, Any] | None = None,
+    ) -> GoalRecord:
+        """Create one goal in the operator's global list (never superseding).
+
+        The optional ``conversation_id`` is context only: it lets an explicit
+        judge pass read that chat's transcript. It does not enroll the goal in
+        the chat's post-turn loop (see the module docstring).
+        """
+        objective = str(text or "").strip()
+        if not objective:
+            raise ValueError("goal text is required")
+        linked = str(conversation_id or "").strip() or None
+        config = self._config()
+        record = GoalRecord(
+            scope=GoalScope.OPERATOR,
+            conversation_id=linked,
+            text=objective[:MAX_GOAL_CHARS],
+            criteria=self._clean_criteria(criteria),
+            max_continuations=_clamp(
+                max_continuations if max_continuations is not None else config.max_continuations,
+                1, 20, 3,
+            ),
+            token_budget=_clamp(
+                token_budget if token_budget is not None else config.token_budget,
+                1, 1_000_000, 40_000,
+            ),
+            metadata=self._clean_metadata(metadata),
+        )
+        stored = await self.store.insert(record)
+        await self._emit(
+            "goal.created", goal_id=stored.id, conversation_id=linked,
+            scope=GoalScope.OPERATOR.value, text=stored.text,
+            criteria=list(stored.criteria),
+            max_continuations=stored.max_continuations,
+            token_budget=stored.token_budget,
+        )
+        return stored
+
     # ------------------------------------------------------------------- reads
     async def status(self, conversation_id: str) -> GoalRecord | None:
         return await self.store.current(str(conversation_id))
@@ -213,12 +304,15 @@ class GoalService:
         return await self.store.latest(str(conversation_id))
 
     async def list(
-        self, *, conversation_id: str | None = None, status: str | None = None,
-        limit: int = 100,
+        self, *, conversation_id: str | None = None, scope: str | None = None,
+        status: str | None = None, limit: int = 100,
     ) -> list[GoalRecord]:
         return await self.store.list(
-            conversation_id=conversation_id, status=status, limit=limit
+            conversation_id=conversation_id, scope=scope, status=status, limit=limit
         )
+
+    async def get(self, goal_id: str) -> GoalRecord | None:
+        return await self.store.get(str(goal_id))
 
     # --------------------------------------------------------------- lifecycle
     async def pause(self, conversation_id: str, reason: str = "paused by operator") -> GoalRecord:
@@ -271,6 +365,87 @@ class GoalService:
             conversation_id=updated.conversation_id,
             reason=updated.last_reason, confidence=updated.last_confidence,
             continuations=updated.continuation_count, tokens_used=updated.tokens_used,
+        )
+        return updated
+
+    # ----------------------------------------------- operator (id-addressed)
+    async def pause_goal(
+        self, goal_id: str, reason: str = "paused by operator"
+    ) -> GoalRecord:
+        updated = await self._transition_goal(
+            goal_id, GoalStatus.PAUSED,
+            allowed=frozenset({GoalStatus.ACTIVE}), reason=reason,
+        )
+        await self._emit(
+            "goal.paused", goal_id=updated.id,
+            conversation_id=updated.conversation_id, reason=updated.last_reason,
+            cause="operator",
+        )
+        return updated
+
+    async def resume_goal(self, goal_id: str) -> GoalRecord:
+        updated = await self._transition_goal(
+            goal_id, GoalStatus.ACTIVE,
+            allowed=frozenset({GoalStatus.PAUSED}), reason="resumed by operator",
+        )
+        await self._emit(
+            "goal.updated", goal_id=updated.id,
+            conversation_id=updated.conversation_id,
+            status=GoalStatus.ACTIVE.value, reason=updated.last_reason,
+        )
+        return updated
+
+    async def complete_goal(
+        self, goal_id: str, reason: str = "completed by operator",
+        *, confidence: float | None = None,
+    ) -> GoalRecord:
+        updated = await self._transition_goal(
+            goal_id, GoalStatus.COMPLETED,
+            allowed=frozenset({GoalStatus.ACTIVE, GoalStatus.PAUSED}),
+            reason=reason, confidence=confidence,
+        )
+        await self._emit(
+            "goal.completed", goal_id=updated.id,
+            conversation_id=updated.conversation_id,
+            reason=updated.last_reason, confidence=updated.last_confidence,
+            continuations=updated.continuation_count, tokens_used=updated.tokens_used,
+        )
+        return updated
+
+    async def update_goal(
+        self,
+        goal_id: str,
+        *,
+        text: str | None = None,
+        criteria: Sequence[Any] | None = None,
+        metadata: Mapping[str, Any] | None = None,
+    ) -> GoalRecord:
+        """Edit objective, plan steps or metadata of one non-terminal goal."""
+        goal = await self._goal(goal_id)
+        if goal.status.terminal:
+            raise ValueError(f"goal is {goal.status.value}")
+        changes: dict[str, Any] = {}
+        if text is not None:
+            objective = str(text or "").strip()
+            if not objective:
+                raise ValueError("goal text is required")
+            changes["text"] = objective[:MAX_GOAL_CHARS]
+        if criteria is not None:
+            changes["criteria"] = self._clean_criteria(criteria)
+        if metadata is not None:
+            changes["metadata"] = {
+                **dict(goal.metadata), **self._clean_metadata(metadata)
+            }
+        if not changes:
+            return goal
+        updated = await self.store.update(goal.id, **changes)
+        if updated is None:  # pragma: no cover
+            raise RuntimeError(f"goal {goal.id} disappeared during update")
+        await self._emit(
+            "goal.updated", goal_id=updated.id,
+            conversation_id=updated.conversation_id,
+            status=updated.status.value, reason="goal edited",
+            criteria=list(updated.criteria),
         )
         return updated
 
@@ -364,10 +539,11 @@ class GoalService:
         )
 
     async def _record_judgement(
-        self, goal: GoalRecord, decision: GoalDecision, charged: int
+        self, goal: GoalRecord, decision: GoalDecision, charged: int,
+        *, outcome: str | None = None,
     ) -> None:
         """Persist one judge decision as an audit row and an event."""
-        outcome = (
+        outcome = outcome or (
             "completed" if decision.done
             else "failed" if decision.judge_failed else "continued"
         )
@@ -549,6 +725,92 @@ class GoalService:
                     )
                     decision.continued = False
                     decision.exhausted = True
+            return decision
+
+    async def judge_goal(
+        self, goal_id: str, *, transcript: str = ""
+    ) -> GoalDecision:
+        """One explicit judge pass: record progress, never continue a turn.
+
+        This is the operator-goal continuation story. The verdict is persisted
+        (reason, confidence, token charge) and a confident ``done`` completes
+        the goal, but ``continuation_count`` is untouched and no continuation
+        is enqueued - even for a conversation goal. When the goal links a
+        conversation and no transcript is supplied, that chat's recent
+        messages are used as context.
+        """
+        config = self._config()
+        if not config.enabled:
+            raise ValueError("goal judging is disabled")
+        async with self._judge_lock:
+            goal = await self._goal(goal_id)
+            if goal.status.terminal:
+                raise ValueError(f"goal is {goal.status.value}")
+            if goal.tokens_used >= goal.token_budget:
+                paused = await self.store.update(
+                    goal.id, status=GoalStatus.PAUSED,
+                    last_reason="token budget exhausted before judging",
+                )
+                if paused is not None:
+                    await self._exhaust(
+                        paused, reason="token budget exhausted", limit="token_budget"
+                    )
+                return GoalDecision(
+                    goal_id=goal.id, reason="token budget exhausted",
+                    exhausted=True, continuation=goal.continuation_count,
+                )
+            text = str(transcript or "").strip()
+            if not text and goal.conversation_id:
+                text = await self._transcript(goal.conversation_id)
+            decision = await self.judge.judge(goal, text)
+            charged = goal.tokens_used + max(0, int(decision.tokens or 0))
+            await self._record_judgement(
+                goal, decision, charged,
+                outcome=(
+                    "completed" if decision.done
+                    else "failed" if decision.judge_failed else "progress"
+                ),
+            )
+
+            if decision.done:
+                await self.store.update(
+                    goal.id, status=GoalStatus.COMPLETED, tokens_used=charged,
+                    last_reason=decision.reason[:500],
+                    last_confidence=decision.confidence,
+                    completed_at=utcnow(),
+                )
+                await self._emit(
+                    "goal.completed", goal_id=goal.id,
+                    conversation_id=goal.conversation_id,
+                    reason=decision.reason[:500],
+                    confidence=decision.confidence,
+                    continuations=goal.continuation_count, tokens_used=charged,
+                )
+            elif decision.judge_failed:
+                # Same fail-closed policy as the loop: a broken judge pauses
+                # instead of being read as a negative verdict.
+                await self.store.update(
+                    goal.id, status=GoalStatus.PAUSED, tokens_used=charged,
+                    last_reason=decision.reason[:500], last_confidence=0.0,
+                )
+                await self._emit(
+                    "goal.paused", goal_id=goal.id,
+                    conversation_id=goal.conversation_id,
+                    reason=decision.reason[:500], cause="judge_failed",
+                )
+            else:
+                await self.store.update(
+                    goal.id, tokens_used=charged,
+                    last_reason=decision.reason[:500],
+                    last_confidence=decision.confidence,
+                )
+                await self._emit(
+                    "goal.updated", goal_id=goal.id,
+                    conversation_id=goal.conversation_id,
+                    status=goal.status.value, reason=decision.reason[:500],
+                    progress_recorded=True,
+                )
+            decision.continuation = goal.continuation_count
             return decision
 
 

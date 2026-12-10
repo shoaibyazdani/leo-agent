@@ -373,6 +373,9 @@ class LeoApp:
         # Goal continuations are ordinary turns started in the background; they
         # are tracked so shutdown cancels them instead of leaving orphan turns.
         self._goal_tasks: set[asyncio.Task[Any]] = set()
+        # Live turns per conversation in this process. A finishing turn only
+        # cancels unclaimed steers when no sibling turn still runs.
+        self._active_turns: dict[str, int] = {}
         # Engines are attached by initialize(); declared here for discoverability.
         self.router: Any = None
         self.context: Any = None
@@ -4972,6 +4975,88 @@ class LeoApp:
         )
         return result, self._redact(str(getattr(result, "message", "") or "")), self._slash_status(result)
 
+    # -- mid-turn steering ---------------------------------------------------
+    STEER_MESSAGE_NAME = "operator_steer"
+
+    def _enter_turn(self, conversation_id: str) -> None:
+        self._active_turns[conversation_id] = (
+            self._active_turns.get(conversation_id, 0) + 1
+        )
+
+    def _leave_turn(self, conversation_id: str) -> None:
+        remaining = self._active_turns.get(conversation_id, 1) - 1
+        if remaining > 0:
+            self._active_turns[conversation_id] = remaining
+        else:
+            self._active_turns.pop(conversation_id, None)
+
+    async def _apply_pending_steers(
+        self, request: Any, conversation_id: str, run_id: str | None = None
+    ) -> list[str]:
+        """Append operator corrections queued for this conversation.
+
+        Called only at the top of the model loop, before the next model call:
+        by then every tool call of the previous round has its result appended,
+        so a steer can never split a tool_use/tool_result pair or reorder
+        results. The store claims atomically, so each correction lands once.
+        Returns the exact contents appended so later optimization cannot
+        silently evict them.
+        """
+        from ..gateway.steer import claim_pending_steers
+
+        claimed = await claim_pending_steers(conversation_id, run_id=run_id)
+        applied: list[str] = []
+        for item in claimed:
+            content = (
+                "[Operator correction sent while you were working] "
+                f"{item.get('content', '')}\n\n"
+                "Apply this correction to the remaining work. Keep the results "
+                "you already have; do not repeat completed tool calls unless the "
+                "correction requires it."
+            )
+            request.messages.append(
+                ChatMessage(role="user", content=content, name=self.STEER_MESSAGE_NAME)
+            )
+            applied.append(content)
+        return applied
+
+    def _keep_steers(self, messages: list[Any], steers: list[str]) -> list[Any]:
+        """Re-append applied corrections that the context optimizer evicted.
+
+        A steer is a durable operator decision, so it must reach the model even
+        under a tight budget. Existing steer messages are replaced, not
+        duplicated, so a truncated copy cannot linger beside the full text.
+        """
+        if not steers:
+            return messages
+        kept = [
+            m for m in messages
+            if getattr(m, "name", None) != self.STEER_MESSAGE_NAME
+        ]
+        kept.extend(
+            ChatMessage(role="user", content=content, name=self.STEER_MESSAGE_NAME)
+            for content in steers
+        )
+        return kept
+
+    async def _cancel_pending_steers(self, conversation_id: str | None) -> None:
+        """Close out unclaimed corrections once their run is over.
+
+        Only the last live turn of a conversation may do this: an overlapping
+        turn (for example a /stop dispatch finishing while the main turn runs)
+        would otherwise cancel a steer the main turn has not claimed yet.
+        """
+        if not conversation_id:
+            return
+        if self._active_turns.get(conversation_id, 0) > 0:
+            return
+        try:
+            from ..gateway.steer import cancel_pending_steers
+
+            await cancel_pending_steers(conversation_id)
+        except Exception:  # noqa: BLE001 - bookkeeping must never fail a turn
+            _LOG.debug("pending steer cancellation failed", exc_info=True)
+
     @staticmethod
     def _slash_row_metadata(result: Any, status: str, *, role: str) -> dict[str, Any]:
         raw_status = getattr(result, "status", None)
@@ -5151,6 +5236,27 @@ class LeoApp:
         self._goal_tasks.add(task)
         task.add_done_callback(self._goal_tasks.discard)
 
+    async def admit_turn(self, text: str) -> None:
+        """Refuse a new turn while the operator has paused the agent.
+
+        One admission check shared by every turn entry point: HTTP chat (which
+        also maps it to 409), the gateway worker, ACP and the OpenAI-compatible
+        API. Interrupt commands (``/stop``) stay admitted so in-flight work can
+        still be cancelled; running turns and tool calls are never interrupted
+        mid-action. Raises :class:`AgentPausedError` when paused.
+        """
+        commands = getattr(self, "commands", None)
+        is_interrupt = getattr(commands, "is_interrupt", None)
+        if callable(is_interrupt):
+            try:
+                if is_interrupt(text):
+                    return
+            except Exception:  # noqa: BLE001 - a classifier failure must not block /stop
+                pass
+        from ..agents.profile import require_active
+
+        await require_active()
+
     async def ask(
         self,
         text: str,
@@ -5176,6 +5282,7 @@ class LeoApp:
         reply) that is not the user's request.
         """
         await self.initialize()
+        await self.admit_turn(text)
         text = self._redact(text)
         conversation_id = conversation_id or new_id("conv")
         turn = self._resolve_turn_context(
@@ -5518,7 +5625,9 @@ class LeoApp:
         executed_calls: list[tuple[str, dict]] = []
         discipline_nudges = 0
         discipline_failure = ""
+        applied_steers: list[str] = []
         reasoning_token = set_current_reasoning(selection)
+        self._enter_turn(conversation_id)
         try:
             # MAX_CHAT_TOOL_ROUNDS executions + one reserved model call to
             # consume the final tool results (the N+1 invariant). A stall nudge
@@ -5539,6 +5648,11 @@ class LeoApp:
                 model_calls += 1
                 if await self._turn_stop_requested(conversation_id, turn_started):
                     raise TurnStopped(conversation_id)
+                # Durable operator corrections land here and nowhere else: all
+                # tool results from the previous round are already appended.
+                applied_steers.extend(
+                    await self._apply_pending_steers(request, conversation_id)
+                )
                 final_call = force_final or model_calls >= self.round_budget + 1
                 if final_call and not final_instruction_added:
                     self._append_final_answer_instruction(request)
@@ -5721,6 +5835,7 @@ class LeoApp:
                                      "duplicate": duplicate}, default=str), utcnow()),
                     )
                 request.messages = self.context.optimize(request.messages, budget=budget, memories=memories, provider=self.router)
+                request.messages = self._keep_steers(request.messages, applied_steers)
                 if new_executions == 0 or round_duplicates:
                     # A turn that asked for an operation already answered has
                     # no further work for tools: make the next call the
@@ -5849,6 +5964,10 @@ class LeoApp:
             )
         finally:
             reset_current_reasoning(reasoning_token)
+            self._leave_turn(conversation_id)
+            # No run remains to apply a correction that was still pending when
+            # this one ended. Claimed rows stay applied; only pending moves.
+            await self._cancel_pending_steers(conversation_id)
 
     async def ask_stream(
         self,
@@ -5878,6 +5997,7 @@ class LeoApp:
         (gateway ingress) instead of storing the same text twice.
         """
         await self.initialize()
+        await self.admit_turn(text)
         text = self._redact(text)
         conversation_id = conversation_id or new_id("conv")
         turn = self._resolve_turn_context(
@@ -5964,6 +6084,7 @@ class LeoApp:
         # setup. A failure there must still produce error + run.finished and
         # must not leave the run registered as "running" forever.
         reasoning_token = None
+        self._enter_turn(conversation_id)
         try:
             if is_slash:
                 cancellation_guard()
@@ -6181,6 +6302,7 @@ class LeoApp:
             executed_calls: list[tuple[str, dict]] = []
             discipline_nudges = 0
             discipline_failure = ""
+            applied_steers: list[str] = []
             model_name = ""
             usage: Any = None
             reasoning_seen = False
@@ -6281,6 +6403,11 @@ class LeoApp:
                 cancellation_guard()
                 if await self._turn_stop_requested(conversation_id, turn_started):
                     raise TurnStopped(conversation_id)
+                # Durable operator corrections land here and nowhere else: all
+                # tool results from the previous round are already appended.
+                applied_steers.extend(
+                    await self._apply_pending_steers(request, conversation_id, run_id)
+                )
                 final_call = force_final or model_calls >= self.round_budget + 1
                 if final_call and not final_instruction_added:
                     self._append_final_answer_instruction(request)
@@ -6593,6 +6720,7 @@ class LeoApp:
                 request.messages = self.context.optimize(
                     request.messages, budget=budget, memories=memories, provider=self.router
                 )
+                request.messages = self._keep_steers(request.messages, applied_steers)
 
             model_name = str(getattr(usage, "model", "") or "")
             pending_names = [
@@ -6784,6 +6912,11 @@ class LeoApp:
         finally:
             if reasoning_token is not None:
                 reset_current_reasoning(reasoning_token)
+            self._leave_turn(conversation_id)
+            # A slash turn (a /steer invocation itself) is not the run its own
+            # correction targets, so it must not cancel what it just queued.
+            if not is_slash:
+                await self._cancel_pending_steers(conversation_id)
 
     async def operator_resolve_approval(
         self, approval_id: str, approved: bool, *, actor: str = "operator:cli"

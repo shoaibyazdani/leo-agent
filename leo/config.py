@@ -164,6 +164,39 @@ class ApprovalNotifyConfig(BaseModel):
     target: str = ""
 
 
+class PreActionReviewConfig(BaseModel):
+    """Mandatory independent review between a proposed tool call and execution.
+
+    Static checks always run (policy layer, hardline floor, path roots,
+    argument digest). The model stage below is off by default: ``enabled``
+    turns it on for the risk tiers in ``tiers``, and any model error, timeout
+    or unparseable answer fails closed. Operator-owned only - no tool argument
+    or model output feeds these switches, so an agent cannot disable its own
+    review.
+    """
+
+    enabled: bool = False
+    tiers: list[str] = Field(default_factory=lambda: ["high"])
+    # Empty means the configured default chat model; a provider key or model id
+    # pins a cheaper reviewer.
+    model: str = ""
+    timeout_seconds: float = Field(default=20.0, ge=1.0, le=120.0)
+    max_argument_chars: int = Field(default=4_000, ge=200, le=20_000)
+
+    @field_validator("tiers")
+    @classmethod
+    def _check_tiers(cls, values: list[str]) -> list[str]:
+        allowed = {"low", "medium", "high"}
+        cleaned: list[str] = []
+        for item in values:
+            text = str(item).strip().lower()
+            if text not in allowed:
+                raise ValueError(f"tiers must be among {sorted(allowed)}; got {item!r}")
+            if text not in cleaned:
+                cleaned.append(text)
+        return cleaned
+
+
 class SecurityConfig(BaseModel):
     workspace_only: bool = True
     allow_medium_risk: bool = True
@@ -256,6 +289,11 @@ class SecurityConfig(BaseModel):
     # fails closed on any missing/partial grant.
     grants: list[str] | None = None
     notify: ApprovalNotifyConfig = Field(default_factory=ApprovalNotifyConfig)
+    # Independent pre-action review (P7). Appended at the end so the block
+    # stays a clean, mergeable addition; default off keeps existing behaviour.
+    pre_action_review: PreActionReviewConfig = Field(
+        default_factory=PreActionReviewConfig
+    )
 
 
 class ModelProviderConfig(BaseModel):
@@ -568,6 +606,31 @@ class StorageConfig(BaseModel):
     tool_content_chars: int = Field(default=4_000, ge=500, le=100_000)
 
 
+class ArtifactsConfig(BaseModel):
+    """Artifact Library bounds and retention.
+
+    Artifact bytes stay on disk; one ``artifacts`` row indexes each file. A
+    per-class retention window (measured from ``created_at``) decides when a
+    row may be pruned; ``0`` means keep until deleted. The library is also
+    capped by bytes and rows, oldest first, so a busy agent cannot fill the
+    disk. The existing ``storage.retention_enabled`` switch turns off the
+    time-based expiry (the byte/row caps still apply).
+    """
+
+    enabled: bool = True
+    # One artifact's size cap, checked before anything is hashed or stored.
+    max_bytes: int = Field(default=25 * 1024 * 1024, ge=1, le=1024 * 1024 * 1024)
+    # Whole-library caps, enforced oldest-first on every register.
+    max_total_bytes: int = Field(default=256 * 1024 * 1024, ge=1)
+    max_rows: int = Field(default=5_000, ge=1)
+    # Retention class used when a caller does not name one.
+    default_retention: str = "default"
+    # Class -> days. A missing class falls back to ``default``; 0 never expires.
+    retention_days: dict[str, int] = Field(
+        default_factory=lambda: {"default": 30, "temporary": 1, "pinned": 0}
+    )
+
+
 class MemoryNoticeConfig(BaseModel):
     """One-line chat log when a durable memory is saved, updated or removed.
 
@@ -719,6 +782,36 @@ class ResourceGuardConfig(BaseModel):
     cooldown_seconds: float = Field(default=1800.0, ge=0.0)
 
 
+class QuietHoursConfig(BaseModel):
+    """Operator quiet window, local wall clock; wraps midnight when start>end."""
+
+    start: str = "22:00"
+    end: str = "07:00"
+
+    @field_validator("start", "end")
+    @classmethod
+    def _validate_clock(cls, value: str) -> str:
+        try:
+            parsed = time.fromisoformat(value)
+        except ValueError as exc:
+            raise ValueError("quiet hours must be HH:MM") from exc
+        return parsed.strftime("%H:%M")
+
+
+class ProactivityConfig(BaseModel):
+    """Opt-in delivery dial for proactive schedule results.
+
+    Absent (or an empty block) keeps today's behavior: every scheduled result
+    is delivered and ``proactive_mode`` above remains the only proactivity
+    switch, governing model guidance. Setting any field opts in; see
+    docs/SCHEDULES.md for the mode ladder and the "worth interrupting" gate.
+    """
+
+    mode: Literal["off", "important", "normal", "eager"] | None = None
+    quiet_hours: QuietHoursConfig | None = None
+    timezone: str | None = None
+
+
 class AutomationConfig(BaseModel):
     tick_seconds: float = 1.0
     recovery_on_startup: bool = True
@@ -753,6 +846,9 @@ class AutomationConfig(BaseModel):
     bot_profiles: list[str] = Field(default_factory=list)
     local_conversations: list[str] = Field(default_factory=list)
     watcher: WatcherConfig = Field(default_factory=WatcherConfig)
+    # Opt-in proactivity dial for scheduled delivery. It never changes what a
+    # schedule runs, only whether a routine result is worth interrupting for.
+    proactivity: ProactivityConfig = Field(default_factory=ProactivityConfig)
 
 
 class ComputerConfig(BaseModel):
@@ -1031,6 +1127,19 @@ class GoalsConfig(BaseModel):
     transcript_chars: int = Field(default=6_000, ge=500, le=50_000)
 
 
+class IdeasConfig(BaseModel):
+    """Bounds for the proactive Ideas inbox.
+
+    Generation is opt-in only in the sense that nothing runs on its own: a
+    pass needs an operator or scheduled trigger. ``max_open`` is the hard
+    ceiling on actionable ideas, so the inbox can never become an infinite
+    feed; accepting, dismissing or snoozing frees capacity.
+    """
+
+    enabled: bool = True
+    max_open: int = Field(default=20, ge=1, le=200)
+
+
 class Settings(BaseModel):
     app_name: str = "LEO"
     environment: str = "local"
@@ -1045,11 +1154,13 @@ class Settings(BaseModel):
     streaming: StreamingConfig = Field(default_factory=StreamingConfig)
     web_search: WebSearchConfig = Field(default_factory=WebSearchConfig)
     goals: GoalsConfig = Field(default_factory=GoalsConfig)
+    ideas: IdeasConfig = Field(default_factory=IdeasConfig)
     learning: LearningConfig = Field(default_factory=LearningConfig)
     memory: MemoryConfig = Field(default_factory=MemoryConfig)
     replay_pruning: ReplayPruningConfig = Field(default_factory=ReplayPruningConfig)
     agents: AgentRuntimeConfig = Field(default_factory=AgentRuntimeConfig)
     storage: StorageConfig = Field(default_factory=StorageConfig)
+    artifacts: ArtifactsConfig = Field(default_factory=ArtifactsConfig)
     skills: SkillsConfig = Field(default_factory=SkillsConfig)
     automation: AutomationConfig = Field(default_factory=AutomationConfig)
     server: ServerConfig = Field(default_factory=ServerConfig)

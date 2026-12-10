@@ -1022,6 +1022,56 @@ class ToolExecutorImpl:
                             if call.name in {"shell", "terminal"} else ""
                         ),
                     )
+                    # >>> PRE-ACTION REVIEW (P7) >>>
+                    # Independent check between the permission decision above
+                    # and any execution (or human wait) below. Static checks
+                    # always run; the model stage is operator-enabled and
+                    # fails closed. Additive-only: a review can deny or
+                    # escalate to a human, never clear an approval the
+                    # permission layer requires, and a valid prior approval or
+                    # grant is not asked about twice.
+                    if not call.dry_run and (
+                        permission_decision.allowed
+                        or permission_decision.requires_approval
+                    ):
+                        from ..security.review_gate import (
+                            PreActionReview,
+                            review_permission_decision,
+                        )
+
+                        gate = getattr(self, "_pre_action_review_gate", None)
+                        if gate is None:
+                            gate = PreActionReview(
+                                self.settings,
+                                events=self.events,
+                                model=self.services.get("router"),
+                                permissions=self.permissions,
+                                redact=self._redact,
+                            )
+                            # Snapshot once: no tool can flip the
+                            # operator-owned switches mid-run.
+                            self._pre_action_review_gate = gate
+                        approval_id, review = await review_permission_decision(
+                            gate,
+                            permission_decision,
+                            approval_id=approval_id,
+                            tool=call.name,
+                            arguments=dict(call.arguments),
+                            risk=risk,
+                            risk_reason=str(risk_reason),
+                            resource=resource,
+                            actor=call.actor,
+                            task_id=task_key,
+                            user_request=getattr(turn, "user_request", None),
+                            source=source,
+                            principal=getattr(turn, "principal", None),
+                        )
+                        # Keep the default-disabled path byte-identical: only a
+                        # real review outcome (or an operator-enabled gate) is
+                        # reflected in tool metadata and audit rows.
+                        if review.verdict != "allow" or gate.enabled:
+                            metadata["pre_action_review"] = review.metadata()
+                    # <<< PRE-ACTION REVIEW (P7) <<<
                     # Hold the turn while a human decides. Without this the turn
                     # ended at ApprovalRequired, so an approval tapped seconds
                     # later had nothing left to authorize: the operator had to

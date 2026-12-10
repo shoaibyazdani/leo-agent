@@ -1,0 +1,275 @@
+/* LEO Wave 1 dashboard panels.
+ *
+ * Injected at runtime by ui/wave1.js. Everything here builds on the existing
+ * Night Instrument / Quiet Depth tokens and component classes; this file only
+ * adds the panel-specific layout (profile, timeline, idea and goal cards,
+ * artifact grid, preview, browser strip). No new colours are introduced.
+ */
+
+/* ---- shared layout ------------------------------------------------------ */
+
+.w1-panel-body { min-width: 0; }
+
+.w1-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  flex-wrap: wrap;
+  margin-bottom: var(--space-4);
+}
+.w1-toolbar__group { display: flex; align-items: center; gap: var(--space-2); flex-wrap: wrap; }
+.w1-toolbar__search { flex: 1 1 220px; max-width: 320px; }
+.w1-search { min-height: 36px; border-radius: var(--radius-pill, 999px); }
+
+.w1-stack { display: flex; flex-direction: column; gap: var(--space-3); }
+
+/* Filter chips wrap instead of overflowing on narrow screens. */
+.w1-panel-body .tabs { flex-wrap: wrap; max-width: 100%; }
+
+.w1-skeleton {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  padding: var(--space-4);
+}
+.w1-unavailable { border: 1px dashed var(--border-subtle); border-radius: var(--radius-md); }
+.w1-unavailable .icon { color: var(--text-muted); }
+
+.w1-notice:empty { display: none; }
+.w1-notice { margin-bottom: var(--space-4); }
+
+/* ---- Agent -------------------------------------------------------------- */
+
+.w1-profile-panel { display: flex; flex-direction: column; gap: var(--space-4); }
+.w1-profile__head {
+  display: flex;
+  align-items: center;
+  gap: var(--space-4);
+  min-width: 0;
+}
+.w1-avatar {
+  width: 64px;
+  height: 64px;
+  flex: none;
+  border-radius: 50%;
+  object-fit: cover;
+  border: 1px solid var(--border-strong);
+  background: var(--surface-2);
+}
+.w1-avatar--monogram {
+  display: grid;
+  place-items: center;
+  font-family: var(--font-display);
+  font-size: var(--text-lg);
+  font-weight: 600;
+  color: var(--accent);
+  background: var(--accent-soft);
+  border-color: var(--accent-soft);
+}
+.w1-profile__identity { display: flex; flex-direction: column; align-items: flex-start; gap: var(--space-1); min-width: 0; }
+.w1-profile__name {
+  font-family: var(--font-display);
+  font-size: var(--text-lg);
+  color: var(--text-primary);
+  overflow-wrap: anywhere;
+}
+.w1-profile__meta {
+  font-family: var(--font-mono);
+  font-size: var(--text-2xs);
+  color: var(--text-muted);
+  overflow-wrap: anywhere;
+}
+.w1-profile__facts { margin: 0; }
+.w1-profile__actions { display: flex; flex-wrap: wrap; gap: var(--space-2); }
+
+/* Timeline: one accent dot per entry, a quiet connector behind it. */
+.w1-timeline { list-style: none; margin: 0; padding: 0; }
+.w1-timeline__item {
+  display: grid;
+  grid-template-columns: 14px minmax(0, 1fr);
+  gap: var(--space-3);
+  padding: var(--space-3) 0;
+  position: relative;
+}
+.w1-timeline__item + .w1-timeline__item { border-top: 1px solid var(--border-subtle); }
+.w1-timeline__dot {
+  width: 9px;
+  height: 9px;
+  margin-top: 6px;
+  border-radius: 50%;
+  background: var(--accent);
+  box-shadow: 0 0 0 4px var(--accent-soft);
+}
+.w1-timeline__body { min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.w1-timeline__head { display: flex; align-items: center; justify-content: space-between; gap: var(--space-3); }
+.w1-timeline__title { color: var(--text-primary); font-weight: 500; overflow-wrap: anywhere; }
+.w1-timeline__meta {
+  font-family: var(--font-mono);
+  font-size: var(--text-2xs);
+  color: var(--text-muted);
+  overflow-wrap: anywhere;
+}
+
+/* Browser strip */
+.w1-browser__shot-host { min-width: 0; }
+.w1-browser__shot {
+  display: block;
+  width: 100%;
+  max-height: 420px;
+  object-fit: contain;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-sunken);
+}
+.w1-browser__shot--empty {
+  display: grid;
+  place-items: center;
+  min-height: 160px;
+  color: var(--text-muted);
+  font-size: var(--text-xs);
+}
+
+/* ---- Ideas -------------------------------------------------------------- */
+
+.w1-idea {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  padding: var(--space-4);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  background: var(--surface-1);
+  box-shadow: var(--shadow-1);
+  min-width: 0;
+}
+.w1-idea__head { display: flex; align-items: flex-start; justify-content: space-between; gap: var(--space-3); }
+.w1-idea__title { font-size: var(--text-base); font-weight: 600; overflow-wrap: anywhere; }
+.w1-idea__detail { color: var(--text-secondary); overflow-wrap: anywhere; }
+.w1-idea__prompt {
+  margin: 0;
+  padding: var(--space-3);
+  background: var(--bg-sunken);
+  border-left: 2px solid var(--accent);
+  border-radius: var(--radius-xs);
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  color: var(--text-secondary);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.w1-idea__foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  flex-wrap: wrap;
+}
+
+/* ---- Goals -------------------------------------------------------------- */
+
+.w1-goal-toolbar { padding: var(--space-4) var(--space-5); }
+.w1-goal-form { align-items: flex-end; }
+.w1-goal {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  padding: var(--space-4);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  background: var(--surface-1);
+  box-shadow: var(--shadow-1);
+  min-width: 0;
+}
+.w1-goal__head { display: flex; align-items: flex-start; justify-content: space-between; gap: var(--space-3); }
+.w1-goal__title { font-size: var(--text-base); font-weight: 600; overflow-wrap: anywhere; }
+.w1-goal__detail { color: var(--text-secondary); overflow-wrap: anywhere; }
+.w1-goal__progress { display: flex; align-items: center; gap: var(--space-3); }
+.w1-goal__progress .progress { flex: 1; }
+.w1-goal__foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  flex-wrap: wrap;
+}
+
+/* ---- Library ------------------------------------------------------------ */
+
+.w1-artifact-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
+  gap: var(--space-3);
+}
+.w1-artifact {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  padding: var(--space-4);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  background: var(--surface-1);
+  box-shadow: var(--shadow-1);
+  min-width: 0;
+}
+.w1-artifact__head { display: flex; align-items: center; gap: var(--space-3); min-width: 0; }
+.w1-artifact__name {
+  font-weight: 600;
+  color: var(--text-primary);
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+.w1-artifact__meta {
+  font-family: var(--font-mono);
+  font-size: var(--text-2xs);
+  color: var(--text-muted);
+  overflow-wrap: anywhere;
+}
+.w1-artifact__actions { display: flex; flex-wrap: wrap; gap: var(--space-2); margin-top: auto; }
+
+/* Inline preview drawer */
+.w1-preview { margin-bottom: var(--space-4); }
+.w1-preview__head { margin-bottom: 0; }
+.w1-preview__body { margin-top: var(--space-3); display: flex; flex-direction: column; gap: var(--space-2); }
+.w1-preview__media {
+  display: block;
+  max-width: 100%;
+  max-height: 480px;
+  object-fit: contain;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-sunken);
+}
+.w1-preview__text { max-height: 480px; }
+
+/* Share result */
+.w1-share {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  flex-wrap: wrap;
+  padding: var(--space-3) var(--space-4);
+}
+.w1-share__text { color: var(--text-secondary); }
+.w1-share__link {
+  flex: 1 1 240px;
+  min-width: 0;
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  color: var(--info);
+  overflow-wrap: anywhere;
+}
+
+/* ---- responsive --------------------------------------------------------- */
+
+@media (max-width: 800px) {
+  .w1-toolbar { align-items: stretch; }
+  .w1-toolbar__search { max-width: none; }
+  .w1-idea__foot, .w1-goal__foot { align-items: flex-start; }
+  .w1-artifact-grid { grid-template-columns: minmax(0, 1fr); }
+  .w1-profile__head { align-items: flex-start; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .w1-idea, .w1-goal, .w1-artifact { transition: none; }
+}
