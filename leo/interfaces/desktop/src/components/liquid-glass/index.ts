@@ -15,6 +15,8 @@ export { GlassTabs, type GlassTabsProps, type GlassTabOption } from './glass-tab
 export { GlassBadge, type GlassBadgeProps } from './glass-badge'
 export { GlassSlideToConfirm, type GlassSlideToConfirmProps, type GlassSlideState, type GlassSlideSize } from './glass-slide-to-confirm'
 export { GlassCard, type GlassCardProps } from './glass-card'
+// GlassInput is a field of glass whose clear button is a droplet of it.
+export { GlassInput, GlassInputError, INPUT_SHAKE, INPUT_ERROR, type GlassInputProps, type GlassInputSize, type GlassInputErrorProps } from './glass-input'
 export {
   GlassButtonGroup,
   GlassButtonGroupItem,
