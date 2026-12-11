@@ -91,7 +91,7 @@ restart.
 | R4 user echo | Done | rule + `●` echo, multi-line preserved |
 | R5 markdown | Done | final answers render as Markdown; live text stays plain |
 | R6 status bar | Done | width tiers at 72/90/110, whole segments drop; off/top/bottom |
-| R7 live segments | Partial | tokens and latency; compressions/tasks/subagents are reserved for data the turn does not currently report |
+| R7 live segments | Done | tokens and latency from the turn; compressions, active tasks and recent subagents are read from durable counters after each turn |
 | R8 multiline compose | Done | Shift+Enter, Ctrl+Enter, `\`+Enter |
 | R9 persistent history | Done | JSON-lines, 0600, capped, multi-line safe |
 | R10 completion popup | Done | full catalog, descriptions, wrap, Tab/Enter, Esc, filter |

@@ -130,6 +130,10 @@ class InteractiveTUI(ChatTUI):
         self._session_tokens = 0
         self._context_pct: float | None = None
         self._latency: float | None = None
+        # R7 live segments: filled after a turn, from durable counters.
+        self._compressions = 0
+        self._tasks = 0
+        self._subagents = 0
         self._placeholder = strings_mod.placeholder_for_launch()
         self._popup: completion_mod.CompletionPopup | None = None
         self._ghost = ""
@@ -347,6 +351,9 @@ class InteractiveTUI(ChatTUI):
             elapsed_s=self._last_turn_elapsed or (time.monotonic() - self._started_at),
             tokens=self._session_tokens or None,
             latency_s=self._latency,
+            compressions=self._compressions or None,
+            tasks=self._tasks or None,
+            subagents=self._subagents or None,
         )
         data = statusbar_mod.busy_data(
             data, getattr(self, "_busy_started", None), time.monotonic()
@@ -771,6 +778,32 @@ class InteractiveTUI(ChatTUI):
 
         self._turn_task.add_done_callback(_schedule)
 
+    async def _refresh_counters(self) -> None:
+        """Read the durable counters the status bar can show (R7).
+
+        Best effort and post-turn only: these are informational segments, and
+        a missing table on a fresh install must not break a draw.
+        """
+        if self.conversation_id:
+            with contextlib.suppress(Exception):
+                row = await db.fetchone(
+                    "SELECT COUNT(*) AS n FROM compactions WHERE conversation_id=?",
+                    (self.conversation_id,),
+                )
+                self._compressions = int(row["n"]) if row is not None else 0
+        with contextlib.suppress(Exception):
+            row = await db.fetchone(
+                "SELECT COUNT(*) AS n FROM tasks "
+                "WHERE status IN ('queued','running','waiting')"
+            )
+            self._tasks = int(row["n"]) if row is not None else 0
+        with contextlib.suppress(Exception):
+            from ..agents.activity import activity_summary
+
+            summary = await activity_summary()
+            self._subagents = int(summary.get("recent") or 0)
+        self._draw()
+
     async def _run_turn(self, text: str) -> None:
         try:
             async for event in self._ask_events(text):
@@ -796,6 +829,8 @@ class InteractiveTUI(ChatTUI):
         self._busy_started = None
         if self._closing:
             return
+        with contextlib.suppress(RuntimeError):
+            asyncio.create_task(self._refresh_counters())
         self._draw()
         if self._queued and not self._eof:
             next_text = self._queued.pop(0)
