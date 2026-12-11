@@ -280,20 +280,20 @@ def test_picker_unconfigured_provider_needs_a_key() -> None:
 
 def test_picker_activate_provider_flags_and_never_leaks_the_secret() -> None:
     picker = _picker()
-    secret = "sk-do-not-print-this"
-    choice = picker.activate_provider("beta", secret)
+    pasted = "placeholder-key-value"
+    choice = picker.activate_provider("beta", pasted)
     assert isinstance(choice, ModelChoice)
     assert choice.activate_provider is True
     assert choice.provider == "beta"
     assert choice.model == "beta-1"
-    assert secret not in repr(choice)
+    assert pasted not in repr(choice)
     # No stage renders the pasted key.
     for width in (20, 40):
         for stage in ("provider", "model", "effort"):
             picker.stage = stage
             rendered = "\n".join(row.plain for row in picker.render(width, 20, THEME))
-            assert secret not in rendered
-    assert picker.activate_provider("unknown", secret) is None
+            assert pasted not in rendered
+    assert picker.activate_provider("unknown", pasted) is None
 
 
 def test_picker_scope_toggle() -> None:
