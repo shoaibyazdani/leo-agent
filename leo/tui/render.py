@@ -102,6 +102,9 @@ def startup_banner(
     lines: list[Text] = []
     accent = _status_token(info.status)
 
+    for art_line in t("banner.logo").split("\n"):
+        lines.append(Text(art_line, style=theme.style(accent, bold=True)))
+
     header = Text()
     mark = (
         t("response.header_timed", time=_clock())

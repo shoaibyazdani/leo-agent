@@ -37,6 +37,17 @@ STRINGS: dict[str, str] = {
     # -- banner ----------------------------------------------------------
     "banner.wordmark": "LEO",
     "banner.title": "terminal chat",
+    # Brand mark: the puppy. Every line is 12 cells wide; keep it that way
+    # so the banner stays aligned. The art is plain ASCII/Unicode, no rich
+    # markup, and the only letters are the two ``o`` eyes.
+    "banner.logo": (
+        "  __    __  \n"
+        " /  \\__/  \\ \n"
+        "(  o    o  )\n"
+        "(    ▽     )\n"
+        " \\   ‿   /  \n"
+        "  \\_____/   "
+    ),
     "banner.model": "model",
     "banner.cwd": "cwd",
     "banner.conversation": "conversation",
