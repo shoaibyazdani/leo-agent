@@ -123,16 +123,58 @@ async def test_tui_presents_and_resolves_a_schedule_card_with_a_choice() -> None
 
 
 @pytest.mark.asyncio
-async def test_unknown_command_returns_false_and_approve_needs_an_id() -> None:
+async def test_unknown_command_is_answered_by_the_registry_and_approve_needs_an_id() -> None:
     app = await _mock_app()
     try:
         console, stream = _console()
         tui = tui_mod.ChatTUI(app, console=console)
-        assert await tui.run_command("bogus", []) is False
+        # The backend registry owns unknown names and answers with a hint.
+        assert await tui.run_command("bogus", []) is True
+        assert "Unknown command '/bogus'" in stream.getvalue()
         assert await tui.run_command("approve", []) is True
         assert "usage" in stream.getvalue()
     finally:
         await app.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_slash_catalog_merges_registry_and_local_commands() -> None:
+    app = await _mock_app()
+    try:
+        catalog = dict(tui_mod.slash_catalog(app))
+        assert {"help", "approve", "quit"} <= set(catalog)
+        # Registry commands join the same list instead of a second /help.
+        registry = app.commands.catalog(principal="local", surface="cli")
+        for entry in registry:
+            assert entry["name"] in catalog
+    finally:
+        await app.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_unknown_command_falls_through_to_the_backend_registry() -> None:
+    app = await _mock_app()
+    try:
+        console, stream = _console()
+        tui = tui_mod.ChatTUI(app, console=console)
+        # A registry command the TUI does not special-case must still run.
+        handled = await tui.run_command("commands", [])
+        assert handled is True
+    finally:
+        await app.shutdown()
+
+
+def test_completer_offers_slash_commands_only_at_the_command_word(monkeypatch: Any) -> None:
+    readline = pytest.importorskip("readline")
+    buffer = {"text": "/mo"}
+    monkeypatch.setattr(readline, "get_line_buffer", lambda: buffer["text"])
+    monkeypatch.setattr(readline, "get_endidx", lambda: len(buffer["text"]))
+
+    tui_mod.install_completer(["help", "model", "voice"])
+    assert readline.get_completer()("/mo", 0) == "/model"
+    assert readline.get_completer()("/model", 1) is None  # no second match
+    buffer["text"] = "/model x"
+    assert readline.get_completer()("/model x", 0) is None
 
 
 def test_cli_exposes_chat_and_tui_commands() -> None:

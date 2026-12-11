@@ -270,6 +270,38 @@ def test_redacting_filter_handles_mapping_args() -> None:
     assert record.getMessage() == "[REDACTED]"
 
 
+def test_configure_logging_mutes_the_console_under_the_tui(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A TUI owns stdout: log lines must not interleave with a streaming reply."""
+    root = logging.getLogger("leo")
+    original_handlers = list(root.handlers)
+    original_level = root.level
+    original_propagate = root.propagate
+    settings = Settings()
+    for name in ("data", "logs", "workspaces", "exports"):
+        setattr(settings.paths, name, tmp_path / name)
+    try:
+        monkeypatch.setenv("LEO_TUI", "1")
+        configure_logging(settings)
+        console = [h for h in root.handlers if type(h) is logging.StreamHandler]
+        assert len(console) == 1
+        assert console[0].level > logging.CRITICAL  # muted, not removed
+
+        monkeypatch.delenv("LEO_TUI")
+        configure_logging(settings)
+        console = [h for h in root.handlers if type(h) is logging.StreamHandler]
+        assert console[0].level == logging.NOTSET  # normal terminal keeps logs
+    finally:
+        for handler in list(root.handlers):
+            root.removeHandler(handler)
+            handler.close()
+        for handler in original_handlers:
+            root.addHandler(handler)
+        root.setLevel(original_level)
+        root.propagate = original_propagate
+
+
 def test_configure_logging_closes_old_handlers_and_restores(tmp_path: Path) -> None:
     root = logging.getLogger("leo")
     original_handlers = list(root.handlers)

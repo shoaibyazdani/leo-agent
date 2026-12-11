@@ -65,6 +65,74 @@ def parse_command(line: str) -> tuple[str, list[str]] | None:
     return parts[0].lower(), parts[1:]
 
 
+# Commands the TUI handles itself (see ChatTUI.run_command); the backend
+# registry adds everything else (skills, voice, channel-aware commands).
+LOCAL_COMMANDS = ("help", "new", "id", "model", "tools", "agents", "approvals",
+                  "approve", "deny", "stop", "voice", "quit", "exit")
+
+
+def slash_catalog(app: Any) -> list[tuple[str, str]]:
+    """``(name, help)`` for every command this surface offers, sorted by name.
+
+    One source of truth: the backend command registry, filtered for the CLI
+    surface, plus the TUI-local commands. A registry that is missing or
+    errors must never break the prompt, so it degrades to the local list.
+    """
+    entries: dict[str, str] = {
+        "help": "list every command",
+        "new": "start a new conversation",
+        "id": "show the conversation id",
+        "model": "model status",
+        "tools": "registered tools",
+        "agents": "registered agents",
+        "approvals": "pending approvals",
+        "approve": "decide a pending gate",
+        "deny": "deny a pending gate",
+        "stop": "stop the running turn",
+        "voice": "spoken replies on/off",
+        "quit": "leave the chat",
+    }
+    commands = getattr(app, "commands", None)
+    catalog = getattr(commands, "catalog", None)
+    if callable(catalog):
+        try:
+            for entry in catalog(principal="local", surface="cli") or []:
+                name = str(entry.get("name") or "").strip()
+                if not name:
+                    continue
+                text = str(entry.get("help") or "").strip()
+                hint = str(entry.get("args_hint") or "").strip()
+                if hint:
+                    text = f"{text} ({hint})" if text else hint
+                if entry.get("available") is False:
+                    text = f"{text} [unavailable]".strip()
+                entries.setdefault(name, text)
+        except Exception:  # noqa: BLE001 - completion is a convenience
+            pass
+    return sorted(entries.items())
+
+
+def install_completer(names: list[str]) -> None:
+    """Tab-complete slash commands at the start of a line (readline only)."""
+    try:
+        import readline
+    except Exception:  # pragma: no cover - platform dependent
+        return
+    options = [f"/{name}" for name in names]
+
+    def _complete(text: str, state: int) -> str | None:
+        buffer = readline.get_line_buffer()
+        # Only the command word is completed; arguments stay free text.
+        if " " in buffer[: readline.get_endidx()]:
+            return None
+        matches = [item for item in options if item.startswith(text)]
+        return matches[state] if state < len(matches) else None
+
+    readline.set_completer(_complete)
+    readline.set_completer_delims(" \t\n")
+    readline.parse_and_bind("tab: complete")
+
+
 def tool_line(name: str, arguments: Any, limit: int = 120) -> str:
     """One compact line for a tool call, safe for any argument shape."""
     if arguments is None:
@@ -116,6 +184,7 @@ class ChatTUI:
                 import readline  # noqa: F401 - history and line editing
             except Exception:  # pragma: no cover - platform dependent
                 pass
+            install_completer([name for name, _ in slash_catalog(self.app)])
             self.console.print(Text.from_markup(
                 f"[bold cyan]LEO[/bold cyan] terminal chat · conversation "
                 f"[dim]{self.conversation_id or '(new)'}[/dim]\n"
@@ -558,6 +627,11 @@ class ChatTUI:
         """Execute a slash command. False means unknown (caller prints help)."""
         if name == "help":
             self.console.print(Text.from_markup(HELP))
+            catalog = slash_catalog(self.app)
+            if catalog:
+                self.console.print(Text(f"\n{len(catalog)} commands available:", style="bold"))
+                for item, text in catalog:
+                    self.console.print(Text(f"  /{item:<16} {text}", style="dim"))
         elif name == "new":
             self.conversation_id = None
             self.console.print(Text("new conversation", style="dim"))
@@ -688,7 +762,20 @@ class ChatTUI:
             else:
                 self.console.print(Text(f"{name}d {args[0]}", style="green"))
         else:
-            return False
+            # Not TUI-local: the backend registry owns the rest (skills,
+            # channel commands, …). Unknown names still print /help.
+            commands = getattr(self.app, "commands", None)
+            dispatch = getattr(commands, "dispatch", None)
+            if not callable(dispatch):
+                return False
+            result = await dispatch(
+                "/" + name + (f" {' '.join(args)}" if args else ""),
+                app=self.app, principal="local", surface="cli", channel="cli",
+                conversation_id=self.conversation_id,
+            )
+            message = str(getattr(result, "message", result) or "")
+            if message:
+                self.console.print(Text(message, style="dim"))
         return True
 
 
@@ -698,5 +785,10 @@ def first_line(value: Any) -> str:
 
 
 def run_tui(app: Any, conversation_id: str | None = None) -> int:
-    """Entry point used by the CLI commands."""
+    """Entry point used by the CLI commands.
+
+    ``LEO_TUI`` is set by the caller before the app initializes:
+    configure_logging mutes its console handler while it is set, so log
+    lines never interleave with a streaming reply.
+    """
     return asyncio.run(ChatTUI(app, conversation_id=conversation_id).run())

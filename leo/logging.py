@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
 from typing import Any, Iterable
 
@@ -123,6 +124,11 @@ def configure_logging(settings: Settings) -> logging.Logger:
     console.setFormatter(formatter)
     console.addFilter(flt)
     root.addHandler(console)
+    # A full-screen terminal surface owns stdout: log lines interleaved into a
+    # streaming reply corrupt the display, so keep the file log and mute the
+    # console handler while LEO_TUI is set (the TUI sets it for its lifetime).
+    if os.getenv("LEO_TUI"):
+        console.setLevel(logging.CRITICAL + 1)
     file_handler = logging.FileHandler(
         settings.resolve(settings.paths.logs) / "leo.log", encoding="utf-8"
     )
