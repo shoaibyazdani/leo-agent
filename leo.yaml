@@ -462,6 +462,21 @@ automation:
       - shoaibyazdani/leo-agent
     github_token_env: GITHUB_TOKEN
 
+# Terminal presentation for `leo chat` / `leo tui`. Preferences only: nothing
+# here can widen permissions or unset a gate.
+display:
+  skin: leo                 # leo (cyan) | mono | contrast
+  timestamps: true          # HH:MM in the answer-box header
+  tui_statusbar: top        # off | top | bottom
+  # history_file: ~/.config/leo/history   # empty uses $XDG_CONFIG_HOME/leo/history
+  history_limit: 500
+  markdown: true
+  placeholders: true
+  paste_collapse_lines: 10
+  live_rows: 8
+  # voice_record_command: "rec -q -t wav" # push-to-talk recorder; empty disables
+  # voice_record_seconds: 30
+
 streaming:
   # The assistant's own text streams into the same working card that shows the
   # tool rows: 📍 narration, the steps, then ✍️ the answer as it is written.

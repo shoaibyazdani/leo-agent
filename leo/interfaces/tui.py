@@ -2,8 +2,13 @@
 
 A streaming REPL over the same in-process engine the dashboard uses: the
 ``ask_stream`` event pipeline (thinking deltas, message deltas, tool rows,
-approval gates) rendered with ``rich``. No new dependencies are required —
-``rich`` is already core and ``readline`` gives history/editing when present.
+approval gates) rendered with ``rich``. No new dependencies are required.
+
+On a tty :class:`leo.interfaces.tui_interactive.InteractiveTUI` layers the
+key-driven surface on the same engine calls and the same event stream; this
+module keeps the line-oriented fallback used by pipes and by tests, plus the
+turn plumbing both surfaces share. Colours come from ``leo/tui/theme.py`` and
+copy from ``leo/tui/strings.py`` so neither surface can drift.
 
 Operator commands (``/approve``, ``/deny``) run as the trusted
 ``operator:cli`` principal; a chat actor can never resolve its own gate.
@@ -15,43 +20,28 @@ import asyncio
 import contextlib
 import inspect
 import json
+import logging
 import sys
 import threading
 import time
-from typing import Any, Callable
+from typing import Any, AsyncIterator, Callable
 
 from rich.console import Console
 from rich.text import Text
 
 from ..contracts import TurnContext, surface_capabilities
+from ..tui import errors as tui_errors
+from ..tui.safety import clean
+from ..tui.strings import t
+from ..tui.theme import ansi_foreground, theme_for
+
+_LOG = logging.getLogger(__name__)
 from ..security.approval_cards import (
     card_from_row,
     is_schedule_kind,
     paginate_text,
     schedule_terminal_text,
 )
-
-HELP = """\
-[bold]LEO terminal chat[/bold]
-
-  Type a message and press Enter. Streaming replies, thinking, tool rows and
-  approval gates are shown live. Ctrl+C interrupts the current turn.
-
-[bold]Commands[/bold]
-  /help              this help
-  /new               start a new conversation
-  /id                show the current conversation id
-  /model             model status and usage
-  /tools             registered tools
-  /agents            registered specialist agents
-  /approvals         pending high-risk approvals
-  /approve <id> [once|session|always]   decide a pending gate (operator)
-  /deny <id> [reason]                  deny a pending gate
-  Both work while a turn is still waiting for a schedule card.
-  /stop              stop the turn that is running now
-  /voice [on|off|tts|status]           toggle spoken replies (text-to-speech)
-  /quit or /exit     leave the chat
-"""
 
 
 def parse_command(line: str) -> tuple[str, list[str]] | None:
@@ -79,18 +69,29 @@ def slash_catalog(app: Any) -> list[tuple[str, str]]:
     errors must never break the prompt, so it degrades to the local list.
     """
     entries: dict[str, str] = {
-        "help": "list every command",
-        "new": "start a new conversation",
-        "id": "show the conversation id",
-        "model": "model status",
-        "tools": "registered tools",
-        "agents": "registered agents",
-        "approvals": "pending approvals",
-        "approve": "decide a pending gate",
-        "deny": "deny a pending gate",
-        "stop": "stop the running turn",
-        "voice": "spoken replies on/off",
-        "quit": "leave the chat",
+        "help": t("command.help.help"),
+        "new": t("command.help.new"),
+        "id": t("command.help.id"),
+        "model": t("command.help.model"),
+        "tools": t("command.help.tools"),
+        "agents": t("command.help.agents"),
+        "approvals": t("command.help.approvals"),
+        "approve": t("command.help.approve"),
+        "deny": t("command.help.deny"),
+        "stop": t("command.help.stop"),
+        "voice": t("command.help.voice"),
+        "quit": t("command.help.quit"),
+        "steer": t("command.help.steer"),
+        "skin": t("command.help.skin"),
+        "resume": t("command.help.resume"),
+        "palette": t("command.help.palette"),
+        "checkpoints": t("command.help.checkpoints"),
+        "checkpoint": t("command.help.checkpoint"),
+        "rewind": t("command.help.rewind"),
+        "rollback": t("command.help.rollback"),
+        "queue": t("command.help.queue"),
+        "drafts": t("command.help.drafts"),
+        "goal": t("command.help.goal"),
     }
     commands = getattr(app, "commands", None)
     catalog = getattr(commands, "catalog", None)
@@ -135,10 +136,11 @@ def install_completer(names: list[str]) -> None:
 
 def tool_line(name: str, arguments: Any, limit: int = 120) -> str:
     """One compact line for a tool call, safe for any argument shape."""
+    name = clean(name)
     if arguments is None:
         return f"{name}()"
     rendered = arguments if isinstance(arguments, str) else json.dumps(arguments, default=str)
-    rendered = " ".join(str(rendered).split())
+    rendered = " ".join(clean(rendered).split())
     if len(rendered) > limit:
         rendered = rendered[:limit] + "…"
     return f"{name}({rendered})" if rendered else f"{name}()"
@@ -156,6 +158,9 @@ class ChatTUI:
     ) -> None:
         self.app = app
         self.console = console or Console(highlight=False)
+        # Line mode paints through the same tokens as the interactive
+        # surface; switching display.skin recolours both.
+        self.theme = theme_for(getattr(app, "settings", None))
         self.conversation_id = conversation_id
         self._input = input_fn or input
         self._streamed_text = False
@@ -178,7 +183,10 @@ class ChatTUI:
         """
         await self.app.initialize()
         interactive = sys.stdin.isatty() and self._input is input
-        prompt = "\x1b[36myou ›\x1b[0m " if interactive else ""
+        prompt = (
+            ansi_foreground(self.theme) + t("prompt.you") + "\x1b[0m "
+            if interactive else ""
+        )
         if interactive:
             try:
                 import readline  # noqa: F401 - history and line editing
@@ -186,9 +194,10 @@ class ChatTUI:
                 pass
             install_completer([name for name, _ in slash_catalog(self.app)])
             self.console.print(Text.from_markup(
-                f"[bold cyan]LEO[/bold cyan] terminal chat · conversation "
-                f"[dim]{self.conversation_id or '(new)'}[/dim]\n"
-                "[dim]Type /help for commands. /stop or Ctrl+C interrupts a turn.[/dim]\n"
+                f"[bold {self.theme.skin.styles['primary']}]LEO[/] {t('banner.title')} · "
+                f"{t('banner.conversation')} [dim]"
+                f"{self.conversation_id or t('banner.new_conversation')}[/dim]\n"
+                f"[dim]{t('banner.hint')}[/dim]\n"
             ))
         self._lines: asyncio.Queue[str | None] = asyncio.Queue()
         self._queued: list[str] = []
@@ -212,7 +221,7 @@ class ChatTUI:
                     return 0
                 if await self.run_command(name, args):
                     continue
-                self.console.print(f"[yellow]unknown command /{name}[/yellow] — /help")
+                self.console.print(Text(t("command.unknown", name=name), style=self.theme.style("warn")))
                 continue
             await self._turn_with_interrupts(text)
 
@@ -287,7 +296,7 @@ class ChatTUI:
                             await self.run_command(parsed[0], parsed[1])
                         else:
                             self._queued.append(line)
-                            self.console.print(Text("  (queued for the next turn)", style="dim"))
+                            self.console.print(Text(t("composer.queued"), style=self.theme.style("muted")))
                     continue
                 getter.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
@@ -299,31 +308,37 @@ class ChatTUI:
             try:
                 await task
             except (Exception, asyncio.CancelledError) as exc:  # noqa: BLE001
-                self.console.print(f"[red]error:[/red] {type(exc).__name__}: {exc}")
+                _LOG.debug("tui turn failed: %s", tui_errors.loggable_detail(exc))
+                self.console.print(Text(
+                    tui_errors.plain_error(exc), style=self.theme.style("error")
+                ))
         except Exception as exc:  # noqa: BLE001 - a TUI must not crash the session
-            self.console.print(f"[red]error:[/red] {type(exc).__name__}: {exc}")
+            _LOG.debug("tui turn failed: %s", tui_errors.loggable_detail(exc))
+            self.console.print(Text(
+                tui_errors.plain_error(exc), style=self.theme.style("error")
+            ))
         finally:
             self._turning = False
 
     async def _request_stop(self) -> None:
         """Ask the live turn to stop; the server owns the truthful final row."""
         if not self._turning:
-            self.console.print(Text("no turn is running", style="dim"))
+            self.console.print(Text(t("stop.none"), style=self.theme.style("muted")))
             return
         if not self.conversation_id:
-            self.console.print(Text("nothing is running yet", style="dim"))
+            self.console.print(Text(t("stop.nothing_yet"), style=self.theme.style("muted")))
             return
         await self.app.request_turn_stop(self.conversation_id, requested_by="tui:operator")
-        self.console.print(Text("⏹ stop requested — this turn ends at its next step", style="yellow"))
+        self.console.print(Text(t("stop.requested"), style=self.theme.style("warn")))
 
     # ---------------------------------------------------------------- turns
-    async def turn(self, text: str) -> dict[str, Any]:
-        """Stream one turn; returns the final event payload (or an error dict)."""
-        self._streamed_text = False
-        self._thinking_open = False
-        started = time.monotonic()
-        final: dict[str, Any] = {}
-        error: dict[str, Any] | None = None
+    async def _ask_events(self, text: str) -> AsyncIterator[dict[str, Any]]:
+        """The engine's event stream for one turn, with card events overlaid.
+
+        Cached-none detection of the ``turn`` keyword keeps this working with
+        older engine stubs. Both the line surface and the interactive surface
+        consume this same generator, so they cannot drift.
+        """
         # The terminal is a card-capable surface even though the transport
         # channel is named "cli". Never let the channel name downgrade it.
         turn = TurnContext(
@@ -345,6 +360,16 @@ class ChatTUI:
         async for event in self._card_event_stream(
             ask(text, "cli", None, self.conversation_id, **kwargs)
         ):
+            yield event
+
+    async def turn(self, text: str) -> dict[str, Any]:
+        """Stream one turn; returns the final event payload (or an error dict)."""
+        self._streamed_text = False
+        self._thinking_open = False
+        started = time.monotonic()
+        final: dict[str, Any] = {}
+        error: dict[str, Any] | None = None
+        async for event in self._ask_events(text):
             kind = event.get("type")
             if kind == "run.started":
                 self.conversation_id = event.get("conversation_id") or self.conversation_id
@@ -352,9 +377,9 @@ class ChatTUI:
                 delta = str(event.get("delta") or "")
                 if delta:
                     if not self._thinking_open:
-                        self.console.print(Text("◇ thinking", style="dim italic"))
+                        self.console.print(Text(t("thinking.live_prefix"), style=self.theme.style("thinking")))
                         self._thinking_open = True
-                    self.console.print(Text(delta, style="dim"), end="", markup=False)
+                    self.console.print(Text(clean(delta), style=self.theme.style("muted")), end="")
             elif kind == "message.delta":
                 delta = str(event.get("delta") or "")
                 if delta:
@@ -362,28 +387,30 @@ class ChatTUI:
                         self.console.print()
                         self._thinking_open = False
                     self._streamed_text = True
-                    self.console.print(Text(delta), end="", markup=False)
+                    self.console.print(Text(clean(delta)), end="")
             elif kind == "tool.started":
                 self.console.print(Text(
                     f"  ⚙ {tool_line(str(event.get('name') or 'tool'), event.get('arguments'))}",
-                    style="dim",
+                    style=self.theme.style("muted"),
                 ))
             elif kind == "tool.finished":
                 ok = not event.get("is_error") and event.get("success", True) is not False
-                mark, style = ("✓", "green") if ok else ("✗", "red")
+                mark, style = ("✓", self.theme.style("ok")) if ok else ("✗", self.theme.style("error"))
                 detail = "" if ok else first_line(event.get("result"))
                 self.console.print(Text(
-                    f"  {mark} {event.get('name') or 'tool'}{(' — ' + detail) if detail else ''}",
+                    f"  {mark} {clean(event.get('name') or 'tool')}"
+                    f"{(' — ' + detail) if detail else ''}",
                     style=style,
                 ))
             elif kind == "approval.required":
                 self.console.print(Text(
-                    f"  ⚠ approval required for {event.get('name')}: {event.get('reason') or ''}",
-                    style="yellow",
+                    f"  ⚠ approval required for {clean(event.get('name'))}: "
+                    f"{clean(event.get('reason'))}",
+                    style=self.theme.style("warn"),
                 ))
                 self.console.print(Text(
                     f"    /approve {event.get('approval_id')}   or   /deny {event.get('approval_id')}",
-                    style="yellow dim",
+                    style=self.theme.style("warn", dim=True),
                 ))
             elif kind in {"approval.presented", "schedule.approval_required"}:
                 self._print_approval_card(event)
@@ -393,21 +420,22 @@ class ChatTUI:
                     self.console.print()
                     self._thinking_open = False
                 if not self._streamed_text and str(event.get("content") or "").strip():
-                    self.console.print(event.get("content"))
+                    self.console.print(Text(clean(event.get("content"))))
                 self._speak_in_background(str(event.get("content") or ""))
             elif kind == "error":
                 error = event
                 self.console.print(Text(
-                    f"error: {event.get('message') or event.get('code') or 'unknown'}",
-                    style="red",
+                    tui_errors.plain_error(event), style=self.theme.style("error")
                 ))
         if self._thinking_open or self._streamed_text:
             self.console.print()
-        status = str(final.get("status") or ("error" if error else "completed"))
+        status = clean(final.get("status") or ("error" if error else "completed"))
         elapsed = time.monotonic() - started
-        provider = "/".join(part for part in (final.get("provider"), final.get("model")) if part)
+        provider = clean("/".join(
+            part for part in (final.get("provider"), final.get("model")) if part
+        ))
         meta = " · ".join(part for part in (status, provider, f"{elapsed:.1f}s") if part)
-        self.console.print(Text(f"— {meta}", style="dim"))
+        self.console.print(Text(t("footer.base", status=meta), style=self.theme.style("muted")))
         if final:
             final.setdefault("status", status)
             return final
@@ -503,7 +531,7 @@ class ChatTUI:
     def _print_terminal(self, card: Any, status: str) -> None:
         text = schedule_terminal_text(card, status=status or str(card.status or ""))
         for line in text.splitlines():
-            self.console.print(Text(line), markup=False)
+            self.console.print(Text(clean(line)))
 
     def _print_approval_card(self, card: Any) -> None:
         """Render the full literal card plus every offered choice.
@@ -513,9 +541,9 @@ class ChatTUI:
         the surface that actually showed the card.
         """
         payload = card.model_dump(mode="json") if hasattr(card, "model_dump") else dict(card or {})
-        title = str(payload.get("title") or "Approval needed")
-        self.console.print(Text(f"  ⏰ {title}", style="yellow"))
-        body = str(payload.get("body") or "")
+        title = clean(payload.get("title") or t("approval.title"))
+        self.console.print(Text(t("approval.card_title", title=title), style=self.theme.style("warn")))
+        body = clean(payload.get("body") or "")
         limit = surface_capabilities("tui").max_card_chars
         pages = paginate_text(body, limit)
         if len(pages) == 1:
@@ -524,7 +552,7 @@ class ChatTUI:
         else:
             for index, page in enumerate(pages):
                 self.console.print(Text(
-                    f"    [page {index + 1}/{len(pages)}]", style="dim"
+                    t("approval.page", page=index + 1, total=len(pages)), style=self.theme.style("muted")
                 ))
                 for line in page.splitlines() or [""]:
                     self.console.print(Text("    " + line), markup=False)
@@ -533,14 +561,14 @@ class ChatTUI:
         rendered = []
         for index, item in enumerate(choices):
             if isinstance(item, dict):
-                value = str(item.get("value") or "")
-                label = str(item.get("label") or value)
+                value = clean(item.get("value"))
+                label = clean(item.get("label") or value)
             else:
-                value = str(item)
-                label = str(labels[index]) if index < len(labels) else value
+                value = clean(item)
+                label = clean(labels[index]) if index < len(labels) else value
             rendered.append(f"{label} [{value}]")
         if rendered:
-            self.console.print(Text("    choices: " + "  |  ".join(rendered), style="yellow dim"))
+            self.console.print(Text("    " + t("approval.choices", choices="  |  ".join(rendered)), style=self.theme.style("warn", dim=True)))
         jobs = payload.get("jobs") or []
         if jobs:
             # Checkbox rows: the index is what an include answer names.
@@ -548,22 +576,24 @@ class ChatTUI:
                 if not isinstance(job, dict):
                     continue
                 self.console.print(Text(
-                    "    [ ] "
-                    f"{job.get('index')}. {job.get('name')} "
-                    f"({job.get('status') or 'pending'})",
-                    style="dim",
+                    "    " + t(
+                        "approval.jobs", index=job.get("index"),
+                        name=clean(job.get("name")),
+                        status=clean(job.get("status")) or "pending",
+                    ),
+                    style=self.theme.style("muted"),
                 ))
             self.console.print(Text(
-                "    keep some: /approve <id> <choice> 1,3   (or 'all')",
-                style="dim",
+                t("approval.jobs_hint"),
+                style=self.theme.style("muted"),
             ))
-        deadline = str(payload.get("deadline") or "").strip()
+        deadline = clean(payload.get("deadline")).strip()
         if deadline:
-            self.console.print(Text("    " + deadline, style="dim"))
+            self.console.print(Text("    " + deadline, style=self.theme.style("muted")))
         self.console.print(Text(
             f"    /approve {payload.get('approval_id')} <choice>   or   "
             f"/deny {payload.get('approval_id')}",
-            style="yellow dim",
+            style=self.theme.style("warn", dim=True),
         ))
 
     async def _resolve_schedule_card_tui(
@@ -626,35 +656,37 @@ class ChatTUI:
     async def run_command(self, name: str, args: list[str]) -> bool:
         """Execute a slash command. False means unknown (caller prints help)."""
         if name == "help":
-            self.console.print(Text.from_markup(HELP))
+            self.console.print(Text.from_markup(t("help.body")))
             catalog = slash_catalog(self.app)
             if catalog:
-                self.console.print(Text(f"\n{len(catalog)} commands available:", style="bold"))
+                self.console.print(Text(f"\n{len(catalog)} commands available:", style=self.theme.style("text", bold=True)))
                 for item, text in catalog:
-                    self.console.print(Text(f"  /{item:<16} {text}", style="dim"))
+                    self.console.print(Text(f"  /{item:<16} {text}", style=self.theme.style("muted")))
         elif name == "new":
             self.conversation_id = None
-            self.console.print(Text("new conversation", style="dim"))
+            self.console.print(Text(t("command.new"), style=self.theme.style("muted")))
         elif name == "id":
-            self.console.print(Text(self.conversation_id or "(none yet)", style="dim"))
+            self.console.print(Text(self.conversation_id or t("command.id"), style=self.theme.style("muted")))
         elif name == "model":
             status = self.app.settings.model_status()
             routable = ", ".join(status.get("routable_providers") or []) or "none"
             self.console.print(Text(
-                f"default={status.get('default')}  routable={routable}  "
-                f"simulated={status.get('simulated')}",
-                style="dim",
+                t("command.model.status", default=clean(status.get("default")),
+                  routable=clean(routable), simulated=status.get("simulated")),
+                style=self.theme.style("muted"),
             ))
         elif name == "tools":
             specs = self.app.registry.list_specs() if hasattr(self.app.registry, "list_specs") else []
-            self.console.print(Text(f"{len(specs)} tools: " + ", ".join(s.name for s in specs), style="dim"))
+            self.console.print(Text(t("command.tools.count", count=len(specs),
+                  names=clean(", ".join(s.name for s in specs))), style=self.theme.style("muted")))
         elif name == "agents":
             agents = await self.app.agent_registry.list() if hasattr(self.app, "agent_registry") else []
-            self.console.print(Text(f"{len(agents)} agents: " + ", ".join(a.name for a in agents), style="dim"))
+            self.console.print(Text(t("command.agents.count", count=len(agents),
+                  names=clean(", ".join(a.name for a in agents))), style=self.theme.style("muted")))
         elif name == "approvals":
             pending = await self.app.permissions.pending_approvals()
             if not pending:
-                self.console.print(Text("no pending approvals", style="dim"))
+                self.console.print(Text(t("command.no_pending"), style=self.theme.style("muted")))
             for row in pending:
                 if is_schedule_kind(row.get("kind")):
                     # Listing the full card on this capable surface is the
@@ -669,19 +701,20 @@ class ChatTUI:
                         self._print_approval_card(card_from_row(row))
                     except ValueError:
                         self.console.print(Text(
-                            f"{row.get('id')}  {row.get('action')}  "
-                            f"risk={row.get('risk')}  (card body unavailable)",
-                            style="red",
+                            f"{clean(row.get('id'))}  {clean(row.get('action'))}  "
+                            f"risk={clean(row.get('risk'))}  (card body unavailable)",
+                            style=self.theme.style("error"),
                         ))
                     continue
                 self.console.print(Text(
-                    f"{row.get('id')}  {row.get('action')}  risk={row.get('risk')}  "
-                    f"requested_by={row.get('requested_by')}",
-                    style="yellow",
+                    f"{clean(row.get('id'))}  {clean(row.get('action'))}  "
+                    f"risk={clean(row.get('risk'))}  "
+                    f"requested_by={clean(row.get('requested_by'))}",
+                    style=self.theme.style("warn"),
                 ))
         elif name in {"stop", "cancel"}:
             if args:
-                self.console.print(Text(f"usage: /{name}", style="yellow"))
+                self.console.print(Text(t("command.usage", name=name, args="[choice]"), style=self.theme.style("warn")))
                 return True
             await self._request_stop()
         elif name == "voice":
@@ -690,7 +723,7 @@ class ChatTUI:
             commands = getattr(self.app, "commands", None)
             dispatch = getattr(commands, "dispatch", None)
             if not callable(dispatch):
-                self.console.print(Text("voice commands are not available here", style="yellow"))
+                self.console.print(Text(t("command.voice.unavailable"), style=self.theme.style("warn")))
                 return True
             result = await dispatch(
                 "/voice" + (f" {' '.join(args)}" if args else ""),
@@ -698,11 +731,12 @@ class ChatTUI:
                 conversation_id=self.conversation_id,
             )
             self.console.print(Text(
-                str(getattr(result, "message", result) or ""), style="dim"
+                clean(getattr(result, "message", result) or ""),
+                style=self.theme.style("muted"),
             ))
         elif name in {"approve", "deny"}:
             if not args:
-                self.console.print(Text(f"usage: /{name} <approval_id> [choice]", style="yellow"))
+                self.console.print(Text(t("command.usage", name=name, args="<approval_id> [choice]"), style=self.theme.style("warn")))
                 return True
             from .. import db
 
@@ -730,9 +764,8 @@ class ChatTUI:
                         if not selection:
                             # Never default a batched allow to every job.
                             self.console.print(Text(
-                                "This card lists several jobs: name the ones to keep, "
-                                "e.g. /approve <id> once 1,3 (or 'all').",
-                                style="yellow",
+                                t("command.approvals.batch"),
+                                style=self.theme.style("warn"),
                             ))
                             return True
                         if selection.lower() == "all":
@@ -745,8 +778,8 @@ class ChatTUI:
                                 ]
                             except ValueError:
                                 self.console.print(Text(
-                                    "include must be job numbers, e.g. 1,3 or 'all'",
-                                    style="yellow",
+                                    t("command.approvals.batch_bad"),
+                                    style=self.theme.style("warn"),
                                 ))
                                 return True
                 result = await self._resolve_schedule_card_tui(
@@ -758,9 +791,9 @@ class ChatTUI:
                     args[0], name == "approve", actor="operator:cli"
                 )
             if result.get("success", True) is False:
-                self.console.print(Text(f"failed: {result.get('error')}", style="red"))
+                self.console.print(Text(t("command.approvals.failed", error=clean(result.get("error"))), style=self.theme.style("error")))
             else:
-                self.console.print(Text(f"{name}d {args[0]}", style="green"))
+                self.console.print(Text(t("command.approvals.ok", verb=f"{name}d", approval_id=clean(args[0])), style=self.theme.style("ok")))
         else:
             # Not TUI-local: the backend registry owns the rest (skills,
             # channel commands, …). Unknown names still print /help.
@@ -775,12 +808,12 @@ class ChatTUI:
             )
             message = str(getattr(result, "message", result) or "")
             if message:
-                self.console.print(Text(message, style="dim"))
+                self.console.print(Text(message, style=self.theme.style("muted")))
         return True
 
 
 def first_line(value: Any) -> str:
-    text = str(value or "").strip().splitlines()
+    text = clean(value).strip().splitlines()
     return text[0][:140] if text else ""
 
 
@@ -789,6 +822,10 @@ def run_tui(app: Any, conversation_id: str | None = None) -> int:
 
     ``LEO_TUI`` is set by the caller before the app initializes:
     configure_logging mutes its console handler while it is set, so log
-    lines never interleave with a streaming reply.
+    lines never interleave with a streaming reply. The interactive session
+    falls back to this module's line mode on a pipe or unsupported tty, so
+    the choice is made once, by the terminal itself.
     """
-    return asyncio.run(ChatTUI(app, conversation_id=conversation_id).run())
+    from .tui_interactive import InteractiveTUI
+
+    return asyncio.run(InteractiveTUI(app, conversation_id=conversation_id).run())

@@ -8,6 +8,16 @@ narrative changelog.
 - Provider-independent agent platform: streaming chat in the dashboard and in
   the terminal (`leo chat`), durable tasks, layered memory, specialist agents,
   native tools and skills, approvals with audit, integrations adapters.
+- Terminal UI (Tier 1): `leo chat` on a tty has a startup banner, a persistent
+  width-tiered status bar with a busy ticker, a multi-line composer with
+  history, paste chips, a completion popup and ghost text, a streaming answer
+  box, collapsible thinking and timed tool rows, selectable approval panels
+  (including "tell LEO instead"), model/session/palette/agents/draft/queue
+  panels, inline mid-turn `/steer`, plain-language errors, shell mode,
+  push-to-talk (opt-in) and non-destructive conversation checkpoints. All
+  colours come from one theme module (skins) and all copy from one string
+  catalog. Pipes and Windows keep the line-mode fallback. See
+  [docs/TUI.md](docs/TUI.md).
 - Measured from the live `LeoApp.initialize()` composition root: 126
   registered tools on Linux (130 on macOS, which adds the four `computer_*`
   operator tools), 52 available slash commands (130 registered slash

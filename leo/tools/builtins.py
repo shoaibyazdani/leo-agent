@@ -713,12 +713,21 @@ async def shell(args: dict[str, Any], ctx: dict[str, Any]) -> Any:
         argv = [os.environ.get("COMSPEC", "cmd.exe"), "/c", command]
     else:
         argv = ["/bin/sh", "-c", command]
+    # Credential-shaped variables are not part of a shell command's contract.
+    # LEO's own provider keys (including a key pasted into the terminal model
+    # picker) live in the process environment, and a model-driven
+    # `printenv <NAME>` would otherwise copy one into the transcript. The same
+    # derived denylist already protects the process tools.
+    from .process_tools import credential_env_names
+
+    blocked = credential_env_names()
+    child_env = {key: value for key, value in os.environ.items() if key not in blocked}
     process = await asyncio.create_subprocess_exec(
         *argv,
         cwd=str(cwd),
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
-        env=os.environ.copy(),
+        env=child_env,
     )
     truncated = False
     try:
