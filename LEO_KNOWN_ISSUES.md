@@ -277,6 +277,20 @@ Details and evidence: deep research synthesis.
   family match anywhere in that file is exempt. The reason is family-limited,
   so other pattern families are still reported.
 
+- The terminal UI's session switcher lists, resumes and starts sessions, but
+  a durable "close conversation" primitive does not exist; `d` explains that
+  instead of hiding the row or deleting history.
+- Choosing a *global* model in the terminal picker updates the running
+  process only; it does not rewrite `leo.yaml`. Session scope is live.
+- `/goal` renders progress for the active goal, but the per-turn todo/plan
+  display is not implemented: turn events carry no plan payload.
+- Push-to-talk is opt-in and toggle-based, not hold-to-talk (terminals do not
+  report key release), and batch transcription has no live partial words.
+- The interactive raw-mode path is POSIX-only; Windows uses the line-mode
+  fallback. Tier 2 (separate full-screen client) is not implemented.
+- Mid-turn `/bg` and `/btw` are dispatched inline so they never queue, but
+  their backend primitives remain unavailable as the command catalog says.
+
 ## Non-goals for this milestone
 
 Public deployment, paid subscriptions, uncontrolled self-modification,

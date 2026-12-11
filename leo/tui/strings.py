@@ -63,7 +63,8 @@ STRINGS: dict[str, str] = {
     # -- thinking --------------------------------------------------------
     "thinking.live": "Thinking ({chars} chars)",
     "thinking.done": "Thinking ({chars} chars, {seconds}s)",
-    "thinking.collapsed": "Thinking ({chars} chars — Ctrl+O expands)",
+    "thinking.collapsed": "Thinking ({chars} chars)",
+    "thinking.live_prefix": "◇ thinking",
     # -- tools -----------------------------------------------------------
     "tool.running": "⚙ {name}",
     "tool.running_with_args": "⚙ {name} {args}",
@@ -90,6 +91,7 @@ STRINGS: dict[str, str] = {
     "status.off": "",
     # -- approvals -------------------------------------------------------
     "approval.title": "Approval needed",
+    "approval.card_title": "⏰ {title}",
     "approval.expires": "expires in {seconds}s",
     "approval.expired": "expired",
     "approval.choices": "choices: {choices}",
@@ -111,6 +113,8 @@ STRINGS: dict[str, str] = {
     "steer.empty": "usage: /steer <correction>",
     "steer.no_turn": "no turn is running — type the message normally",
     "steer.queued": "↪ queued for the next model step",
+    "steer.too_long": "the correction is too long (max {limit} chars)",
+    "steer.failed": "could not steer the turn: {error}",
     "stop.requested": "⏹ stop requested — this turn ends at its next step",
     "stop.none": "no turn is running",
     "stop.nothing_yet": "nothing is running yet",
@@ -138,6 +142,28 @@ STRINGS: dict[str, str] = {
     "command.agents.count": "{count} agents: {names}",
     "command.voice.unavailable": "voice commands are not available here",
     "command.voice.result": "{message}",
+    "command.help.help": "list every command",
+    "command.help.new": "start a new conversation",
+    "command.help.id": "show the conversation id",
+    "command.help.model": "model status / picker (Ctrl+O)",
+    "command.help.tools": "registered tools",
+    "command.help.agents": "registered agents",
+    "command.help.approvals": "pending approvals",
+    "command.help.approve": "decide a pending gate",
+    "command.help.deny": "deny a pending gate",
+    "command.help.stop": "stop the running turn",
+    "command.help.voice": "spoken replies on/off",
+    "command.help.quit": "leave the chat",
+    "command.help.steer": "correct the turn that is running now",
+    "command.help.skin": "switch terminal palettes",
+    "command.help.resume": "list or resume recent conversations",
+    "command.help.palette": "command palette (Ctrl+P)",
+    "command.help.checkpoints": "list conversation checkpoints",
+    "command.help.rewind": "fork to an earlier checkpoint",
+    "command.help.rollback": "alias of /rewind",
+    "command.help.queue": "show queued messages",
+    "command.help.drafts": "list stashed drafts",
+    "command.help.goal": "show the active goal",
     # -- errors (R33: what happened + what to do) ------------------------
     "error.prefix": "LEO couldn't finish that.",
     "error.rate_limit": (
@@ -201,6 +227,9 @@ STRINGS: dict[str, str] = {
     "panel.queue.hint": "↑/↓ choose · Enter edit · Esc cancel · Ctrl+K dequeue",
     "panel.queue.delete_hint": "message removed from the queue",
     "panel.select_hint": "↑/↓ move · Enter select · Esc close",
+    "completion.no_matches": "no matching commands",
+    "completion.unavailable": "unavailable",
+    "panel.select.empty": "nothing here yet",
     # -- sessions / resume ----------------------------------------------
     "resume.title": "Recent conversations — type a number to resume, /resume again to cancel",
     "resume.empty": "no recent conversations",
@@ -209,6 +238,10 @@ STRINGS: dict[str, str] = {
     "resume.cancelled": "resume cancelled",
     "resume.invalid": "no conversation at that number",
     "resume.resumed": "resumed conversation {id}",
+    "resume.when.just_now": "just now",
+    "resume.when.minutes_ago": "{minutes}m ago",
+    "resume.when.hours_ago": "{hours}h ago",
+    "resume.when.days_ago": "{days}d ago",
     # -- checkpoints / rewind -------------------------------------------
     "checkpoint.list_title": "Checkpoints",
     "checkpoint.empty": "no checkpoints yet",
@@ -229,6 +262,7 @@ STRINGS: dict[str, str] = {
     "shell.empty": "usage: !<command>",
     "shell.failed": "command failed ({code})",
     "shell.interpolated": "inserted {chars} chars from !{command}",
+    "shell.truncated": "…[{chars} chars truncated]…",
     # -- misc ------------------------------------------------------------
     "check.operator_denied": "operator only",
     "quit.bye": "bye",
@@ -251,6 +285,11 @@ STRINGS: dict[str, str] = {
         "  /approve <id> [once|session|always]   decide a pending gate (operator)\n"
         "  /deny <id> [reason]                  deny a pending gate\n"
         "  /steer <text>      correct the turn that is running now\n"
+        "  /palette           command palette (Ctrl+P)\n"
+        "  /checkpoints       list conversation checkpoints\n"
+        "  /rewind N          fork to checkpoint N (alias /rollback)\n"
+        "  /queue /drafts     queued messages and stashed drafts\n"
+        "  /goal              progress of the active goal\n"
         "  /stop              stop the turn that is running now\n"
         "  /voice [on|off|tts|status]           toggle spoken replies (text-to-speech)\n"
         "  /quit or /exit     leave the chat\n"
