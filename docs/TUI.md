@@ -150,6 +150,12 @@ Every module is pure or injectable: the full session loop runs under pytest
 with a fake terminal and a key source, so panel behaviour, steering and turn
 rendering do not need a tty.
 
+Untrusted text (model output, tool results, transcript previews, approval
+bodies, activity rows) is stripped of ANSI escape sequences, C0/C1 controls and
+bidi overrides before it becomes a Rich `Text`; otherwise a reply could move
+the cursor or erase the screen. `leo/tui/safety.py` is the one boundary and
+`tests/test_tui_safety.py` pins it.
+
 ## Tests
 
 `tests/test_tui*.py` cover the foundation, renderers, completion, approvals,
@@ -162,6 +168,7 @@ exist, no colour literals outside the theme, no new dependency).
 - The interactive raw-mode path is POSIX-only. Windows uses line mode.
 - Voice input needs an operator-configured recorder; LEO never invents an
   audio device, and batch transcription cannot show live partial words.
-- Rewind is a fork, never a destructive truncation.
+- Rewind is a fork, never a destructive truncation; checkpoint rows are not
+  yet pruned by `leo maintenance retention`.
 - Tier 2 (separate full-screen client, gateway event protocol) is a separate
   project.

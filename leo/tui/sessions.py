@@ -22,6 +22,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
 
+from .safety import clean
 from .strings import t as _t
 
 _LOG = logging.getLogger(__name__)
@@ -59,8 +60,8 @@ def _db_module(db_module: Any) -> Any:
 
 
 def _one_line(value: Any, limit: int = PREVIEW_CHARS) -> str:
-    """Flatten arbitrary stored text into one bounded display line."""
-    text = " ".join(str(value or "").split())
+    """Flatten arbitrary stored text into one bounded, control-free line."""
+    text = " ".join(clean(value).split())
     return text[:limit]
 
 

@@ -24,6 +24,7 @@ from rich.markdown import Markdown
 from rich.text import Text
 
 from .statusbar import context_token, format_tokens
+from .safety import clean
 from .strings import t
 from .theme import Theme
 
@@ -113,7 +114,7 @@ def startup_banner(
 
     label_width = 14
     for key, value in (("banner.model", info.model), ("banner.cwd", info.cwd)):
-        value = str(value or "").strip()
+        value = clean(value).strip()
         if not value:
             continue
         row = Text()
@@ -121,7 +122,7 @@ def startup_banner(
         row.append(value, style=theme.style("text"))
         lines.append(row)
 
-    conversation = str(info.conversation_id or "").strip()
+    conversation = clean(info.conversation_id).strip()
     row = Text()
     row.append(t("banner.conversation").ljust(label_width), style=theme.style("muted"))
     row.append(
@@ -144,7 +145,7 @@ def startup_banner(
 
     hint = info.hint if info.hint is not None else t("banner.hint")
     if hint:
-        lines.append(Text(str(hint), style=theme.style("ghost")))
+        lines.append(Text(clean(hint), style=theme.style("ghost")))
     return lines
 
 
@@ -160,11 +161,11 @@ def user_echo(
     later lines are continuation rows under the same rule.
     """
     rows: list[Text] = [Text("─" * ECHO_RULE_WIDTH, style=theme.style("border"))]
-    lines = str(text).split("\n")
+    lines = clean(text).split("\n")
     first = lines[0] if lines else ""
     echo = Text(t("response.user_echo", text=first), style=theme.style("userEcho"))
     if when:
-        echo.append("  " + str(when), style=theme.style("muted"))
+        echo.append("  " + clean(when), style=theme.style("muted"))
     rows.append(echo)
     for line in lines[1:]:
         rows.append(
@@ -188,9 +189,9 @@ class TurnStats:
 
 def footer(stats: TurnStats, theme: Theme) -> Text:
     """One line under a finished turn: status, model, time and optional stats."""
-    status = str(stats.status or "").strip()
-    provider = str(stats.provider or "").strip()
-    model = str(stats.model or "").strip()
+    status = clean(stats.status).strip()
+    provider = clean(stats.provider).strip()
+    model = clean(stats.model).strip()
     reference = f"{provider}/{model}" if provider and model else (model or provider)
     elapsed = duration(stats.elapsed_s)
 
@@ -296,11 +297,11 @@ def tool_started(
     name: str, arguments: Any, theme: Theme, *, frame: str = "⠋"
 ) -> Text:
     """The live row for a running tool, led by the spinner frame."""
-    args = _format_arguments(arguments)
+    args = clean(_format_arguments(arguments))
     label = (
-        t("tool.running_with_args", name=name, args=args)
+        t("tool.running_with_args", name=clean(name), args=args)
         if args
-        else t("tool.running", name=name)
+        else t("tool.running", name=clean(name))
     )
     # The catalog's static gear is replaced by the live frame so the row has
     # exactly one leading symbol that actually spins.
@@ -331,7 +332,7 @@ def tool_finished(
             label = t("tool.ok", name=name, duration=elapsed)
         token = "toolOk"
     else:
-        first = _first_line(detail, 140)
+        first = _first_line(clean(detail), 140)
         if first:
             if seconds is None:
                 label = t("tool.error", name=name, detail=first)
@@ -347,7 +348,7 @@ def tool_finished(
         else:
             label = t("tool.error", name=name, detail="").rstrip(" —")
         token = "toolError"
-    return Text(label, style=theme.style(token))
+    return Text(clean(label), style=theme.style(token))
 
 
 # --------------------------------------------------------------------------- #
@@ -379,7 +380,7 @@ class ThinkingSection:
     def add(self, delta: str) -> None:
         if delta is None:
             return
-        self._text += str(delta)
+        self._text += clean(delta)
 
     @property
     def chars(self) -> int:
@@ -466,10 +467,10 @@ class ResponseBox:
     def add(self, delta: str) -> None:
         if delta is None:
             return
-        self._text += str(delta)
+        self._text += clean(delta)
 
     def set_text(self, text: str) -> None:
-        self._text = "" if text is None else str(text)
+        self._text = "" if text is None else clean(text)
 
     @property
     def text(self) -> str:

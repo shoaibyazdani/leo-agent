@@ -20,6 +20,7 @@ from dataclasses import dataclass, replace
 
 from rich.text import Text
 
+from .safety import clean
 from .strings import t
 from .theme import Theme
 
@@ -133,13 +134,13 @@ def compose_status(
 
     segments: list[tuple[str, str, str]] = []  # (token, text, group)
     if data.model:
-        segments.append(("statusFg", data.model, "model"))
+        segments.append(("statusFg", clean(data.model), "model"))
     if data.context_pct is not None:
         segments.append(
             (context_token(data.context_pct), context_bar(data.context_pct), "context")
         )
     if data.session:
-        segments.append(("muted", data.session, "session"))
+        segments.append(("muted", clean(data.session), "session"))
     if data.busy:
         elapsed = format_elapsed(data.busy_elapsed_s)
         label = get(

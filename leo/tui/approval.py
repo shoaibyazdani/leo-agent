@@ -31,6 +31,7 @@ from typing import Any, Mapping
 
 from rich.text import Text
 
+from .safety import clean
 from .strings import t
 from .theme import Theme
 
@@ -89,7 +90,10 @@ def _deadline_epoch(value: Any) -> float | None:
 def _job_dict(job: Any) -> dict[str, Any] | None:
     """Normalise a job row (dict or model) into the plain mapping we render."""
     if isinstance(job, Mapping):
-        return dict(job)
+        data = dict(job)
+        if "name" in data:
+            data["name"] = clean(data["name"])
+        return data
     dump = getattr(job, "model_dump", None)
     if callable(dump):
         try:
@@ -97,7 +101,10 @@ def _job_dict(job: Any) -> dict[str, Any] | None:
         except TypeError:
             data = dump()
         if isinstance(data, Mapping):
-            return dict(data)
+            data = dict(data)
+            if "name" in data:
+                data["name"] = clean(data["name"])
+            return data
     return None
 
 
@@ -201,7 +208,7 @@ class ApprovalPanel:
             else:
                 value = _canonical(item)
                 label = fallback_label
-            choices.append(Choice(value=value, label=label))
+            choices.append(Choice(value=value, label=clean(label)))
 
         deadline = _deadline_epoch(source.get("deadline"))
         if deadline is None:
@@ -229,8 +236,8 @@ class ApprovalPanel:
 
         return cls(
             approval_id=str(source.get("approval_id") or ""),
-            title=str(source.get("title") or t("approval.title")),
-            body=str(source.get("body") or ""),
+            title=clean(source.get("title") or t("approval.title")),
+            body=clean(source.get("body") or ""),
             choices=choices,
             jobs=jobs,
             deadline=deadline,
@@ -290,10 +297,10 @@ class ApprovalPanel:
         if not text:
             return
         if self.mode == "tell":
-            self.tell_text += str(text)
+            self.tell_text += clean(text)
             self._touched = True
         elif self.mode == "deny_reason":
-            self.deny_reason += str(text)
+            self.deny_reason += clean(text)
             self._touched = True
 
     def backspace(self) -> None:

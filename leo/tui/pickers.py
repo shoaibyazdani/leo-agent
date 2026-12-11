@@ -27,6 +27,7 @@ from typing import Any
 from rich.text import Text
 
 from ..models.reasoning import EFFORT_LADDER
+from .safety import clean
 from .strings import t
 from .theme import Theme
 
@@ -44,8 +45,8 @@ _DONE_STATUSES = frozenset(
 # Row helpers
 # --------------------------------------------------------------------------- #
 def _one_line(value: Any) -> str:
-    """Collapse anything to a single display line (no newlines or tabs)."""
-    return " ".join(str(value or "").split())
+    """Collapse anything to a single, control-free display line."""
+    return " ".join(clean(value).split())
 
 
 def _line(text: Any, width: int, theme: Theme, token: str = "text") -> Text:

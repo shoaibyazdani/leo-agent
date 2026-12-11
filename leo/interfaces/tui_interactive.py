@@ -43,6 +43,7 @@ from ..tui import approval as approval_mod
 from ..tui import checkpoints as checkpoints_mod
 from ..tui import completion as completion_mod
 from ..tui import errors as errors_mod
+from ..tui.safety import clean
 from ..tui import pickers as pickers_mod
 from ..tui import render as render_mod
 from ..tui import sessions as sessions_mod
@@ -196,7 +197,7 @@ class InteractiveTUI(ChatTUI):
 
     def _commit_text(self, text: str, style: str | None = None) -> None:
         for line in str(text or "").splitlines() or [""]:
-            self._commit(Text(line, style=style, markup=False))
+            self._commit(Text(clean(line), style=style))
 
     # ------------------------------------------------------------------- run
     async def run(self) -> int:

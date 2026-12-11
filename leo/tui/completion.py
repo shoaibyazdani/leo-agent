@@ -24,6 +24,7 @@ from typing import Any, Callable, Iterable, Sequence
 from rich.cells import cell_len
 from rich.text import Text
 
+from .safety import clean
 from .strings import t
 from .theme import Theme
 
@@ -69,7 +70,7 @@ class CompletionItem:
 # Item builders
 # --------------------------------------------------------------------------- #
 def _clean_name(raw: Any) -> str:
-    return str(raw or "").strip().lstrip("/").strip()
+    return clean(raw).strip().lstrip("/").strip()
 
 
 def _word(get: Callable[..., str], key: str, default: str) -> str:
@@ -90,7 +91,9 @@ def slash_items(catalog: Sequence[tuple[str, str]]) -> list[CompletionItem]:
         cleaned = _clean_name(name)
         if not cleaned:
             continue
-        items.append(CompletionItem(name=cleaned, description=str(help_text or "")))
+        items.append(
+            CompletionItem(name=cleaned, description=clean(help_text))
+        )
     return items
 
 
