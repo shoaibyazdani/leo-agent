@@ -74,9 +74,12 @@ uv run python -m leo.interfaces.cli chat
 `leo chat` (alias `leo tui`) streams replies (and concise reasoning summaries
 when enabled), shows tool rows and approval gates live, and accepts `/help`, `/new`, `/model`,
 `/reasoning` (interactive effort/scope/display menu), `/tools`, `/agents`,
-`/approvals`, `/approve <id>`, `/deny <id>`. Resume a session with
-`leo chat --conversation <id>`. `leo serve` starts the dashboard and API on
-<http://127.0.0.1:8765>; `leo --help` lists every command.
+`/approvals`, `/approve <id>`, `/deny <id>`. On a terminal it also has a
+status bar and busy ticker, multi-line compose with history and a completion
+popup, selectable approval panels, model/session/palette/agents panels, inline
+`/steer`, shell mode, checkpoints and skins; see [docs/TUI.md](docs/TUI.md).
+Resume a session with `leo chat --conversation <id>`. `leo serve` starts the
+dashboard and API on <http://127.0.0.1:8765>; `leo --help` lists every command.
 
 Add providers without editing YAML by hand:
 

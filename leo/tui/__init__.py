@@ -5,6 +5,8 @@ The terminal surface is assembled from small, independently testable modules:
 - :mod:`leo.tui.theme` — colour tokens and skins (the only place colour
   literals live).
 - :mod:`leo.tui.strings` — the user-visible string catalog.
+- :mod:`leo.tui.safety` — the boundary that strips terminal controls from
+  untrusted display text.
 - :mod:`leo.tui.keys` — incremental terminal key/escape/paste parsing.
 - :mod:`leo.tui.terminal` — raw-mode terminal, bottom-region screen.
 - :mod:`leo.tui.composer` — the multi-line input buffer.

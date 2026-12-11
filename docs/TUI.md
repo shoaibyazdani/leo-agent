@@ -129,6 +129,7 @@ leo/interfaces/tui.py             line-mode REPL, shared turn/event plumbing
 leo/interfaces/tui_interactive.py key loop, drawing, panels, turn rendering
 leo/tui/theme.py                  tokens and skins (only colour literals)
 leo/tui/strings.py                the string catalog
+leo/tui/safety.py                 strips terminal controls from untrusted text
 leo/tui/keys.py                   incremental key/escape/paste parser
 leo/tui/terminal.py               raw mode, key thread, bottom-region screen
 leo/tui/composer.py               multi-line buffer, chips, history
@@ -168,7 +169,8 @@ exist, no colour literals outside the theme, no new dependency).
 - The interactive raw-mode path is POSIX-only. Windows uses line mode.
 - Voice input needs an operator-configured recorder; LEO never invents an
   audio device, and batch transcription cannot show live partial words.
-- Rewind is a fork, never a destructive truncation; checkpoint rows are not
-  yet pruned by `leo maintenance retention`.
+- Rewind is a fork, never a destructive truncation. Checkpoint rows are capped
+  at 50 per conversation (the newest win); the global maintenance pass does
+  not prune them.
 - Tier 2 (separate full-screen client, gateway event protocol) is a separate
   project.

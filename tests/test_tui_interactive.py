@@ -307,6 +307,36 @@ async def test_approval_panel_digit_decides_as_operator(tmp_path) -> None:
 
 
 @pytest.mark.asyncio
+async def test_tell_instead_steers_before_denying(tmp_path, monkeypatch) -> None:
+    order: list[str] = []
+
+    async def fake_steer(app, conversation_id, correction, *, source="tui"):
+        order.append(f"steer:{correction}")
+        return {"ok": True, "steer_id": "s1", "error": None}
+
+    monkeypatch.setattr("leo.tui.steer.steer_turn", fake_steer)
+
+    class TellApp(_FakeApp):
+        async def operator_resolve_approval(self, approval_id, approved, *, actor=""):
+            order.append(f"resolve:{approved}")
+            return {"success": True}
+
+    app = TellApp(_settings(tmp_path))
+    tui, terminal, driver = _tui(tmp_path, app)
+    tui.conversation_id = "conv-test"
+    task = asyncio.create_task(tui.run())
+    await _until(lambda: tui._keys is not None)
+    tui._approvals.append(ApprovalPanel.from_payload({
+        "approval_id": "apr_tell", "body": "rm -rf build",
+        "choices": ["approve", "deny"], "jobs": [],
+    }))
+    driver.send(Key(name="tab"), *_text("use npm run build"), Key(name="enter"))
+    await _until(lambda: len(order) >= 2)
+    assert order == ["steer:use npm run build", "resolve:False"]
+    await _run(tui, driver, task)
+
+
+@pytest.mark.asyncio
 async def test_turn_error_is_plain_language(tmp_path) -> None:
     app = _FakeApp(
         _settings(tmp_path),
@@ -496,7 +526,7 @@ async def test_checkpoint_is_saved_on_demand_and_before_a_turn(tmp_path, monkeyp
     task = asyncio.create_task(tui.run())
     driver.send(*_text("/checkpoint"), Key(name="enter"))
     await _until(lambda: len(saved) == 1)
-    assert "checkpoint 1 saved" in terminal.output()
+    await _until(lambda: "checkpoint 1 saved" in terminal.output())
     # The next turn snapshots the boundary it starts from.
     driver.send(*_text("hello"), Key(name="enter"))
     await _until(lambda: len(saved) == 2 and not tui._turning)

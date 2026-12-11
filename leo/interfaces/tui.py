@@ -2,8 +2,13 @@
 
 A streaming REPL over the same in-process engine the dashboard uses: the
 ``ask_stream`` event pipeline (thinking deltas, message deltas, tool rows,
-approval gates) rendered with ``rich``. No new dependencies are required —
-``rich`` is already core and ``readline`` gives history/editing when present.
+approval gates) rendered with ``rich``. No new dependencies are required.
+
+On a tty :class:`leo.interfaces.tui_interactive.InteractiveTUI` layers the
+key-driven surface on the same engine calls and the same event stream; this
+module keeps the line-oriented fallback used by pipes and by tests, plus the
+turn plumbing both surfaces share. Colours come from ``leo/tui/theme.py`` and
+copy from ``leo/tui/strings.py`` so neither surface can drift.
 
 Operator commands (``/approve``, ``/deny``) run as the trusted
 ``operator:cli`` principal; a chat actor can never resolve its own gate.
@@ -27,7 +32,7 @@ from rich.text import Text
 from ..contracts import TurnContext, surface_capabilities
 from ..tui import errors as tui_errors
 from ..tui.strings import t
-from ..tui.theme import theme_for
+from ..tui.theme import ansi_foreground, theme_for
 
 _LOG = logging.getLogger(__name__)
 from ..security.approval_cards import (
@@ -176,7 +181,10 @@ class ChatTUI:
         """
         await self.app.initialize()
         interactive = sys.stdin.isatty() and self._input is input
-        prompt = "\x1b[36myou ›\x1b[0m " if interactive else ""
+        prompt = (
+            ansi_foreground(self.theme) + t("prompt.you") + "\x1b[0m "
+            if interactive else ""
+        )
         if interactive:
             try:
                 import readline  # noqa: F401 - history and line editing

@@ -1159,8 +1159,20 @@ class InteractiveTUI(ChatTUI):
             self._commit(Text(str(exc)[:200], style=self.theme.style("warn")))
             return
         if saved is not None:
+            # Show the same 1..N number `/checkpoints` and `/rewind` use, not
+            # the durable row id (which is not what the operator types).
+            index = 1
+            with contextlib.suppress(Exception):
+                rows = await checkpoints_mod.list_checkpoints(
+                    self.conversation_id, limit=checkpoints_mod.MAX_LIST_LIMIT
+                )
+                index = next(
+                    (position for position, row in enumerate(rows, start=1)
+                     if row.id == saved.id),
+                    1,
+                )
             self._commit(Text(
-                t("checkpoint.created", index=saved.id), style=self.theme.style("ok")
+                t("checkpoint.created", index=index), style=self.theme.style("ok")
             ))
         else:
             self._commit(Text(t("checkpoint.empty"), style=self.theme.style("muted")))
@@ -1170,7 +1182,9 @@ class InteractiveTUI(ChatTUI):
             if not self.conversation_id:
                 self._commit(Text(t("checkpoint.empty"), style=self.theme.style("muted")))
                 return
-            rows = await checkpoints_mod.list_checkpoints(self.conversation_id)
+            rows = await checkpoints_mod.list_checkpoints(
+                self.conversation_id, limit=checkpoints_mod.MAX_LIST_LIMIT
+            )
             if not rows:
                 self._commit(Text(t("checkpoint.empty"), style=self.theme.style("muted")))
                 return
@@ -1191,7 +1205,9 @@ class InteractiveTUI(ChatTUI):
         except ValueError:
             self._commit(Text(t("checkpoint.unknown"), style=self.theme.style("warn")))
             return
-        rows = await checkpoints_mod.list_checkpoints(self.conversation_id)
+        rows = await checkpoints_mod.list_checkpoints(
+                self.conversation_id, limit=checkpoints_mod.MAX_LIST_LIMIT
+            )
         if not 1 <= index <= len(rows):
             self._commit(Text(t("checkpoint.unknown"), style=self.theme.style("warn")))
             return

@@ -33,6 +33,7 @@ from leo.tui.theme import (
     SKINS,
     TOKENS,
     Theme,
+    ansi_foreground,
     resolve_skin,
     theme_for,
 )
@@ -68,6 +69,7 @@ def test_theme_style_builds_rich_fragments() -> None:
     assert "#22d3ee" in theme.style("primary")
     assert theme.style("primary", bold=True).startswith("bold ")
     assert "on #083344" in theme.style_on("statusFg", "statusBg")
+    assert ansi_foreground(theme) == "\x1b[38;2;34;211;238m"
 
 
 # --------------------------------------------------------------------------- #
@@ -410,6 +412,15 @@ def test_screen_erases_exactly_the_rows_it_painted() -> None:
     screen.set_bottom([Text("short")])
     erased = terminal.stdout.getvalue()
     assert erased.startswith("\x1b[4F\x1b[J")
+    # An embedded newline counts as two rows, not one.
+    terminal2 = _FakeTerminal(width=40)
+    screen2 = Screen(terminal2)
+    screen2.set_bottom([Text("a\nb")])
+    assert terminal2.stdout.getvalue().count("\r\n") == 2
+    terminal2.stdout.seek(0)
+    terminal2.stdout.truncate(0)
+    screen2.set_bottom([Text("c")])
+    assert terminal2.stdout.getvalue().startswith("\x1b[2F\x1b[J")
 
 
 def test_screen_never_fails_on_an_unknown_renderable() -> None:

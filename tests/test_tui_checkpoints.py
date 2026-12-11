@@ -327,3 +327,13 @@ def test_format_checkpoint_row_falls_back_to_the_timestamp() -> None:
     assert format_checkpoint_row(checkpoint, 1) == (
         "1. 2026-01-01T00:00:00+00:00  "
     )
+
+
+@pytest.mark.asyncio
+async def test_the_per_conversation_cap_keeps_the_newest_boundaries(checkpoints_db) -> None:
+    await _seed("conv_cap", [("user", "hello")])
+    for _ in range(55):
+        await save_checkpoint("conv_cap", label="turn")
+    rows = await list_checkpoints("conv_cap", limit=200)
+    assert len(rows) == 50
+    assert rows[0].id > rows[-1].id

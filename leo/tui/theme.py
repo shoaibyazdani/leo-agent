@@ -250,6 +250,24 @@ class Theme:
         return f"{self.style(token)} on {colour}"
 
 
+def ansi_foreground(theme: Theme, token: str = "prompt") -> str:
+    """A truecolour SGR prefix for surfaces that cannot use Rich (readline).
+
+    Line-mode input uses ``input(prompt)``, so the prompt must be a raw
+    string. This keeps it on the same skin token as the interactive composer
+    instead of hard-coding cyan. A style without a hex colour returns "".
+    """
+    import re as _re
+
+    style = theme.skin.styles.get(token, "")
+    match = _re.search(r"#([0-9a-fA-F]{6})", style)
+    if not match:
+        return ""
+    value = int(match.group(1), 16)
+    red, green, blue = (value >> 16) & 0xFF, (value >> 8) & 0xFF, value & 0xFF
+    return f"\x1b[38;2;{red};{green};{blue}m"
+
+
 def theme_for(settings: object | None = None) -> Theme:
     """Resolve the theme from a ``Settings`` object (or plain config mapping).
 

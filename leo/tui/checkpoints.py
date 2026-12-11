@@ -38,6 +38,11 @@ MAX_LABEL_CHARS = 120
 #: Hard ceiling on a single listing request; the REPL only ever asks for a page.
 MAX_LIST_LIMIT = 200
 
+#: A checkpoint is saved before every turn, so the table is capped per
+#: conversation. The oldest boundaries are the ones no one rewinds to; keeping
+#: the newest 50 bounds growth without a maintenance pass of its own.
+MAX_PER_CONVERSATION = 50
+
 #: C0/C1 control characters (including newlines and tabs) are folded to a
 #: single space: a label must never smuggle terminal escape sequences or line
 #: breaks into a one-line list row.
@@ -137,6 +142,16 @@ async def save_checkpoint(
             (conversation_id, boundary, cleaned, created_at),
         )
         checkpoint_id = int(cursor.lastrowid)
+        # Bound the table here rather than waiting for a maintenance pass: the
+        # REPL snapshots every turn, and the oldest boundaries are the least
+        # useful. This never touches messages, only checkpoint rows.
+        await conn.execute(
+            "DELETE FROM conversation_checkpoints WHERE conversation_id=? AND id NOT IN ("
+            "  SELECT id FROM conversation_checkpoints WHERE conversation_id=? "
+            "  ORDER BY id DESC LIMIT ?"
+            ")",
+            (conversation_id, conversation_id, MAX_PER_CONVERSATION),
+        )
     return Checkpoint(
         id=checkpoint_id,
         conversation_id=conversation_id,

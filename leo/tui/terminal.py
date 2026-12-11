@@ -255,12 +255,17 @@ class Screen:
         rows = 0
         chunks: list[str] = []
         for line in lines:
-            for row in self._wrap(line, width):
-                with self.console.capture() as capture:
-                    self.console.print(row, end="", soft_wrap=True, highlight=False)
-                chunks.append(capture.get())
-                chunks.append("\r\n")
-                rows += 1
+            # A Text can still carry an embedded newline (a tool argument, a
+            # panel label). Split it first: printing it would emit two rows
+            # while our accounting counted one, and the next erase would take
+            # a scrollback row with it.
+            for logical in line.split("\n"):
+                for row in self._wrap(logical, width):
+                    with self.console.capture() as capture:
+                        self.console.print(row, end="", soft_wrap=True, highlight=False)
+                    chunks.append(capture.get())
+                    chunks.append("\r\n")
+                    rows += 1
         if chunks:
             self.terminal.write("".join(chunks))
         return rows
