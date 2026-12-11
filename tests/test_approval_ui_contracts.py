@@ -82,7 +82,9 @@ def test_tui_projects_the_same_full_card_and_presents_before_deciding() -> None:
     assert "body.splitlines()" in TUI
     assert 't("approval.choices"' in TUI
     assert "choices: {choices}" in TUI_STRINGS
-    assert "/approve {payload.get('approval_id')} <choice>" in TUI
+    # User-facing copy lives in the TUI string catalog; tui.py may not spell it.
+    assert 't("approval.how_choice"' in TUI
+    assert "/approve {id} <choice>" in TUI_STRINGS
     resolve = block(TUI, "async def _resolve_schedule_card_tui(", "# ------------------------------------------------------------- commands")
     assert 'surface="tui"' in resolve
     assert "present_schedule_card(" in resolve
