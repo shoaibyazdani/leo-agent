@@ -443,6 +443,25 @@ async def test_ctrl_g_restarts_the_key_reader(tmp_path, monkeypatch) -> None:
     assert tui._exit_requested is False
 
 
+def test_bottom_region_never_exceeds_the_viewport(tmp_path) -> None:
+    terminal = _FakeTerminal(width=60, height=10)
+    driver = _Driver()
+    app = _FakeApp(_settings(tmp_path))
+    tui = InteractiveTUI(app, terminal=terminal, key_source=driver)
+    tui._approvals.append(ApprovalPanel.from_payload({
+        "approval_id": "apr_big",
+        "body": "line\n" * 40,
+        "choices": ["approve", "deny"],
+        "jobs": [{"index": i, "name": f"job {i}", "status": "pending"} for i in range(1, 41)],
+    }))
+    tui._draw()
+    assert len(tui.screen.bottom) <= terminal.size().height - 1
+    # A resize must clear at the old width and repaint at the new one.
+    terminal._fake_size = Size(40, 12)
+    tui._draw()
+    assert len(tui.screen.bottom) <= 11
+
+
 @pytest.mark.asyncio
 async def test_turn_error_is_plain_language(tmp_path) -> None:
     app = _FakeApp(
