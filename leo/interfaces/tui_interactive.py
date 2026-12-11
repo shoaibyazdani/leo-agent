@@ -147,6 +147,10 @@ class InteractiveTUI(ChatTUI):
         # screen during a long, tool-heavy turn.
         self._last_answer_text = ""
         self._last_answer_stamp: str | None = None
+        # Which conversation the kept answer belongs to: /last must not
+        # re-show the previous conversation's answer after /resume, /new
+        # or a rewind fork.
+        self._last_answer_conversation: str | None = None
         self._live_committed = 0
         self._last_esc = 0.0
         self._last_ctrl_c = 0.0
@@ -866,6 +870,7 @@ class InteractiveTUI(ChatTUI):
             # here dropped both (R3).
             self._last_answer_text = self._box.text
             self._last_answer_stamp = self._box.timestamp
+            self._last_answer_conversation = self.conversation_id
             rows.extend(self._box.render(width, streaming=False))
         for row in rows:
             self.screen.emit(row)
@@ -945,7 +950,16 @@ class InteractiveTUI(ChatTUI):
             ))
 
     def _context_pct_from(self, usage: dict[str, Any]) -> float | None:
-        tokens = usage.get("input_tokens") or usage.get("prompt_tokens")
+        # Context fullness is the peak input of the turn, not the summed
+        # input across rounds: each round's input already carries the
+        # growing context, so the sum would overstate it. Older events (and
+        # the non-stream path) carry no peak, so they fall back to the
+        # last call's input, which is the peak there.
+        tokens = (
+            usage.get("peak_input_tokens")
+            or usage.get("input_tokens")
+            or usage.get("prompt_tokens")
+        )
         if not tokens:
             return None
         provider = None
@@ -1007,8 +1021,12 @@ class InteractiveTUI(ChatTUI):
                 )
                 # Prefer the full command: command_preview is truncated by
                 # definition, and a panel built on it regresses to deciding
-                # blind (R23). New rows store both; older rows may only have
-                # the preview, so it stays as the fallback.
+                # blind (R23). New rows store only command_preview (the full
+                # command is unredacted and is deliberately never persisted);
+                # older rows used command, so it stays as the first lookup
+                # and the preview as the fallback. For a new approval the
+                # panel therefore still shows the preview — that is the
+                # stored limit, not a lookup bug.
                 body = (
                     clean(metadata.get("command") or "")
                     or clean(metadata.get("command_preview") or "")
@@ -1193,9 +1211,14 @@ class InteractiveTUI(ChatTUI):
         """Re-show the last finished answer as its box (R3 follow-up).
 
         A long, tool-heavy turn can scroll its answer off a small screen;
-        /last is the way back to it without scrolling the terminal.
+        /last is the way back to it without scrolling the terminal. It only
+        answers for the conversation the answer came from: after /resume,
+        /new or a rewind fork there is no last answer here yet.
         """
-        if not self._last_answer_text.strip():
+        if (
+            not self._last_answer_text.strip()
+            or self._last_answer_conversation != self.conversation_id
+        ):
             self._commit(Text(t("last.empty"), style=self.theme.style("muted")))
             return
         box = render_mod.ResponseBox(

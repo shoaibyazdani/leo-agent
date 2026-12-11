@@ -386,4 +386,7 @@ async def test_finished_event_reports_the_whole_turn_not_the_last_call() -> None
     assert usage["input_tokens"] == 300
     assert usage["output_tokens"] == 80
     assert usage["total_tokens"] == 380
+    # Context fullness is the peak input, not the sum: the second round's
+    # input (200) already carries the first round's context.
+    assert usage["peak_input_tokens"] == 200
     assert final["model"] == "deepseek-v4.1-flash"

@@ -163,6 +163,8 @@ STRINGS: dict[str, str] = {
     "command.help.voice": "spoken replies on/off",
     "command.help.quit": "leave the chat",
     "command.help.steer": "correct the turn that is running now",
+    "command.help.thinking": "collapse or expand the thinking section (Ctrl+Y)",
+    "command.help.last": "show the last finished answer again",
     "command.help.skin": "switch terminal palettes",
     "command.help.resume": "list or resume recent conversations",
     "command.help.palette": "command palette (Ctrl+P)",

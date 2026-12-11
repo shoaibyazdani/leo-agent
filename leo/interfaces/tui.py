@@ -82,6 +82,8 @@ def slash_catalog(app: Any) -> list[tuple[str, str]]:
         "voice": t("command.help.voice"),
         "quit": t("command.help.quit"),
         "steer": t("command.help.steer"),
+        "thinking": t("command.help.thinking"),
+        "last": t("command.help.last"),
         "skin": t("command.help.skin"),
         "resume": t("command.help.resume"),
         "palette": t("command.help.palette"),

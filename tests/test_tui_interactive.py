@@ -218,6 +218,24 @@ async def test_slash_completion_popup_filters_and_tab_accepts(tmp_path) -> None:
 
 
 @pytest.mark.asyncio
+async def test_completion_popup_lists_the_new_tui_commands(tmp_path) -> None:
+    app = _FakeApp(_settings(tmp_path))
+    tui, terminal, driver = _tui(tmp_path, app)
+    task = asyncio.create_task(tui.run())
+    driver.send(*_text("/th"))
+    await _until(lambda: tui._popup is not None and tui._popup.visible)
+    assert "thinking" in [item.name for item in tui._popup.items]
+    driver.send(Key(name="esc"))
+    await _until(lambda: tui._popup is None or not tui._popup.visible)
+    driver.send(Key(name="u", ctrl=True))
+    await _until(lambda: not tui.composer.text)
+    driver.send(*_text("/la"))
+    await _until(lambda: tui._popup is not None and tui._popup.visible)
+    assert "last" in [item.name for item in tui._popup.items]
+    await _run(tui, driver, task)
+
+
+@pytest.mark.asyncio
 async def test_shift_enter_composes_one_multiline_message(tmp_path) -> None:
     app = _FakeApp(_settings(tmp_path))
     tui, terminal, driver = _tui(tmp_path, app)
@@ -784,8 +802,10 @@ def test_commit_respects_collapsed_thinking(tmp_path) -> None:
 def test_last_command_reshows_the_answer(tmp_path) -> None:
     app = _FakeApp(_settings(tmp_path))
     tui, terminal, driver = _tui(tmp_path, app)
+    tui.conversation_id = "conv-test"
     tui._last_answer_text = "the answer"
     tui._last_answer_stamp = "11:38"
+    tui._last_answer_conversation = "conv-test"
     tui._last_command()
     output = terminal.output()
     assert "╭─" in output and "╰" in output
@@ -794,6 +814,12 @@ def test_last_command_reshows_the_answer(tmp_path) -> None:
     tui2, terminal2, _ = _tui(tmp_path, app)
     tui2._last_command()
     assert "no finished answer yet" in terminal2.output()
+
+    # After switching conversation there is no last answer here yet: /last
+    # must not re-show the previous conversation's answer.
+    tui._switch_conversation("conv-other")
+    tui._last_command()
+    assert "no finished answer yet" in terminal.output()
 
 
 def test_pre_turn_status_shows_zero_percent_context_bar(tmp_path) -> None:
@@ -849,3 +875,33 @@ async def test_approval_fallback_prefers_the_full_command(tmp_path, monkeypatch)
     await tui._open_tool_approval({"approval_id": "apr_x"})
     assert len(tui._approvals) == 1
     assert tui._approvals[0].body == "rm -rf ./build --force"
+
+
+@pytest.mark.asyncio
+async def test_approval_fallback_shows_the_preview_for_new_rows(tmp_path, monkeypatch) -> None:
+    """New rows store only command_preview (the full command is unredacted
+    and deliberately never persisted), so for a new approval the fallback
+    shows the preview. That is the stored limit, not a lookup bug."""
+    import json
+
+    row = {
+        "metadata": json.dumps({"command_preview": "rm -rf ./build…"}),
+        "reason": "shell",
+        "action": "shell",
+        "expires_at": None,
+    }
+
+    class _FakeDB:
+        async def fetchone(self, *args, **kwargs):
+            return row
+
+    def boom(_row):
+        raise ValueError("cannot project")
+
+    monkeypatch.setattr("leo.interfaces.tui_interactive.db", _FakeDB())
+    monkeypatch.setattr("leo.interfaces.tui_interactive.card_from_row", boom)
+    app = _FakeApp(_settings(tmp_path))
+    tui, terminal, driver = _tui(tmp_path, app)
+    await tui._open_tool_approval({"approval_id": "apr_y"})
+    assert len(tui._approvals) == 1
+    assert tui._approvals[0].body == "rm -rf ./build…"

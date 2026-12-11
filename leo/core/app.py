@@ -6759,6 +6759,10 @@ class LeoApp:
                 input_tokens=0, output_tokens=0, total_tokens=0,
                 cost=0.0, latency_ms=0.0, estimated=False,
             )
+            # Context fullness is the peak, not the sum: each round's input
+            # already carries the growing context, so summing them would
+            # overstate ctx% (a 3-round turn would read about double).
+            turn_peak_input = 0
             turn_model = ""
             stall_nudges = 0
             carried_replies: list[str] = []
@@ -6906,6 +6910,10 @@ class LeoApp:
                 if usage is not None:
                     turn_usage.input_tokens += int(
                         getattr(usage, "input_tokens", 0) or 0
+                    )
+                    turn_peak_input = max(
+                        turn_peak_input,
+                        int(getattr(usage, "input_tokens", 0) or 0),
                     )
                     turn_usage.output_tokens += int(
                         getattr(usage, "output_tokens", 0) or 0
@@ -7222,10 +7230,17 @@ class LeoApp:
             reporter.final_answer(self._redact(content))
             await reporter.end("done")
             self._end_run(run_id, final_status)
+            # The event's usage is the whole-turn total; peak_input_tokens is
+            # the context-window fullness for that turn (see turn_peak_input
+            # above) so clients report ctx% from the peak, not the sum.
+            usage_payload = (
+                usage.model_dump() if hasattr(usage, "model_dump") else {}
+            )
+            usage_payload["peak_input_tokens"] = turn_peak_input
             yield ev(
                 type="message.finished", content=self._redact(content),
                 provider=provider_name, model=model_name,
-                usage=usage.model_dump() if hasattr(usage, "model_dump") else {},
+                usage=usage_payload,
                 memories_used=[m.id for m in self.context.select_memories(memories, budget)],
                 tool_results=tool_results,
                 tool_calls_pending=pending_names,
