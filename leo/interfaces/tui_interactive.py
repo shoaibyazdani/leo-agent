@@ -716,6 +716,19 @@ class InteractiveTUI(ChatTUI):
         self._commit(*lines)
 
     def _start_turn(self, text: str) -> None:
+        if self.conversation_id:
+            # Snapshot the boundary this turn starts from. Fire-and-forget: a
+            # checkpoint failure must never stop the message being sent.
+            conversation = self.conversation_id
+
+            async def _auto() -> None:
+                with contextlib.suppress(Exception):
+                    await checkpoints_mod.save_checkpoint(
+                        conversation, label=text.strip()[:60]
+                    )
+
+            with contextlib.suppress(RuntimeError):
+                asyncio.create_task(_auto())
         self._turning = True
         self._busy_started = time.monotonic()
         self._live_tools = []
@@ -1036,6 +1049,9 @@ class InteractiveTUI(ChatTUI):
         if name == "resume":
             await self._resume_command(args)
             return
+        if name == "checkpoint":
+            await self._save_checkpoint()
+            return
         if name in {"checkpoints", "rewind", "rollback"}:
             await self._checkpoint_command(name, args)
             return
@@ -1123,6 +1139,31 @@ class InteractiveTUI(ChatTUI):
         self.conversation_id = conversation_id
         self._resume.cancel()
         self._draw()
+
+    async def _save_checkpoint(self, label: str = "") -> None:
+        """Remember the current boundary (R29).
+
+        Rewinding is only useful if something creates a checkpoint, so the
+        REPL also saves one before each new turn and `/checkpoint` saves one
+        on demand. The operation is a fork later, so an extra row costs disk,
+        never history.
+        """
+        if not self.conversation_id:
+            self._commit(Text(t("checkpoint.empty"), style=self.theme.style("muted")))
+            return
+        try:
+            saved = await checkpoints_mod.save_checkpoint(
+                self.conversation_id, label=label
+            )
+        except Exception as exc:  # noqa: BLE001 - best effort
+            self._commit(Text(str(exc)[:200], style=self.theme.style("warn")))
+            return
+        if saved is not None:
+            self._commit(Text(
+                t("checkpoint.created", index=saved.id), style=self.theme.style("ok")
+            ))
+        else:
+            self._commit(Text(t("checkpoint.empty"), style=self.theme.style("muted")))
 
     async def _checkpoint_command(self, name: str, args: list[str]) -> None:
         if name == "checkpoints":

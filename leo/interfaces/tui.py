@@ -80,6 +80,7 @@ def slash_catalog(app: Any) -> list[tuple[str, str]]:
         "resume": t("command.help.resume"),
         "palette": t("command.help.palette"),
         "checkpoints": t("command.help.checkpoints"),
+        "checkpoint": t("command.help.checkpoint"),
         "rewind": t("command.help.rewind"),
         "rollback": t("command.help.rollback"),
         "queue": t("command.help.queue"),

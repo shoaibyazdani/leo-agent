@@ -478,3 +478,27 @@ async def test_skin_switch_recolours_the_surface(tmp_path) -> None:
     await _until(lambda: tui.theme.name == "mono")
     assert app.settings.display.skin == "mono"
     await _run(tui, driver, task)
+
+
+@pytest.mark.asyncio
+async def test_checkpoint_is_saved_on_demand_and_before_a_turn(tmp_path, monkeypatch) -> None:
+    saved: list[tuple[str, str]] = []
+
+    async def fake_save(conversation_id: str, *, label: str = ""):
+        saved.append((conversation_id, label))
+        return Checkpoint(id=len(saved), conversation_id=conversation_id,
+                          upto_message_id=1, label=label, created_at="2026-12-11T09:00:00Z")
+
+    monkeypatch.setattr("leo.tui.checkpoints.save_checkpoint", fake_save)
+    app = _FakeApp(_settings(tmp_path))
+    tui, terminal, driver = _tui(tmp_path, app)
+    tui.conversation_id = "conv-test"
+    task = asyncio.create_task(tui.run())
+    driver.send(*_text("/checkpoint"), Key(name="enter"))
+    await _until(lambda: len(saved) == 1)
+    assert "checkpoint 1 saved" in terminal.output()
+    # The next turn snapshots the boundary it starts from.
+    driver.send(*_text("hello"), Key(name="enter"))
+    await _until(lambda: len(saved) == 2 and not tui._turning)
+    assert saved[1][0] == "conv-test" and saved[1][1] == "hello"
+    await _run(tui, driver, task)

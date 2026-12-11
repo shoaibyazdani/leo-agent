@@ -19,6 +19,7 @@ ROOT = Path(__file__).resolve().parents[1]
 STATIC = ROOT / "leo" / "interfaces" / "static"
 APPROVALS_JS = (STATIC / "ui" / "approvals.js").read_text(encoding="utf-8")
 TUI = (ROOT / "leo" / "interfaces" / "tui.py").read_text(encoding="utf-8")
+TUI_STRINGS = (ROOT / "leo" / "tui" / "strings.py").read_text(encoding="utf-8")
 API = (ROOT / "leo" / "interfaces" / "api.py").read_text(encoding="utf-8")
 MAIN = (ROOT / "desktop" / "main.js").read_text(encoding="utf-8")
 PRELOAD = (ROOT / "desktop" / "preload.js").read_text(encoding="utf-8")
@@ -70,7 +71,8 @@ def test_web_renderer_sends_only_the_displayed_digest_and_choice() -> None:
 def test_tui_and_api_keep_the_existing_bounded_deny_reason_steps() -> None:
     resolve = block(TUI, "async def _resolve_schedule_card_tui(", "# ------------------------------------------------------------- commands")
     assert "deny_reason=deny_reason" in resolve
-    assert "/deny <id> [reason]" in TUI
+    # User-facing copy lives in the TUI string catalog; tui.py may not spell it.
+    assert "/deny <id> [reason]" in TUI_STRINGS
     assert "deny_reason=req.deny_reason" in API
     assert "deny_reason: str | None = None" in API
 
@@ -78,7 +80,8 @@ def test_tui_and_api_keep_the_existing_bounded_deny_reason_steps() -> None:
 def test_tui_projects_the_same_full_card_and_presents_before_deciding() -> None:
     assert "def _print_approval_card(self, card: Any)" in TUI
     assert "body.splitlines()" in TUI
-    assert "choices: " in TUI
+    assert 't("approval.choices"' in TUI
+    assert "choices: {choices}" in TUI_STRINGS
     assert "/approve {payload.get('approval_id')} <choice>" in TUI
     resolve = block(TUI, "async def _resolve_schedule_card_tui(", "# ------------------------------------------------------------- commands")
     assert 'surface="tui"' in resolve

@@ -159,6 +159,7 @@ STRINGS: dict[str, str] = {
     "command.help.resume": "list or resume recent conversations",
     "command.help.palette": "command palette (Ctrl+P)",
     "command.help.checkpoints": "list conversation checkpoints",
+    "command.help.checkpoint": "save a conversation checkpoint now",
     "command.help.rewind": "fork to an earlier checkpoint",
     "command.help.rollback": "alias of /rewind",
     "command.help.queue": "show queued messages",
@@ -287,6 +288,7 @@ STRINGS: dict[str, str] = {
         "  /steer <text>      correct the turn that is running now\n"
         "  /palette           command palette (Ctrl+P)\n"
         "  /checkpoints       list conversation checkpoints\n"
+        "  /checkpoint        save a checkpoint now\n"
         "  /rewind N          fork to checkpoint N (alias /rollback)\n"
         "  /queue /drafts     queued messages and stashed drafts\n"
         "  /goal              progress of the active goal\n"

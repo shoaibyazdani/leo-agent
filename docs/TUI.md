@@ -113,7 +113,7 @@ restart.
 | R26 `/resume` list | Done | 10 most recent, bare-number pick |
 | R27 model picker | Partial | 3 stages, filter, current marker, key entry, `^G` scope; "global" updates the running process, it does not rewrite `leo.yaml` |
 | R28 palette | Done | type-to-filter, insert into composer |
-| R29 rewind/checkpoints | Done | `/checkpoints` lists; `/rewind` forks a new conversation to the boundary (non-destructive) |
+| R29 rewind/checkpoints | Done | a checkpoint is saved before each turn and by `/checkpoint`; `/checkpoints` lists and `/rewind` forks a new conversation to the boundary (non-destructive) |
 | R30 agents panel | Done | live activity rows with task/state |
 | R31 goal/todo | Partial | `/goal` shows progress; the per-turn todo list is not rendered because turn events carry no plan |
 | R32 queue editing | Done | listed above the composer, editable, Ctrl+K dequeues |
