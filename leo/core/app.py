@@ -23,7 +23,7 @@ from ..config import Settings, upstream_provider
 from ..contracts import (
     ChatMessage, MemoryCategory, MemoryKind, MemoryRecord, MemoryScope,
     ModelRequest, RiskLevel, SURFACE_CAPABILITIES, StreamChunk,
-    SurfaceCapabilities, ToolCall,
+    SurfaceCapabilities, ToolCall, Usage,
     TurnContext, current_turn_context, is_internal_principal, new_id,
     reset_turn_context, set_turn_context, surface_capabilities, turn_context,
     utcnow,
@@ -6750,6 +6750,20 @@ class LeoApp:
             )
             max_model_calls = self.round_budget + 1 + (1 if max_nudges > 0 else 0)
             model_calls = 0
+            # Turn totals, not the last call's: a turn with tool rounds makes
+            # several model calls, and the terminal event must report what the
+            # whole turn cost and which model actually answered it. The
+            # router's last_stream_* view is per call, so it is accumulated
+            # here as each round completes.
+            turn_usage = Usage(
+                input_tokens=0, output_tokens=0, total_tokens=0,
+                cost=0.0, latency_ms=0.0, estimated=False,
+            )
+            # Context fullness is the peak, not the sum: each round's input
+            # already carries the growing context, so summing them would
+            # overstate ctx% (a 3-round turn would read about double).
+            turn_peak_input = 0
+            turn_model = ""
             stall_nudges = 0
             carried_replies: list[str] = []
             final_instruction_added = False
@@ -6890,6 +6904,32 @@ class LeoApp:
                                  message_id=conversation_id)
                 provider_name = self.router.last_stream_provider or provider_name
                 usage = self.router.last_stream_usage
+                # Accumulate this round into the turn total (see turn_usage
+                # above): the terminal event reports the whole turn, not
+                # just the last call's tokens.
+                if usage is not None:
+                    turn_usage.input_tokens += int(
+                        getattr(usage, "input_tokens", 0) or 0
+                    )
+                    turn_peak_input = max(
+                        turn_peak_input,
+                        int(getattr(usage, "input_tokens", 0) or 0),
+                    )
+                    turn_usage.output_tokens += int(
+                        getattr(usage, "output_tokens", 0) or 0
+                    )
+                    turn_usage.total_tokens += int(
+                        getattr(usage, "total_tokens", 0) or 0
+                    )
+                    turn_usage.cost += float(getattr(usage, "cost", 0.0) or 0.0)
+                    turn_usage.latency_ms += float(
+                        getattr(usage, "latency_ms", 0.0) or 0.0
+                    )
+                    turn_usage.estimated = bool(
+                        turn_usage.estimated or getattr(usage, "estimated", False)
+                    )
+                    if getattr(self.router, "last_stream_model", None):
+                        turn_model = str(self.router.last_stream_model)
                 calls = list(self.router.last_stream_tool_calls or [])
                 if dsml_calls and not calls:
                     calls = dsml_calls
@@ -7104,7 +7144,11 @@ class LeoApp:
                 )
                 request.messages = self._keep_steers(request.messages, applied_steers)
 
-            model_name = str(getattr(usage, "model", "") or "")
+            # The terminal event reports the whole turn: the accumulated
+            # usage (not the last call's) and the model that actually
+            # answered it (not the configured default name).
+            usage = turn_usage
+            model_name = turn_model or str(getattr(usage, "model", "") or "")
             pending_names = [
                 str(call.get("name") or call.get("function", {}).get("name", ""))
                 for call in pending_calls
@@ -7186,10 +7230,17 @@ class LeoApp:
             reporter.final_answer(self._redact(content))
             await reporter.end("done")
             self._end_run(run_id, final_status)
+            # The event's usage is the whole-turn total; peak_input_tokens is
+            # the context-window fullness for that turn (see turn_peak_input
+            # above) so clients report ctx% from the peak, not the sum.
+            usage_payload = (
+                usage.model_dump() if hasattr(usage, "model_dump") else {}
+            )
+            usage_payload["peak_input_tokens"] = turn_peak_input
             yield ev(
                 type="message.finished", content=self._redact(content),
                 provider=provider_name, model=model_name,
-                usage=usage.model_dump() if hasattr(usage, "model_dump") else {},
+                usage=usage_payload,
                 memories_used=[m.id for m in self.context.select_memories(memories, budget)],
                 tool_results=tool_results,
                 tool_calls_pending=pending_names,

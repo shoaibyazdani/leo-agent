@@ -317,3 +317,29 @@ async def test_mock_fallback_opt_in_enables_offline_answers(monkeypatch) -> None
     report = await router.usage_report()
     assert report[0]["metadata"]["simulated"] is True
     assert "".join([chunk async for chunk in router.stream(request)]).startswith("mock:")
+
+
+@pytest.mark.asyncio
+async def test_stream_records_the_model_that_actually_answered() -> None:
+    """The banner/footer label must be the model that answered, not the
+    configured default name: when a fallback or alias resolves the request,
+    the provider's model (here "m") is what the turn ran on."""
+    provider = _ToggleProvider()
+    router = ModelRouter(
+        settings=Settings(
+            models=ModelConfig(
+                default="p",
+                providers={"p": ModelProviderConfig(kind="mock", model="m")},
+                escalation_limit=0,
+            )
+        ),
+        providers={"p": provider},
+    )
+    request = ModelRequest(messages=[ChatMessage(role="user", content="hi")])
+    assert "".join([chunk async for chunk in router.stream(request)]) == "answer"
+    assert router.last_stream_model == "m"
+
+    provider.fail = True
+    with pytest.raises(ModelError):
+        [chunk async for chunk in router.stream(request)]
+    assert router.last_stream_model is None

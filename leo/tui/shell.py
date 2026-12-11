@@ -25,7 +25,6 @@ from __future__ import annotations
 
 import asyncio
 import os
-import re
 import signal
 from dataclasses import dataclass
 from typing import Awaitable, Callable
@@ -33,6 +32,7 @@ from typing import Awaitable, Callable
 from rich.cells import cell_len
 from rich.text import Text
 
+from .safety import clean
 from .strings import t as _t
 
 from leo.tui.strings import t
@@ -51,12 +51,6 @@ MAX_ROW_CELLS = 240
 
 #: At most this many output lines are shown under the ``! cmd`` row.
 MAX_OUTPUT_LINES = 12
-
-# CSI/OSC/other two-character escape sequences. Stripped before any output is
-# rendered or interpolated: terminal control must never reach the screen.
-_ANSI_RE = re.compile(
-    r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-_])"
-)
 
 
 @dataclass(frozen=True)
@@ -141,22 +135,15 @@ def interpolation_refs(text: str) -> list[str]:
 # Output hygiene and bounds
 # --------------------------------------------------------------------------- #
 def _strip_controls(text: str) -> str:
-    """Drop ANSI sequences and C0/C1 controls, keeping newline and tab.
+    """Drop ANSI sequences, C0/C1 controls and bidi overrides.
 
     Shell output is data from a program the operator ran, not markup: colour
     codes must not paint the TUI and ``\\r``/``\\x07`` must not move the cursor.
+    This is the one safety boundary (``leo.tui.safety.clean``): a local copy
+    here once stripped ANSI + C0/C1 but left bidi overrides in place, which
+    can reorder a name or a path so it reads as something else.
     """
-    cleaned = _ANSI_RE.sub("", str(text or ""))
-    out: list[str] = []
-    for ch in cleaned:
-        code = ord(ch)
-        if ch in "\n\t":
-            out.append(ch)
-        elif code < 0x20 or code == 0x7F or 0x80 <= code <= 0x9F:
-            continue
-        else:
-            out.append(ch)
-    return "".join(out)
+    return clean(text)
 
 
 def _bound(text: str, limit: int) -> str:

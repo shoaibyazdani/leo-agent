@@ -70,3 +70,19 @@ def test_completion_descriptions_status_and_previews_are_clean() -> None:
         StatusData(model=EVIL, session=EVIL, context_pct=10), 120, THEME
     )[0]
     assert "\x1b" not in row.plain
+
+
+def test_shell_output_is_stripped_of_bidi_overrides() -> None:
+    """Shell output goes through the one safety boundary: a bidi override
+    in program output must not reach the screen, or a name/path could read
+    as something else (R34-adjacent; the shell module once had its own
+    stripper that dropped ANSI + C0/C1 but kept bidi)."""
+    from leo.tui.shell import ShellResult, _strip_controls, shell_row
+
+    evil = "safe\u202e" + "evil" + "\u202d" + " text"
+    assert "\u202e" not in _strip_controls(evil)
+    assert "\u202d" not in _strip_controls(evil)
+    assert _strip_controls("a\nb\tc") == "a\nb\tc"
+    rows = shell_row("echo hi", ShellResult(code=0, stdout=evil), THEME)
+    assert all("\u202e" not in row.plain and "\u202d" not in row.plain for row in rows)
+    assert "safe" in "\n".join(row.plain for row in rows)

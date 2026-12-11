@@ -163,6 +163,12 @@ class ModelRouter:
         self.last_stream_reasoning: str = ""
         self.last_stream_reasoning_summary: str = ""
         self.last_stream_usage: Any | None = None
+        # The provider model that actually answered the most recent call
+        # (e.g. deepseek-v4.1-flash), as recorded in the model_usage row.
+        # The configured default name is not the model in use when a
+        # fallback or alias resolved the request, so surfaces that label a
+        # turn read this instead of the setting.
+        self.last_stream_model: str | None = None
         # Streaming finish reason (e.g. "length", "stop") so the caller can
         # distinguish a truncated answer from a completed one.
         self.last_stream_finish_reason: str | None = None
@@ -849,6 +855,7 @@ class ModelRouter:
         self.last_stream_tool_calls = []
         self.last_stream_content = ""
         self.last_stream_usage = None
+        self.last_stream_model = None
         self.last_stream_finish_reason = None
         self._reset_reasoning_view()
         self._apply_request_defaults(request)
@@ -879,6 +886,9 @@ class ModelRouter:
                 self.last_stream_tool_calls = list(getattr(provider, "last_tool_calls", []) or [])
                 self.last_stream_content = str(getattr(provider, "last_content", "") or "")
                 self.last_stream_usage = getattr(provider, "last_usage", None)
+                self.last_stream_model = str(
+                    getattr(provider, "model", None) or request.model or name
+                )
                 self.last_stream_finish_reason = getattr(provider, "last_finish_reason", None)
                 self._note_success(name)
                 self._capture_reasoning(name, provider, request)
@@ -956,6 +966,7 @@ class ModelRouter:
         self.last_stream_reasoning = ""
         self.last_stream_reasoning_summary = ""
         self.last_stream_usage = None
+        self.last_stream_model = None
         self.last_stream_finish_reason = None
         self._reset_reasoning_view()
         if self._stream_hook_overridden():
@@ -1032,6 +1043,9 @@ class ModelRouter:
                     else ""
                 )
                 self.last_stream_usage = getattr(provider, "last_usage", None)
+                self.last_stream_model = str(
+                    getattr(provider, "model", None) or request.model or name
+                )
                 self.last_stream_finish_reason = getattr(provider, "last_finish_reason", None)
                 self._note_success(name)
                 self._capture_reasoning(name, provider, request)

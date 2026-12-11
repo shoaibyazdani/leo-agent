@@ -60,11 +60,13 @@ STRINGS: dict[str, str] = {
     "response.header_timed": "LEO · {time}",
     "response.user_echo": "● {text}",
     "response.markdown_note": "",
+    "last.empty": "no finished answer yet",
     # -- thinking --------------------------------------------------------
     "thinking.live": "Thinking ({chars} chars)",
     "thinking.done": "Thinking ({chars} chars, {seconds}s)",
     "thinking.collapsed": "Thinking ({chars} chars)",
     "thinking.live_prefix": "◇ thinking",
+    "thinking.none": "nothing to collapse — no thinking yet",
     # -- tools -----------------------------------------------------------
     "tool.running": "⚙ {name}",
     "tool.running_with_args": "⚙ {name} {args}",
@@ -107,7 +109,13 @@ STRINGS: dict[str, str] = {
     "approval.denied": "denied {approval_id}",
     "approval.failed": "could not decide {approval_id}: {error}",
     "approval.tell_sent": "instruction sent to the running turn",
+    "approval.tell_queued": "instruction queued for the next model step",
     "approval.tell_unavailable": "no running turn to steer; denying only",
+    "approval.required": "⚠ approval required for {name}: {reason}",
+    "approval.how": "/approve {id}   or   /deny {id}",
+    "approval.how_choice": "/approve {id} <choice>   or   /deny {id}",
+    "approval.card_unavailable": "{id}  {action}  risk={risk}  (card body unavailable)",
+    "approval.row": "{id}  {action}  risk={risk}  requested_by={requested_by}",
     # -- steer / stop ----------------------------------------------------
     "steer.sent": "↪ steering the running turn",
     "steer.empty": "usage: /steer <correction>",
@@ -155,6 +163,8 @@ STRINGS: dict[str, str] = {
     "command.help.voice": "spoken replies on/off",
     "command.help.quit": "leave the chat",
     "command.help.steer": "correct the turn that is running now",
+    "command.help.thinking": "collapse or expand the thinking section (Ctrl+Y)",
+    "command.help.last": "show the last finished answer again",
     "command.help.skin": "switch terminal palettes",
     "command.help.resume": "list or resume recent conversations",
     "command.help.palette": "command palette (Ctrl+P)",
@@ -269,6 +279,12 @@ STRINGS: dict[str, str] = {
     # -- misc ------------------------------------------------------------
     "check.operator_denied": "operator only",
     "quit.bye": "bye",
+    "editor.not_set": "$EDITOR is not set",
+    "session.close_unsupported": (
+        "closing sessions is not supported yet — use /new for a fresh one"
+    ),
+    "model.scope": "scope: {scope}",
+    "help.count": "\n{count} commands available:",
     "help.title": "LEO terminal chat",
     "help.body": (
         "[bold]LEO terminal chat[/bold]\n\n"
@@ -288,6 +304,8 @@ STRINGS: dict[str, str] = {
         "  /approve <id> [once|session|always]   decide a pending gate (operator)\n"
         "  /deny <id> [reason]                  deny a pending gate\n"
         "  /steer <text>      correct the turn that is running now\n"
+        "  /thinking           collapse or expand the live thinking (Ctrl+Y)\n"
+        "  /last               show the last finished answer again\n"
         "  /palette           command palette (Ctrl+P)\n"
         "  /checkpoints       list conversation checkpoints\n"
         "  /checkpoint        save a checkpoint now\n"

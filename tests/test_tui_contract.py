@@ -40,6 +40,42 @@ def test_every_string_key_used_by_the_tui_exists_in_the_catalog() -> None:
     # about to be wired, but every used key must resolve.
 
 
+def test_no_user_visible_word_bypasses_the_string_catalog() -> None:
+    """A ``Text("...")`` literal with words in it is a string the catalog
+    never sees (R34). Box-drawing glyphs, spaces and data are not words, so
+    only literal fragments with three or more ASCII letters count. The
+    check is AST-based: only the literal parts of a ``Text`` call are
+    examined, so ``Text(clean(...))`` and ``Text(t("..."))`` pass.
+    """
+    import ast
+
+    offenders: list[str] = []
+    for path in TUI_MODULES:
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if not (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Name)
+                and node.func.id == "Text"
+            ):
+                continue
+            for arg in node.args:
+                fragments: list[str] = []
+                if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
+                    fragments.append(arg.value)
+                elif isinstance(arg, ast.JoinedStr):
+                    fragments.extend(
+                        value.value
+                        for value in arg.values
+                        if isinstance(value, ast.Constant)
+                        and isinstance(value.value, str)
+                    )
+                for fragment in fragments:
+                    if re.search(r"[A-Za-z]{3,}", fragment):
+                        offenders.append(f"{path}:{node.lineno} {fragment!r}")
+    assert offenders == [], offenders
+
+
 def test_no_colour_literal_lives_outside_the_theme() -> None:
     offenders: list[str] = []
     for path in TUI_MODULES:

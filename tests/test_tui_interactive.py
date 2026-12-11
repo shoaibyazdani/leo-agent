@@ -22,6 +22,7 @@ from leo.tui import sessions as sessions_mod
 from leo.tui.approval import ApprovalPanel
 from leo.tui.checkpoints import Checkpoint
 from leo.tui.keys import Key
+from leo.tui.render import ResponseBox, ThinkingSection
 from leo.tui.terminal import Size, Terminal
 
 
@@ -213,6 +214,24 @@ async def test_slash_completion_popup_filters_and_tab_accepts(tmp_path) -> None:
     driver.send(Key(name="tab"))
     await _until(lambda: tui.composer.text.startswith("/approv"))
     assert tui.composer.text.startswith("/approv")
+    await _run(tui, driver, task)
+
+
+@pytest.mark.asyncio
+async def test_completion_popup_lists_the_new_tui_commands(tmp_path) -> None:
+    app = _FakeApp(_settings(tmp_path))
+    tui, terminal, driver = _tui(tmp_path, app)
+    task = asyncio.create_task(tui.run())
+    driver.send(*_text("/th"))
+    await _until(lambda: tui._popup is not None and tui._popup.visible)
+    assert "thinking" in [item.name for item in tui._popup.items]
+    driver.send(Key(name="esc"))
+    await _until(lambda: tui._popup is None or not tui._popup.visible)
+    driver.send(Key(name="u", ctrl=True))
+    await _until(lambda: not tui.composer.text)
+    driver.send(*_text("/la"))
+    await _until(lambda: tui._popup is not None and tui._popup.visible)
+    assert "last" in [item.name for item in tui._popup.items]
     await _run(tui, driver, task)
 
 
@@ -724,3 +743,165 @@ async def test_checkpoint_is_saved_on_demand_and_before_a_turn(tmp_path, monkeyp
     await _until(lambda: len(saved) == 2 and not tui._turning)
     assert saved[1][0] == "conv-test" and saved[1][1] == "hello"
     await _run(tui, driver, task)
+
+
+# --------------------------------------------------------------------------- #
+# #253 follow-ups: steer copy, answer box, thinking, /last, status, R23
+# --------------------------------------------------------------------------- #
+@pytest.mark.asyncio
+async def test_idle_steer_says_queued_not_steering(tmp_path, monkeypatch) -> None:
+    async def fake_steer(app, conversation_id, correction, *, source="tui"):
+        return {"ok": True, "steer_id": "steer-1", "error": None}
+
+    monkeypatch.setattr("leo.tui.steer.steer_turn", fake_steer)
+    app = _FakeApp(_settings(tmp_path))
+    tui, terminal, driver = _tui(tmp_path, app)
+    tui.conversation_id = "conv-test"
+    await tui._steer_command(["focus", "on", "tests"])
+    assert "queued for the next model step" in terminal.output()
+    assert "steering the running turn" not in terminal.output()
+
+
+def test_commit_keeps_answer_box_when_markdown_on(tmp_path) -> None:
+    app = _FakeApp(_settings(tmp_path))
+    tui, terminal, driver = _tui(tmp_path, app)
+    assert tui._markdown_on()  # the default path is the one that lost the box
+    box = ResponseBox(tui.theme, markdown=True, timestamp="11:38")
+    box.set_text("the answer")
+    tui._box = box
+    tui._final = {
+        "status": "completed", "provider": "mock", "model": "mock-1",
+        "usage": {"output_tokens": 12},
+    }
+    tui._commit_turn_tail()
+    output = terminal.output()
+    assert "╭─" in output and "╰" in output
+    assert "LEO" in output and "the answer" in output
+
+
+def test_commit_respects_collapsed_thinking(tmp_path) -> None:
+    app = _FakeApp(_settings(tmp_path))
+    tui, terminal, driver = _tui(tmp_path, app)
+    thinking = ThinkingSection(tui.theme)
+    thinking.add("let me think about this")
+    thinking.collapse()
+    tui._thinking = thinking
+    box = ResponseBox(tui.theme, markdown=True, timestamp="11:38")
+    box.set_text("the answer")
+    tui._box = box
+    tui._final = {
+        "status": "completed", "provider": "mock", "model": "mock-1",
+        "usage": {"output_tokens": 12},
+    }
+    tui._commit_turn_tail()
+    output = terminal.output()
+    assert "Thinking (" in output
+    assert "let me think about this" not in output
+
+
+def test_last_command_reshows_the_answer(tmp_path) -> None:
+    app = _FakeApp(_settings(tmp_path))
+    tui, terminal, driver = _tui(tmp_path, app)
+    tui.conversation_id = "conv-test"
+    tui._last_answer_text = "the answer"
+    tui._last_answer_stamp = "11:38"
+    tui._last_answer_conversation = "conv-test"
+    tui._last_command()
+    output = terminal.output()
+    assert "╭─" in output and "╰" in output
+    assert "the answer" in output
+
+    tui2, terminal2, _ = _tui(tmp_path, app)
+    tui2._last_command()
+    assert "no finished answer yet" in terminal2.output()
+
+    # After switching conversation there is no last answer here yet: /last
+    # must not re-show the previous conversation's answer.
+    tui._switch_conversation("conv-other")
+    tui._last_command()
+    assert "no finished answer yet" in terminal.output()
+
+
+def test_pre_turn_status_shows_zero_percent_context_bar(tmp_path) -> None:
+    app = _FakeApp(_settings(tmp_path))
+    tui, terminal, driver = _tui(tmp_path, app)
+    line = tui._status_line(100)
+    assert "[░░░░░░░░░░] 0%" in line.plain
+
+
+@pytest.mark.asyncio
+async def test_ctrl_y_collapses_the_live_thinking_section(tmp_path) -> None:
+    release = asyncio.Event()
+    app = _FakeApp(
+        _settings(tmp_path), block=release,
+        script=[{"type": "thinking.delta", "delta": "let me think"}],
+    )
+    tui, terminal, driver = _tui(tmp_path, app)
+    task = asyncio.create_task(tui.run())
+    driver.send(*_text("do work"), Key(name="enter"))
+    await _until(lambda: tui._thinking is not None and tui._thinking.expanded)
+    driver.send(Key(name="y", ctrl=True))
+    await _until(lambda: tui._thinking is not None and not tui._thinking.expanded)
+    release.set()
+    await _until(lambda: not tui._turning)
+    assert await _run(tui, driver, task) == 0
+
+
+@pytest.mark.asyncio
+async def test_approval_fallback_prefers_the_full_command(tmp_path, monkeypatch) -> None:
+    import json
+
+    row = {
+        "metadata": json.dumps({
+            "command": "rm -rf ./build --force",
+            "command_preview": "rm -rf ./build…",
+        }),
+        "reason": "shell",
+        "action": "shell",
+        "expires_at": None,
+    }
+
+    class _FakeDB:
+        async def fetchone(self, *args, **kwargs):
+            return row
+
+    def boom(_row):
+        raise ValueError("cannot project")
+
+    monkeypatch.setattr("leo.interfaces.tui_interactive.db", _FakeDB())
+    monkeypatch.setattr("leo.interfaces.tui_interactive.card_from_row", boom)
+    app = _FakeApp(_settings(tmp_path))
+    tui, terminal, driver = _tui(tmp_path, app)
+    await tui._open_tool_approval({"approval_id": "apr_x"})
+    assert len(tui._approvals) == 1
+    assert tui._approvals[0].body == "rm -rf ./build --force"
+
+
+@pytest.mark.asyncio
+async def test_approval_fallback_shows_the_preview_for_new_rows(tmp_path, monkeypatch) -> None:
+    """New rows store only command_preview (the full command is unredacted
+    and deliberately never persisted), so for a new approval the fallback
+    shows the preview. That is the stored limit, not a lookup bug."""
+    import json
+
+    row = {
+        "metadata": json.dumps({"command_preview": "rm -rf ./build…"}),
+        "reason": "shell",
+        "action": "shell",
+        "expires_at": None,
+    }
+
+    class _FakeDB:
+        async def fetchone(self, *args, **kwargs):
+            return row
+
+    def boom(_row):
+        raise ValueError("cannot project")
+
+    monkeypatch.setattr("leo.interfaces.tui_interactive.db", _FakeDB())
+    monkeypatch.setattr("leo.interfaces.tui_interactive.card_from_row", boom)
+    app = _FakeApp(_settings(tmp_path))
+    tui, terminal, driver = _tui(tmp_path, app)
+    await tui._open_tool_approval({"approval_id": "apr_y"})
+    assert len(tui._approvals) == 1
+    assert tui._approvals[0].body == "rm -rf ./build…"
