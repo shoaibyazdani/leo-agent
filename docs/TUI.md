@@ -21,7 +21,7 @@ leo tui                      # alias
 
 | Key | Action |
 |---|---|
-| Enter | Submit; Shift+Enter or Ctrl+Enter inserts a newline |
+| Enter | Submit; Shift+Enter or Ctrl+Enter inserts a newline (xterm modifyOtherKeys is enabled on entry; terminals without it can use `\`+Enter) |
 | `\` + Enter | Continue on a new line (the backslash is dropped) |
 | Tab | Accept the completion popup or the ghost suggestion |
 | ↑ / ↓ | Move in the popup or the composer; at the first/last line, input history |

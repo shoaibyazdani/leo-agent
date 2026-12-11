@@ -37,6 +37,11 @@ HIDE_CURSOR = "\x1b[?25l"
 SHOW_CURSOR = "\x1b[?25h"
 ENABLE_BRACKETED_PASTE = "\x1b[?2004h"
 DISABLE_BRACKETED_PASTE = "\x1b[?2004l"
+#: xterm modifyOtherKeys level 2: Shift+Enter and Ctrl+Enter arrive as
+#: ``CSI 27;m;13~`` instead of a bare CR, so the composer can tell them apart.
+#: Terminals without support ignore it; ``\``+Enter always works.
+ENABLE_MODIFY_OTHER_KEYS = "\x1b[>4;2m"
+DISABLE_MODIFY_OTHER_KEYS = "\x1b[>4;0m"
 CLEAR_BELOW = "\x1b[J"
 
 
@@ -135,14 +140,14 @@ class Terminal:
             self._saved_attrs = None
             return False
         self._entered = True
-        self.write(HIDE_CURSOR + ENABLE_BRACKETED_PASTE)
+        self.write(HIDE_CURSOR + ENABLE_BRACKETED_PASTE + ENABLE_MODIFY_OTHER_KEYS)
         return True
 
     def restore(self) -> None:
         """Undo :meth:`enter`. Safe to call more than once."""
         self._stop_reader()
         if self._entered:
-            self.write(SHOW_CURSOR + DISABLE_BRACKETED_PASTE)
+            self.write(SHOW_CURSOR + DISABLE_BRACKETED_PASTE + DISABLE_MODIFY_OTHER_KEYS)
             if self._saved_attrs is not None:
                 try:
                     import termios
