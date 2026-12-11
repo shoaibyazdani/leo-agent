@@ -404,12 +404,12 @@ class ChatTUI:
                 ))
             elif kind == "approval.required":
                 self.console.print(Text(
-                    f"  ⚠ approval required for {clean(event.get('name'))}: "
-                    f"{clean(event.get('reason'))}",
+                    t("approval.required", name=clean(event.get("name")),
+                      reason=clean(event.get("reason"))),
                     style=self.theme.style("warn"),
                 ))
                 self.console.print(Text(
-                    f"    /approve {event.get('approval_id')}   or   /deny {event.get('approval_id')}",
+                    "    " + t("approval.how", id=event.get("approval_id")),
                     style=self.theme.style("warn", dim=True),
                 ))
             elif kind in {"approval.presented", "schedule.approval_required"}:
@@ -591,8 +591,7 @@ class ChatTUI:
         if deadline:
             self.console.print(Text("    " + deadline, style=self.theme.style("muted")))
         self.console.print(Text(
-            f"    /approve {payload.get('approval_id')} <choice>   or   "
-            f"/deny {payload.get('approval_id')}",
+            "    " + t("approval.how_choice", id=payload.get("approval_id")),
             style=self.theme.style("warn", dim=True),
         ))
 
@@ -659,7 +658,7 @@ class ChatTUI:
             self.console.print(Text.from_markup(t("help.body")))
             catalog = slash_catalog(self.app)
             if catalog:
-                self.console.print(Text(f"\n{len(catalog)} commands available:", style=self.theme.style("text", bold=True)))
+                self.console.print(Text(t("help.count", count=len(catalog)), style=self.theme.style("text", bold=True)))
                 for item, text in catalog:
                     self.console.print(Text(f"  /{item:<16} {text}", style=self.theme.style("muted")))
         elif name == "new":
@@ -701,15 +700,23 @@ class ChatTUI:
                         self._print_approval_card(card_from_row(row))
                     except ValueError:
                         self.console.print(Text(
-                            f"{clean(row.get('id'))}  {clean(row.get('action'))}  "
-                            f"risk={clean(row.get('risk'))}  (card body unavailable)",
+                            t(
+                                "approval.card_unavailable",
+                                id=clean(row.get("id")),
+                                action=clean(row.get("action")),
+                                risk=clean(row.get("risk")),
+                            ),
                             style=self.theme.style("error"),
                         ))
                     continue
                 self.console.print(Text(
-                    f"{clean(row.get('id'))}  {clean(row.get('action'))}  "
-                    f"risk={clean(row.get('risk'))}  "
-                    f"requested_by={clean(row.get('requested_by'))}",
+                    t(
+                        "approval.row",
+                        id=clean(row.get("id")),
+                        action=clean(row.get("action")),
+                        risk=clean(row.get("risk")),
+                        requested_by=clean(row.get("requested_by")),
+                    ),
                     style=self.theme.style("warn"),
                 ))
         elif name in {"stop", "cancel"}:

@@ -142,6 +142,11 @@ class InteractiveTUI(ChatTUI):
         self._live_tools: list[_ToolRow] = []
         self._thinking: render_mod.ThinkingSection | None = None
         self._box: render_mod.ResponseBox | None = None
+        # The last finished answer, kept for /last (R3 follow-up): re-showing
+        # it is the only way back to an answer that scrolled off a small
+        # screen during a long, tool-heavy turn.
+        self._last_answer_text = ""
+        self._last_answer_stamp: str | None = None
         self._live_committed = 0
         self._last_esc = 0.0
         self._last_ctrl_c = 0.0
@@ -344,9 +349,13 @@ class InteractiveTUI(ChatTUI):
         self.screen.set_bottom(rows)
 
     def _status_line(self, width: int) -> Text:
+        # Before the first turn there is no usage yet, so the context bar
+        # would be omitted and the row reads "model · <session id> · elapsed"
+        # — a bare number-like id with no bar beside it. 0% is truthful
+        # here: nothing has been consumed this session yet.
         data = StatusData(
             model=self._model,
-            context_pct=self._context_pct,
+            context_pct=self._context_pct if self._context_pct is not None else 0.0,
             session=(self._session_title() or ""),
             elapsed_s=self._last_turn_elapsed or (time.monotonic() - self._started_at),
             tokens=self._session_tokens or None,
@@ -512,6 +521,9 @@ class InteractiveTUI(ChatTUI):
             return False
         if ctrl and name == "b":
             await self._toggle_voice()
+            return False
+        if ctrl and name == "y":
+            self._toggle_thinking()
             return False
         if ctrl and name == "k" and self._queued:
             await self._dequeue_next()
@@ -841,20 +853,20 @@ class InteractiveTUI(ChatTUI):
         width = self._width()
         rows: list[Text] = []
         if self._thinking is not None:
-            # The live area collapses it; scrollback keeps the full body so a
-            # finished turn never loses what the model actually thought.
-            if hasattr(self._thinking, "expand"):
-                self._thinking.expand()
-            else:  # the foundation contract exposes toggle/collapse
-                self._thinking.expanded = True
+            # Respect the operator's collapsed state: a collapsed section
+            # commits as its one-line header (the full text stays in the
+            # durable transcript), an expanded one commits in full. Forcing
+            # it open here made "collapsible" true for the API only (R14).
             rows.extend(self._thinking.render(seconds=self._last_turn_elapsed or None))
         for tool in self._live_tools:
             rows.append(tool.render(self.theme, time.monotonic()))
         if self._box is not None and self._box.text.strip():
-            if self._markdown_on():
-                self.screen.emit(render_mod.markdown_renderable(self._box.text, enabled=True))
-            else:
-                rows.extend(self._box.render(width, streaming=False))
+            # The finished answer keeps its bordered box and LEO + HH:MM
+            # header in scrollback, markdown or not. Emitting bare Markdown
+            # here dropped both (R3).
+            self._last_answer_text = self._box.text
+            self._last_answer_stamp = self._box.timestamp
+            rows.extend(self._box.render(width, streaming=False))
         for row in rows:
             self.screen.emit(row)
         final = self._final
@@ -993,8 +1005,13 @@ class InteractiveTUI(ChatTUI):
                 metadata = _json_dict(
                     row["metadata"] if "metadata" in row.keys() else ""
                 )
+                # Prefer the full command: command_preview is truncated by
+                # definition, and a panel built on it regresses to deciding
+                # blind (R23). New rows store both; older rows may only have
+                # the preview, so it stays as the fallback.
                 body = (
-                    clean(metadata.get("command_preview") or "")
+                    clean(metadata.get("command") or "")
+                    or clean(metadata.get("command_preview") or "")
                     or clean(row["reason"] or "")
                     or clean(row["action"] or "")
                 )
@@ -1067,10 +1084,15 @@ class InteractiveTUI(ChatTUI):
             result = await steer_mod_steer(
                 self.app, self.conversation_id, decision.tell, source="tui:tell"
             )
-            self._commit(Text(
-                t("approval.tell_sent") if result.get("ok") else t("approval.tell_unavailable"),
-                style=self.theme.style("ok" if result.get("ok") else "warn"),
-            ))
+            # Same honesty rule as /steer: "sent to the running turn" is
+            # only true while a turn runs; idle, the instruction is queued.
+            if result.get("ok"):
+                key = "approval.tell_sent" if self._turning else "approval.tell_queued"
+                self._commit(Text(t(key), style=self.theme.style("ok")))
+            else:
+                self._commit(Text(
+                    t("approval.tell_unavailable"), style=self.theme.style("warn"),
+                ))
         try:
             row = await db.fetchone("SELECT * FROM approvals WHERE id=?", (panel.approval_id,))
         except Exception:  # noqa: BLE001 - a missing table is no row
@@ -1140,6 +1162,12 @@ class InteractiveTUI(ChatTUI):
         if name == "steer":
             await self._steer_command(args)
             return
+        if name == "thinking":
+            self._toggle_thinking()
+            return
+        if name == "last":
+            self._last_command()
+            return
         if name in {"bg", "btw"}:
             await steer_mod_dispatch(self.app, text, conversation_id=self.conversation_id)
             return
@@ -1147,6 +1175,36 @@ class InteractiveTUI(ChatTUI):
             self._commit(Text.from_markup(t("help.body")))
             return
         await self._run_command_captured(name, args)
+
+    def _toggle_thinking(self) -> None:
+        """Collapse or expand the live thinking section (R14).
+
+        The commit keeps whatever state the operator left: a collapsed
+        section commits as its one-line header, an expanded one in full.
+        """
+        if self._thinking is None:
+            self._commit(Text(t("thinking.none"), style=self.theme.style("muted")))
+            self._draw()
+            return
+        self._thinking.toggle()
+        self._draw()
+
+    def _last_command(self) -> None:
+        """Re-show the last finished answer as its box (R3 follow-up).
+
+        A long, tool-heavy turn can scroll its answer off a small screen;
+        /last is the way back to it without scrolling the terminal.
+        """
+        if not self._last_answer_text.strip():
+            self._commit(Text(t("last.empty"), style=self.theme.style("muted")))
+            return
+        box = render_mod.ResponseBox(
+            self.theme,
+            markdown=self._markdown_on(),
+            timestamp=self._last_answer_stamp,
+        )
+        box.set_text(self._last_answer_text)
+        self._commit(*box.render(self._width(), streaming=False))
 
     async def _run_command_captured(self, name: str, args: list[str]) -> None:
         buffer = io.StringIO()
@@ -1340,10 +1398,16 @@ class InteractiveTUI(ChatTUI):
         result = await steer_mod_steer(
             self.app, self.conversation_id, correction, source="tui"
         )
-        self._commit(Text(
-            t("steer.sent") if result.get("ok") else str(result.get("error") or ""),
-            style=self.theme.style("ok" if result.get("ok") else "error"),
-        ))
+        # The correction is durable either way, but the copy must say what
+        # actually happened: while a turn runs it steers live; idle, it is
+        # queued for the next model step.
+        if result.get("ok"):
+            key = "steer.sent" if self._turning else "steer.queued"
+            self._commit(Text(t(key), style=self.theme.style("ok")))
+        else:
+            self._commit(Text(
+                str(result.get("error") or ""), style=self.theme.style("error"),
+            ))
 
     async def _midturn(self, name: str, args: list[str], text: str) -> None:
         """Interrupt-class commands act on the live turn; they never queue."""
@@ -1539,7 +1603,7 @@ class InteractiveTUI(ChatTUI):
     async def _open_editor(self) -> None:
         editor = os.getenv("VISUAL") or os.getenv("EDITOR") or ""
         if not editor:
-            self._commit(Text("$EDITOR is not set", style=self.theme.style("warn")))
+            self._commit(Text(t("editor.not_set"), style=self.theme.style("warn")))
             return
         directory = tempfile.mkdtemp(prefix="leo-compose-")
         path = os.path.join(directory, "message.md")
@@ -1695,7 +1759,7 @@ class _SessionPanel(_PanelBase):
         if key.kind == "text" and not key.ctrl and key.text.lower() == "d":
             # No durable close primitive exists; keep the row visible and say so.
             self.tui._commit(Text(
-                "closing sessions is not supported yet — use /new for a fresh one",
+                t("session.close_unsupported"),
                 style=self.tui.theme.style("muted"),
             ))
             return None
@@ -1714,7 +1778,7 @@ class _ModelPanel(_PanelBase):
         picker = self.panel
         if key.ctrl and key.name == "g":
             scope = picker.toggle_scope()
-            self.tui._commit(Text(f"scope: {scope}", style=self.tui.theme.style("muted")))
+            self.tui._commit(Text(t("model.scope", scope=scope), style=self.tui.theme.style("muted")))
             return None
         if key.name == "esc":
             if getattr(picker, "stage", "provider") != "provider":

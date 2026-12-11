@@ -326,3 +326,64 @@ async def _assistant_rows(conversation_id: str) -> list[str]:
         (conversation_id,),
     )
     return [str(row["content"]) for row in rows]
+
+
+class _TwoCallUsageRouter:
+    """Two model calls in one turn, each with its own usage and model.
+
+    Call 1 runs the calculator (a tool round); call 2 answers. The finished
+    event must report the whole turn's tokens and the model that actually
+    answered, not just the last call's.
+    """
+
+    def __init__(self) -> None:
+        self.calls = 0
+        self.last_stream_provider = "fake"
+        self.last_stream_content = ""
+        self.last_stream_tool_calls: list[dict] = []
+        self.last_stream_usage = Usage()
+        self.last_stream_model: str | None = None
+        self.last_stream_finish_reason = "stop"
+
+    async def stream(self, request):
+        self.calls += 1
+        if self.calls == 1:
+            content = (
+                "Working.\n"
+                '<|DSML|calls><|DSML|invoke name="calculator">'
+                '<|DSML|parameter name="expression" string="true">21*2</|DSML|parameter>'
+                "</|DSML|invoke></|DSML|calls>\nFinished."
+            )
+            self.last_stream_usage = Usage(
+                input_tokens=100, output_tokens=50, total_tokens=150
+            )
+        else:
+            content = "The answer is 42."
+            self.last_stream_usage = Usage(
+                input_tokens=200, output_tokens=30, total_tokens=230
+            )
+        self.last_stream_model = "deepseek-v4.1-flash"
+        self.last_stream_content = content
+        self.last_stream_tool_calls = []
+        for index in range(0, len(content), 9):
+            piece = content[index:index + 9]
+            if piece:
+                yield piece
+
+
+@pytest.mark.asyncio
+async def test_finished_event_reports_the_whole_turn_not_the_last_call() -> None:
+    app = LeoApp(_settings())
+    await app.initialize()
+    app.router = _TwoCallUsageRouter()
+    try:
+        events = [event async for event in app.ask_stream("What is 21 times 2?")]
+    finally:
+        await app.shutdown()
+    final = next(event for event in events if event["type"] == "message.finished")
+    assert final["content"] == "The answer is 42."
+    usage = final["usage"]
+    assert usage["input_tokens"] == 300
+    assert usage["output_tokens"] == 80
+    assert usage["total_tokens"] == 380
+    assert final["model"] == "deepseek-v4.1-flash"

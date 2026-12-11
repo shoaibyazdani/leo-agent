@@ -35,6 +35,7 @@ leo tui                      # alias
 | Ctrl+S | Stash the draft (or open the stash when the composer is empty) |
 | Ctrl+K | Dequeue the next queued message |
 | Ctrl+B | Start/stop push-to-talk recording (opt-in) |
+| Ctrl+Y | Collapse or expand the live thinking section |
 | Ctrl+L | Redraw |
 | Ctrl+A/E, Ctrl+U/K/W | Line start/end, kill to start/end, delete word |
 | Alt+←/→ | Word movement |
@@ -45,7 +46,9 @@ chip; Ctrl+P expands it.
 ## Commands added to the surface
 
 `/skin [leo|mono|contrast]`, `/palette`, `/resume [n]`, `/checkpoints`,
-`/rewind N` (alias `/rollback`), `/steer <text>`, `/queue`, `/drafts`,
+`/rewind N` (alias `/rollback`), `/steer <text>`, `/thinking` (collapse or
+expand the live thinking section, same as Ctrl+Y), `/last` (show the last
+finished answer again as its box), `/queue`, `/drafts`,
 `/goal`. `/model` with no argument opens the picker; `/help` renders the full
 catalog. Every command the terminal does not handle itself is dispatched
 through the backend registry exactly as before.
@@ -87,10 +90,10 @@ restart.
 |---|---|---|
 | R1 startup banner | Done | wordmark, model, cwd, conversation id, tool/skill/agent counts |
 | R2 theme module | Done | tokens + skins; no colour literal outside `leo/tui/theme.py` |
-| R3 response box | Done | bordered box, `LEO` header, optional `HH:MM` |
+| R3 response box | Done | bordered box, `LEO` header, optional `HH:MM`; the finished answer keeps the box in scrollback (markdown or not), and `/last` re-shows it |
 | R4 user echo | Done | rule + `●` echo, multi-line preserved |
-| R5 markdown | Done | final answers render as Markdown; live text stays plain |
-| R6 status bar | Done | width tiers at 72/90/110, whole segments drop; off/top/bottom |
+| R5 markdown | Done | final answers render as Markdown; live text stays plain; the committed scrollback copy keeps the answer box (plain text inside) rather than bare Markdown |
+| R6 status bar | Done | width tiers at 72/90/110, whole segments drop; off/top/bottom; the context bar shows 0% before the first turn instead of being omitted |
 | R7 live segments | Done | tokens and latency from the turn; compressions, active tasks and recent subagents are read from durable counters after each turn |
 | R8 multiline compose | Done | Shift+Enter, Ctrl+Enter, `\`+Enter |
 | R9 persistent history | Done | JSON-lines, 0600, capped, multi-line safe |
@@ -98,16 +101,16 @@ restart.
 | R11 placeholder/ghost | Done | rotating hint per launch; Tab accepts ghost |
 | R12 paste collapse | Done | atomic chip; Ctrl+P expands |
 | R13 shell mode | Done | `!cmd`, `{!cmd}` interpolation, bounded/clean output |
-| R14 collapsible thinking | Done | live section; committed to scrollback when the turn ends |
+| R14 collapsible thinking | Done | live section collapsible with `/thinking` or Ctrl+Y; the commit keeps the operator's collapsed state (a collapsed section commits as its one-line header) |
 | R15 tool spinner/duration | Done | spinner while running, `✓ name — 3.2s` on finish |
-| R16 footer tokens/ctx | Done | appended only when usage is reported |
-| R17 mid-turn steer | Done | `/steer` acts on the live turn; `/bg`/`/btw` dispatch inline |
+| R16 footer tokens/ctx | Done | appended only when usage is reported; the footer shows the whole turn's tokens (accumulated across tool rounds), matching the session total in the status bar |
+| R17 mid-turn steer | Done | `/steer` acts on the live turn; `/bg`/`/btw` dispatch inline; idle `/steer` says "queued for the next model step" instead of claiming to steer a running turn |
 | R18 Esc / double Ctrl+C | Done | Esc Esc keeps the draft in history; double Ctrl+C exits |
-| R19 hotkeys | Done | Ctrl+O/T/X/G/L; Esc closes panels |
+| R19 hotkeys | Done | Ctrl+O/T/X/G/L/Y; Esc closes panels |
 | R20 draft stash | Done | Ctrl+S parks/opens; Enter restores, `d` deletes |
 | R21 approval panel | Done | double border, arrows/digits/Enter; opens with deny highlighted so a stray Enter denies; Esc/Ctrl+C resolves a deny |
 | R22 tell-instead | Done | instruction steers the held turn before the deny |
-| R23 exact action | Done | the full command/body is shown, never just a tool name |
+| R23 exact action | Done | the full command/body is shown, never just a tool name; the fallback prefers the full `command` field over the truncated `command_preview` |
 | R24 countdown | Done | ticks from the approval's durable deadline |
 | R25 session switcher | Partial | Ctrl+X lists/selects/new; durable "close" has no backend primitive, so `d` explains instead of pretending |
 | R26 `/resume` list | Done | 10 most recent, bare-number pick |
