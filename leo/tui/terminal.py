@@ -179,6 +179,11 @@ class Terminal:
 
     def _stop_reader(self) -> None:
         self._reader_stop.set()
+        # Join briefly: a caller that suspends the terminal (for $EDITOR) and
+        # then re-enters raw mode must be able to start a fresh reader; a
+        # still-alive thread would make start_reader a no-op.
+        if self._reader is not None and self._reader.is_alive():
+            self._reader.join(timeout=0.3)
 
     def _read_loop(self, queue: Any, loop: Any) -> None:
         parser = KeyParser()

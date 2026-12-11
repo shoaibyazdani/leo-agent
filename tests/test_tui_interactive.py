@@ -337,6 +337,113 @@ async def test_tell_instead_steers_before_denying(tmp_path, monkeypatch) -> None
 
 
 @pytest.mark.asyncio
+async def test_untouched_approval_denies_and_esc_denies(tmp_path) -> None:
+    app = _FakeApp(_settings(tmp_path))
+    tui, terminal, driver = _tui(tmp_path, app)
+    task = asyncio.create_task(tui.run())
+    await _until(lambda: tui._keys is not None)
+
+    # A stray Enter on an untouched panel must deny, not approve.
+    tui._approvals.append(ApprovalPanel.from_payload({
+        "approval_id": "apr_enter", "body": "rm -rf build",
+        "choices": ["approve", "deny"], "jobs": [],
+    }))
+    driver.send(Key(name="enter"))
+    await _until(lambda: ("apr_enter", False) in app.approvals)
+
+    # Esc is a deny too: it must resolve the held approval, not just hide it.
+    tui._approvals.append(ApprovalPanel.from_payload({
+        "approval_id": "apr_esc", "body": "rm -rf build",
+        "choices": ["approve", "deny"], "jobs": [],
+    }))
+    driver.send(Key(name="esc"))
+    await _until(lambda: ("apr_esc", False) in app.approvals)
+    assert app.approvals == [("apr_enter", False), ("apr_esc", False)]
+    await _run(tui, driver, task)
+
+
+@pytest.mark.asyncio
+async def test_esc_timer_resets_when_the_operator_types(tmp_path) -> None:
+    app = _FakeApp(_settings(tmp_path))
+    tui, terminal, driver = _tui(tmp_path, app)
+    task = asyncio.create_task(tui.run())
+    driver.send(Key(name="esc"), *_text("still here"), Key(name="esc"))
+    await _until(lambda: tui.composer.text == "still here")
+    assert tui.composer.text == "still here"
+    await _run(tui, driver, task)
+
+
+@pytest.mark.asyncio
+async def test_ctrl_u_kills_the_line_when_nothing_is_queued(tmp_path) -> None:
+    app = _FakeApp(_settings(tmp_path))
+    tui, terminal, driver = _tui(tmp_path, app)
+    task = asyncio.create_task(tui.run())
+    driver.send(*_text("discard me"))
+    await _until(lambda: tui.composer.text == "discard me")
+    driver.send(Key(name="u", ctrl=True))
+    await _until(lambda: tui.composer.text == "")
+    await _run(tui, driver, task)
+
+
+@pytest.mark.asyncio
+async def test_queue_edit_is_saved_back_to_the_queue(tmp_path) -> None:
+    release = asyncio.Event()
+    app = _FakeApp(_settings(tmp_path), block=release)
+    tui, terminal, driver = _tui(tmp_path, app)
+    task = asyncio.create_task(tui.run())
+    driver.send(*_text("first"), Key(name="enter"))
+    await _until(lambda: tui._turning)
+    driver.send(*_text("second"), Key(name="enter"))
+    await _until(lambda: tui._queued == ["second"])
+    driver.send(*_text("/queue"), Key(name="enter"))
+    await _until(lambda: tui._panel is not None)
+    driver.send(Key(name="enter"))        # begin edit
+    driver.send(*_text(" edited"))
+    driver.send(Key(name="enter"))        # save edit
+    await _until(lambda: tui._queued == ["second edited"])
+    driver.send(Key(name="esc"))
+    release.set()
+    await _until(lambda: not tui._turning)
+    await _run(tui, driver, task)
+
+
+@pytest.mark.asyncio
+async def test_shutdown_does_not_start_a_queued_message(tmp_path) -> None:
+    release = asyncio.Event()
+    app = _FakeApp(_settings(tmp_path), block=release)
+    tui, terminal, driver = _tui(tmp_path, app)
+    task = asyncio.create_task(tui.run())
+    driver.send(*_text("first"), Key(name="enter"))
+    await _until(lambda: tui._turning)
+    driver.send(*_text("second"), Key(name="enter"))
+    await _until(lambda: tui._queued == ["second"])
+    driver.done()
+    assert await asyncio.wait_for(task, timeout=10) == 0
+    await asyncio.sleep(0.2)
+    assert app.asked == ["first"]
+
+
+@pytest.mark.asyncio
+async def test_ctrl_g_restarts_the_key_reader(tmp_path, monkeypatch) -> None:
+    app = _FakeApp(_settings(tmp_path))
+    tui, terminal, driver = _tui(tmp_path, app)
+    calls = {"start": 0}
+    original = terminal.start_reader
+
+    def counting_start(queue, loop):
+        calls["start"] += 1
+        original(queue, loop)
+
+    monkeypatch.setattr(terminal, "start_reader", counting_start)
+    monkeypatch.setattr("leo.interfaces.tui_interactive.subprocess.call", lambda *a, **k: 0)
+    monkeypatch.setenv("EDITOR", "true")
+    tui._keys = asyncio.Queue()
+    await tui._open_editor()
+    assert calls["start"] == 1  # suspend stopped the reader; the editor restart restored it
+    assert tui._exit_requested is False
+
+
+@pytest.mark.asyncio
 async def test_turn_error_is_plain_language(tmp_path) -> None:
     app = _FakeApp(
         _settings(tmp_path),
@@ -500,6 +607,56 @@ async def test_quit_command_exits_the_session(tmp_path) -> None:
 
 
 @pytest.mark.asyncio
+async def test_model_picker_walks_three_stages_and_applies_the_choice(tmp_path) -> None:
+    app = _FakeApp(_settings(tmp_path))
+    tui, terminal, driver = _tui(tmp_path, app)
+    task = asyncio.create_task(tui.run())
+    driver.send(Key(name="o", ctrl=True))
+    await _until(lambda: tui._panel is not None and tui._panel.panel.stage == "provider")
+    driver.send(Key(name="enter"))       # provider -> model
+    await _until(lambda: tui._panel.panel.stage == "model")
+    driver.send(Key(name="enter"))       # model -> effort
+    await _until(lambda: tui._panel.panel.stage == "effort")
+    driver.send(Key(name="enter"))       # effort -> ModelChoice
+    await _until(lambda: tui._panel is None)
+    assert app.settings.models.default == "mock"
+    assert app.settings.models.providers["mock"].model == "mock-1"
+    await _run(tui, driver, task)
+
+
+@pytest.mark.asyncio
+async def test_ctrl_k_dequeues_a_queued_message(tmp_path) -> None:
+    release = asyncio.Event()
+    app = _FakeApp(_settings(tmp_path), block=release)
+    tui, terminal, driver = _tui(tmp_path, app)
+    task = asyncio.create_task(tui.run())
+    driver.send(*_text("first"), Key(name="enter"))
+    await _until(lambda: tui._turning)
+    driver.send(*_text("second"), Key(name="enter"))
+    await _until(lambda: tui._queued == ["second"])
+    driver.send(Key(name="k", ctrl=True))
+    await _until(lambda: tui._queued == [])
+    assert "dequeued: second" in terminal.output()
+    release.set()
+    await _until(lambda: not tui._turning)
+    await _run(tui, driver, task)
+
+
+@pytest.mark.asyncio
+async def test_palette_filters_and_inserts_a_command(tmp_path) -> None:
+    app = _FakeApp(_settings(tmp_path))
+    tui, terminal, driver = _tui(tmp_path, app)
+    task = asyncio.create_task(tui.run())
+    driver.send(*_text("/palette"), Key(name="enter"))
+    await _until(lambda: tui._panel is not None)
+    driver.send(*_text("skin"))
+    driver.send(Key(name="enter"))
+    await _until(lambda: tui._panel is None and tui.composer.text.startswith("/skin"))
+    assert tui.composer.text.startswith("/skin")
+    await _run(tui, driver, task)
+
+
+@pytest.mark.asyncio
 async def test_skin_switch_recolours_the_surface(tmp_path) -> None:
     app = _FakeApp(_settings(tmp_path))
     tui, terminal, driver = _tui(tmp_path, app)
@@ -507,6 +664,22 @@ async def test_skin_switch_recolours_the_surface(tmp_path) -> None:
     driver.send(*_text("/skin mono"), Key(name="enter"))
     await _until(lambda: tui.theme.name == "mono")
     assert app.settings.display.skin == "mono"
+    await _run(tui, driver, task)
+
+
+@pytest.mark.asyncio
+async def test_draft_stash_parks_and_restores_a_message(tmp_path) -> None:
+    app = _FakeApp(_settings(tmp_path))
+    tui, terminal, driver = _tui(tmp_path, app)
+    task = asyncio.create_task(tui.run())
+    driver.send(*_text("remember this"))
+    await _until(lambda: tui.composer.text == "remember this")
+    driver.send(Key(name="s", ctrl=True))
+    await _until(lambda: not tui.composer.text and bool(tui._drafts.drafts))
+    driver.send(Key(name="s", ctrl=True))
+    await _until(lambda: tui._panel is not None)
+    driver.send(Key(name="enter"))
+    await _until(lambda: tui.composer.text == "remember this")
     await _run(tui, driver, task)
 
 

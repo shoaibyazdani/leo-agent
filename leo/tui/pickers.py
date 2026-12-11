@@ -424,7 +424,9 @@ class ModelPicker:
 
         if self.stage == "provider":
             if not current.configured:
-                # The REPL prompts for a key and calls activate_provider.
+                # Record the provider before asking for its key: the REPL
+                # reads pending_provider to know which env var to set.
+                self.pending_provider = current.name
                 return "need_key"
             self.pending_provider = current.name
             self.pending_model = None
@@ -709,10 +711,15 @@ def goal_lines(goal: Any, strings: Any = None) -> list[Text]:
     used = getattr(goal, "continuation_count", 0) or 0
     limit = getattr(goal, "max_continuations", 0) or 0
     progress = _translate(
-        strings, "panel.goals.progress", used=used, limit=limit, status=status
+        strings,
+        "panel.goals.progress",
+        used=used,
+        limit=limit,
+        status=clean(status),
     )
-    lines = [Text(progress)]
-    objective = str(getattr(goal, "text", "") or "")
+    lines = [Text(clean(progress))]
+    # Goal text is model-settable: treat it as untrusted display data.
+    objective = clean(getattr(goal, "text", ""))
     for piece in objective.splitlines():
         if not piece.strip():
             continue

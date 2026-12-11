@@ -225,10 +225,17 @@ class ApprovalPanel:
             ]
 
         selected = source.get("selected")
+        # A panel that opens with "approve" highlighted turns a stray Enter
+        # (for example one meant for the composer) into a decision. The safe
+        # default is the deny choice; the operator still moves to approve.
+        deny_index = next(
+            (index for index, choice in enumerate(choices) if choice.value == "deny"),
+            0,
+        )
         try:
-            selected_index = int(selected) if selected is not None else 0
+            selected_index = int(selected) if selected is not None else deny_index
         except (TypeError, ValueError):
-            selected_index = 0
+            selected_index = deny_index
         if choices:
             selected_index = min(max(selected_index, 0), len(choices) - 1)
         else:
@@ -385,7 +392,12 @@ class ApprovalPanel:
     # Rendering
     # ------------------------------------------------------------------ #
     def render(
-        self, width: int, theme: Theme, *, now: float | None = None
+        self,
+        width: int,
+        theme: Theme,
+        *,
+        now: float | None = None,
+        height: int | None = None,
     ) -> list[Text]:
         """Render the panel as rows that are never wider than ``width`` cells."""
         try:
@@ -520,6 +532,13 @@ class ApprovalPanel:
             )
 
         rows.append(self._border("╚", "═", "╝", width, border_style))
+        # The caller paints this inside a bounded bottom region. Without a
+        # height the panel is unbounded (a batch card can list many jobs),
+        # which would push the composer off-screen and break row accounting.
+        if height is not None:
+            limit = max(3, int(height))
+            if len(rows) > limit:
+                rows = rows[: limit - 1] + [rows[-1]]
         return rows
 
     # ------------------------------------------------------------------ #

@@ -146,8 +146,10 @@ class InteractiveTUI(ChatTUI):
         self._eof = False
         self._drafts = pickers_mod.DraftStash()
         self._recorder: voice_mod.Recorder | None = None
+        self._voice_timer: Any = None
         self._model = str(getattr(getattr(settings, "models", None), "default", "") or "")
         self._exit_requested = False
+        self._closing = False
 
     # ---------------------------------------------------------------- helpers
     @property
@@ -227,6 +229,10 @@ class InteractiveTUI(ChatTUI):
         return await self._keys.get()
 
     async def _shutdown(self) -> None:
+        # Stop accepting new work first: an after-turn callback that is already
+        # scheduled must not start a queued message after the terminal is
+        # restored.
+        self._closing = True
         for task in (self._ticker,):
             if task is not None:
                 task.cancel()
@@ -236,6 +242,9 @@ class InteractiveTUI(ChatTUI):
             self._turn_task.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await self._turn_task
+        if self._voice_timer is not None:
+            self._voice_timer.cancel()
+            self._voice_timer = None
         if self._recorder is not None:
             self._recorder.cancel()
         with contextlib.suppress(Exception):
@@ -301,13 +310,24 @@ class InteractiveTUI(ChatTUI):
     def _draw(self) -> None:
         if not self._interactive:
             return
-        width = self._width()
+        size = self.terminal.size()
+        if getattr(self, "_last_size", None) != size:
+            # The previous region was painted at the old width; erase it with
+            # the old row count before painting at the new size.
+            self.screen.clear_bottom()
+            self._last_size = size
+        width = size.width
+        height = size.height
+        position = self._status_position()
         status = self._status_line(width)
         composer = self._composer_lines(width)
         popup = self._popup_lines(width)
-        panel = self._panel_lines(width)
-        live = self._live_lines()
-        position = self._status_position()
+        status_rows = 0 if position == "off" else 1
+        # One spare row keeps the cursor-up escape from clamping at the top.
+        budget = max(1, height - 1 - len(composer) - status_rows - len(popup))
+        panel = self._panel_lines(width, budget)[:budget]
+        live_budget = max(0, budget - len(panel))
+        live = self._live_lines(live_budget)
         rows: list[Text] = []
         if position == "top":
             rows.append(status)
@@ -340,7 +360,7 @@ class InteractiveTUI(ChatTUI):
             return self.conversation_id[-8:]
         return os.path.basename(str(getattr(getattr(self.app, "settings", None), "root", "") or "")) or ""
 
-    def _live_lines(self) -> list[Text]:
+    def _live_lines(self, cap: int | None = None) -> list[Text]:
         width = self._width()
         rows: list[Text] = []
         if self._thinking is not None:
@@ -349,16 +369,15 @@ class InteractiveTUI(ChatTUI):
             rows.append(tool.render(self.theme, time.monotonic()))
         if self._box is not None:
             rows.extend(self._box.render(width, streaming=True))
-        cap = max(1, self._height() - len(self._composer_lines(width)) - 4)
-        # Rows above the window are committed to scrollback once. They are the
-        # oldest rows (thinking header, finished tools, early answer lines), so
-        # what gets frozen is already stable for the rest of the turn.
-        if len(rows) - self._live_committed > cap:
-            target = len(rows) - cap
-            for row in rows[self._live_committed:target]:
-                self.screen.emit(row)
-            self._live_committed = target
-        return rows[self._live_committed:]
+        if cap is None:
+            cap = max(1, self._height() - len(self._composer_lines(width)) - 4)
+        if cap <= 0:
+            return []
+        # The live area is a bounded window: the newest rows are visible, and
+        # the whole turn is committed to scrollback once, at the end. Never
+        # commit a prefix here — thinking rows are prepended and tools append,
+        # so a numeric prefix would freeze and re-emit the wrong rows.
+        return rows[-cap:]
 
     def _composer_lines(self, width: int) -> list[Text]:
         display = self.composer.display_text()
@@ -398,18 +417,20 @@ class InteractiveTUI(ChatTUI):
         except Exception:  # noqa: BLE001 - a popup must never break the prompt
             return []
 
-    def _panel_lines(self, width: int) -> list[Text]:
+    def _panel_lines(self, width: int, height: int) -> list[Text]:
         if self._approvals:
             panel = self._approvals[0]
             try:
-                return panel.render(width, self.theme, now=time.time())
+                return panel.render(
+                    width, self.theme, now=time.time(), height=max(3, height)
+                )
             except Exception:  # noqa: BLE001
                 return [Text(t("approval.title"), style=self.theme.style("warn"))]
         panel = self._panel
         if panel is None:
             return []
         try:
-            return panel.render(width, max(6, self._height() - 4), self.theme)
+            return panel.render(width, max(3, height), self.theme)
         except TypeError:
             return panel.render(width, self.theme)
         except Exception:  # noqa: BLE001
@@ -485,7 +506,7 @@ class InteractiveTUI(ChatTUI):
         if ctrl and name == "b":
             await self._toggle_voice()
             return False
-        if ctrl and name == "k":
+        if ctrl and name == "k" and self._queued:
             await self._dequeue_next()
             return False
         if ctrl and name == "p":
@@ -622,6 +643,8 @@ class InteractiveTUI(ChatTUI):
         return False
 
     def _after_edit(self) -> None:
+        # Typing between two Esc presses is not a double-Esc.
+        self._last_esc = 0.0
         self._update_completion()
         self._draw()
 
@@ -672,7 +695,9 @@ class InteractiveTUI(ChatTUI):
             if row is not None:
                 self.composer.clear()
                 self._switch_conversation(row.id)
-                self._commit(Text(t("resume.resumed", id=row.id), style=self.theme.style("ok")))
+                self._commit(Text(
+                    t("resume.resumed", id=clean(row.id)), style=self.theme.style("ok")
+                ))
                 self._draw()
                 return
         text = self.composer.submitted_text()
@@ -762,11 +787,15 @@ class InteractiveTUI(ChatTUI):
             ))
 
     async def _after_turn(self, task: asyncio.Task[Any]) -> None:
+        if self._closing:
+            return
         with contextlib.suppress(asyncio.CancelledError, Exception):
             task.result()
         self._commit_turn_tail()
         self._turning = False
         self._busy_started = None
+        if self._closing:
+            return
         self._draw()
         if self._queued and not self._eof:
             next_text = self._queued.pop(0)
@@ -912,25 +941,38 @@ class InteractiveTUI(ChatTUI):
             row = await db.fetchone("SELECT * FROM approvals WHERE id=?", (approval_id,))
         except Exception:  # noqa: BLE001 - a missing table is no row
             row = None
-        body = str(event.get("reason") or "")
-        deadline = None
-        title = t("approval.title")
+        payload: dict[str, Any] | None = None
         if row is not None:
-            metadata = _json_dict(row["metadata"] if "metadata" in row.keys() else "")
-            body = (
-                str(metadata.get("command_preview") or "")
-                or str(row["reason"] or "")
-                or str(row["action"] or "")
-            )
-            deadline = row["expires_at"] if "expires_at" in row.keys() else None
-        payload = {
-            "approval_id": approval_id,
-            "title": title,
-            "body": body,
-            "choices": ["approve", "deny"],
-            "jobs": [],
-            "deadline": deadline,
-        }
+            # The row is the shared projection the web/desktop cards use: it
+            # adds the exact command, the classifier reason, the preview note
+            # and the deadline. Falling back to a hand-built body is only for
+            # a row whose card cannot be projected.
+            try:
+                payload = card_from_row(row).event_payload()
+            except Exception:  # noqa: BLE001 - old/partial row
+                payload = None
+        if payload is None:
+            body = clean(event.get("reason") or "")
+            deadline = None
+            if row is not None:
+                metadata = _json_dict(
+                    row["metadata"] if "metadata" in row.keys() else ""
+                )
+                body = (
+                    clean(metadata.get("command_preview") or "")
+                    or clean(row["reason"] or "")
+                    or clean(row["action"] or "")
+                )
+                deadline = row["expires_at"] if "expires_at" in row.keys() else None
+            payload = {
+                "approval_id": approval_id,
+                "title": t("approval.title"),
+                "body": body,
+                "choices": ["approve", "deny"],
+                "jobs": [],
+                "deadline": deadline,
+            }
+        payload.setdefault("approval_id", approval_id)
         try:
             panel = approval_mod.ApprovalPanel.from_payload(payload, now=time.time())
         except Exception:  # noqa: BLE001
@@ -981,9 +1023,11 @@ class InteractiveTUI(ChatTUI):
     ) -> None:
         if self._approvals and self._approvals[0] is panel:
             self._approvals.pop(0)
+        # Esc/Ctrl+C on an untouched panel is still a decision: deny it. A
+        # cancel that left the approval pending would block the held turn
+        # until its deadline while the user believes they dismissed it.
         if decision.cancelled:
-            self._draw()
-            return
+            decision = approval_mod.Decision(approved=False, choice="deny")
         if decision.tell and self.conversation_id:
             result = await steer_mod_steer(
                 self.app, self.conversation_id, decision.tell, source="tui:tell"
@@ -1011,20 +1055,20 @@ class InteractiveTUI(ChatTUI):
                 )
         except Exception as exc:  # noqa: BLE001
             self._commit(Text(
-                t("approval.failed", approval_id=panel.approval_id, error=str(exc)),
+                t("approval.failed", approval_id=clean(panel.approval_id), error=clean(exc)),
                 style=self.theme.style("error"),
             ))
             self._draw()
             return
         if result.get("success", True) is False:
             self._commit(Text(
-                t("approval.failed", approval_id=panel.approval_id, error=result.get("error")),
+                t("approval.failed", approval_id=clean(panel.approval_id), error=clean(result.get("error"))),
                 style=self.theme.style("error"),
             ))
         else:
             self._commit(Text(
                 t("approval.decided", choice="approved" if decision.approved else "denied",
-                  approval_id=panel.approval_id),
+                  approval_id=clean(panel.approval_id)),
                 style=self.theme.style("ok"),
             ))
         self._draw()
@@ -1156,7 +1200,7 @@ class InteractiveTUI(ChatTUI):
                 self.conversation_id, label=label
             )
         except Exception as exc:  # noqa: BLE001 - best effort
-            self._commit(Text(str(exc)[:200], style=self.theme.style("warn")))
+            self._commit(Text(clean(exc)[:200], style=self.theme.style("warn")))
             return
         if saved is not None:
             # Show the same 1..N number `/checkpoints` and `/rewind` use, not
@@ -1287,7 +1331,10 @@ class InteractiveTUI(ChatTUI):
         if not command:
             self._commit(Text(t("shell.empty"), style=self.theme.style("warn")))
             return
-        self._commit(Text(t("shell.running", command=command[:120]), style=self.theme.style("muted")))
+        self._commit(Text(
+            t("shell.running", command=clean(command)[:120]),
+            style=self.theme.style("muted"),
+        ))
         result = await shell_mod.run_shell(command)
         self._commit(*shell_mod.shell_row(command, result, self.theme))
         self._draw()
@@ -1310,7 +1357,7 @@ class InteractiveTUI(ChatTUI):
             )
             for item in items
         ])
-        self._panel = _PalettePanel(panel, self)
+        self._panel = _PalettePanel(panel)
         self._draw()
 
     async def _open_session_switcher(self) -> None:
@@ -1366,6 +1413,10 @@ class InteractiveTUI(ChatTUI):
         elif isinstance(action, tuple) and action[0] == "dequeue":
             with contextlib.suppress(ValueError):
                 self._queued.remove(action[1])
+            if isinstance(self._panel, _QueuePanel):
+                # Re-seed after the removal, not before: otherwise the next
+                # Enter writes the removed message back into the queue.
+                self._panel.panel.messages = list(self._queued)
             self._commit(Text(t("panel.queue.delete_hint"), style=self.theme.style("muted")))
         elif isinstance(action, tuple) and action[0] == "stay":
             self._panel = None
@@ -1380,6 +1431,24 @@ class InteractiveTUI(ChatTUI):
         except Exception as exc:  # noqa: BLE001
             self._commit(Text(str(exc), style=self.theme.style("error")))
             return
+        # The router built its provider set at initialize() and each provider
+        # cached its model. Update the live objects too, or the status bar
+        # would claim a switch the next turn does not use (for a provider
+        # activated with a pasted key, it would not be routable at all).
+        routable = True
+        router = getattr(self.app, "router", None)
+        if router is not None:
+            try:
+                if choice.provider not in router.providers:
+                    router.providers.update(router._build_providers())
+                provider = router.providers.get(choice.provider)
+                if provider is None:
+                    routable = False
+                else:
+                    provider.model = choice.model
+                router._cooldowns.pop(choice.provider, None)
+            except Exception:  # noqa: BLE001 - the settings change still stands
+                routable = True
         if choice.effort:
             flag = "--global" if choice.scope == "global" else "--session"
             dispatch = getattr(getattr(self.app, "commands", None), "dispatch", None)
@@ -1391,8 +1460,10 @@ class InteractiveTUI(ChatTUI):
                         conversation_id=self.conversation_id,
                     )
         scope = t("panel.model.scope_global") if choice.scope == "global" else t("panel.model.scope_session")
+        note = "" if routable else " · restart required to route this provider"
         self._commit(Text(
-            f"{choice.provider}/{choice.model} · {scope}", style=self.theme.style("ok")
+            f"{clean(choice.provider)}/{clean(choice.model)} · {scope}{note}",
+            style=self.theme.style("ok" if routable else "warn"),
         ))
         self._draw()
 
@@ -1420,7 +1491,10 @@ class InteractiveTUI(ChatTUI):
         if not self._queued:
             return
         text = self._queued.pop(0)
-        self._commit(Text(f"dequeued: {text[:80]}", style=self.theme.style("muted")))
+        self._commit(Text(
+            t("panel.queue.dequeued", text=clean(text)[:80]),
+            style=self.theme.style("muted"),
+        ))
         if not self._turning:
             self._commit_user_echo(text)
             self._start_turn(text)
@@ -1442,6 +1516,10 @@ class InteractiveTUI(ChatTUI):
             subprocess.call([*editor.split(), path])
         finally:
             self.terminal.enter()
+            # restore() stopped the key thread; without this the composer is
+            # dead after returning from the editor.
+            if self._keys is not None:
+                self.terminal.start_reader(self._keys, asyncio.get_running_loop())
         try:
             with open(path, "r", encoding="utf-8") as handle:
                 self.composer.set_text(handle.read())
@@ -1461,32 +1539,64 @@ class InteractiveTUI(ChatTUI):
             self._draw()
             return
         if recorder.recording:
-            path = recorder.stop()
-            if path is None:
-                self._commit(Text(t("voice.empty"), style=self.theme.style("warn")))
-                return
-            self._commit(Text(t("voice.transcribing"), style=self.theme.style("muted")))
-            self._draw()
-            try:
-                text = await voice_mod.transcribe_recording(path, settings=settings)
-            except Exception as exc:  # noqa: BLE001
-                self._commit(Text(
-                    t("voice.failed", error=str(exc)[:200]), style=self.theme.style("error")
-                ))
-                return
-            if text.strip():
-                self.composer.insert(text.strip() + " ")
-                self._commit(Text(
-                    t("voice.inserted", chars=len(text.strip())), style=self.theme.style("ok")
-                ))
-            else:
-                self._commit(Text(t("voice.empty"), style=self.theme.style("warn")))
-            self._draw()
+            await self._finish_voice(settings)
             return
         if recorder.start():
             self._commit(Text(t("voice.recording"), style=self.theme.style("warn")))
+            # The recorder is a child process; enforce the configured cap here
+            # so a forgotten toggle cannot run (and later transcribe) forever.
+            with contextlib.suppress(RuntimeError):
+                self._voice_timer = asyncio.get_running_loop().call_later(
+                    max(1, int(config.seconds)), self._voice_cap
+                )
         else:
             self._commit(Text(t("voice.off"), style=self.theme.style("warn")))
+        self._draw()
+
+    def _voice_cap(self) -> None:
+        self._voice_timer = None
+        if self._recorder is not None and self._recorder.recording:
+            self._commit(Text(
+                t("voice.cap_stopped", seconds=self._voice_seconds_cap()),
+                style=self.theme.style("warn"),
+            ))
+            with contextlib.suppress(RuntimeError):
+                asyncio.create_task(self._finish_voice(getattr(self.app, "settings", None)))
+
+    def _voice_seconds_cap(self) -> int:
+        with contextlib.suppress(Exception):
+            return int(voice_mod.voice_config(getattr(self.app, "settings", None)).seconds)
+        return 30
+
+    async def _finish_voice(self, settings: Any) -> None:
+        if self._voice_timer is not None:
+            self._voice_timer.cancel()
+            self._voice_timer = None
+        recorder = self._recorder
+        if recorder is None:
+            return
+        path = recorder.stop()
+        if path is None:
+            self._commit(Text(t("voice.empty"), style=self.theme.style("warn")))
+            self._draw()
+            return
+        self._commit(Text(t("voice.transcribing"), style=self.theme.style("muted")))
+        self._draw()
+        try:
+            text = await voice_mod.transcribe_recording(path, settings=settings)
+        except Exception as exc:  # noqa: BLE001
+            self._commit(Text(
+                t("voice.failed", error=clean(exc)[:200]), style=self.theme.style("error")
+            ))
+            self._draw()
+            return
+        if text.strip():
+            self.composer.insert(text.strip() + " ")
+            self._commit(Text(
+                t("voice.inserted", chars=len(text.strip())), style=self.theme.style("ok")
+            ))
+        else:
+            self._commit(Text(t("voice.empty"), style=self.theme.style("warn")))
         self._draw()
 
 
@@ -1615,7 +1725,8 @@ class _QueuePanel(_PanelBase):
         if key.ctrl and key.name == "k":
             text = self.panel.dequeue()
             if text is not None:
-                self.panel.messages = list(self.tui._queued)
+                # _panel_key removes the same entry from the live queue and
+                # re-seeds the panel from it.
                 return ("dequeue", text)
             return None
         if key.name == "enter":
@@ -1625,6 +1736,16 @@ class _QueuePanel(_PanelBase):
                 self.panel.submit_edit()
                 self.tui._queued[:] = list(self.panel.messages)
             return None
+        if self.panel.editing is not None:
+            # While editing a queued row, text keys belong to that row; the
+            # generic filter path would silently drop them.
+            if key.name == "backspace":
+                current = self.panel.editing or ""
+                self.panel.update_edit(current[:-1])
+                return None
+            if key.kind in {"text", "paste"} and not key.ctrl:
+                self.panel.update_edit((self.panel.editing or "") + key.text)
+                return None
         return await super().handle(key)
 
     def render(self, width: int, height: int, theme: theme_mod.Theme) -> list[Text]:

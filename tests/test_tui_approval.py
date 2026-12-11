@@ -55,7 +55,8 @@ def test_from_payload_reads_string_choices_and_labels() -> None:
         ("once", "Allow"),
         ("deny", "Deny"),
     ]
-    assert panel.selected == 0
+    # The safe default highlight is the deny choice, so a stray Enter denies.
+    assert panel.selected == 1
     assert panel.mode == "choice"
 
 
@@ -122,7 +123,7 @@ def test_from_payload_normalises_jobs_and_defaults_title() -> None:
 # --------------------------------------------------------------------------- #
 def test_move_wraps_in_both_directions() -> None:
     panel = ApprovalPanel.from_payload(
-        payload(choices=["once", "session", "deny"], choice_labels=[])
+        payload(choices=["once", "session", "deny"], choice_labels=[], selected=0)
     )
     panel.move(-1)
     assert panel.selected == 2
@@ -133,7 +134,7 @@ def test_move_wraps_in_both_directions() -> None:
 
 
 def test_move_is_ignored_outside_choice_mode() -> None:
-    panel = ApprovalPanel.from_payload(payload())
+    panel = ApprovalPanel.from_payload(payload(selected=0))
     panel.start_tell()
     panel.move(1)
     assert panel.selected == 0
@@ -248,6 +249,7 @@ def _batched(**overrides: object) -> ApprovalPanel:
             {"index": 2, "name": "digest", "status": "pending"},
         ]
     }
+    data.setdefault("selected", 0)  # these cases exercise the approve path
     data.update(overrides)
     return ApprovalPanel.from_payload(payload(**data))
 
@@ -331,7 +333,9 @@ def test_body_pages_ten_lines_each_and_navigation_clamps() -> None:
 # --------------------------------------------------------------------------- #
 def test_render_box_title_marker_tell_row_and_hint() -> None:
     panel = ApprovalPanel.from_payload(
-        payload(choices=["once", "deny"], choice_labels=["Allow", "Deny"])
+        payload(
+            choices=["once", "deny"], choice_labels=["Allow", "Deny"], selected=0
+        )
     )
     rows = panel.render(60, THEME)
     text = "\n".join(row.plain for row in rows)

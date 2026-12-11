@@ -31,6 +31,7 @@ from rich.text import Text
 
 from ..contracts import TurnContext, surface_capabilities
 from ..tui import errors as tui_errors
+from ..tui.safety import clean
 from ..tui.strings import t
 from ..tui.theme import ansi_foreground, theme_for
 
@@ -135,10 +136,11 @@ def install_completer(names: list[str]) -> None:
 
 def tool_line(name: str, arguments: Any, limit: int = 120) -> str:
     """One compact line for a tool call, safe for any argument shape."""
+    name = clean(name)
     if arguments is None:
         return f"{name}()"
     rendered = arguments if isinstance(arguments, str) else json.dumps(arguments, default=str)
-    rendered = " ".join(str(rendered).split())
+    rendered = " ".join(clean(rendered).split())
     if len(rendered) > limit:
         rendered = rendered[:limit] + "…"
     return f"{name}({rendered})" if rendered else f"{name}()"
@@ -377,7 +379,7 @@ class ChatTUI:
                     if not self._thinking_open:
                         self.console.print(Text(t("thinking.live_prefix"), style=self.theme.style("thinking")))
                         self._thinking_open = True
-                    self.console.print(Text(delta, style=self.theme.style("muted")), end="", markup=False)
+                    self.console.print(Text(clean(delta), style=self.theme.style("muted")), end="")
             elif kind == "message.delta":
                 delta = str(event.get("delta") or "")
                 if delta:
@@ -385,7 +387,7 @@ class ChatTUI:
                         self.console.print()
                         self._thinking_open = False
                     self._streamed_text = True
-                    self.console.print(Text(delta), end="", markup=False)
+                    self.console.print(Text(clean(delta)), end="")
             elif kind == "tool.started":
                 self.console.print(Text(
                     f"  ⚙ {tool_line(str(event.get('name') or 'tool'), event.get('arguments'))}",
@@ -396,12 +398,14 @@ class ChatTUI:
                 mark, style = ("✓", self.theme.style("ok")) if ok else ("✗", self.theme.style("error"))
                 detail = "" if ok else first_line(event.get("result"))
                 self.console.print(Text(
-                    f"  {mark} {event.get('name') or 'tool'}{(' — ' + detail) if detail else ''}",
+                    f"  {mark} {clean(event.get('name') or 'tool')}"
+                    f"{(' — ' + detail) if detail else ''}",
                     style=style,
                 ))
             elif kind == "approval.required":
                 self.console.print(Text(
-                    f"  ⚠ approval required for {event.get('name')}: {event.get('reason') or ''}",
+                    f"  ⚠ approval required for {clean(event.get('name'))}: "
+                    f"{clean(event.get('reason'))}",
                     style=self.theme.style("warn"),
                 ))
                 self.console.print(Text(
@@ -416,19 +420,20 @@ class ChatTUI:
                     self.console.print()
                     self._thinking_open = False
                 if not self._streamed_text and str(event.get("content") or "").strip():
-                    self.console.print(event.get("content"))
+                    self.console.print(Text(clean(event.get("content"))))
                 self._speak_in_background(str(event.get("content") or ""))
             elif kind == "error":
                 error = event
                 self.console.print(Text(
-                    f"error: {event.get('message') or event.get('code') or 'unknown'}",
-                    style=self.theme.style("error"),
+                    tui_errors.plain_error(event), style=self.theme.style("error")
                 ))
         if self._thinking_open or self._streamed_text:
             self.console.print()
-        status = str(final.get("status") or ("error" if error else "completed"))
+        status = clean(final.get("status") or ("error" if error else "completed"))
         elapsed = time.monotonic() - started
-        provider = "/".join(part for part in (final.get("provider"), final.get("model")) if part)
+        provider = clean("/".join(
+            part for part in (final.get("provider"), final.get("model")) if part
+        ))
         meta = " · ".join(part for part in (status, provider, f"{elapsed:.1f}s") if part)
         self.console.print(Text(t("footer.base", status=meta), style=self.theme.style("muted")))
         if final:
@@ -526,7 +531,7 @@ class ChatTUI:
     def _print_terminal(self, card: Any, status: str) -> None:
         text = schedule_terminal_text(card, status=status or str(card.status or ""))
         for line in text.splitlines():
-            self.console.print(Text(line), markup=False)
+            self.console.print(Text(clean(line)))
 
     def _print_approval_card(self, card: Any) -> None:
         """Render the full literal card plus every offered choice.
@@ -536,9 +541,9 @@ class ChatTUI:
         the surface that actually showed the card.
         """
         payload = card.model_dump(mode="json") if hasattr(card, "model_dump") else dict(card or {})
-        title = str(payload.get("title") or "Approval needed")
+        title = clean(payload.get("title") or t("approval.title"))
         self.console.print(Text(t("approval.card_title", title=title), style=self.theme.style("warn")))
-        body = str(payload.get("body") or "")
+        body = clean(payload.get("body") or "")
         limit = surface_capabilities("tui").max_card_chars
         pages = paginate_text(body, limit)
         if len(pages) == 1:
@@ -556,11 +561,11 @@ class ChatTUI:
         rendered = []
         for index, item in enumerate(choices):
             if isinstance(item, dict):
-                value = str(item.get("value") or "")
-                label = str(item.get("label") or value)
+                value = clean(item.get("value"))
+                label = clean(item.get("label") or value)
             else:
-                value = str(item)
-                label = str(labels[index]) if index < len(labels) else value
+                value = clean(item)
+                label = clean(labels[index]) if index < len(labels) else value
             rendered.append(f"{label} [{value}]")
         if rendered:
             self.console.print(Text("    " + t("approval.choices", choices="  |  ".join(rendered)), style=self.theme.style("warn", dim=True)))
@@ -573,8 +578,8 @@ class ChatTUI:
                 self.console.print(Text(
                     "    " + t(
                         "approval.jobs", index=job.get("index"),
-                        name=job.get("name"),
-                        status=job.get("status") or "pending",
+                        name=clean(job.get("name")),
+                        status=clean(job.get("status")) or "pending",
                     ),
                     style=self.theme.style("muted"),
                 ))
@@ -582,7 +587,7 @@ class ChatTUI:
                 t("approval.jobs_hint"),
                 style=self.theme.style("muted"),
             ))
-        deadline = str(payload.get("deadline") or "").strip()
+        deadline = clean(payload.get("deadline")).strip()
         if deadline:
             self.console.print(Text("    " + deadline, style=self.theme.style("muted")))
         self.console.print(Text(
@@ -666,16 +671,18 @@ class ChatTUI:
             status = self.app.settings.model_status()
             routable = ", ".join(status.get("routable_providers") or []) or "none"
             self.console.print(Text(
-                t("command.model.status", default=status.get("default"),
-                  routable=routable, simulated=status.get("simulated")),
+                t("command.model.status", default=clean(status.get("default")),
+                  routable=clean(routable), simulated=status.get("simulated")),
                 style=self.theme.style("muted"),
             ))
         elif name == "tools":
             specs = self.app.registry.list_specs() if hasattr(self.app.registry, "list_specs") else []
-            self.console.print(Text(t("command.tools.count", count=len(specs), names=", ".join(s.name for s in specs)), style=self.theme.style("muted")))
+            self.console.print(Text(t("command.tools.count", count=len(specs),
+                  names=clean(", ".join(s.name for s in specs))), style=self.theme.style("muted")))
         elif name == "agents":
             agents = await self.app.agent_registry.list() if hasattr(self.app, "agent_registry") else []
-            self.console.print(Text(t("command.agents.count", count=len(agents), names=", ".join(a.name for a in agents)), style=self.theme.style("muted")))
+            self.console.print(Text(t("command.agents.count", count=len(agents),
+                  names=clean(", ".join(a.name for a in agents))), style=self.theme.style("muted")))
         elif name == "approvals":
             pending = await self.app.permissions.pending_approvals()
             if not pending:
@@ -694,14 +701,15 @@ class ChatTUI:
                         self._print_approval_card(card_from_row(row))
                     except ValueError:
                         self.console.print(Text(
-                            f"{row.get('id')}  {row.get('action')}  "
-                            f"risk={row.get('risk')}  (card body unavailable)",
+                            f"{clean(row.get('id'))}  {clean(row.get('action'))}  "
+                            f"risk={clean(row.get('risk'))}  (card body unavailable)",
                             style=self.theme.style("error"),
                         ))
                     continue
                 self.console.print(Text(
-                    f"{row.get('id')}  {row.get('action')}  risk={row.get('risk')}  "
-                    f"requested_by={row.get('requested_by')}",
+                    f"{clean(row.get('id'))}  {clean(row.get('action'))}  "
+                    f"risk={clean(row.get('risk'))}  "
+                    f"requested_by={clean(row.get('requested_by'))}",
                     style=self.theme.style("warn"),
                 ))
         elif name in {"stop", "cancel"}:
@@ -723,7 +731,8 @@ class ChatTUI:
                 conversation_id=self.conversation_id,
             )
             self.console.print(Text(
-                str(getattr(result, "message", result) or ""), style=self.theme.style("muted")
+                clean(getattr(result, "message", result) or ""),
+                style=self.theme.style("muted"),
             ))
         elif name in {"approve", "deny"}:
             if not args:
@@ -782,9 +791,9 @@ class ChatTUI:
                     args[0], name == "approve", actor="operator:cli"
                 )
             if result.get("success", True) is False:
-                self.console.print(Text(t("command.approvals.failed", error=result.get("error")), style=self.theme.style("error")))
+                self.console.print(Text(t("command.approvals.failed", error=clean(result.get("error"))), style=self.theme.style("error")))
             else:
-                self.console.print(Text(t("command.approvals.ok", verb=f"{name}d", approval_id=args[0]), style=self.theme.style("ok")))
+                self.console.print(Text(t("command.approvals.ok", verb=f"{name}d", approval_id=clean(args[0])), style=self.theme.style("ok")))
         else:
             # Not TUI-local: the backend registry owns the rest (skills,
             # channel commands, …). Unknown names still print /help.
@@ -804,7 +813,7 @@ class ChatTUI:
 
 
 def first_line(value: Any) -> str:
-    text = str(value or "").strip().splitlines()
+    text = clean(value).strip().splitlines()
     return text[0][:140] if text else ""
 
 

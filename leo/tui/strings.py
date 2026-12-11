@@ -227,6 +227,7 @@ STRINGS: dict[str, str] = {
     "panel.queue.title": "Queued messages",
     "panel.queue.hint": "↑/↓ choose · Enter edit · Esc cancel · Ctrl+K dequeue",
     "panel.queue.delete_hint": "message removed from the queue",
+    "panel.queue.dequeued": "dequeued: {text}",
     "panel.select_hint": "↑/↓ move · Enter select · Esc close",
     "completion.no_matches": "no matching commands",
     "completion.unavailable": "unavailable",
@@ -253,7 +254,8 @@ STRINGS: dict[str, str] = {
     "checkpoint.confirm": "Rewind to checkpoint {index}? This restores the transcript boundary. [y/N]",
     # -- voice -----------------------------------------------------------
     "voice.off": "not configured — set display.voice_record_command",
-    "voice.recording": "● recording — release Ctrl+B to transcribe",
+    "voice.recording": "● recording — press Ctrl+B to transcribe",
+    "voice.cap_stopped": "recording stopped at the {seconds}s cap",
     "voice.transcribing": "transcribing…",
     "voice.empty": "no speech detected",
     "voice.inserted": "transcribed {chars} chars",

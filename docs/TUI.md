@@ -105,7 +105,7 @@ restart.
 | R18 Esc / double Ctrl+C | Done | Esc Esc keeps the draft in history; double Ctrl+C exits |
 | R19 hotkeys | Done | Ctrl+O/T/X/G/L; Esc closes panels |
 | R20 draft stash | Done | Ctrl+S parks/opens; Enter restores, `d` deletes |
-| R21 approval panel | Done | double border, arrows/digits/Enter, Esc denies |
+| R21 approval panel | Done | double border, arrows/digits/Enter; opens with deny highlighted so a stray Enter denies; Esc/Ctrl+C resolves a deny |
 | R22 tell-instead | Done | instruction steers the held turn before the deny |
 | R23 exact action | Done | the full command/body is shown, never just a tool name |
 | R24 countdown | Done | ticks from the approval's durable deadline |
@@ -119,7 +119,7 @@ restart.
 | R32 queue editing | Done | listed above the composer, editable, Ctrl+K dequeues |
 | R33 plain errors | Done | what happened + what to do; raw detail only in the log |
 | R34 string catalog | Done | all TUI strings come from `leo/tui/strings.py`; a contract test pins it |
-| R35 voice input | Partial | opt-in recorder, toggle (terminals do not report key release) and batch transcription; no live partial words |
+| R35 voice input | Partial | opt-in recorder, toggle (terminals do not report key release), capped at `display.voice_record_seconds`, batch transcription; no live partial words |
 | R36 busy indicator | Done | rotating face + verb + elapsed in the status bar |
 
 ## Architecture
@@ -151,8 +151,8 @@ Every module is pure or injectable: the full session loop runs under pytest
 with a fake terminal and a key source, so panel behaviour, steering and turn
 rendering do not need a tty.
 
-Untrusted text (model output, tool results, transcript previews, approval
-bodies, activity rows) is stripped of ANSI escape sequences, C0/C1 controls and
+Untrusted text on both surfaces (model output, tool results, transcript
+previews, approval bodies, activity rows) is stripped of ANSI escape sequences, C0/C1 controls and
 bidi overrides before it becomes a Rich `Text`; otherwise a reply could move
 the cursor or erase the screen. `leo/tui/safety.py` is the one boundary and
 `tests/test_tui_safety.py` pins it.
