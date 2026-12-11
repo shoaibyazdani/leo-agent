@@ -1,0 +1,295 @@
+"""User-visible strings for the terminal UI, in one catalog.
+
+Every user-facing word the TUI prints goes through this module. Renderers ask
+for a key; they never embed prose. English is the only catalog today, but the
+lookup is indirect (``t("banner.title")``) so a second language is a new
+mapping, not a sweep through the renderers.
+
+Formatting is ``str.format`` with named placeholders. An unknown key returns
+the key itself and a missing placeholder leaves the template unchanged: a
+catalog mistake must never crash a running turn.
+"""
+
+from __future__ import annotations
+
+from typing import Any, Mapping
+
+
+#: Rotating placeholder hints shown when the composer is empty. A different
+#: one is chosen per launch (see ``placeholder_for_launch``).
+PLACEHOLDERS: tuple[str, ...] = (
+    "Ask LEO anything — /help lists every command",
+    "Describe a task; LEO will plan and run it",
+    "Type /ap for approved actions, or just start typing",
+    "Paste a stack trace to have LEO diagnose it",
+    "Ask about your files: “what changed in this repo today?”",
+    "Type /model to switch models, /skin to switch palettes",
+    "Ctrl+G opens your $EDITOR for a long message",
+)
+
+#: Busy-face ticker frames (R36). Plain ASCII/Unicode that every terminal has.
+BUSY_FACES: tuple[str, ...] = ("◐", "◓", "◑", "◒")
+BUSY_VERBS: tuple[str, ...] = (
+    "Thinking", "Working", "Reasoning", "Reading", "Writing", "Checking",
+)
+
+STRINGS: dict[str, str] = {
+    # -- banner ----------------------------------------------------------
+    "banner.wordmark": "LEO",
+    "banner.title": "terminal chat",
+    "banner.model": "model",
+    "banner.cwd": "cwd",
+    "banner.conversation": "conversation",
+    "banner.counts": "{tools} tools · {skills} skills · {agents} agents",
+    "banner.hint": "Type /help for commands. /stop or Ctrl+C interrupts a turn.",
+    "banner.new_conversation": "(new)",
+    # -- composer / prompt ------------------------------------------------
+    "prompt.you": "you ›",
+    "prompt.continuation": "… ",
+    "prompt.shell": "!",
+    "composer.queued": "(queued for the next turn)",
+    "composer.queue.edit_hint": "↑/↓ choose · Enter edit · Esc cancel · Ctrl+K dequeue",
+    "composer.paste_chip": "📎 pasted {lines} lines — Ctrl+P to expand",
+    "composer.ghost_hint": "Tab accepts",
+    "composer.stash.saved": "draft stashed",
+    "composer.stash.restored": "draft restored",
+    "composer.draft.discarded": "draft discarded — Up recalls it",
+    "composer.nothing_to_stash": "no draft to stash",
+    # -- response box ----------------------------------------------------
+    "response.header": "LEO",
+    "response.header_timed": "LEO · {time}",
+    "response.user_echo": "● {text}",
+    "response.markdown_note": "",
+    # -- thinking --------------------------------------------------------
+    "thinking.live": "Thinking ({chars} chars)",
+    "thinking.done": "Thinking ({chars} chars, {seconds}s)",
+    "thinking.collapsed": "Thinking ({chars} chars — Ctrl+O expands)",
+    # -- tools -----------------------------------------------------------
+    "tool.running": "⚙ {name}",
+    "tool.running_with_args": "⚙ {name} {args}",
+    "tool.ok": "✓ {name} — {duration}",
+    "tool.error": "✗ {name} — {detail}",
+    "tool.error_with_duration": "✗ {name} — {detail} ({duration})",
+    # -- turn footer -----------------------------------------------------
+    "footer.base": "— {status}",
+    "footer.provider": "— {status} · {provider}",
+    "footer.elapsed": "— {status} · {provider} · {elapsed}",
+    "footer.tokens": "{tokens} tokens",
+    "footer.context": "ctx {pct}%",
+    # -- status bar ------------------------------------------------------
+    "status.context": "ctx {pct}%",
+    "status.context_bare": "{pct}%",
+    "status.elapsed": "{elapsed}",
+    "status.idle": "idle {elapsed}",
+    "status.tokens": "{tokens} tok",
+    "status.latency": "{seconds}s",
+    "status.compactions": "⤓{count}",
+    "status.tasks": "⚙{count}",
+    "status.subagents": "⧉{count}",
+    "status.busy": "{face} {verb} {elapsed}",
+    "status.off": "",
+    # -- approvals -------------------------------------------------------
+    "approval.title": "Approval needed",
+    "approval.expires": "expires in {seconds}s",
+    "approval.expired": "expired",
+    "approval.choices": "choices: {choices}",
+    "approval.page": "[page {page}/{total}]",
+    "approval.jobs": "[ ] {index}. {name} ({status})",
+    "approval.jobs_hint": "keep some: /approve <id> <choice> 1,3   (or 'all')",
+    "approval.hint": "↑/↓ or number · Enter decide · Esc deny",
+    "approval.tell_label": "No, and tell LEO what to do instead",
+    "approval.tell_prompt": "Tell LEO what to do instead ›",
+    "approval.tell_empty": "Type an instruction, or press Esc to cancel.",
+    "approval.deny_reason_prompt": "Reason (optional, Enter to deny) ›",
+    "approval.decided": "{choice} {approval_id}",
+    "approval.denied": "denied {approval_id}",
+    "approval.failed": "could not decide {approval_id}: {error}",
+    "approval.tell_sent": "instruction sent to the running turn",
+    "approval.tell_unavailable": "no running turn to steer; denying only",
+    # -- steer / stop ----------------------------------------------------
+    "steer.sent": "↪ steering the running turn",
+    "steer.empty": "usage: /steer <correction>",
+    "steer.no_turn": "no turn is running — type the message normally",
+    "steer.queued": "↪ queued for the next model step",
+    "stop.requested": "⏹ stop requested — this turn ends at its next step",
+    "stop.none": "no turn is running",
+    "stop.nothing_yet": "nothing is running yet",
+    "interrupt.once": "Ctrl+C again within 2s to exit",
+    # -- commands --------------------------------------------------------
+    "command.unknown": "unknown command /{name} — /help",
+    "command.new": "new conversation",
+    "command.id": "(none yet)",
+    "command.usage": "usage: /{name} {args}",
+    "command.no_pending": "no pending approvals",
+    "command.approvals.failed": "failed: {error}",
+    "command.approvals.ok": "{verb} {approval_id}",
+    "command.approvals.batch": (
+        "This card lists several jobs: name the ones to keep, "
+        "e.g. /approve <id> once 1,3 (or 'all')."
+    ),
+    "command.approvals.batch_bad": "include must be job numbers, e.g. 1,3 or 'all'",
+    "command.skin.current": "skin: {name}",
+    "command.skin.set": "skin: {name}",
+    "command.skin.unknown": "unknown skin {name} — available: {names}",
+    "command.model.status": (
+        "default={default}  routable={routable}  simulated={simulated}"
+    ),
+    "command.tools.count": "{count} tools: {names}",
+    "command.agents.count": "{count} agents: {names}",
+    "command.voice.unavailable": "voice commands are not available here",
+    "command.voice.result": "{message}",
+    # -- errors (R33: what happened + what to do) ------------------------
+    "error.prefix": "LEO couldn't finish that.",
+    "error.rate_limit": (
+        "The model provider is rate-limiting requests right now. Wait a minute "
+        "and press Enter to retry, or switch models with /model."
+    ),
+    "error.auth": (
+        "The provider rejected LEO's credentials. Run `leo onboard` to set the "
+        "API key for {provider}, then retry."
+    ),
+    "error.network": (
+        "LEO could not reach the model provider. Check your connection, then "
+        "press Enter to retry."
+    ),
+    "error.timeout": (
+        "The model did not answer in time. Press Enter to retry, or try a "
+        "smaller request."
+    ),
+    "error.no_provider": (
+        "No model provider is configured. Run `leo onboard` to add one."
+    ),
+    "error.context": (
+        "This conversation is too long for the model's context window. LEO can "
+        "compact it — run /compact, then retry."
+    ),
+    "error.tool_failed": (
+        "A tool the turn needed failed. The transcript shows which one; retry "
+        "or adjust the request."
+    ),
+    "error.unknown": (
+        "Something went wrong while running the turn. The full error is in the "
+        "log; press Enter to retry."
+    ),
+    "error.detail": "Details: {detail}",
+    # -- panels ----------------------------------------------------------
+    "panel.close_hint": "Esc closes",
+    "panel.model.title": "Switch model",
+    "panel.model.providers": "Providers",
+    "panel.model.models": "Models — type to filter",
+    "panel.model.effort": "Reasoning effort",
+    "panel.model.current": "← current",
+    "panel.model.paste_key": "Paste the {provider} API key to activate",
+    "panel.model.scope_session": "scope: session",
+    "panel.model.scope_global": "scope: global",
+    "panel.model.unavailable": "not configured",
+    "panel.sessions.title": "Sessions — Enter resume · n new · d close",
+    "panel.sessions.empty": "no conversations yet",
+    "panel.sessions.new": "new session",
+    "panel.palette.title": "Commands — type to filter",
+    "panel.agents.title": "Agents — live activity",
+    "panel.agents.empty": "no active agents",
+    "panel.drafts.title": "Drafts — Enter restore · d delete",
+    "panel.drafts.empty": "no stashed drafts",
+    "panel.goals.title": "Goals",
+    "panel.goals.empty": "no active goal",
+    "panel.goals.progress": "{used}/{limit} turns · {status}",
+    "panel.todos.title": "Plan",
+    "panel.todos.empty": "no plan for this turn",
+    "panel.todos.item": "{mark} {text}",
+    "panel.queue.title": "Queued messages",
+    "panel.queue.hint": "↑/↓ choose · Enter edit · Esc cancel · Ctrl+K dequeue",
+    "panel.queue.delete_hint": "message removed from the queue",
+    "panel.select_hint": "↑/↓ move · Enter select · Esc close",
+    # -- sessions / resume ----------------------------------------------
+    "resume.title": "Recent conversations — type a number to resume, /resume again to cancel",
+    "resume.empty": "no recent conversations",
+    "resume.row": "{index}. {when}  {preview}",
+    "resume.armed": "type a number 1-{count} to resume, Esc to cancel",
+    "resume.cancelled": "resume cancelled",
+    "resume.invalid": "no conversation at that number",
+    "resume.resumed": "resumed conversation {id}",
+    # -- checkpoints / rewind -------------------------------------------
+    "checkpoint.list_title": "Checkpoints",
+    "checkpoint.empty": "no checkpoints yet",
+    "checkpoint.row": "{index}. {when}  {label}",
+    "checkpoint.created": "checkpoint {index} saved",
+    "checkpoint.rewound": "rewound to checkpoint {index}",
+    "checkpoint.unknown": "no checkpoint at that number",
+    "checkpoint.confirm": "Rewind to checkpoint {index}? This restores the transcript boundary. [y/N]",
+    # -- voice -----------------------------------------------------------
+    "voice.off": "not configured — set display.voice_record_command",
+    "voice.recording": "● recording — release Ctrl+B to transcribe",
+    "voice.transcribing": "transcribing…",
+    "voice.empty": "no speech detected",
+    "voice.inserted": "transcribed {chars} chars",
+    "voice.failed": "transcription failed: {error}",
+    # -- shell mode ------------------------------------------------------
+    "shell.running": "! {command}",
+    "shell.empty": "usage: !<command>",
+    "shell.failed": "command failed ({code})",
+    "shell.interpolated": "inserted {chars} chars from !{command}",
+    # -- misc ------------------------------------------------------------
+    "check.operator_denied": "operator only",
+    "quit.bye": "bye",
+    "help.title": "LEO terminal chat",
+    "help.body": (
+        "[bold]LEO terminal chat[/bold]\n\n"
+        "  Type a message and press Enter. Shift+Enter or a trailing \\ inserts a\n"
+        "  new line. Streaming replies, thinking, tool rows and approval gates are\n"
+        "  shown live. Ctrl+C interrupts the current turn.\n\n"
+        "[bold]Commands[/bold]\n"
+        "  /help              this help\n"
+        "  /new               start a new conversation\n"
+        "  /resume [n]        list recent conversations, or resume one by number\n"
+        "  /id                show the current conversation id\n"
+        "  /model             model picker (Ctrl+O)\n"
+        "  /skin [name]       switch palettes\n"
+        "  /tools             registered tools\n"
+        "  /agents            registered specialist agents\n"
+        "  /approvals         pending high-risk approvals\n"
+        "  /approve <id> [once|session|always]   decide a pending gate (operator)\n"
+        "  /deny <id> [reason]                  deny a pending gate\n"
+        "  /steer <text>      correct the turn that is running now\n"
+        "  /stop              stop the turn that is running now\n"
+        "  /voice [on|off|tts|status]           toggle spoken replies (text-to-speech)\n"
+        "  /quit or /exit     leave the chat\n"
+    ),
+}
+
+
+class Strings:
+    """A catalog lookup with safe formatting."""
+
+    def __init__(self, catalog: Mapping[str, str] | None = None, language: str = "en") -> None:
+        self.catalog = dict(STRINGS if catalog is None else catalog)
+        self.language = language
+
+    def get(self, key: str, default: str | None = None) -> str:
+        if key in self.catalog:
+            return self.catalog[key]
+        return key if default is None else default
+
+    def __call__(self, key: str, /, **values: Any) -> str:
+        template = self.get(key)
+        try:
+            return template.format(**values)
+        except (KeyError, IndexError, ValueError):
+            # Never let a catalog typo take down a turn: show the raw template.
+            return template
+
+
+DEFAULT = Strings()
+
+
+def t(key: str, /, **values: Any) -> str:
+    """Module-level lookup used by renderers (``t("tool.running", name=...)``)."""
+    return DEFAULT(key, **values)
+
+
+def placeholder_for_launch(seed: int | None = None) -> str:
+    """A rotating composer hint; varies between launches, stable within one."""
+    import random
+
+    rng = random.Random(seed) if seed is not None else random.Random()
+    return rng.choice(PLACEHOLDERS)

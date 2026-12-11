@@ -1163,12 +1163,46 @@ class IdeasConfig(BaseModel):
     max_open: int = Field(default=20, ge=1, le=200)
 
 
+class DisplayConfig(BaseModel):
+    """Terminal presentation settings (``display`` in ``leo.yaml``).
+
+    Only the terminal surface reads this. Defaults are chosen so ``leo chat``
+    looks complete with no configuration at all; every field is a preference,
+    never an authority — none of it can widen permissions or unset a gate.
+    """
+
+    #: Palette name from ``leo/tui/theme.py`` (leo, mono, contrast).
+    skin: str = "leo"
+    #: Show ``HH:MM`` in the answer-box header and timed thinking summaries.
+    timestamps: bool = True
+    #: off | top | bottom — where the persistent status bar is painted.
+    tui_statusbar: Literal["off", "top", "bottom"] = "top"
+    #: Input history file; empty means ``$XDG_CONFIG_HOME/leo/history``.
+    history_file: str = ""
+    history_limit: int = Field(default=500, ge=10, le=10_000)
+    #: Pastes longer than this many lines collapse to a chip.
+    paste_collapse_lines: int = Field(default=10, ge=2, le=500)
+    #: Rotating composer hints when the input is empty.
+    placeholders: bool = True
+    #: Render assistant answers as Markdown (code, lists, tables).
+    markdown: bool = True
+    #: Live rows kept above the composer before the oldest are committed to
+    #: scrollback (thinking, tool rows, the streaming answer).
+    live_rows: int = Field(default=8, ge=1, le=40)
+    #: Push-to-talk recorder (R35). Empty disables it: LEO never invents an
+    #: audio device. The command must write a wav/flac/ogg file to the path
+    #: appended as its last argument. Example: ``rec -q -t wav``.
+    voice_record_command: str = ""
+    voice_record_seconds: int = Field(default=30, ge=1, le=300)
+
+
 class Settings(BaseModel):
     app_name: str = "LEO"
     environment: str = "local"
     paths: PathConfig = Field(default_factory=PathConfig)
     security: SecurityConfig = Field(default_factory=SecurityConfig)
     models: ModelConfig = Field(default_factory=ModelConfig)
+    display: DisplayConfig = Field(default_factory=DisplayConfig)
     compaction: CompactionConfig = Field(default_factory=CompactionConfig)
     context: ContextConfig = Field(default_factory=ContextConfig)
     stall_guard: StallGuardConfig = Field(default_factory=StallGuardConfig)
