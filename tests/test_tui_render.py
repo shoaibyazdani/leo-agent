@@ -58,6 +58,29 @@ def _style_fragments(row: Text) -> list[str]:
 # --------------------------------------------------------------------------- #
 # R1: startup banner
 # --------------------------------------------------------------------------- #
+def _logo_lines() -> list[str]:
+    return t("banner.logo").split("\n")
+
+
+def _header_row(rows: list[Text]) -> Text:
+    # The puppy logo sits above the header, so find the header by content.
+    return next(row for row in rows if row.plain.startswith(t("banner.wordmark")))
+
+
+def test_banner_shows_puppy_logo_first() -> None:
+    rows = startup_banner(BannerInfo(), THEME, timestamps=False)
+    logo = _logo_lines()
+
+    assert len(logo) == 6
+    assert [row.plain for row in rows[: len(logo)]] == logo
+    # Every logo line is 12 cells wide so the mark stays aligned.
+    from rich.cells import cell_len
+
+    assert all(cell_len(line) == 12 for line in logo)
+    # The logo wears the same accent as the wordmark.
+    assert all(row.style == THEME.style("primary", bold=True) for row in rows[: len(logo)])
+
+
 def test_banner_shows_identity_environment_and_capabilities() -> None:
     info = BannerInfo(
         model="deepseek-v4.1-flash",
@@ -70,7 +93,7 @@ def test_banner_shows_identity_environment_and_capabilities() -> None:
     rows = startup_banner(info, THEME, timestamps=False)
     text = plain(rows)
 
-    assert rows[0].plain.startswith(t("banner.wordmark"))
+    assert _header_row(rows).plain.startswith(t("banner.wordmark"))
     assert t("banner.title") in text
     assert "deepseek-v4.1-flash" in text
     assert "/Users/x/LEO" in text
@@ -105,12 +128,12 @@ def test_banner_hint_override_and_suppression() -> None:
 
 def test_banner_timestamps_toggle() -> None:
     stamped = startup_banner(BannerInfo(model="m"), THEME, timestamps=True)
-    assert re.search(r"\b\d{2}:\d{2}\b", stamped[0].plain)
-    assert t("banner.wordmark") in stamped[0].plain
+    assert re.search(r"\b\d{2}:\d{2}\b", _header_row(stamped).plain)
+    assert t("banner.wordmark") in _header_row(stamped).plain
 
     plain_header = startup_banner(BannerInfo(model="m"), THEME, timestamps=False)
-    assert not re.search(r"\b\d{2}:\d{2}\b", plain_header[0].plain)
-    assert plain_header[0].plain.startswith(t("banner.wordmark"))
+    assert not re.search(r"\b\d{2}:\d{2}\b", _header_row(plain_header).plain)
+    assert _header_row(plain_header).plain.startswith(t("banner.wordmark"))
 
 
 @pytest.mark.parametrize(
@@ -126,7 +149,8 @@ def test_banner_timestamps_toggle() -> None:
 def test_banner_status_selects_a_theme_token(status: str, token: str) -> None:
     rows = startup_banner(BannerInfo(status=status), THEME, timestamps=False)
     assert any(
-        span.style == THEME.style(token, bold=True) for span in rows[0].spans
+        span.style == THEME.style(token, bold=True)
+        for span in _header_row(rows).spans
     )
 
 
