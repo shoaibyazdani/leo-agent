@@ -408,7 +408,16 @@ async def handle_tap(
     ok = bool(result.get("success"))
     verdict = "approved" if approved else "rejected"
     update = channel == "telegram" and row["action"] == "slash.update"
-    note = f"Update request {verdict}" if update else verdict.capitalize()
+    try:
+        decided = json.loads(row["metadata"] or "{}")
+    except (TypeError, ValueError):
+        decided = {}
+    shown = " ".join(str(decided.get("command_preview") or decided.get("command") or "").split())
+    if len(shown) > 300:
+        shown = shown[:299].rstrip() + chr(8230)
+    if not shown:
+        shown = str(row["action"] or "").removeprefix("tool:").replace(":", " ") or "action"
+    note = f"Update request {verdict}" if update else f"{verdict.capitalize()}: {shown}"
     if granted:
         note += f" · {grant_label}"
     await reply(note if ok else f"Failed: {result.get('error') or 'unknown error'}")
