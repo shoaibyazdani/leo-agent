@@ -200,6 +200,13 @@ async def test_explicit_remember_writes_immediately_without_a_card(app: LeoApp):
     assert approvals["n"] == 0
 
 
+async def test_explicit_remember_refuses_contentless_fact(app: LeoApp):
+    reply = await app.ask("remember that ok", conversation_id="chat-a")
+    assert reply["provider"] == "memory"
+    assert "Nothing to remember" in reply["content"]
+    assert (await db.fetchone("SELECT COUNT(*) AS n FROM memory_items"))["n"] == 0
+
+
 async def test_secret_is_refused_as_a_memory(app: LeoApp, env):
     store, search, _ = env
     reply = await app.ask(

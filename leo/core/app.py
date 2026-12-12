@@ -7541,6 +7541,13 @@ class LeoApp:
             )
             return format_recall(intent.content, records)
         if intent.kind == "remember":
+            # A contentless "memory" ("no need" parsed as a fact) is noise:
+            # refuse it instead of storing a meaningless one-word record.
+            if len(intent.content.split()) < 3:
+                return (
+                    "Nothing to remember there: say the fact in a few words "
+                    '("remember that ...") and I will store it.'
+                )
             try:
                 record, corrected = await self._remember_explicit(
                     intent.content, conversation_id, replace=intent.replace
