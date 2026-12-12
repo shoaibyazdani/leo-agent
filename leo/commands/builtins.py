@@ -469,6 +469,28 @@ def _persist_default_provider(provider: str) -> tuple[bool, str | None]:
     return True, None
 
 
+async def chatgpt_command(ctx: CommandContext) -> CommandResult:
+    from ..gateway.device_login import LOCKED, command
+
+    # Remote operations must originate at authenticated adapter ingress.
+    if not _operator(ctx):
+        return CommandResult.denied("chatgpt", LOCKED)
+    response = asyncio.get_running_loop().create_future()
+
+    async def show(message, rows=None):
+        if not response.done():
+            response.set_result(message)
+
+    async def erase(message_id):
+        pass
+
+    await command(ctx.app.settings.paths.data.resolve(), " ".join(ctx.argv).lower() or "status",
+                  ("cli", ctx.principal), show, erase)
+    message = await response
+    await ctx.app.router.reload_chatgpt()
+    return CommandResult.ok("chatgpt", message)
+
+
 async def model_command(ctx: CommandContext) -> CommandResult:
     app = ctx.app
     router = getattr(app, "router", None)
@@ -3857,6 +3879,10 @@ def register_builtins(registry: CommandRegistry | None = None) -> CommandRegistr
         config_command, args_hint="[show|get <key>]", args=(
             ArgumentSpec("subcommand", "show or get", variadic=True),
         ), category="config",
+    ))
+    registry.register(_spec(
+        "chatgpt", "🐶 Manage the ChatGPT device connection in a private owner chat",
+        chatgpt_command, args_hint="[login|status|models|usage|cancel|logout]", category="models",
     ))
     registry.register(_spec(
         "model", "List providers or switch the shared default model",

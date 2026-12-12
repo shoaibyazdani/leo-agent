@@ -1480,7 +1480,7 @@ class Settings(BaseModel):
         for name, slot in slots(settings.paths.data, requested_default).items():
             settings.models.providers.setdefault(name, slot)
         if requested_default in settings.models.providers:
-            if settings.models.providers[requested_default].kind == "chatgpt":
+            if settings.models.providers[requested_default].kind in {"chatgpt", "chatgpt-device"}:
                 settings.models.default = requested_default
         return settings
 

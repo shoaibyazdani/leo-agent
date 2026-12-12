@@ -718,6 +718,18 @@ async def poll_loop(store: GatewayStore, adapters: dict[str, Any],
                 continue
             await state.beat(note=f"{len(messages)} inbound")
             for message in messages:
+                # Keep device prompts out of the worker queue and chat history.
+                if message.text.strip().lower().startswith("/chatgpt"):
+                    from ..config import Settings
+                    from .device_login import handle
+
+                    try:
+                        if await handle(Settings.load(), adapter, channel, message.sender_id or "",
+                                        message.reply_target, message.text, private=message.private_chat):
+                            continue
+                    except Exception:
+                        _LOG.warning("device command delivery failed")
+                        continue
                 # Voice notes carry no text: transcribe them into the turn here,
                 # in the polling process that owns the adapters. Other media is
                 # stored as attachments; the worker only understands stored ids.

@@ -159,6 +159,9 @@ class SlackAdapter(MessagingAdapter):
             NormalizedMessage(
                 channel=self.channel,
                 sender=str(event.get("user") or "unknown"),
+                sender_id=ref_or_none(event.get("user")),
+                conversation_ref=ref_or_none(event.get("channel")),
+                private_chat=event.get("channel_type") == "im",
                 text=str(event.get("text") or ""),
                 timestamp=from_epoch(ts),
                 reply_ref=reply_ref,

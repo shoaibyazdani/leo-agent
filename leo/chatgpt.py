@@ -75,13 +75,24 @@ def slots(data: Path, default: str) -> Record:
     # move traffic onto a metered API key after logout or a restart.
     if default.startswith(PREFIX) and default[len(PREFIX):] not in models:
         models[default[len(PREFIX):]] = "Disconnected"
-    return {
+    result = {
         PREFIX + slug: ModelProviderConfig(
             kind="chatgpt", model=slug, provider=f"ChatGPT · {label}",
             base_url="https://api.openai.com", max_retries=0,
         )
         for slug, label in models.items()
     }
+
+    from .codex_device import PREFIX as DEVICE, catalog
+
+    device = catalog(data)
+    if default.startswith(DEVICE):
+        device.setdefault(default[len(DEVICE):], "Disconnected")
+    for slug, label in device.items():
+        result[DEVICE + slug] = ModelProviderConfig(
+            kind="chatgpt-device", model=slug, provider=f"ChatGPT · Codex · {label}", max_retries=0,
+        )
+    return result
 
 
 def _metadata(client: httpx.Client, field: str) -> str:

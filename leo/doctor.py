@@ -175,6 +175,12 @@ def _provider_check(settings: Settings, probe: Callable[..., Any]) -> _Check:
             return False, f"default provider {name!r} is not configured"
         if not provider.enabled:
             return False, f"default provider {name!r} is disabled"
+        if provider.kind == "chatgpt-device":
+            from leo.codex_device import catalog
+
+            if provider.model not in catalog(settings.paths.data):
+                return False, "Connect Codex with /chatgpt login"
+            return True, f"{name} in cached Codex catalog. Check sign-in with /chatgpt status."
         if provider.kind == "chatgpt":
             from leo.chatgpt import PlanError, manage
 
