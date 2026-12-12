@@ -19,6 +19,8 @@ supervisor could not be spawned says so.
 
 from __future__ import annotations
 
+from .progress import stage
+
 import os
 import shutil
 import signal
@@ -104,6 +106,7 @@ def _rebuild_desktop(root: Path, changed: tuple[str, ...]) -> None:
     if not any(path.startswith("leo/interfaces/desktop/") or
                path == "leo/interfaces/static/ui/updates.js" for path in changed):
         return
+    stage("desktop")
     npm = shutil.which("npm")
     if not npm:
         raise FileNotFoundError("npm is required to rebuild the desktop UI")
@@ -300,6 +303,7 @@ class UpdateManager:
             receipt.step("snapshot", "skipped", "explicit --no-snapshot", now=now)
         else:
             db_path = self.deps.db_path() if self.deps.db_path else None
+            stage("snapshot")
             result = snapshot_database(db_path, home, target.head, now=now)
             if not result.ok:
                 receipt.step("snapshot", "failed", result.reason, now=now)
@@ -320,6 +324,7 @@ class UpdateManager:
         base["snapshot"] = str(snapshot_path) if snapshot_path else None
 
         # -- move the code ---------------------------------------------------
+        stage("merge")
         code, out = self.deps.git("merge", "--ff-only", target.remote_ref, cwd=root)
         if code != 0:
             first = out.splitlines()[0] if out else "history diverged"
@@ -336,6 +341,7 @@ class UpdateManager:
         # -- dependencies: failure means NO restart --------------------------
         deps_ok = True
         if target.deps_moved:
+            stage("deps")
             deps_ok, deps_detail = (self.deps.install_deps or _install_deps_default)(root)
             receipt.update(deps_ok=deps_ok)
             receipt.step("deps", "ok" if deps_ok else "failed", deps_detail, now=now)
@@ -381,6 +387,7 @@ class UpdateManager:
                  "units": units, "restart_source": source},
             )
 
+        stage("verify")
         supervisor = verify.start_supervisor(
             home=home,
             receipt_id=receipt.id,
@@ -408,6 +415,7 @@ class UpdateManager:
             )
             receipt.step("verify", "failed", "supervisor spawn failed", now=now)
 
+        stage("restart")
         restarted = bool((self.deps.spawn_restart or (lambda _u, _d: False))(
             list(units), delay,
         ))
@@ -577,6 +585,7 @@ class UpdateManager:
                 f"`cd {root} && uv pip install --python .venv/bin/python -e .`."
             )
 
+        stage("rollback")
         code, out = self.deps.git("reset", "--hard", target_commit, cwd=root)
         if code != 0:
             first = out.splitlines()[0] if out else "git reset failed"

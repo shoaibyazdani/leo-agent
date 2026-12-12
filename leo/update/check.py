@@ -11,6 +11,8 @@ one honest line back.
 
 from __future__ import annotations
 
+from .progress import stage
+
 import subprocess
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -104,6 +106,7 @@ def compare_ref(
             is_downgrade=False, commits=[], checked_at=checked_at, error=message,
         )
 
+    stage("check")
     code, head = _run(git, "rev-parse", "HEAD")
     head = head.strip()
     if code != 0 or not head:
@@ -111,6 +114,7 @@ def compare_ref(
 
     branch = remote_branch(ref)
     if branch and not offline:
+        stage("fetch")
         code, out = _run(git, "fetch", "--quiet", "origin", branch)
         if code != 0:
             return failure(
@@ -120,6 +124,7 @@ def compare_ref(
 
     # ``^{commit}`` peels an annotated tag to the commit it names, so
     # ``target`` is comparable with ``head`` instead of being a tag-object id.
+    stage("compare")
     code, target = _run(git, "rev-parse", "--verify", f"{ref}^{{commit}}")
     target = target.strip()
     if code != 0 or not target:

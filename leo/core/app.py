@@ -1305,8 +1305,11 @@ class LeoApp:
         from ..integrations.channels import polling_channels
         from ..integrations.secrets import credential
 
+        from ..update.notices import deliver
+
         while True:
             try:
+                await deliver(self.gateway.adapters)
                 for channel in polling_channels():
                     adapter = self.gateway.adapters.get(channel)
                     if adapter is None:
@@ -2512,7 +2515,8 @@ class LeoApp:
         )
         reply_context = ""
         quoted = str(payload.get("reply_text") or "").strip()
-        if quoted:
+        # Quoted prose must never become slash arguments or change approval scope.
+        if quoted and not text.lstrip().startswith("/"):
             who = str(payload.get("reply_sender") or "the quoted message")
             if payload.get("reply_is_bot") is True:
                 who = "LEO"
@@ -2546,25 +2550,30 @@ class LeoApp:
             "persist_user": ingress_row_id is None,
             "persisted_user_row_id": ingress_row_id,
         }
+        from ..update.progress import ChannelCard, follow
+
+        adapter = getattr(self.gateway, "adapters", {}).get(channel)
+        card = ChannelCard(adapter, str(target), turn.thread_id)
         with presenting_cards_via(card_presenter):
-            if live_reporter is None:
-                try:
-                    answer = await self.ask(
-                        text + reply_context,
-                        reply_to=payload.get("reply_ref"),
-                        **turn_kwargs,
-                    )
-                except AgentPausedError:
-                    answer = self._paused_reply(payload)
-            else:
-                try:
-                    answer = await self._ask_streamed_reply(
-                        text + reply_context,
-                        reporter=live_reporter,
-                        **turn_kwargs,
-                    )
-                except AgentPausedError:
-                    answer = self._paused_reply(payload)
+            async with follow(text, card.publish if adapter else None):
+                if live_reporter is None:
+                    try:
+                        answer = await self.ask(
+                            text + reply_context,
+                            reply_to=payload.get("reply_ref"),
+                            **turn_kwargs,
+                        )
+                    except AgentPausedError:
+                        answer = self._paused_reply(payload)
+                else:
+                    try:
+                        answer = await self._ask_streamed_reply(
+                            text + reply_context,
+                            reporter=live_reporter,
+                            **turn_kwargs,
+                        )
+                    except AgentPausedError:
+                        answer = self._paused_reply(payload)
         # The outbox id is the stable idempotency key: a retried drain can
         # replay the same external send without delivering it twice.
         idempotency_key = payload.get("idempotency_key") or payload.get("outbox_id")
@@ -2576,7 +2585,7 @@ class LeoApp:
             command_result, Mapping) else None
         reply_markup = dict(markup) if isinstance(markup, Mapping) else None
         reply_to = payload.get("reply_ref")
-        streamed_reply = ""
+        streamed_reply = card.message_id or ""
         if live_reporter is not None and live_reporter.owns_reply:
             # The final answer already has its own message. Finalizing it
             # through gateway.send keeps the normal authorization and delivery
@@ -2590,7 +2599,7 @@ class LeoApp:
             else:
                 await live_reporter.discard()
         sent = await self.gateway.send(
-            channel, str(target), str(answer.get("content") or ""),
+            channel, str(target), card.final(str(answer.get("content") or "")),
             subject=str(subject), idempotency_key=idempotency_key,
             reply_markup=reply_markup, reply_to=reply_to,
             # A forum topic is a destination, not decoration: without it the
@@ -6457,9 +6466,18 @@ class LeoApp:
                 )
                 yield ev(type="run.started", conversation_id=conversation_id)
                 cancellation_guard()
-                result, content, status = await self._dispatch_slash(
-                    text, conversation_id=conversation_id, channel=channel, run_id=run_id
-                )
+                from ..update.progress import stream_command
+
+                async def dispatch_command():
+                    return await self._dispatch_slash(
+                        text, conversation_id=conversation_id, channel=channel, run_id=run_id
+                    )
+
+                async for item in stream_command(text, dispatch_command):
+                    if isinstance(item, str):
+                        yield ev(type="command.progress", message=item, conversation_id=conversation_id)
+                    else:
+                        result, content, status = item
                 result_data = result.model_dump(mode="json")
                 cancellation_guard()
                 yield ev(

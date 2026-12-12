@@ -654,6 +654,11 @@ class ChatTUI:
         }
 
     # ------------------------------------------------------------- commands
+    async def _command_progress(self, stage: str, elapsed: int) -> None:
+        from ..update.progress import label
+
+        self.console.print(Text(label(stage, elapsed), style=self.theme.style("muted")))
+
     async def run_command(self, name: str, args: list[str]) -> bool:
         """Execute a slash command. False means unknown (caller prints help)."""
         if name == "help":
@@ -810,11 +815,14 @@ class ChatTUI:
             dispatch = getattr(commands, "dispatch", None)
             if not callable(dispatch):
                 return False
-            result = await dispatch(
-                "/" + name + (f" {' '.join(args)}" if args else ""),
-                app=self.app, principal="local", surface="cli", channel="cli",
-                conversation_id=self.conversation_id,
-            )
+            from ..update.progress import follow
+
+            command = "/" + name + (f" {' '.join(args)}" if args else "")
+            async with follow(command, self._command_progress if name == "update" else None):
+                result = await dispatch(
+                    command, app=self.app, principal="local", surface="cli", channel="cli",
+                    conversation_id=self.conversation_id,
+                )
             message = str(getattr(result, "message", result) or "")
             if message:
                 self.console.print(Text(message, style=self.theme.style("muted")))

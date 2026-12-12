@@ -13,6 +13,8 @@ remote or an unresolvable target all refuse before any file is touched.
 
 from __future__ import annotations
 
+from .progress import stage
+
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
@@ -109,6 +111,7 @@ def plan_update(
             data={"root": str(root)},
         )
 
+    stage("guard")
     code, branch = git("rev-parse", "--abbrev-ref", "HEAD", cwd=root)
     if code != 0 or not branch or branch == "HEAD":
         raise UpdateRefused(
@@ -135,6 +138,7 @@ def plan_update(
 
     if target_ref is None:
         # Fetch is also the remote check: a missing/unreachable origin fails here.
+        stage("fetch")
         code, out = git("fetch", "--quiet", "origin", branch, cwd=root)
         if code != 0:
             raise UpdateRefused(
@@ -153,6 +157,7 @@ def plan_update(
         # is already whatever it is, and offline never fetches at all.
         fetch_branch = remote_branch(remote_ref)
         if fetch_branch and not offline:
+            stage("fetch")
             code, out = git("fetch", "--quiet", "origin", fetch_branch, cwd=root)
             if code != 0:
                 raise UpdateRefused(
@@ -160,6 +165,7 @@ def plan_update(
                     data={"root": str(root), "branch": branch, "ref": remote_ref},
                 )
 
+    stage("compare")
     code, target = git("rev-parse", remote_ref, cwd=root)
     target = target.strip()
     if code != 0 or not target:

@@ -93,6 +93,22 @@ Only the environment-variable NAME is stored; the key itself stays in your
 environment (for the launcher, put `export OPENROUTER_API_KEY=...` lines in
 `~/.config/leo/env`).
 
+## Follow an update in chat
+
+Send `/update` or `/update check` to check the configured channel. LEO
+acknowledges the request and reports the fetch and comparison as they run.
+Use `/update apply` to request installation. The existing approval rules
+still apply. After authorization, the log follows the steps actually run,
+including backup, code changes, dependencies, and restart scheduling.
+
+Telegram edits one message and shows elapsed time during long steps.
+Transports without message editing get separate milestones. The WebUI,
+desktop chat and terminal show progress while the command runs. Gateway
+chats receive a follow-up when the restart verifier records its result,
+provided the gateway is running and shares the worker's data and receipts.
+Use `/update status` for the latest receipt or `/update history` for earlier
+attempts. A scheduled restart alone does not confirm a healthy update.
+
 ## Use a ChatGPT plan on a personal LEO host
 
 ### 🐶 Telegram and headless VPS login

@@ -983,6 +983,9 @@ export default function ChatView() {
       case 'status':
         showRunStatus(statusLine(event));
         break;
+      case 'command.progress':
+        showRunStatus({ kind: 'thinking', text: String(event.message) });
+        break;
       case 'message.delta':
         appendAnswer(event.delta);
         break;
