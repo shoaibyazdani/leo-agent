@@ -147,7 +147,7 @@
 
   // Shared surface for the conversation module and runtime-injected views.
   window.LEO = {
-    api, toast,
+    api, toast, commandApprovalButtons, refreshApprovals,
     registerView(name, title, eyebrow) { VIEWS[name] = [title, eyebrow]; },
     get data() { return state.data; },
   };
@@ -393,6 +393,49 @@
     return host;
   }
 
+  // Both surfaces confirm the exact action shown from the pending row.
+  const resolving = new Set();
+  function commandApprovalButtons(item) {
+    return [false, true].map((approved) => {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = approved ? 'btn btn--primary btn--sm' : 'btn btn--danger btn--sm';
+      button.dataset.resolve = item.id;
+      button.dataset.action = item.action || '';
+      button.dataset.decision = String(approved);
+      button.textContent = approved ? 'Approve' : 'Deny';
+      button.disabled = !item.action || resolving.has(item.id);
+      return button;
+    });
+  }
+
+  async function decideCommand(button) {
+    const { resolve: id, decision, action } = button.dataset;
+    if (!id || !action || resolving.has(id)) return;
+    resolving.add(id);
+    const setDisabled = (disabled) => {
+      document.querySelectorAll('[data-resolve]').forEach((el) => {
+        if (el.dataset.resolve === id) el.disabled = disabled;
+      });
+    };
+    setDisabled(true);
+    try {
+      await api(`/approvals/${encodeURIComponent(id)}/resolve`, {
+        method: 'POST',
+        body: JSON.stringify({ approved: decision === 'true', resolver: 'dashboard', confirm_action: action }),
+      });
+      toast('Decision recorded', 'success');
+      window.dispatchEvent(new CustomEvent('leo:command-decided', { detail: { id, approved: decision === 'true' } }));
+      loadAll();
+    } catch (error) {
+      toast(error.message, 'danger');
+      setDisabled(false);
+      refreshApprovals();
+    } finally {
+      resolving.delete(id);
+    }
+  }
+
   function renderApprovals() {
     const pending = state.data.approvals?.approvals || [];
     const audit = state.data.audit?.audit || [];
@@ -418,19 +461,7 @@
       info.append(label, document.createElement('br'), meta);
       const actions = document.createElement('span');
       actions.className = 'approval__actions';
-      const deny = document.createElement('button');
-      deny.className = 'btn btn--danger btn--sm';
-      deny.dataset.resolve = item.id;
-      deny.dataset.action = item.action || '';
-      deny.dataset.decision = 'false';
-      deny.textContent = 'Deny';
-      const allow = document.createElement('button');
-      allow.className = 'btn btn--primary btn--sm';
-      allow.dataset.resolve = item.id;
-      allow.dataset.action = item.action || '';
-      allow.dataset.decision = 'true';
-      allow.textContent = 'Approve';
-      actions.append(deny, allow);
+      actions.append(...commandApprovalButtons(item));
       row.append(info, actions);
       list.appendChild(row);
     }
@@ -734,7 +765,7 @@
       });
     }
     const resolve = e.target.closest('[data-resolve]');
-    if (resolve) api(`/approvals/${encodeURIComponent(resolve.dataset.resolve)}/resolve`, { method: 'POST', body: JSON.stringify({ approved: resolve.dataset.decision === 'true', resolver: 'dashboard', confirm_action: resolve.dataset.action || '' }) }).then(() => { toast('Decision recorded', 'success'); loadAll(); }).catch((err) => toast(err.message, 'danger'));
+    if (resolve) decideCommand(resolve);
     const skill = e.target.closest('[data-skill]');
     if (skill) openModal({ title: `Run ${skill.dataset.skill}`, text: 'Arguments are passed to the locally registered handler. No external script is executed.', run: (args) => api(`/skills/${encodeURIComponent(skill.dataset.skill)}/run`, { method: 'POST', body: JSON.stringify({ arguments: args }) }) });
     const tool = e.target.closest('[data-tool]');
