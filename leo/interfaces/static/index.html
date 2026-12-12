@@ -7,16 +7,16 @@
 <title>LEO — Autonomous Agent OS</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0' stop-color='%23d9d0ff'/%3E%3Cstop offset='1' stop-color='%239fe4ef'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='32' height='32' rx='9' fill='url(%23g)'/%3E%3Cpath d='M16 6 8 10.5v11L16 26l8-4.5v-11z' fill='none' stroke='%23141428' stroke-width='2' stroke-linejoin='round'/%3E%3Cpath d='M16 10v12M11 12.5l5 3 5-3' fill='none' stroke='%23141428' stroke-width='2' stroke-linecap='round'/%3E%3C/svg%3E" />
 <link rel="stylesheet" href="/assets/ui/theme.css" />
-<link rel="stylesheet" href="/assets/ui/components.css" />
+<link rel="stylesheet" href="/assets/ui/components.css?v=20261212b" />
 <link rel="stylesheet" href="/assets/ui/onboarding.css" data-ob-styles="1" />
 <link rel="stylesheet" href="/assets/ui/conversation/chat.css?v=20261212a" />
 <link rel="stylesheet" href="/assets/ui/motion.css" />
 <link rel="stylesheet" href="/assets/ui/quiet-depth.css?v=20261122a" />
 <script src="/assets/ui/onboarding.js" defer></script>
 <script src="/assets/ui/approvals.js?v=20261126a" defer></script>
-<script src="/assets/ui/app.js?v=20261212a" defer></script>
+<script src="/assets/ui/app.js?v=20261212b" defer></script>
 <script src="/assets/ui/conversation/markdown.js?v=20261122a" defer></script>
-<script src="/assets/ui/conversation/chat.js?v=20261212a" defer></script>
+<script src="/assets/ui/conversation/chat.js?v=20261212b" defer></script>
 </head>
 <body>
 <svg aria-hidden="true" width="0" height="0" style="position:absolute">
@@ -65,7 +65,7 @@
       <button class="nav__item is-active" data-view="chat" aria-current="page"><svg class="icon"><use href="#i-chat"/></svg><span class="nav__label">Conversation</span></button>
       <button class="nav__item" data-view="tasks"><svg class="icon"><use href="#i-tasks"/></svg><span class="nav__label">Tasks</span></button>
       <button class="nav__item" data-view="agents"><svg class="icon"><use href="#i-agents"/></svg><span class="nav__label">Agents</span></button>
-      <button class="nav__item" data-view="approvals"><svg class="icon"><use href="#i-approvals"/></svg><span class="nav__label">Approvals</span></button>
+      <button class="nav__item" data-view="approvals"><svg class="icon"><use href="#i-approvals"/></svg><span class="nav__label">Approvals</span><span id="nav-approval-count" class="nav-approval-count" aria-hidden="true" hidden></span></button>
       <div class="nav__more">
         <button class="nav__item nav__more-btn" id="nav-more-btn" type="button" aria-expanded="false" aria-controls="nav-more-menu" aria-label="More sections">
           <svg class="icon"><use href="#i-more"/></svg><span class="nav__label">More</span>

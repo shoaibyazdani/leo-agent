@@ -16,7 +16,7 @@
   };
   const ENDPOINTS = {
     health: '/health', tasks: '/tasks', agents: '/agents', skills: '/skills',
-    memory: '/memory', usage: '/models/usage', tools: '/tools', approvals: '/approvals',
+    memory: '/memory', usage: '/models/usage', tools: '/tools',
     integrations: '/integrations', events: '/events?limit=40', audit: '/audit?limit=10',
     schedules: '/schedules',
   };
@@ -106,14 +106,24 @@
     const el = $(id); if (!el) return;
     el.innerHTML = `<div class="empty">${ico(icon, 'icon icon--lg')}<span class="empty__title">${esc(title)}</span><span class="empty__text">${esc(text)}</span></div>`;
   }
-  function toast(message, kind = 'info') {
+  function toast(message, kind = 'info', action) {
     const el = document.createElement('div');
     el.className = `toast toast--${kind}`;
     el.innerHTML = `${ico(kind === 'danger' ? 'alert' : kind === 'success' ? 'check' : 'bolt', 'icon icon--sm')}<span class="toast__text">${esc(message)}</span><button class="toast__close" aria-label="Dismiss message">${ico('x', 'icon icon--sm')}</button>`;
     const dismiss = () => el.remove();
     el.querySelector('.toast__close').addEventListener('click', dismiss);
+    if (action) {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'btn btn--secondary btn--sm toast__action';
+      button.textContent = action.label;
+      button.addEventListener('click', () => { action.run(); dismiss(); });
+      el.querySelector('.toast__text').appendChild(button);
+    } else {
+      setTimeout(dismiss, 5000);
+    }
     $('toasts').appendChild(el);
-    setTimeout(dismiss, 5000);
+    return dismiss;
   }
 
   // Response errors keep the HTTP status so callers can tell a missing route
@@ -155,9 +165,12 @@
   window.LEO.refresh = () => loadAll();
 
   async function loadAll() {
-    const entries = await Promise.all(Object.entries(ENDPOINTS).map(async ([key, url]) => {
-      try { return [key, await api(url)]; } catch (error) { return [key, { __error: error.message }]; }
-    }));
+    const [, entries] = await Promise.all([
+      fetchApprovals(),
+      Promise.all(Object.entries(ENDPOINTS).map(async ([key, url]) => {
+        try { return [key, await api(url)]; } catch (error) { return [key, { __error: error.message }]; }
+      })),
+    ]);
     entries.forEach(([key, value]) => { state.data[key] = value; });
     renderHealth(); renderAll();
     window.dispatchEvent(new CustomEvent('leo:data', { detail: state.data }));
@@ -441,13 +454,22 @@
     const audit = state.data.audit?.audit || [];
     if (state.data.approvals?.__error) return errorState('approval-list', state.data.approvals.__error);
     $('approval-count').textContent = `${pending.length} pending`;
+    const count = $('nav-approval-count');
+    count.textContent = String(pending.length);
+    count.hidden = pending.length === 0;
+    count.closest('button').setAttribute('aria-label', pending.length
+      ? `Approvals, ${pending.length} pending` : 'Approvals');
     const list = $('approval-list');
     list.replaceChildren();
     const cards = new Map((state.data.approvals?.cards || []).map((c) => [c.approval_id, c]));
     for (const item of pending) {
       if (SCHEDULE_CARD_KINDS.has(item.kind)) {
         const card = cards.get(item.id);
-        if (card && window.LEO_APPROVALS) list.appendChild(scheduleCardHost(card));
+        if (card && window.LEO_APPROVALS) {
+          const host = scheduleCardHost(card);
+          if (card.conversation_id) host.appendChild(approvalChatButton(card.conversation_id, item.id));
+          list.appendChild(host);
+        }
         continue;
       }
       const row = document.createElement('div');
@@ -461,6 +483,8 @@
       info.append(label, document.createElement('br'), meta);
       const actions = document.createElement('span');
       actions.className = 'approval__actions';
+      const conversation = approvalConversation(item, cards.get(item.id));
+      if (conversation) actions.appendChild(approvalChatButton(conversation, item.id));
       actions.append(...commandApprovalButtons(item));
       row.append(info, actions);
       list.appendChild(row);
@@ -469,9 +493,68 @@
     $('approval-audit').innerHTML = audit.length ? `<div class="list">${audit.slice(0, 8).map((a) => `<div class="row"><span class="row__icon">${ico('check')}</span><span><span class="row__title">${esc(a.action)}</span><br/><span class="row__meta">${esc(a.decision)} · ${esc(a.reason || '')}</span></span><span>${badge(a.decision)}</span></div>`).join('')}</div>` : '<p class="hint">No decisions recorded yet.</p>';
   }
 
+  function approvalConversation(item, card) {
+    if (card?.conversation_id) return card.conversation_id;
+    try {
+      const meta = JSON.parse(item.metadata || '{}');
+      return meta?.origin_conversation_id || meta?.conversation_id || '';
+    } catch { return ''; }
+  }
+
+  function openApprovalChat(conversation, id) {
+    if (window.LEO.chat?.openApproval(conversation, id)) setView('chat');
+  }
+
+  function approvalChatButton(conversation, id) {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'btn btn--secondary btn--sm';
+    button.textContent = 'Open chat';
+    button.addEventListener('click', () => openApprovalChat(conversation, id));
+    return button;
+  }
+
+  let approvalRequest = 0;
+  let lastAppliedApprovalRequest = 0;
+  let knownPending = null;
+  const approvalNotices = new Map();
+
+  async function fetchApprovals() {
+    const request = ++approvalRequest;
+    let data;
+    try { data = await api('/approvals'); }
+    catch (error) { data = { __error: error.message }; }
+    if (request < lastAppliedApprovalRequest) return;
+    lastAppliedApprovalRequest = request;
+    state.data.approvals = data;
+    if (!Array.isArray(data.approvals)) return;
+
+    const pending = new Set(data.approvals.map((item) => item.id));
+    const previous = knownPending;
+    knownPending = pending;
+    for (const [id, dismiss] of approvalNotices) {
+      if (!pending.has(id)) {
+        dismiss();
+        approvalNotices.delete(id);
+      }
+    }
+    if (!previous) return;
+    const cards = new Map((data.cards || []).map((card) => [card.approval_id, card]));
+    for (const item of data.approvals) {
+      if (!item.id || previous.has(item.id)) continue;
+      const conversation = approvalConversation(item, cards.get(item.id));
+      if (conversation && state.view === 'chat' && window.LEO.chat?.activeId === conversation) continue;
+      const action = conversation
+        ? { label: 'Open chat', run: () => openApprovalChat(conversation, item.id) }
+        : { label: 'Open Approvals', run: () => setView('approvals') };
+      const title = window.LEO.chat?.title(conversation);
+      const message = item.action ? `Approval requested for ${item.action}` : 'Approval requested';
+      approvalNotices.set(item.id, toast(title ? `${message} in ${title}` : message, 'warn', action));
+    }
+  }
+
   async function refreshApprovals() {
-    try { state.data.approvals = await api('/approvals'); }
-    catch (error) { state.data.approvals = { __error: error.message }; }
+    await fetchApprovals();
     renderApprovals();
     window.dispatchEvent(new CustomEvent('leo:data', { detail: state.data }));
   }

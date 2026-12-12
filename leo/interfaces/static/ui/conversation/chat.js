@@ -909,8 +909,42 @@
     }).catch(scheduleEventStreamRetry);
   }
 
+  let conversationLoad = 0;
+
+  async function focusApproval(id, conversation) {
+    await syncPendingApprovals();
+    if (state.activeId !== conversation) return;
+    const card = [...threadEl().querySelectorAll('.chat-approval, .chat-approval-card')]
+      .find((node) => node.dataset.approvalId === id);
+    if (card) {
+      const group = card.closest('details');
+      if (group) group.open = true;
+      card.tabIndex = -1;
+      card.focus({ preventScroll: true });
+      card.scrollIntoView({ block: 'center' });
+    }
+  }
+
+  function openApproval(conversation, id) {
+    if (conversation === state.activeId) {
+      focusApproval(id, conversation);
+      return true;
+    }
+    if (state.running) {
+      // Leave the current tab attached to its active stream.
+      const url = new URL(location.href);
+      url.searchParams.set('conversation', conversation);
+      url.searchParams.set('approval', id);
+      if (!window.open(url, '_blank')) toast('Allow pop-ups to open the other chat while this turn runs.', 'warn');
+      return false;
+    }
+    selectConversation(conversation).then(() => focusApproval(id, conversation));
+    return true;
+  }
+
   async function selectConversation(id, { silent = false } = {}) {
     if (state.running) { toast('Wait for the current turn to finish first.', 'warn'); return; }
+    const load = ++conversationLoad;
     state.activeId = id || null;
     if (id) localStorage.setItem('leo_chat_conversation', id);
     else localStorage.removeItem('leo_chat_conversation');
@@ -934,6 +968,7 @@
     if (!silent) setChatStatus('live', 'Loading…');
     try {
       const data = await api(`/conversations/${encodeURIComponent(id)}`);
+      if (load !== conversationLoad) return;
       $('chat-channel-badge').textContent = data.channel || 'dashboard';
       let historyIncomplete = false;
       state.lastMessageId = 0;
@@ -952,6 +987,7 @@
       }
       await syncPendingApprovals();
     } catch (error) {
+      if (load !== conversationLoad) return;
       if (!silent) setChatStatus('live', 'Ready');
       thread.appendChild(noticeNode(`could not load history: ${error.message}`, true));
       if (!thread.childElementCount) renderEmpty();
@@ -2130,10 +2166,21 @@
   function boot() {
     if (!window.LEOMarkdown) { setTimeout(boot, 60); return; }
     wire();
+    if (window.LEO) window.LEO.chat = {
+      get activeId() { return state.activeId; },
+      title: (id) => state.conversations.find((row) => row.id === id)?.title,
+      openApproval,
+    };
     setChatStatus('live', 'Ready');
     updateModelCard({});
+    const params = new URLSearchParams(location.search);
+    const conversation = params.get('conversation');
+    const approval = params.get('approval');
     refreshSessions().then(async () => {
-      if (state.activeId) await selectConversation(state.activeId, { silent: true });
+      if (conversation && approval) {
+        await selectConversation(conversation);
+        await focusApproval(approval, conversation);
+      } else if (state.activeId) await selectConversation(state.activeId, { silent: true });
       else { renderEmpty(); await syncPendingApprovals(); }
     });
     setInterval(refreshSessions, SESSION_REFRESH_MS);

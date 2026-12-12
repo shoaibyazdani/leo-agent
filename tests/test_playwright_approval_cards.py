@@ -209,3 +209,80 @@ def test_command_approval_in_chat_and_dashboard() -> None:
         assert [(key, data["approved"], data["confirm_action"]) for key, data in decisions] == [
             ("one", True, "shell.run"), ("two", False, "shell.run")
         ]
+
+
+def test_approval_badge_and_notification_from_another_chat() -> None:
+    current, background = "current", "background"
+    rows = []
+
+    def respond(route):
+        path = urlsplit(route.request.url).path
+        if path == "/":
+            return route.fulfill(content_type="text/html", body=INDEX)
+        if path.startswith("/assets/"):
+            return route.fulfill(path=STATIC / path.removeprefix("/assets/"))
+        if path == "/approvals":
+            return route.fulfill(json={"approvals": rows})
+        if path.startswith("/approvals/") and path.endswith("/resolve"):
+            rows[:] = [row for row in rows if row["id"] != path.split("/")[2]]
+        if path == "/conversations":
+            return route.fulfill(json={"conversations": [
+                {"id": current, "title": "Current chat"},
+                {"id": background, "title": "Background chat"},
+            ]})
+        if path.startswith("/conversations/"):
+            return route.fulfill(json={"messages": [
+                {"role": "user", "content": f"Message from {path.split('/')[2]}"}
+            ]})
+        return route.fulfill(json={})
+
+    with _browser() as browser:
+        page = browser.new_page(viewport={"width": 390, "height": 844})
+        page.set_default_timeout(5000)
+        page.add_init_script(f"localStorage.setItem('leo_chat_conversation', '{current}')")
+        page.context.route("**/*", respond)
+        page.goto("http://localhost/")
+        page.get_by_text("Message from current", exact=True).wait_for()
+        page.evaluate("window.LEO.refreshApprovals()")
+        count = page.locator("#nav-approval-count")
+        assert not count.is_visible()
+
+        for approval_id, conversation in [("one", background), ("two", current)]:
+            rows.append({"id": approval_id, "action": "shell.run", "metadata": json.dumps({
+                "origin_conversation_id": conversation,
+            })})
+        page.evaluate("window.LEO.refreshApprovals()")
+        page.get_by_role("button", name="Approvals, 2 pending").wait_for()
+        page.evaluate("window.LEO.refreshApprovals()")
+        notification = page.locator("#toasts").get_by_role("button", name="Open chat")
+        assert notification.count() == 1
+        notification.click()
+        page.get_by_text("Message from background", exact=True).wait_for()
+        card = page.locator('.chat-approval[data-approval-id="one"]')
+        card.get_by_role("button", name="Approve").click()
+        card.get_by_text("Approved", exact=True).wait_for()
+        page.get_by_role("button", name="Approvals, 1 pending").click()
+        page.locator("#approval-list").get_by_role("button", name="Open chat").click()
+        page.get_by_text("Message from current", exact=True).wait_for()
+        page.locator('.chat-approval[data-approval-id="two"]').get_by_role("button", name="Deny").click()
+        count.wait_for(state="hidden")
+
+        page.evaluate("""() => {
+            const fetchOriginal = window.fetch;
+            window.fetch = (input, options) => input === '/chat/stream'
+                ? Promise.resolve(new Response(new ReadableStream({ start() {} })))
+                : fetchOriginal(input, options);
+        }""")
+        page.locator("#message").fill("Keep this turn running")
+        page.locator("#send").click()
+        page.locator("#stop-btn").wait_for()
+        rows.append({"id": "three", "action": "shell.run", "metadata": json.dumps({
+            "origin_conversation_id": background,
+        })})
+        page.evaluate("window.LEO.refreshApprovals()")
+        with page.expect_popup() as opening:
+            notification.click()
+        other = opening.value
+        other.locator('.chat-approval[data-approval-id="three"]').wait_for(timeout=5000)
+        assert page.locator("#stop-btn").is_visible()
+        assert page.locator("#chat-title").inner_text() == "Current chat"
