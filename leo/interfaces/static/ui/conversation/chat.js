@@ -54,9 +54,10 @@
     turnTools: new Map(),  // tool_call_id -> { name, headStatus, resultNode }
     elapsedTimer: null,
     turnStart: 0,
-    // approval_id -> { card, toolCallId, title, body }. Inline cards are
-    // read-only blockers; only the Approvals view can decide them.
+    // Command decisions are shared with the dashboard's Approvals view.
     pendingApprovals: new Map(),
+    // A stream can request approval before the tool row exists.
+    approvalCalls: new Map(),
     // approval_id -> rendered literal card node; ":card" -> frozen projection.
     scheduleCards: new Map(),
     terminalStatus: null,   // last terminal run status; `finally` never clears it
@@ -550,10 +551,7 @@
     return { row, status };
   }
 
-  // A blocked tool call is recorded, never resumed from this card. There is
-  // no paused-run registry in the backend: the only decision path is the
-  // Approvals view, which POSTs /approvals/{id}/resolve.
-  function approvalNode({ approval_id, name, reason, tool_call_id = '' }) {
+  function approvalNode({ approval_id, name, reason, tool_call_id = '', preview, risk }) {
     const id = String(approval_id || '');
     const card = document.createElement('div');
     card.className = 'chat-approval chat-approval--blocked';
@@ -565,31 +563,27 @@
     title.innerHTML = `${ico('alert', 'icon icon--sm')}<span>Tool blocked — approval required</span>`;
     const body = document.createElement('div');
     body.className = 'chat-approval__reason';
-    body.textContent = `${name || 'A tool call'} did not run. ${reason || 'A high-risk action needs a human decision.'} This card is read-only; it cannot resume the tool.`;
+    body.textContent = [name, preview, reason].filter(Boolean).join('\n');
     const meta = document.createElement('div');
     meta.className = 'chat-approval__meta';
-    meta.textContent = [tool_call_id ? `tool_call_id ${tool_call_id}` : '', `approval ${id || 'unknown'}`]
+    meta.textContent = [risk, tool_call_id ? `tool_call_id ${tool_call_id}` : '', `approval ${id || 'unknown'}`]
       .filter(Boolean).join(' · ');
     const actions = document.createElement('div');
     actions.className = 'chat-approval__actions';
-    const open = document.createElement('button');
-    open.type = 'button';
-    open.className = 'btn btn--secondary btn--sm';
-    open.textContent = 'Decide in Approvals view';
-    open.addEventListener('click', () => document.querySelector('[data-view="approvals"]')?.click());
-    actions.appendChild(open);
+    actions.append(...window.LEO.commandApprovalButtons({ id, action: name }));
     card.append(title, body, meta, actions);
-    state.pendingApprovals.set(id, { card, toolCallId: tool_call_id, title, body, meta });
+    state.pendingApprovals.set(id, { card, title });
     return card;
   }
 
-  function markApprovalResolved(id) {
+  function markApprovalResolved(id, approved) {
     const record = state.pendingApprovals.get(id);
     if (!record) return;
     record.card.classList.remove('chat-approval--blocked');
     record.card.classList.add('chat-approval--resolved');
-    record.title.innerHTML = `${ico('check', 'icon icon--sm')}<span>Decision recorded in Approvals view</span>`;
-    record.body.textContent = 'The decision was recorded elsewhere. This blocked tool call was not resumed by this conversation.';
+    const status = approved === undefined ? 'No longer pending' : approved ? 'Approved' : 'Denied';
+    record.title.textContent = status;
+    state.pendingApprovals.delete(id);
     const actions = record.card.querySelector('.chat-approval__actions');
     if (actions) actions.remove();
   }
@@ -608,7 +602,7 @@
       try {
         const result = await window.LEO_APPROVALS.acknowledgeThenResolve(view, choice, include);
         if (result?.card) window.LEO_APPROVALS.renderTerminal(node, result.card, result.status || 'approved');
-        window.dispatchEvent(new CustomEvent('leo:data'));
+        window.LEO.refreshApprovals();
       } catch (error) { toast(`Approval failed: ${error.message}`, 'danger'); }
     };
     window.LEO_APPROVALS.renderCard(node, card, { onChoice });
@@ -636,7 +630,7 @@
     state.pendingApprovals.delete(id);
   }
 
-  // Repeated approvals for the same tool are grouped into one collapsed card.
+  // Repeated approvals for the same tool are grouped into one expandable card.
   // Every approval id remains present as a row, so reconciliation and the
   // Approvals view still see all pending decisions.
   function appendApprovalCard(node, host) {
@@ -664,21 +658,29 @@
     }
     const items = group.querySelector('.chat-approval-group__items');
     const count = group.querySelector('.chat-approval-group__count');
+    group.querySelector('details').open = true;
     items.appendChild(node);
     group.dataset.count = String(Number(group.dataset.count || 0) + 1);
-    if (count) count.textContent = `${group.dataset.count} blocked approval${group.dataset.count === '1' ? '' : 's'} — ${name}`;
+    if (count) count.textContent = `${group.dataset.count} approval request${group.dataset.count === '1' ? '' : 's'} — ${name}`;
   }
 
   // Rehydrate pending approvals after a reload and reconcile decisions made
   // in the Approvals view (app.js emits leo:data after every poll/action).
+  let approvalSync = 0;
   async function syncPendingApprovals() {
+    const request = ++approvalSync;
+    const conversation = state.activeId;
     let data;
     try { data = await api('/approvals'); } catch { return; }
-    const pending = Array.isArray(data?.approvals) ? data.approvals : [];
+    if (request !== approvalSync || conversation !== state.activeId || !Array.isArray(data?.approvals)) return;
+    const pending = data.approvals;
     const views = Array.isArray(data?.cards) ? data.cards : [];
     const ids = new Set(pending.map((a) => String(a?.id || '')));
+    for (const id of state.approvalCalls.keys()) {
+      if (!ids.has(id)) state.approvalCalls.delete(id);
+    }
     for (const id of [...state.pendingApprovals.keys()]) {
-      if (!ids.has(id)) { markApprovalResolved(id); state.pendingApprovals.delete(id); }
+      if (!ids.has(id)) markApprovalResolved(id);
     }
     for (const id of [...state.scheduleCards.keys()]) {
       if (id.endsWith(':card')) continue;
@@ -694,7 +696,10 @@
     }
     const thread = threadEl();
     if (!thread) return;
-    const shown = new Set([...thread.querySelectorAll('[data-approval-id]')].map((n) => n.dataset.approvalId));
+    // A blocked tool row identifies the conversation but is not a decision card.
+    const tools = new Map([...thread.querySelectorAll('.chat-tool[data-approval-id]')]
+      .map((node) => [node.dataset.approvalId, node]));
+    const shown = new Set([...thread.querySelectorAll('.chat-approval, .chat-approval-card')].map((n) => n.dataset.approvalId));
     for (const record of pending) {
       const id = String(record?.id || '');
       if (!id || shown.has(id) || state.pendingApprovals.has(id)) continue;
@@ -709,12 +714,17 @@
       }
       let meta = {};
       try { meta = JSON.parse(record.metadata || '{}') || {}; } catch { meta = {}; }
-      if (state.activeId && meta.task_id && String(meta.task_id) !== String(state.activeId)) continue;
+      const owner = meta.origin_conversation_id || meta.conversation_id;
+      const linked = tools.has(id) || state.approvalCalls.has(id);
+      if (!conversation || (owner ? String(owner) !== String(conversation)
+        : !linked && String(meta.task_id || '') !== String(conversation))) continue;
       const card = approvalNode({
         approval_id: id,
-        name: record.action || meta.name || 'a tool call',
-        reason: record.reason,
-        tool_call_id: meta.tool_call_id || record.tool_call_id || '',
+        name: record.action,
+        risk: record.risk,
+        preview: meta.command_preview || record.resource,
+        reason: meta.risk_reason || record.reason,
+        tool_call_id: meta.tool_call_id || record.tool_call_id || state.approvalCalls.get(id) || tools.get(id)?.dataset.toolCallId || '',
       });
       appendApprovalCard(card, thread);
       shown.add(id);
@@ -899,8 +909,42 @@
     }).catch(scheduleEventStreamRetry);
   }
 
+  let conversationLoad = 0;
+
+  async function focusApproval(id, conversation) {
+    await syncPendingApprovals();
+    if (state.activeId !== conversation) return;
+    const card = [...threadEl().querySelectorAll('.chat-approval, .chat-approval-card')]
+      .find((node) => node.dataset.approvalId === id);
+    if (card) {
+      const group = card.closest('details');
+      if (group) group.open = true;
+      card.tabIndex = -1;
+      card.focus({ preventScroll: true });
+      card.scrollIntoView({ block: 'center' });
+    }
+  }
+
+  function openApproval(conversation, id) {
+    if (conversation === state.activeId) {
+      focusApproval(id, conversation);
+      return true;
+    }
+    if (state.running) {
+      // Leave the current tab attached to its active stream.
+      const url = new URL(location.href);
+      url.searchParams.set('conversation', conversation);
+      url.searchParams.set('approval', id);
+      if (!window.open(url, '_blank')) toast('Allow pop-ups to open the other chat while this turn runs.', 'warn');
+      return false;
+    }
+    selectConversation(conversation).then(() => focusApproval(id, conversation));
+    return true;
+  }
+
   async function selectConversation(id, { silent = false } = {}) {
     if (state.running) { toast('Wait for the current turn to finish first.', 'warn'); return; }
+    const load = ++conversationLoad;
     state.activeId = id || null;
     if (id) localStorage.setItem('leo_chat_conversation', id);
     else localStorage.removeItem('leo_chat_conversation');
@@ -917,12 +961,14 @@
     state.reasoningClosedRuns = new Set();
     state.turnNodes = [];
     state.pendingApprovals.clear();
+    state.approvalCalls.clear();
     state.scheduleCards.clear();
     updateMessageCount();
     if (!id) { renderEmpty(); maybeScroll(true); return; }
     if (!silent) setChatStatus('live', 'Loading…');
     try {
       const data = await api(`/conversations/${encodeURIComponent(id)}`);
+      if (load !== conversationLoad) return;
       $('chat-channel-badge').textContent = data.channel || 'dashboard';
       let historyIncomplete = false;
       state.lastMessageId = 0;
@@ -941,6 +987,7 @@
       }
       await syncPendingApprovals();
     } catch (error) {
+      if (load !== conversationLoad) return;
       if (!silent) setChatStatus('live', 'Ready');
       thread.appendChild(noticeNode(`could not load history: ${error.message}`, true));
       if (!thread.childElementCount) renderEmpty();
@@ -1336,16 +1383,10 @@
         blocked.statusText.textContent = 'blocked';
         if (blocked.mini) blocked.mini.status.textContent = 'blocked';
       }
-      appendApprovalCard(approvalNode({
-        approval_id: event.approval_id, name: event.name, reason: event.reason,
-        tool_call_id: event.tool_call_id,
-      }), threadEl());
-      banner({
-        kind: 'warn', title: 'Approval required',
-        text: `${event.name || 'A tool'} needs your decision before it can run.`,
-        actions: [{ label: 'Open Approvals view', run: () => document.querySelector('[data-view="approvals"]')?.click() }],
-      });
-      maybeScroll();
+      state.approvalCalls.set(String(event.approval_id), event.tool_call_id);
+      // Tool names can differ from the action required by confirm_action.
+      // Fetch the authoritative row even if the dashboard event arrived first.
+      syncPendingApprovals();
     } else if (event.type === 'thinking.state') {
       // Explicit per-segment verdict from the backend. A final state with
       // seen=true means reasoning existed even if its deltas were lost:
@@ -2090,6 +2131,10 @@
     });
     $('chat-model-btn').addEventListener('click', () => openModelDialog(state.health || {}));
 
+    window.addEventListener('leo:command-decided', ({ detail }) => {
+      markApprovalResolved(detail.id, detail.approved);
+    });
+
     // dashboard data refresh hook (dispatched by app.js after each poll)
     window.addEventListener('leo:data', (e) => {
       const data = e.detail || {};
@@ -2121,10 +2166,21 @@
   function boot() {
     if (!window.LEOMarkdown) { setTimeout(boot, 60); return; }
     wire();
+    if (window.LEO) window.LEO.chat = {
+      get activeId() { return state.activeId; },
+      title: (id) => state.conversations.find((row) => row.id === id)?.title,
+      openApproval,
+    };
     setChatStatus('live', 'Ready');
     updateModelCard({});
+    const params = new URLSearchParams(location.search);
+    const conversation = params.get('conversation');
+    const approval = params.get('approval');
     refreshSessions().then(async () => {
-      if (state.activeId) await selectConversation(state.activeId, { silent: true });
+      if (conversation && approval) {
+        await selectConversation(conversation);
+        await focusApproval(approval, conversation);
+      } else if (state.activeId) await selectConversation(state.activeId, { silent: true });
       else { renderEmpty(); await syncPendingApprovals(); }
     });
     setInterval(refreshSessions, SESSION_REFRESH_MS);

@@ -7,7 +7,11 @@ protocol even in a source-only checkout.
 
 from __future__ import annotations
 
+import json
+import shutil
+from contextlib import contextmanager
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import pytest
 
@@ -73,18 +77,24 @@ def test_renderer_never_parses_card_text_as_html() -> None:
     assert "return resolve(card, choice, include);" in resolve
 
 
+@contextmanager
 def _browser():
     playwright = pytest.importorskip("playwright.sync_api")
-    try:
-        browser = playwright.sync_api.chromium.launch(headless=True)
-    except Exception as exc:  # no browser binary in this checkout
-        pytest.skip(f"chromium unavailable: {type(exc).__name__}")
-    return browser
+    with playwright.sync_playwright() as engine:
+        bundled = Path(engine.chromium.executable_path)
+        executable = None if bundled.exists() else shutil.which("chromium")
+        try:
+            browser = engine.chromium.launch(executable_path=executable)
+        except playwright.Error as exc:
+            pytest.skip(f"Chromium unavailable: {exc}")
+        try:
+            yield browser
+        finally:
+            browser.close()
 
 
 def test_browser_renders_literal_prompt_markup_and_every_choice() -> None:
-    browser = _browser()
-    try:
+    with _browser() as browser:
         page = browser.new_page()
         page.set_content(f"<div id='host'></div><script>{JS}</script>")
         result = page.evaluate("""() => {
@@ -119,13 +129,10 @@ def test_browser_renders_literal_prompt_markup_and_every_choice() -> None:
         assert "15 minutes" in result["deadline"]
         assert "digest-dom" in result["digest"]
         assert "denied" in result["terminal"]
-    finally:
-        browser.close()
 
 
 def test_browser_pagination_is_lossless_and_deny_reason_is_text() -> None:
-    browser = _browser()
-    try:
+    with _browser() as browser:
         page = browser.new_page()
         page.set_content(f"<div id='host'></div><script>{JS}</script>")
         result = page.evaluate("""() => {
@@ -146,5 +153,136 @@ def test_browser_pagination_is_lossless_and_deny_reason_is_text() -> None:
         expected = "\n".join(f"line {i} **literal**" for i in range(100))
         assert result["shown"] == expected
         assert result["reason"] == "Reason: too large for a banner"
-    finally:
-        browser.close()
+
+
+def test_command_approval_in_chat_and_dashboard() -> None:
+    """Exercise the shipped UI with a pending tool, reload and both decision surfaces."""
+    rows = []
+    decisions = []
+
+    def respond(route):
+        path = urlsplit(route.request.url).path
+        if path == "/":
+            return route.fulfill(content_type="text/html", body=INDEX)
+        if path.startswith("/assets/"):
+            return route.fulfill(path=STATIC / path.removeprefix("/assets/"))
+        if path == "/approvals":
+            return route.fulfill(json={"approvals": rows})
+        if path.endswith("/resolve"):
+            approval_id = path.split("/")[2]
+            decisions.append((approval_id, route.request.post_data_json))
+            rows[:] = [row for row in rows if row["id"] != approval_id]
+        if path == "/conversations":
+            return route.fulfill(json={"conversations": [{"id": "current", "title": "Active"}]})
+        if path == "/conversations/current":
+            return route.fulfill(json={"messages": [
+                {"role": "tool", "content": json.dumps({"approval_required": "one"})}
+            ]})
+        return route.fulfill(json={})
+
+    with _browser() as browser:
+        page = browser.new_page(viewport={"width": 390, "height": 844})
+        page.set_default_timeout(4000)
+        page.add_init_script("localStorage.setItem('leo_chat_conversation', 'current')")
+        page.route("**/*", respond)
+        page.goto("http://localhost/")
+        page.locator(".chat-tool").wait_for()
+        for key, owner in [("one", "current"), ("two", "current"), ("other", "elsewhere")]:
+            rows.append({"id": key, "action": "shell.run", "metadata": json.dumps({
+                "origin_conversation_id": "" if key == "one" else owner, "task_id": "different",
+                "command_preview": "echo <example>",
+            })})
+        page.evaluate("window.LEO.refreshApprovals()")
+        card = page.locator('.chat-approval[data-approval-id="one"]')
+        card.get_by_text("Approve", exact=True).wait_for()
+        page.reload()
+        card.get_by_text("Approve", exact=True).wait_for()
+        assert page.locator(".chat-approval").count() == 2
+        assert "echo <example>" in card.inner_text()
+        assert page.locator("#approval-list .approval").count() == 3
+        card.get_by_text("Approve", exact=True).click()
+        card.get_by_text("Approved", exact=True).wait_for()
+        page.locator('#approval-list [data-resolve="one"]').first.wait_for(state="detached")
+        page.locator('[data-view="approvals"]').first.evaluate("el => el.click()")
+        page.locator('#approval-list [data-resolve="two"][data-decision="false"]').click()
+        page.locator('.chat-approval[data-approval-id="two"] button').first.wait_for(state="detached")
+        assert [(key, data["approved"], data["confirm_action"]) for key, data in decisions] == [
+            ("one", True, "shell.run"), ("two", False, "shell.run")
+        ]
+
+
+def test_approval_badge_and_notification_from_another_chat() -> None:
+    current, background = "current", "background"
+    rows = []
+
+    def respond(route):
+        path = urlsplit(route.request.url).path
+        if path == "/":
+            return route.fulfill(content_type="text/html", body=INDEX)
+        if path.startswith("/assets/"):
+            return route.fulfill(path=STATIC / path.removeprefix("/assets/"))
+        if path == "/approvals":
+            return route.fulfill(json={"approvals": rows})
+        if path.startswith("/approvals/") and path.endswith("/resolve"):
+            rows[:] = [row for row in rows if row["id"] != path.split("/")[2]]
+        if path == "/conversations":
+            return route.fulfill(json={"conversations": [
+                {"id": current, "title": "Current chat"},
+                {"id": background, "title": "Background chat"},
+            ]})
+        if path.startswith("/conversations/"):
+            return route.fulfill(json={"messages": [
+                {"role": "user", "content": f"Message from {path.split('/')[2]}"}
+            ]})
+        return route.fulfill(json={})
+
+    with _browser() as browser:
+        page = browser.new_page(viewport={"width": 390, "height": 844})
+        page.set_default_timeout(5000)
+        page.add_init_script(f"localStorage.setItem('leo_chat_conversation', '{current}')")
+        page.context.route("**/*", respond)
+        page.goto("http://localhost/")
+        page.get_by_text("Message from current", exact=True).wait_for()
+        page.evaluate("window.LEO.refreshApprovals()")
+        count = page.locator("#nav-approval-count")
+        assert not count.is_visible()
+
+        for approval_id, conversation in [("one", background), ("two", current)]:
+            rows.append({"id": approval_id, "action": "shell.run", "metadata": json.dumps({
+                "origin_conversation_id": conversation,
+            })})
+        page.evaluate("window.LEO.refreshApprovals()")
+        page.get_by_role("button", name="Approvals, 2 pending").wait_for()
+        page.evaluate("window.LEO.refreshApprovals()")
+        notification = page.locator("#toasts").get_by_role("button", name="Open chat")
+        assert notification.count() == 1
+        notification.click()
+        page.get_by_text("Message from background", exact=True).wait_for()
+        card = page.locator('.chat-approval[data-approval-id="one"]')
+        card.get_by_role("button", name="Approve").click()
+        card.get_by_text("Approved", exact=True).wait_for()
+        page.get_by_role("button", name="Approvals, 1 pending").click()
+        page.locator("#approval-list").get_by_role("button", name="Open chat").click()
+        page.get_by_text("Message from current", exact=True).wait_for()
+        page.locator('.chat-approval[data-approval-id="two"]').get_by_role("button", name="Deny").click()
+        count.wait_for(state="hidden")
+
+        page.evaluate("""() => {
+            const fetchOriginal = window.fetch;
+            window.fetch = (input, options) => input === '/chat/stream'
+                ? Promise.resolve(new Response(new ReadableStream({ start() {} })))
+                : fetchOriginal(input, options);
+        }""")
+        page.locator("#message").fill("Keep this turn running")
+        page.locator("#send").click()
+        page.locator("#stop-btn").wait_for()
+        rows.append({"id": "three", "action": "shell.run", "metadata": json.dumps({
+            "origin_conversation_id": background,
+        })})
+        page.evaluate("window.LEO.refreshApprovals()")
+        with page.expect_popup() as opening:
+            notification.click()
+        other = opening.value
+        other.locator('.chat-approval[data-approval-id="three"]').wait_for(timeout=5000)
+        assert page.locator("#stop-btn").is_visible()
+        assert page.locator("#chat-title").inner_text() == "Current chat"

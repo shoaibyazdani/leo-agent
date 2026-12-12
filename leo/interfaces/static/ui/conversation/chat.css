@@ -187,14 +187,14 @@
   background: rgba(232, 184, 109, .05); animation: msg-in var(--dur-base) var(--ease-enter) both;
 }
 .chat-approval__title { display: flex; align-items: center; gap: var(--space-2); color: var(--warn); font-weight: 600; }
-.chat-approval__reason { font-size: var(--text-sm); color: var(--text-secondary); overflow-wrap: anywhere; }
+.chat-approval__reason { white-space: pre-wrap; font-size: var(--text-sm); color: var(--text-secondary); overflow-wrap: anywhere; }
 .chat-approval__meta { font-family: var(--font-mono); font-size: var(--text-2xs); color: var(--text-muted); overflow-wrap: anywhere; }
 .chat-approval__actions { display: flex; gap: var(--space-2); flex-wrap: wrap; }
 .chat-approval--blocked { border-style: dashed; }
 .chat-approval--resolved { border-color: var(--border-strong); background: var(--surface-2); }
 .chat-approval--resolved .chat-approval__title { color: var(--text-muted); }
 
-/* Repeated approval requests are grouped into one collapsed card so a long
+/* Repeated approval requests are grouped into one expandable card so a long
    run cannot flood the transcript. Individual approval ids stay addressable. */
 .chat-approval-group { border: 1px dashed var(--warn); border-radius: var(--radius-sm); padding: var(--space-2) var(--space-3); background: rgba(232, 184, 109, .04); }
 .chat-approval-group__details > summary { display: flex; align-items: center; gap: var(--space-2); cursor: pointer; color: var(--warn); font-weight: 600; font-size: var(--text-xs); list-style: none; }

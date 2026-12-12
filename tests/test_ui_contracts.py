@@ -2,7 +2,7 @@
 
 The dashboard is plain browser JavaScript, so these tests read the shipped
 assets and assert the behavioural contracts that cannot be verified by the
-backend test suite: read-only approval blockers, honest turn status, real
+backend test suite: inline approval controls, honest turn status, real
 modal output, truthful task labels and live config data.
 """
 
@@ -42,22 +42,20 @@ def block(source: str, start: str, end: str) -> str:
         "card.dataset.approvalId = id;",
         "card.dataset.toolCallId = tool_call_id;",
         "pendingApprovals: new Map()",
-        "Approvals view, which POSTs /approvals/{id}/resolve.",
-        "open.textContent = 'Decide in Approvals view';",
+        "window.LEO.commandApprovalButtons({ id, action: name })",
     ],
 )
-def test_inline_approval_is_a_read_only_blocker(needle: str) -> None:
+def test_inline_approval_has_shared_controls(needle: str) -> None:
     assert needle in CHAT_JS
 
 
-def test_inline_approval_never_resolves_or_resumes_a_tool() -> None:
+def test_inline_approval_uses_dashboard_resolution_without_running_tools() -> None:
     node = block(CHAT_JS, "function approvalNode(", "function markApprovalResolved(")
-    assert "resolve(" not in node
-    assert "deny" not in node.lower()
-    assert "Approve'" not in node
-    assert "/approvals/" not in node
-    assert "did not run" in node
-    assert "cannot resume the tool" in node
+    assert "commandApprovalButtons" in node
+    assert "/tools/" not in node
+    assert "confirm_action: action" in APP_JS
+    assert "resolving.has(id)" in APP_JS
+    assert "leo:command-decided" in CHAT_JS
     assert "chat-approval--blocked" in CHAT_CSS
     live = block(CHAT_JS, "} else if (event.type === 'tool.finished')", "} else if (event.type === 'approval.required')")
     assert "blocked.approvalPending = true;" in CHAT_JS

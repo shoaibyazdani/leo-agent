@@ -119,22 +119,21 @@ def test_open_conversation_follows_live_events_without_a_refresh() -> None:
     assert "syncLastMessageId();" in CHAT_JS
 
 
-def test_repeated_approval_cards_are_grouped_into_one_collapsed_card() -> None:
+def test_repeated_approval_cards_are_grouped_into_one_expandable_card() -> None:
     """A 400-turn session must not flood the thread with approval cards."""
     helper = block(CHAT_JS, "function appendApprovalCard(node, host)", "// Rehydrate pending approvals")
     assert "chat-approval-group" in helper
     assert "group.dataset.approvalName = name" in helper
     assert "group.dataset.count = String(Number(group.dataset.count || 0) + 1)" in helper
     assert "items.appendChild(node)" in helper
-    # Existing approval nodes keep their read-only id so reconciliation still works.
+    # Existing approval nodes keep their id so reconciliation still works.
     node = block(CHAT_JS, "function approvalNode(", "function markApprovalResolved(")
     assert "card.dataset.approvalId = id" in node
     assert "card.dataset.approvalName = String(name || 'A tool call')" in node
-    assert "open.textContent = 'Decide in Approvals view'" in node
-    # Both insertion sites use the grouped helper.
-    assert CHAT_JS.count("appendApprovalCard(") >= 3
-    assert "threadEl().appendChild(approvalNode(" not in CHAT_JS
-    # Collapsed styling exists and remains keyboard accessible.
+    assert "commandApprovalButtons" in node
+    assert "group.querySelector('details').open = true" in helper
+    assert "appendApprovalCard(card, thread)" in CHAT_JS
+    # Users can still collapse the group with the keyboard.
     css_needles = (
         ".chat-approval-group {",
         ".chat-approval-group__details > summary {",
