@@ -45,6 +45,19 @@ def _truncate(text: str, max_chars: int) -> str:
     return text[:head] + marker + (text[-tail:] if tail > 0 else "")
 
 
+def _escape_memory_text(text: str) -> str:
+    """JSON-encode a memory and escape angle brackets.
+
+    Keeps a stored memory from closing the ``</relevant memories>`` data block
+    (or forging delimiters) even when it contains quotes or newlines.
+    """
+    return (
+        json.dumps(text, ensure_ascii=True)
+        .replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+    )
+
+
 class ContextOptimizer:
     """Prepare a bounded message list without mutating the caller's messages."""
 
@@ -390,10 +403,9 @@ class ContextOptimizer:
         # as "</relevant memories>" cannot escape the data block (item 6).
         # Angle brackets are escaped too so the literal delimiter never
         # appears in the rendered prompt even inside a JSON string.
-        lines = "\n".join(
-            f"- {json.dumps(m.content, ensure_ascii=True).replace('<', '\\u003c').replace('>', '\\u003e')}"
-            for m in selected
-        )
+        # The escaping lives in a helper: a backslash inside an f-string
+        # expression is a SyntaxError on the 3.11 runtime this ships on.
+        lines = "\n".join(f"- {_escape_memory_text(m.content)}" for m in selected)
         return [
             ChatMessage(
                 role="system",
