@@ -7568,6 +7568,22 @@ class LeoApp:
             )
             return format_recall(intent.content, records)
         if intent.kind == "remember":
+            # A contentless "memory" ("no need" parsed as a fact) is noise:
+            # refuse it instead of storing a meaningless one-word record.
+            # A secret-shaped value goes to the store first: its blocklist
+            # knows redacted markers that this word count cannot, and its
+            # refusal names the real reason.
+            from ..memory.secrets import find_secret
+
+            looks_secret = (
+                find_secret(intent.content) is not None
+                or "[redacted" in intent.content.lower()
+            )
+            if len(intent.content.split()) < 3 and not looks_secret:
+                return (
+                    "Nothing to remember there: say the fact in a few words "
+                    '("remember that ...") and I will store it.'
+                )
             try:
                 record, corrected = await self._remember_explicit(
                     intent.content, conversation_id, replace=intent.replace
