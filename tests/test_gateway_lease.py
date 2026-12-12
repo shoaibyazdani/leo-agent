@@ -27,7 +27,7 @@ def _client(api, token: str = "t0ken") -> httpx.AsyncClient:
     return httpx.AsyncClient(
         transport=httpx.ASGITransport(app=api),
         base_url="http://gateway",
-        headers={"Authorization": f"Bearer {token}"},
+        headers={"X-LEO-Commands": "1", "Authorization": f"Bearer {token}"},
     )
 
 

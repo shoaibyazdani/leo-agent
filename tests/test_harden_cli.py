@@ -452,3 +452,29 @@ def test_skill_run_unknown_skill_is_json_error_with_nonzero_exit() -> None:
     payload = _json(result)["result"]
     assert payload["success"] is False
     assert payload["error"] == "unknown skill"
+
+
+def test_service_slot_excludes_competitors_and_releases_on_exit(monkeypatch, tmp_path):
+    import typer
+    from leo.interfaces.cli import _service_slot
+
+    monkeypatch.setenv("LEO_DB_PATH", str(tmp_path / "leo.db"))
+    with _service_slot("inbound"), _service_slot("worker"), _service_slot("dashboard"):
+        for role in ("inbound", "worker"):
+            with pytest.raises(typer.BadParameter, match="already owns"):
+                with _service_slot(role):
+                    pytest.fail("competing service started")
+    with _service_slot("worker"):
+        pass
+
+
+def test_standalone_cannot_compete_with_split_worker(monkeypatch, tmp_path, fake_uvicorn):
+    from leo.interfaces.cli import _service_slot
+
+    monkeypatch.setenv("LEO_DB_PATH", str(tmp_path / "leo.db"))
+    monkeypatch.setenv("LEO_DISABLE_INBOUND", "0")
+    with _service_slot("worker"):
+        assert _invoke("serve").exit_code != 0
+        assert not fake_uvicorn
+        assert _invoke("serve", "--no-inbound").exit_code == 0
+    assert len(fake_uvicorn) == 1

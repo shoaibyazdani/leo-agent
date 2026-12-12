@@ -25,7 +25,7 @@ import httpx
 from ..config import DEFAULT_TURN_CONCURRENCY, bounded_turn_concurrency
 from ..contracts import INCAPABLE_SURFACE, TurnContext, surface_capabilities
 from ..security.approval_cards import presenting_cards_via, schedule_terminal_text
-from .server import APPROVAL_RPC_PROTOCOL, gateway_approval_channels, token_path
+from .server import APPROVAL_RPC_PROTOCOL, COMMAND_PROTOCOL, gateway_approval_channels, token_path
 
 _LOG = logging.getLogger(__name__)
 
@@ -64,6 +64,7 @@ class GatewayClient:
                     wait_seconds: float = 25.0) -> dict[str, Any] | None:
         response = await self._http().post(
             "/v1/claim",
+            headers={"X-LEO-Commands": COMMAND_PROTOCOL},
             json={"worker": worker, "lease_seconds": lease_seconds,
                   "wait_seconds": wait_seconds},
         )
