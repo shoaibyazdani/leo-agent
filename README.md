@@ -98,7 +98,11 @@ environment (for the launcher, put `export OPENROUTER_API_KEY=...` lines in
 Send `/update` or `/update check` to check the configured channel. LEO
 acknowledges the request and reports the fetch and comparison as they run.
 Use `/update apply` to request installation. The existing approval rules
-still apply. After authorization, the log follows the steps actually run,
+still apply. In a gateway chat, approve the request on the card or in the
+dashboard. The waiting command verifies and consumes that decision once,
+then continues automatically. Rejection or timeout stops the request.
+If the process stops while waiting, start a fresh request after restart.
+After authorization, the log follows the steps actually run,
 including backup, code changes, dependencies, and restart scheduling.
 
 Telegram edits one message and shows elapsed time during long steps.
@@ -120,6 +124,8 @@ attempts. A scheduled restart alone does not confirm a healthy update.
    authorize a login you started. Never forward the code.
 3. Wait for **✅ Connected**, tap **🤖 Select Model**, then **⭐ Set default**
    for the model you want. The default is shared across channels and tasks.
+   Wait for the **Default model** reply before sending a prompt. Check
+   `/model status` if a switch fails. The previous default stays active.
    Only connect a personal installation with trusted users.
 4. Use **📊 Check Usage** or `/chatgpt usage` for reported Codex limits.
    Use `/chatgpt status`, `/chatgpt models`, `/chatgpt cancel` or
@@ -137,6 +143,16 @@ Slack IMs and verified Discord DMs with bot delivery. Use the matching
 `LEO_<CHANNEL>_OWNER_ID` for multiple allowed senders. Other channels can
 use the selected model. Run gateway and worker as the same OS user with
 the same LEO data directory. No public redirect endpoint is required.
+
+**Upgrading a split installation** — Stop the old services and check for
+leftover LEO processes from the same installation before starting the new
+version. Older processes do not participate in the new database locks.
+Use one standalone `leo serve`, or one `leo gateway run` and one
+`leo serve --worker` with the same database. Use `serve --no-inbound` for
+an additional dashboard. Upgrade both sides together. The gateway rejects
+claims from workers missing the current command protocol before leasing a turn.
+For parallel chats, set worker `--concurrency` instead of starting extra
+workers against the same database.
 
 This uses [Codex device authentication](https://learn.chatgpt.com/docs/auth)
 and a pinned Codex app-server binary on supported x64 and ARM64 systems.

@@ -86,6 +86,22 @@ async def _account_session(data, timeout=30):
         raise PlanError("⏳ Another process is managing this connection. Try again shortly.") from None
 
 
+async def ensure_device_model(data, slug):
+    """Repair a missing catalog only from this worker's own signed-in Codex."""
+    from ..codex_device import catalog
+
+    if slug in catalog(data):
+        return True
+    if not (home(data) / "auth.json").is_file():
+        return False
+    try:
+        async with _account_session(data) as client:
+            account = (await client.rpc("account/read", refreshToken=False)).get("account") or {}
+            return account.get("type") == "chatgpt" and slug in await client.models(data)
+    except (PlanError, OSError, ValueError, KeyError):
+        return False
+
+
 async def _login(data, send, erase, attempt):
     message_id = None
     try:

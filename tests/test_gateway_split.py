@@ -142,7 +142,7 @@ def _client(api, token: str = "t0ken") -> httpx.AsyncClient:
     return httpx.AsyncClient(
         transport=httpx.ASGITransport(app=api),
         base_url="http://gateway",
-        headers={"Authorization": f"Bearer {token}"},
+        headers={"X-LEO-Commands": "1", "Authorization": f"Bearer {token}"},
     )
 
 
@@ -1091,3 +1091,17 @@ async def test_progress_rejects_stale_worker_unknown_stage_and_untrusted_target(
         await store.complete(aid)
         assert (await client.post("/v1/progress", json=packet)).status_code == 409
     assert len(adapter.sent) == 1 and adapter.sent[0][0] == "42"
+
+
+async def test_old_worker_cannot_take_a_turn_from_current_worker():
+    from leo.gateway.worker import GatewayClient
+
+    store = GatewayStore()
+    admission_id, _ = await store.admit(channel="telegram", subject="100000001", payload=payload())
+    async with _client(_api(store)) as client:
+        del client.headers["X-LEO-Commands"]
+        refused = await client.post("/v1/claim", json={"worker": "old"})
+        assert refused.status_code == 409
+        worker = GatewayClient("http://gateway", "t0ken", client=client)
+        claimed = await worker.claim("current", wait_seconds=0)
+        assert claimed["admission_id"] == admission_id

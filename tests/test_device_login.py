@@ -247,3 +247,42 @@ async def test_telegram_device_code_markdown_payload(setup, monkeypatch):
         assert payload["reply_markup"]["inline_keyboard"][0][0]["url"] == runtime.link
     finally:
         await login.handle(settings, adapter, "telegram", "123", "123", "/chatgpt cancel")
+
+
+async def test_worker_rebuilds_missing_device_catalog_and_routes_exact_model(setup, monkeypatch):
+    settings, _, runtime = setup
+    router = ModelRouter(settings)
+    app = SimpleNamespace(settings=settings, router=router)
+    runtime.connected = True
+    root = device.home(settings.paths.data)
+    root.mkdir(parents=True, exist_ok=True)
+    (root / "auth.json").touch()
+    slug = "gpt-6.1-sol"
+    original = runtime.rpc
+
+    async def rpc(method, **kwargs):
+        if method == "model/list":
+            return {"data": [{"model": slug}]}
+        return await original(method, **kwargs)
+
+    monkeypatch.setattr(runtime, "rpc", rpc)
+    result = await create_registry().dispatch("/model leo-codex-" + slug, app=app, surface="chat",
+                                               principal="chat", channel="telegram")
+    assert result.success and Settings.load().models.default == "leo-codex-" + slug
+    await runtime.events.put(("item/completed", {"item": {"type": "agentMessage", "text": "hello"}}))
+    await runtime.events.put(("turn/completed", {"turn": {"id": "run", "status": "completed"}}))
+    await router.complete(ModelRequest(messages=[{"role": "user", "content": "hello"}]))
+    assert next(args for method, args in runtime.calls if method == "thread/start")["model"] == slug
+    await router.aclose()
+
+
+async def test_unavailable_device_selection_reports_unchanged_default(setup):
+    settings, _, runtime = setup
+    router = ModelRouter(settings)
+    app = SimpleNamespace(settings=settings, router=router)
+    result = await create_registry().dispatch("/model leo-codex-missing", app=app, surface="chat",
+                                               principal="chat", channel="telegram")
+    assert not result.success and "Default remains mock" in result.message
+    assert settings.models.default == Settings.load().models.default == "mock"
+    assert not runtime.calls
+    await router.aclose()

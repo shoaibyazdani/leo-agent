@@ -60,6 +60,8 @@ WORKER_IDLE_SLICE = 0.5
 # same card protocol and a channel with native inbound identity + terminal
 # rewrite. An older gateway advertises nothing: it receives no card at all.
 APPROVAL_RPC_PROTOCOL = APPROVAL_CARD_PROTOCOL_VERSION
+# Bump when older workers must no longer handle incoming commands.
+COMMAND_PROTOCOL = "1"
 
 # A tap is handled in the gateway process, so it already rewrites its own card.
 # Marking it here prevents the worker's later lease-settle rewrite from editing
@@ -327,8 +329,12 @@ def create_api(
 
     @api.post("/v1/claim")
     async def claim(request: ClaimRequest,
+                    x_leo_commands: str | None = Header(default=None),
                     authorization: str | None = Header(default=None)) -> dict[str, Any]:
         await auth(authorization)
+        if x_leo_commands != COMMAND_PROTOCOL:
+            _LOG.warning("Incompatible worker refused before claim. Update and restart the worker.")
+            raise HTTPException(409, "Command protocol mismatch. Update and restart the worker.")
         deadline = asyncio.get_running_loop().time() + request.wait_seconds
         while True:
             admission = await store.claim(request.worker, request.lease_seconds)

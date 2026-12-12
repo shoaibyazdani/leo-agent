@@ -21,6 +21,7 @@ Design rules (mirrored from the LEO contracts module):
 
 from __future__ import annotations
 
+import asyncio
 import difflib
 import re
 import shlex
@@ -30,7 +31,7 @@ from typing import Any, Awaitable, Callable, Iterable, Mapping, Sequence
 
 from pydantic import BaseModel, Field
 
-from ..contracts import RiskLevel
+from ..contracts import RiskLevel, current_turn_context
 from ..security import ApprovalRequired
 
 ALL_SURFACES: frozenset[str] = frozenset({"chat", "cli", "api", "gateway", "desktop"})
@@ -363,6 +364,37 @@ def parse(text: str) -> ParsedCommand | None:
     return parsed
 
 
+async def _wait_for_update_decision(approval_id: str, security: Any) -> str:
+    """Read the button decision from the shared DB, including in split mode."""
+    from .. import db
+    from ..update.progress import stage
+
+    turn = current_turn_context()
+    delivered = False
+    if turn and turn.channel == "telegram" and turn.target:
+        # The notifier records delivery before authorize returns. A fallback
+        # operator DM must not leave the requesting chat without feedback.
+        delivered = await db.fetchone(
+            "SELECT 1 FROM approvals WHERE id=? AND json_extract(metadata, '$.delivered_channel')='telegram' "
+            "AND json_extract(metadata, '$.delivered_target')=?",
+            (approval_id, str(turn.target)),
+        )
+    if not delivered:
+        stage("approval")
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + max(0, security.approval_timeout_seconds)
+    while True:
+        remaining = deadline - loop.time()
+        if remaining <= 0:
+            return "timed out"
+        row = await db.fetchone("SELECT status FROM approvals WHERE id=?", (approval_id,))
+        if not row:
+            return "missing"
+        if row["status"] != "pending":
+            return str(row["status"])
+        await asyncio.sleep(min(remaining, max(0.05, security.approval_poll_seconds)))
+
+
 class CommandRegistry:
     """Mutable registry plus the single dispatch path used by every surface."""
 
@@ -607,18 +639,51 @@ class CommandRegistry:
         if permissions is not None and hasattr(permissions, "authorize"):
             try:
                 risk = spec.risk
+                apply = False
                 if spec.name == "update":
+                    from .builtins import _update_action
+
+                    update = _update_action(context)
+                    apply = update.action == "apply" and not update.unknown
                     # Only exact read-only forms qualify. Every install, rollback
                     # and channel change retains the registered high risk.
                     if context.argv in ([], ["check"]):
                         risk = RiskLevel.LOW
                     if surface == "api" and meta.get("update_target"):
                         arguments["update_target"] = meta["update_target"]
-                decision = await permissions.authorize(
-                    context.actor, spec.action, resource, risk,
-                    approval_id=context.approval_id, arguments=arguments,
-                    command=spec.name, surface=context.surface, channel=context.channel,
-                )
+                async def authorize():
+                    return await permissions.authorize(
+                        context.actor, spec.action, resource, risk,
+                        approval_id=context.approval_id, arguments=arguments,
+                        **({"command_preview": "/update apply"} if apply and context.argv == ["apply"] else {}),
+                        command=spec.name, surface=context.surface, channel=context.channel,
+                    )
+
+                decision = await authorize()
+                turn = current_turn_context()
+                if (apply and decision.requires_approval and decision.approval_id
+                        and not context.approval_id and surface == "chat"
+                        and turn and turn.source == "gateway" and turn.channel == channel):
+                    context.approval_id = decision.approval_id
+                    status = await _wait_for_update_decision(context.approval_id, app.settings.security)
+                    if status != "approved":
+                        return finish(CommandResult.denied(
+                            spec.name, f"Update stopped. Approval {status}. Nothing was installed.",
+                            approval_id=context.approval_id,
+                        ))
+                    # Recheck the exact original arguments, actor, channel and
+                    # conversation. A tap alone never authorizes an install.
+                    decision = await authorize()
+                if apply and context.approval_id and decision.allowed:
+                    from ..update.progress import stage
+
+                    if (not decision.verified_approval or decision.approval_id != context.approval_id
+                            or not await permissions.consume_approval(context.approval_id)):
+                        return finish(CommandResult.denied(
+                            spec.name, "Update stopped. Approval is invalid or already used.",
+                            approval_id=context.approval_id,
+                        ))
+                    stage("approved")
             except PermissionError as exc:
                 return finish(CommandResult.denied(spec.name, str(exc)))
             if getattr(decision, "requires_approval", False):

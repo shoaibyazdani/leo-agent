@@ -116,7 +116,7 @@ async def test_a_session_token_can_work_the_queue():
         claimed = await anonymous.post(
             "/v1/claim",
             json={"worker": "w1", "lease_seconds": 30},
-            headers={"Authorization": f"Bearer {worker_token}"},
+            headers={"X-LEO-Commands": "1", "Authorization": f"Bearer {worker_token}"},
         )
         assert claimed.status_code == 200
         admission = claimed.json()["admission"]

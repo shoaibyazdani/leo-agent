@@ -938,3 +938,95 @@ async def test_telegram_update_in_reply_uses_one_card_and_ignores_quote(app, mon
     assert adapter.edit_message_text.await_args.args[:2] == ("123", "55")
     assert "Approval required" not in adapter.edit_message_text.await_args.args[2]
     assert "Unknown /update" not in adapter.edit_message_text.await_args.args[2]
+
+
+@pytest.mark.parametrize("split", [False, True])
+@pytest.mark.parametrize("choice,terminal", [("approve", "consumed"), ("reject", "denied")])
+async def test_telegram_update_apply_waits_for_button_and_runs_once(app, monkeypatch, choice, terminal, split):
+    import asyncio
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from leo.commands import builtins
+    from leo.config import ChannelPolicyConfig
+    from leo.gateway.callbacks import handle_tap
+    from leo.security.approval_buttons import build_callback_data
+    from leo.security.permissions import PermissionManagerImpl
+
+    app.settings.security.approval_poll_seconds = 0.05
+    app.settings.channels.policies["telegram"] = ChannelPolicyConfig(allow=["123"])
+    adapter = SimpleNamespace(send=AsyncMock(return_value={"success": True, "message_id": "55"}),
+                              edit_message_text=AsyncMock(return_value=True), answer_callback_query=AsyncMock())
+    app.gateway.adapters["telegram"] = adapter
+    monkeypatch.setenv("LEO_DB_PATH", str(db.get_db_path()))
+    monkeypatch.delenv("LEO_NO_NOTIFY", raising=False)
+    notify = app.settings.security.notify
+    notify.enabled, notify.channel, notify.target = True, "telegram", "123"
+    assert app.approval_notifier.start()
+    install = AsyncMock(return_value=builtins.CommandResult.ok("update", "installation started"))
+    monkeypatch.setattr(builtins, "_update_apply", install)
+    async with asyncio.timeout(5):
+        task = asyncio.create_task(app._gateway_reply({
+            "channel": "telegram", "text": "/update apply", "sender_id": "123",
+            "reply_target": "123", "conversation_id": "conv_install",
+        }))
+        try:
+            while not (row := await db.fetchone("SELECT id FROM approvals WHERE action='slash.update'")):
+                await asyncio.sleep(0.01)
+            while not adapter.send.await_count:
+                await asyncio.sleep(0.01)
+            await asyncio.sleep(0.1)
+            install.assert_not_awaited()
+            assert not task.done()
+            adapter.send.assert_awaited_once()
+            card = adapter.send.await_args
+            assert "🐶 Update LEO?" in card.args[1]
+            assert row["id"] not in card.args[1] and "CLI" not in card.args[1]
+            assert len(card.kwargs["reply_markup"]["inline_keyboard"][0]) == 2
+            button = {"callback_id": "cb", "data": build_callback_data("tool", choice, row["id"]),
+                      "sender_id": "123", "chat_id": "123", "message_id": "71"}
+            if split:
+                tap = await handle_tap(
+                    "telegram", button, settings=app.settings,
+                    permissions=PermissionManagerImpl(app.settings), adapters={"telegram": adapter},
+                )
+                assert tap["ok"]
+            else:
+                await app.handle_channel_callback("telegram", button)
+            await task
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+    rows = await db.fetchall("SELECT status FROM approvals WHERE action='slash.update'")
+    assert [r["status"] for r in rows] == [terminal]
+    edits = str(adapter.edit_message_text.await_args_list)
+    assert "Waiting for approval" not in edits
+    assert row["id"] not in edits and "--approval" not in edits
+    assert ("✅ Update approved" if choice == "approve" else "❌ Update cancelled") in edits
+    if choice == "approve":
+        install.assert_awaited_once()
+        assert "installation started" in edits
+        retry = await app.commands.dispatch("/update apply --approval " + row["id"], app=app,
+                                            principal="chat", surface="chat", channel="telegram",
+                                            conversation_id="conv_install")
+        assert not retry.success
+        install.assert_awaited_once()
+    else:
+        install.assert_not_awaited()
+        assert "Update stopped" in str(adapter.send.await_args_list)
+
+
+async def test_gateway_update_timeout_never_installs(app, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from leo.commands import builtins
+    from leo.contracts import turn_context
+
+    app.settings.security.approval_timeout_seconds = 0
+    install = AsyncMock()
+    monkeypatch.setattr(builtins, "_update_apply", install)
+    with turn_context(TurnContext(principal="123", channel="telegram", source="gateway")):
+        result = await app.commands.dispatch("/update apply", app=app, surface="chat",
+                                             principal="chat", channel="telegram", conversation_id="test")
+    assert not result.success and "timed out" in result.message
+    install.assert_not_awaited()

@@ -494,6 +494,14 @@ async def chatgpt_command(ctx: CommandContext) -> CommandResult:
 async def model_command(ctx: CommandContext) -> CommandResult:
     app = ctx.app
     router = getattr(app, "router", None)
+    from ..codex_device import PREFIX
+    from ..gateway.device_login import ensure_device_model
+
+    sub = ctx.argv[0].lower() if ctx.argv else "list"
+    device = sub.startswith(PREFIX)
+    if device:
+        slug = sub[len(PREFIX):]
+        available = await ensure_device_model(app.settings.paths.data.resolve(), slug)
     # A separate UI or CLI process can add or revoke the host grant.
     if callable(getattr(router, "reload_chatgpt", None)):
         await router.reload_chatgpt()
@@ -501,7 +509,18 @@ async def model_command(ctx: CommandContext) -> CommandResult:
     status = reported() if callable(reported) else app.settings.model_status()
     providers = app.settings.models.providers
     current = app.settings.models.default
-    sub = ctx.argv[0].lower() if ctx.argv else "list"
+    if device:
+        from ..models.codex_device import CodexProvider
+
+        route = getattr(router, "providers", {}).get(sub)
+        if (not available or not isinstance(route, CodexProvider) or route.model != slug
+                or getattr(providers.get(sub), "kind", None) != "chatgpt-device"):
+            return CommandResult.error(
+                "model", f"⚠️ Could not switch to {sub}. Default remains {current}. "
+                "Check /chatgpt status and /chatgpt models. If connected, restart the gateway "
+                "and worker with the same user and data directory.",
+                code="device_model_unavailable",
+            )
     if sub == "list":
         page = 0
         if len(ctx.argv) > 1:

@@ -397,7 +397,8 @@ async def handle_tap(
             decision_obj = await permissions.resolve_approval(
                 approval_id, approved, resolver=actor
             )
-            result = {"success": bool(decision_obj.allowed), "error": decision_obj.reason}
+            # A recorded rejection is a successful tap with allowed=False.
+            result = {"success": decision_obj.allowed == approved, "error": decision_obj.reason}
     except Exception as exc:  # noqa: BLE001 - a tap must never crash the poller
         await reply(f"Could not resolve: {type(exc).__name__}")
         _LOG.warning("approval tap failed", extra={
@@ -406,7 +407,8 @@ async def handle_tap(
 
     ok = bool(result.get("success"))
     verdict = "approved" if approved else "rejected"
-    note = f"{verdict}: {approval_id}"
+    update = channel == "telegram" and row["action"] == "slash.update"
+    note = f"Update request {verdict}" if update else f"{verdict}: {approval_id}"
     if granted:
         note += f" · {grant_label}"
     await reply(note if ok else f"Failed: {result.get('error') or 'unknown error'}")
@@ -418,6 +420,8 @@ async def handle_tap(
         ("✅ " + verdict) if ok else "⚠️ could not resolve",
         note if not ok else "",
     ]))
+    if update:
+        text = ("✅ Update approved" if approved else "❌ Update cancelled") if ok else "⚠️ Could not record your decision."
     if chat_id and message_id and hasattr(adapter, "edit_message_text"):
         await adapter.edit_message_text(chat_id, message_id, text, {"inline_keyboard": []})
     _LOG.info("approval tap resolved", extra={
@@ -614,11 +618,11 @@ async def _model_tap(
         await reply("This process cannot switch models; run /model <name>")
         return {"ok": False, "reason": "no admission path"}
     await admit(f"/model {name}", channel, chat_id or sender_id)
-    await reply(f"Switching to {name}")
+    await reply(f"Model request queued: {name}")
     if chat_id and message_id and hasattr(adapter, "edit_message_text"):
         await adapter.edit_message_text(
             chat_id, message_id,
-            f"\U0001f4e6 Model: {name}\nApplying now — the confirmation follows below.",
+            f"\U0001f4e6 Model: {name}\n⏳ Switch requested. Wait for confirmation before sending a message.",
             {"inline_keyboard": []},
         )
     _LOG.info("model tap relayed", extra={

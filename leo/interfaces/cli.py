@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from typing import Any, Callable, Iterator
 
 import typer
@@ -643,6 +643,29 @@ def tui(conversation: str | None = typer.Option(
     _start_chat(conversation)
 
 
+@contextmanager
+def _service_slot(role: str) -> Iterator[None]:
+    """One owner per DB and role. OS locks release even after a crash."""
+    from pathlib import Path
+
+    from filelock import FileLock, Timeout
+
+    database = Path(os.getenv("LEO_DB_PATH") or _settings().db_path).expanduser().resolve()
+    database.parent.mkdir(parents=True, exist_ok=True)
+    lock = FileLock(f"{database}.{role}.lock")
+    try:
+        lock.acquire(timeout=0)
+    except Timeout:
+        raise typer.BadParameter(
+            f"Another LEO {role} process already owns this database. "
+            "Restart its service or use serve --no-inbound for a separate dashboard."
+        ) from None
+    try:
+        yield
+    finally:
+        lock.release()
+
+
 @cli.command()
 def serve(
     host: str | None = None,
@@ -674,8 +697,9 @@ def serve(
         effective_concurrency = (
             concurrency if concurrency is not None else _settings().server.concurrency
         )
-        _serve_worker(gateway_url or os.getenv("LEO_GATEWAY_URL"), once=once,
-                      concurrency=effective_concurrency, turn_max_seconds=turn_max_seconds)
+        with _service_slot("worker"):
+            _serve_worker(gateway_url or os.getenv("LEO_GATEWAY_URL"), once=once,
+                          concurrency=effective_concurrency, turn_max_seconds=turn_max_seconds)
         return
 
     settings = _settings()
@@ -692,12 +716,20 @@ def serve(
     if no_inbound:
         # uvicorn imports the module-level app, so the switch travels by env.
         os.environ["LEO_DISABLE_INBOUND"] = "1"
-    uvicorn.run(
-        "leo.interfaces.api:api",
-        host=effective_host,
-        port=effective_port,
-        log_level="info",
-    )
+    disabled = os.getenv("LEO_DISABLE_INBOUND", "").strip().lower() in {"1", "true", "yes", "on"}
+    with ExitStack() as stack:
+        if disabled:
+            stack.enter_context(_service_slot("dashboard"))
+        else:
+            # Standalone serve owns both polling and command execution.
+            stack.enter_context(_service_slot("inbound"))
+            stack.enter_context(_service_slot("worker"))
+        uvicorn.run(
+            "leo.interfaces.api:api",
+            host=effective_host,
+            port=effective_port,
+            log_level="info",
+        )
 
 
 def _serve_worker(url: str | None, *, once: bool = False,
@@ -734,7 +766,8 @@ def gateway_run(
     _require_loopback(host)
     from ..gateway.server import run_gateway
 
-    run_gateway(host=host, port=port)
+    with _service_slot("inbound"):
+        run_gateway(host=host, port=port)
 
 
 @gateway_app.command("attach")
