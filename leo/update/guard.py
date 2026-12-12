@@ -42,6 +42,92 @@ class UpdateRefused(RuntimeError):
         self.data = dict(data or {})
 
 
+# One porcelain entry: a two-letter status and the path it names.
+MAX_NAMED_FILES = 8
+
+
+@dataclass(frozen=True)
+class WorkingTree:
+    """A parsed ``git status --porcelain`` view.
+
+    ``tracked`` is real local work an update could overwrite (modified, staged,
+    deleted, renamed...). ``untracked`` and ``ignored`` are files git does not
+    manage: a fast-forward only touches them when an incoming tracked file has
+    the same path, which :func:`untracked_collisions` decides.
+    """
+
+    tracked: tuple[tuple[str, str], ...] = ()
+    untracked: tuple[str, ...] = ()
+    ignored: tuple[str, ...] = ()
+
+    @property
+    def clean(self) -> bool:
+        return not self.tracked and not self.untracked
+
+    def tracked_names(self) -> tuple[str, ...]:
+        return tuple(path for _status, path in self.tracked)
+
+
+def parse_status(output: str) -> WorkingTree:
+    """Split porcelain v1 output into tracked changes, untracked and ignored.
+
+    A rename entry (``R  old -> new``) is judged by its destination, the path
+    that exists now. Quoted paths (git escapes unusual names) keep their
+    escaped form: this decides blocking, and the exact bytes are still what git
+    itself reports.
+    """
+    tracked: list[tuple[str, str]] = []
+    untracked: list[str] = []
+    ignored: list[str] = []
+    for line in str(output or "").splitlines():
+        if len(line) < 4:
+            continue
+        code, path = line[:2], line[3:].strip()
+        if " -> " in path:
+            path = path.split(" -> ", 1)[1].strip()
+        if code == "??":
+            untracked.append(path)
+        elif code == "!!":
+            ignored.append(path)
+        else:
+            tracked.append((code.strip() or code, path))
+    return WorkingTree(tuple(tracked), tuple(untracked), tuple(ignored))
+
+
+def untracked_collisions(
+    untracked: tuple[str, ...], incoming: tuple[str, ...]
+) -> tuple[str, ...]:
+    """Untracked paths a fast-forward would refuse to write over.
+
+    Git only objects on a real overlap: an incoming file at the exact untracked
+    path, an incoming file inside an untracked directory, or an incoming
+    directory where an untracked file of that name already sits. Junk beside
+    the incoming files is not in the way and must not block an update.
+    """
+    hits: list[str] = []
+    incoming_set = set(incoming)
+    for raw in untracked:
+        path = raw.rstrip("/")
+        if not path:
+            continue
+        if raw.endswith("/"):
+            prefix = path + "/"
+            if any(name.startswith(prefix) for name in incoming_set):
+                hits.append(raw)
+            continue
+        if path in incoming_set or any(
+            name.startswith(path + "/") for name in incoming_set
+        ):
+            hits.append(raw)
+    return tuple(hits)
+
+
+def _names(paths: tuple[str, ...]) -> str:
+    shown = ", ".join(paths[:MAX_NAMED_FILES])
+    more = f" (+{len(paths) - MAX_NAMED_FILES} more)" if len(paths) > MAX_NAMED_FILES else ""
+    return shown + more
+
+
 @dataclass(frozen=True)
 class UpdateTarget:
     """A resolved, safe fast-forward from ``head`` to ``target``."""
@@ -58,6 +144,12 @@ class UpdateTarget:
     # Set when the move follows a named release channel (stable/dev/extended/
     # explicit ref) instead of the checked-out branch's own upstream.
     channel: str | None = None
+    # Local state the guard saw. Untracked files that the incoming commits do
+    # not touch are reported, never blocking; colliding or tracked work is only
+    # recorded when the caller asked for it to be parked (``allow_local_changes``).
+    untracked: tuple[str, ...] = ()
+    tracked_changes: tuple[tuple[str, str], ...] = ()
+    untracked_collisions: tuple[str, ...] = ()
 
     @property
     def head_short(self) -> str:
@@ -82,6 +174,9 @@ class UpdateTarget:
             "head": self.head_short,
             "target": self.target_short,
             "deps_moved": self.deps_moved,
+            "untracked": len(self.untracked),
+            "tracked_changes": len(self.tracked_changes),
+            "untracked_collisions": list(self.untracked_collisions),
         }
 
 
@@ -92,6 +187,8 @@ def plan_update(
     target_ref: str | None = None,
     channel: str | None = None,
     offline: bool = False,
+    allow_local_changes: bool = False,
+    allow_feature_branch: bool = False,
 ) -> UpdateTarget:
     """Resolve and validate the move, or raise :class:`UpdateRefused`.
 
@@ -102,7 +199,9 @@ def plan_update(
     and verified, instead of the checked-out branch's upstream; ``channel`` is
     carried into the report so a receipt can explain which promise was
     followed. ``offline`` skips the fetch (the last fetched state is judged),
-    never the ancestry or working-tree checks.
+    never the ancestry or working-tree checks. ``allow_local_changes`` records
+    local work on the returned target instead of refusing, so a caller that
+    will park it (stash) can still compute the incoming file list.
     """
     root = Path(root)
     if not (root / ".git").exists():
@@ -126,15 +225,7 @@ def plan_update(
             f"Cannot read the working tree: {dirty[:160]}",
             data={"root": str(root), "branch": branch},
         )
-    if dirty:
-        raise UpdateRefused(
-            f"{len(dirty.splitlines())} uncommitted change(s) in {root}. Commit or stash "
-            "them first - an update must never overwrite local work.",
-            data={
-                "root": str(root), "branch": branch,
-                "dirty_files": len(dirty.splitlines()),
-            },
-        )
+    tree = parse_status(dirty)
 
     if target_ref is None:
         # Fetch is also the remote check: a missing/unreachable origin fails here.
@@ -166,6 +257,19 @@ def plan_update(
                 )
 
     stage("compare")
+    if not allow_feature_branch and branch != "main" and remote_branch(remote_ref) == "main":
+        # The stable/dev channel resolved origin/main while this checkout is a
+        # feature branch. Fast-forwarding it would silently turn the feature
+        # branch into main's merge commit and abandon its own history.
+        raise UpdateRefused(
+            f"This checkout is on branch {branch!r}, but the update target is "
+            f"{remote_ref}. Switch to main first ('git switch main'), or re-run "
+            "/update --switch-main to let LEO do it.",
+            data={
+                "root": str(root), "branch": branch, "ref": remote_ref,
+                "channel": channel, "needs_switch_main": True,
+            },
+        )
     code, target = git("rev-parse", remote_ref, cwd=root)
     target = target.strip()
     if code != 0 or not target:
@@ -226,8 +330,37 @@ def plan_update(
         changed_files = tuple(line for line in changed.splitlines() if line.strip())
 
     deps_moved = any(name in DEPENDENCY_FILES for name in changed_files)
+    collisions = untracked_collisions(tree.untracked, changed_files)
+    if not allow_local_changes:
+        # Tracked changes are real work a fast-forward could overwrite. An
+        # untracked file only blocks when an incoming tracked file takes its
+        # path - test artifacts and notes beside the update are not in the way.
+        if tree.tracked:
+            raise UpdateRefused(
+                f"{len(tree.tracked)} tracked file(s) modified in {root}: "
+                f"{_names(tree.tracked_names())}. An update must never overwrite "
+                "local work. Commit them, or re-run /update --stash to park them "
+                "and restore them after the update.",
+                data={
+                    "root": str(root), "branch": branch, "ref": remote_ref,
+                    "tracked_files": len(tree.tracked),
+                    "files": list(tree.tracked_names()),
+                },
+            )
+        if collisions:
+            raise UpdateRefused(
+                f"{len(collisions)} untracked path(s) would be overwritten by this "
+                f"update: {_names(collisions)}. Rename or remove them, or re-run "
+                "/update --stash to move them to a park directory first.",
+                data={
+                    "root": str(root), "branch": branch, "ref": remote_ref,
+                    "untracked_collisions": list(collisions),
+                },
+            )
     return UpdateTarget(
         root=root, branch=branch, head=head, target=target, behind=behind,
         commits=commits, changed_files=changed_files, deps_moved=deps_moved,
         remote_ref=remote_ref, channel=channel,
+        untracked=tree.untracked, tracked_changes=tree.tracked,
+        untracked_collisions=collisions,
     )

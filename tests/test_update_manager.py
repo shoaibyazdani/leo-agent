@@ -260,7 +260,8 @@ def test_guard_keeps_other_refusals_and_accepts_fast_forward(root):
 
     with pytest.raises(UpdateRefused) as dirty:
         plan_update(root, _git_map({("status", "--porcelain"): (0, " M x.py")}))
-    assert "uncommitted change" in str(dirty.value)
+    assert "tracked file" in str(dirty.value)
+    assert "x.py" in str(dirty.value)
 
     with pytest.raises(UpdateRefused) as remote:
         plan_update(root, _git_map({("fetch", "--quiet", "origin", "main"): (1, "no remote")}))
@@ -548,3 +549,121 @@ def test_desktop_build_failure_stops_restart(root, home, monkeypatch):
     assert [args[1] for args in calls] == ["ci", "run"]
     assert report.updated and not report.ok and not report.data["restarted"]
     assert ReceiptStore(home).latest().outcome == "failed"
+
+
+# ---------------------------------------------------------------------------
+# guard: tracked work vs untracked junk
+
+
+def test_guard_lets_untracked_junk_through(root):
+    target = plan_update(root, _git_map({
+        ("status", "--porcelain"): (0, "?? notes.md\n?? tmp/\n?? .pytest_feed.txt\n"),
+        ("rev-list", "--count", "HEAD..origin/main"): (0, "1"),
+        ("diff", "--name-only", "HEAD..origin/main"): (0, "leo/x.py"),
+    }))
+
+    assert target.behind == 1
+    assert target.untracked == ("notes.md", "tmp/", ".pytest_feed.txt")
+    assert target.untracked_collisions == ()
+
+
+def test_guard_refuses_only_untracked_paths_the_update_would_overwrite(root):
+    with pytest.raises(UpdateRefused) as refused:
+        plan_update(root, _git_map({
+            ("status", "--porcelain"): (0, "?? leo/new.py\n?? notes.md\n"),
+            ("rev-list", "--count", "HEAD..origin/main"): (0, "1"),
+            ("diff", "--name-only", "HEAD..origin/main"): (0, "leo/new.py"),
+        }))
+
+    assert "untracked path" in str(refused.value)
+    assert "leo/new.py" in str(refused.value)
+    assert "notes.md" not in str(refused.value)
+
+
+def test_guard_records_local_changes_when_the_caller_will_park_them(root):
+    target = plan_update(root, _git_map({
+        ("status", "--porcelain"): (0, " M leo/x.py\n?? leo/incoming.py\n"),
+        ("rev-list", "--count", "HEAD..origin/main"): (0, "1"),
+        ("diff", "--name-only", "HEAD..origin/main"): (0, "leo/incoming.py"),
+    }), allow_local_changes=True)
+
+    assert target.tracked_changes == (("M", "leo/x.py"),)
+    assert target.untracked_collisions == ("leo/incoming.py",)
+
+
+def test_guard_refuses_to_fast_forward_a_feature_branch_to_main(root):
+    with pytest.raises(UpdateRefused) as refused:
+        plan_update(root, _git_map({
+            ("rev-parse", "--abbrev-ref", "HEAD"): (0, "feat/my-work"),
+        }), target_ref="origin/main")
+
+    assert "--switch-main" in str(refused.value)
+    assert refused.value.data["needs_switch_main"] is True
+
+
+# ---------------------------------------------------------------------------
+# manager.apply: parking and branch switching
+
+
+def test_apply_stash_parks_local_work_and_restores_it(root, home):
+    calls: list[tuple[str, ...]] = []
+    state = {"status": " M leo/x.py", "stash": False}
+    base = _git_map({
+        ("rev-list", "--count", "HEAD..origin/main"): (0, "1"),
+        ("log", "--oneline", "-n", "8", "HEAD..origin/main"): (0, "one"),
+        ("diff", "--name-only", "HEAD..origin/main"): (0, "leo/y.py"),
+    })
+
+    def git(*args, cwd):
+        calls.append(args)
+        if args == ("status", "--porcelain"):
+            return (0, state["status"])
+        if args[:2] == ("stash", "push"):
+            state["status"] = ""
+            state["stash"] = True
+            return (0, "Saved working directory and index state")
+        if args[:2] == ("stash", "apply"):
+            return (0, "")
+        if args[:2] == ("stash", "drop"):
+            state["stash"] = False
+            return (0, "")
+        return base(*args, cwd=cwd)
+
+    manager = UpdateManager(_deps(
+        root, home, git,
+        spawn_restart=lambda units, delay: True,
+        restart_targets=lambda: (["leo-brain.service"], "test"),
+        which=lambda name: "/usr/bin/systemctl",
+        popen=lambda argv, **kwargs: _Process(4242),
+    ))
+
+    report = manager.apply(no_snapshot=True, stash=True)
+
+    assert report.data["updated"] is True
+    assert report.data["parked"]["stash"].startswith("leo-update-autostash-")
+    assert ("stash", "push", "-m", report.data["parked"]["stash"]) in calls
+    assert ("stash", "apply") in calls and ("stash", "drop") in calls
+    assert state["stash"] is False
+    receipt = ReceiptStore(home).latest()
+    assert receipt.data["parked"]["stash"] == report.data["parked"]["stash"]
+
+
+def test_apply_switch_main_moves_a_feature_checkout(root, home):
+    calls: list[tuple[str, ...]] = []
+    state = {"branch": "feat/update-check-and-apply-default"}
+    base = _git_map({("rev-list", "--count", "HEAD..origin/main"): (0, "0")})
+
+    def git(*args, cwd):
+        calls.append(args)
+        if args == ("rev-parse", "--abbrev-ref", "HEAD"):
+            return (0, state["branch"])
+        if args == ("switch", "main"):
+            state["branch"] = "main"
+            return (0, "Switched to branch 'main'")
+        return base(*args, cwd=cwd)
+
+    report = UpdateManager(_deps(root, home, git)).apply(switch_main=True)
+
+    assert report.ok is True
+    assert ("switch", "main") in calls
+    assert report.data["switched_from"] == "feat/update-check-and-apply-default"

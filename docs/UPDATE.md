@@ -51,10 +51,26 @@ provided approval ID.
 
 ## The update pipeline
 
-LEO checks the configured channel, requires a clean checkout and a fast-forward,
-takes a database snapshot and records an update receipt. After moving the code
-it refreshes dependencies as needed. On supported systemd installations, a
-detached supervisor verifies the restart and can roll back a failed update.
+LEO checks the configured channel, requires a conflict-free checkout and a
+fast-forward, takes a database snapshot and records an update receipt. After
+moving the code it refreshes dependencies as needed. On supported systemd
+installations, a detached supervisor verifies the restart and can roll back a
+failed update.
+
+### Local changes and untracked files
+
+Tracked modifications are real local work and still block an update: commit
+them, or run `/update --stash`, which parks them in a named git stash
+(`leo-update-autostash-<timestamp>`) and restores it after the fast-forward.
+Untracked files never block unless an incoming tracked file would take the same
+path; those are named in the refusal, and `/update --stash` moves them to
+`<LEO_HOME>/update-parked/<timestamp>/` instead - nothing is deleted. If the
+stash cannot be restored cleanly, the update stops before restarting LEO and
+the receipt names the stash.
+
+A checkout on a feature branch is refused when the target is `origin/main`:
+fast-forwarding there would move the feature branch onto main's merge commit.
+`/update --switch-main` switches a clean checkout to `main` first.
 
 The restart is a detached child: it sleeps (`LEO_RESTART_DELAY_SECONDS`,
 default 3) so the reply is delivered first, then runs `systemctl restart` on

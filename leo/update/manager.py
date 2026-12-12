@@ -179,7 +179,12 @@ class UpdateManager:
     def check(self) -> UpdateReport:
         """Report available updates without touching the checkout or a receipt."""
         try:
-            target = plan_update(self.root, self.deps.git)
+            # A check is read-only: local changes or a feature branch are
+            # facts to report, never a reason to hide available updates.
+            target = plan_update(
+                self.root, self.deps.git,
+                allow_local_changes=True, allow_feature_branch=True,
+            )
         except UpdateRefused as exc:
             return UpdateReport(False, False, str(exc), {**exc.data, "updated": False})
 
@@ -208,12 +213,18 @@ class UpdateManager:
         target_ref: str | None = None,
         channel: str | None = None,
         offline: bool = False,
+        stash: bool = False,
+        switch_main: bool = False,
     ) -> UpdateReport:
         """Run the guarded pipeline, optionally against a resolved channel ref.
 
         ``target_ref`` is the ref the channel layer verified; ``channel`` is
         only its name, recorded in the receipt so a later reader knows which
         promise was followed. ``offline`` keeps the guard from fetching.
+        ``stash`` parks blocking local work (tracked changes in a git stash,
+        colliding untracked files in a park directory) and restores the stash
+        after the fast-forward. ``switch_main`` moves a clean checkout from a
+        feature branch to ``main`` before the guard runs.
         """
         lock = self._lock()
         try:
@@ -228,10 +239,57 @@ class UpdateManager:
         try:
             return self._apply_locked(
                 no_snapshot=no_snapshot, target_ref=target_ref,
-                channel=channel, offline=offline,
+                channel=channel, offline=offline, stash=stash,
+                switch_main=switch_main,
             )
         finally:
             lock.release()
+
+    def _park_local_changes(
+        self, root: Path, home: Path, target: Any, now: datetime
+    ) -> dict[str, Any]:
+        """Move blocking local work aside before a fast-forward.
+
+        Tracked changes go to a named git stash (restored after the merge),
+        colliding untracked paths to a timestamped park directory outside the
+        checkout. Nothing is deleted: a failed update leaves both intact and
+        the receipt names them.
+        """
+        stamp = now.strftime("%Y%m%d-%H%M%S")
+        parked: dict[str, Any] = {}
+        if target.tracked_changes:
+            label = f"leo-update-autostash-{stamp}"
+            code, out = self.deps.git("stash", "push", "-m", label, cwd=root)
+            if code != 0:
+                first = (out or "git stash failed").splitlines()[0][:160]
+                return {
+                    "error": "Update refused: could not stash local changes "
+                    f"({first}). Nothing was changed."
+                }
+            parked["stash"] = label
+        if target.untracked_collisions:
+            park_root = Path(home) / "update-parked" / stamp
+            moved: list[str] = []
+            for rel in target.untracked_collisions:
+                source = Path(root) / rel.rstrip("/")
+                destination = park_root / rel.rstrip("/")
+                try:
+                    destination.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.move(str(source), str(destination))
+                except OSError as exc:
+                    return {
+                        "error": (
+                            f"Update refused: could not park untracked {rel!r} "
+                            f"({exc}). Already parked under {park_root}; "
+                            "nothing was merged."
+                        ),
+                        "parked_dir": str(park_root),
+                        "parked": moved,
+                    }
+                moved.append(rel)
+            parked["parked_dir"] = str(park_root)
+            parked["parked"] = moved
+        return parked
 
     def _apply_locked(
         self,
@@ -240,6 +298,8 @@ class UpdateManager:
         target_ref: str | None = None,
         channel: str | None = None,
         offline: bool = False,
+        stash: bool = False,
+        switch_main: bool = False,
     ) -> UpdateReport:
         root, home = self.root, self.home
         now = self._now()
@@ -259,10 +319,24 @@ class UpdateManager:
                 {"updated": False, "receipt_id": previous.id, "running": True},
             )
 
+        switched_from: str | None = None
+        if switch_main:
+            code, before = self.deps.git("rev-parse", "--abbrev-ref", "HEAD", cwd=root)
+            switched_from = before.strip() if code == 0 and before.strip() else None
+            code, out = self.deps.git("switch", "main", cwd=root)
+            if code != 0:
+                first = (out or "git switch failed").splitlines()[0][:160]
+                return UpdateReport(
+                    False, False,
+                    "Update refused: could not switch the checkout to main "
+                    f"({first}). Commit or stash local work first.",
+                    {"updated": False, "switched": False},
+                )
+
         try:
             target = plan_update(
                 root, self.deps.git, target_ref=target_ref,
-                channel=channel, offline=offline,
+                channel=channel, offline=offline, allow_local_changes=stash,
             )
         except UpdateRefused as exc:
             return UpdateReport(False, False, str(exc), {**exc.data, "updated": False})
@@ -271,8 +345,28 @@ class UpdateManager:
             return UpdateReport(
                 True, False,
                 f"Already up to date on {target.label} ({target.head_short}).",
-                {**target.as_data(), "updated": False},
+                {**target.as_data(), "updated": False,
+                 **({"switched_from": switched_from} if switched_from else {})},
             )
+
+        parked: dict[str, Any] = {}
+        if stash and (target.tracked_changes or target.untracked_collisions):
+            parked = self._park_local_changes(root, home, target, now)
+            if parked.get("error"):
+                return UpdateReport(
+                    False, False, str(parked["error"]),
+                    {**parked, "updated": False},
+                )
+            try:
+                # The ref was just fetched; judge the now-clean tree offline.
+                target = plan_update(
+                    root, self.deps.git, target_ref=target_ref,
+                    channel=channel, offline=True,
+                )
+            except UpdateRefused as exc:
+                return UpdateReport(
+                    False, False, str(exc), {**exc.data, **parked, "updated": False}
+                )
 
         receipt = store.create(
             branch=target.branch, from_commit=target.head,
@@ -286,12 +380,20 @@ class UpdateManager:
             f"({target.behind} commit(s) from {target.remote_ref})",
             now=now,
         )
+        if parked:
+            receipt.update(parked=parked)
+        if switched_from:
+            receipt.update(switched_from=switched_from)
         base: dict[str, Any] = {
             "root": str(root), "branch": target.branch, "channel": target.channel,
             "ref": target.remote_ref, "behind": target.behind,
             "commits": list(target.commits), "head": target.target_short,
             "receipt": str(receipt.path), "receipt_id": receipt.id, "updated": False,
         }
+        if parked:
+            base["parked"] = parked
+        if switched_from:
+            base["switched_from"] = switched_from
 
         # -- snapshot --------------------------------------------------------
         snapshot_path: Path | None = None
@@ -337,6 +439,37 @@ class UpdateManager:
                 base,
             )
         receipt.step("merge", "ok", f"fast-forwarded to {target.target_short}", now=now)
+
+        if parked.get("stash"):
+            # Restore the operator's tracked work on top of the new code. Apply
+            # (not pop) first so a conflict leaves the stash intact; a clean
+            # apply is then dropped.
+            code, out = self.deps.git("stash", "apply", cwd=root)
+            if code == 0:
+                self.deps.git("stash", "drop", cwd=root)
+                receipt.step(
+                    "restore", "ok", f"restored {parked['stash']}", now=now
+                )
+            else:
+                # Undo the partial application and stop before any restart: the
+                # merged code is on disk, but the operator's work must be
+                # resolved by a human, not silently dropped into the tree.
+                self.deps.git("checkout", "--", ".", cwd=root)
+                receipt.step(
+                    "restore", "failed",
+                    f"{parked['stash']}: {out.splitlines()[0][:160] if out else 'conflict'}",
+                    now=now,
+                )
+                receipt.finish("failed", now=now)
+                return UpdateReport(
+                    False, True,
+                    f"Code moved to {target.target_short}, but your stashed changes "
+                    f"could not be restored (stash '{parked['stash']}' is intact and "
+                    f"LEO was NOT restarted). Resolve them in {root} with "
+                    "'git stash pop'.",
+                    {**base, "updated": True, "restored": False,
+                     "stash": parked["stash"]},
+                )
 
         # -- dependencies: failure means NO restart --------------------------
         deps_ok = True
