@@ -110,8 +110,8 @@ REVIEWED_ALLOWLIST: dict[str, dict[str, str]] = {
     "tests/test_memory_muse.py": {
         # The memory blocklist test needs realistic key shapes to prove the
         # reject path; these are synthetic, not credentials.
-        "214": "only=openai key|assigned secret: synthetic blocklist fixture",
-        "218": "only=github pat: synthetic blocklist fixture",
+        "221": "only=openai key|assigned secret: synthetic blocklist fixture",
+        "225": "only=github pat: synthetic blocklist fixture",
     },
     "tests/test_commands.py": {
         "514": "test fixture",
