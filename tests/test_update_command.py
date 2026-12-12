@@ -1,8 +1,7 @@
-"""``/update`` - check first, install only on request, never leave a half state.
+"""``/update`` checks and applies; explicit ``check`` stays read-only.
 
-An updater that can rewrite the running checkout has to be boring: report
-without touching anything, refuse every uncertain precondition, and fast-forward
-only. The original four refusals and two happy paths stay here, now through the
+An updater that can rewrite the running checkout has to be boring: refuse
+every uncertain precondition and fast-forward only. The original four refusals and two happy paths stay here, now through the
 manager pipeline; the new tests pin the subcommand surface (status, history,
 rollback) and the rule that a failed dependency install never restarts LEO.
 
@@ -101,7 +100,7 @@ def test_update_is_registered():
     assert spec.handler is builtins.update_command
 
 
-async def test_bare_update_reports_without_installing(repo, monkeypatch):
+async def test_explicit_check_reports_without_installing(repo, monkeypatch):
     calls: list[tuple[str, ...]] = []
     monkeypatch.setattr(builtins, "_git", _git_map({
         ("rev-list", "--count", "HEAD..origin/main"): (0, "2"),
@@ -109,7 +108,7 @@ async def test_bare_update_reports_without_installing(repo, monkeypatch):
     }, calls))
     registry = CommandRegistry()
 
-    result = await builtins.update_command(_context(registry))
+    result = await builtins.update_command(_context(registry, ["check"]))
 
     assert result.data["behind"] == 2
     assert result.data["updated"] is False
@@ -142,17 +141,19 @@ async def test_not_a_checkout_refuses(tmp_path, monkeypatch):
     assert "Not a git checkout" in result.message
 
 
-async def test_already_up_to_date(repo, monkeypatch):
+@pytest.mark.parametrize("argv", [[], ["apply"]])
+async def test_already_up_to_date(repo, monkeypatch, argv):
     monkeypatch.setattr(builtins, "_git", _git_map())
     registry = CommandRegistry()
 
-    result = await builtins.update_command(_context(registry, ["apply"]))
+    result = await builtins.update_command(_context(registry, argv))
 
     assert result.data["updated"] is False
     assert "Already up to date" in result.message
 
 
-async def test_apply_fast_forwards_and_restarts(repo, monkeypatch):
+@pytest.mark.parametrize("argv", [[], ["apply"]])
+async def test_apply_fast_forwards_and_restarts(repo, monkeypatch, argv):
     git_calls: list[tuple[str, ...]] = []
     monkeypatch.setattr(builtins, "_git", _git_map({
         ("rev-list", "--count", "HEAD..origin/main"): (0, "1"),
@@ -164,7 +165,7 @@ async def test_apply_fast_forwards_and_restarts(repo, monkeypatch):
     monkeypatch.setattr(builtins.subprocess, "Popen", _fake_popen(spawned))
     registry = CommandRegistry()
 
-    result = await builtins.update_command(_context(registry, ["apply"]))
+    result = await builtins.update_command(_context(registry, argv))
 
     assert result.data["updated"] is True
     assert result.data["head"] == "bbbbbbb"  # target commit, short
@@ -323,7 +324,7 @@ async def test_check_uses_settings_channel_and_explicit_override(repo, monkeypat
     registry = CommandRegistry()
 
     configured = await builtins.update_command(
-        _context(registry, app=_app_with_channel("dev"))
+        _context(registry, ["check"], app=_app_with_channel("dev"))
     )
     overridden = await builtins.update_command(
         _context(registry, ["check", "dev"], app=_app_with_channel("stable"))
@@ -344,7 +345,7 @@ async def test_check_warns_when_channel_target_is_a_downgrade(repo, monkeypatch)
     }))
     registry = CommandRegistry()
 
-    result = await builtins.update_command(_context(registry))
+    result = await builtins.update_command(_context(registry, ["check"]))
 
     assert result.data["is_downgrade"] is True
     assert "downgrade" in result.message

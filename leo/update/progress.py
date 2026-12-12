@@ -78,8 +78,9 @@ async def follow(text: str, send: Callable[[str, int], Awaitable[None]] | None, 
     update = is_update(text)
     # The approval card is the acknowledgement for Telegram installs. Start
     # the log only on a real stage, or when no card reached this chat.
+    # A bare /update now installs too, so it waits for the card like apply.
     defer = channel == "telegram" and update and text.lower().split()[1:2] in (
-        ["apply"], ["install"], ["yes"],
+        [], ["apply"], ["install"], ["yes"],
     )
     if update and not defer:
         await publish("received")

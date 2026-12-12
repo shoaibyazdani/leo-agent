@@ -647,7 +647,7 @@ class CommandRegistry:
                     apply = update.action == "apply" and not update.unknown
                     # Only exact read-only forms qualify. Every install, rollback
                     # and channel change retains the registered high risk.
-                    if context.argv in ([], ["check"]):
+                    if context.argv == ["check"]:
                         risk = RiskLevel.LOW
                     if surface == "api" and meta.get("update_target"):
                         arguments["update_target"] = meta["update_target"]
@@ -655,7 +655,7 @@ class CommandRegistry:
                     return await permissions.authorize(
                         context.actor, spec.action, resource, risk,
                         approval_id=context.approval_id, arguments=arguments,
-                        **({"command_preview": "/update apply"} if apply and context.argv == ["apply"] else {}),
+                        **({"command_preview": "/update apply"} if apply and context.argv in ([], ["apply"]) else {}),
                         command=spec.name, surface=context.surface, channel=context.channel,
                     )
 
