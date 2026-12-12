@@ -100,14 +100,20 @@ async def _login(data, send, erase, attempt):
             if (parsed.scheme != "https" or parsed.netloc not in {"auth.openai.com", "chatgpt.com"}
                     or not re.fullmatch(r"[A-Za-z0-9-]{4,32}", code) or not login_id):
                 raise PlanError(ERROR)
+            telegram = attempt.identity[0] == "telegram"
+            if telegram:
+                # Only the validated code belongs in the copyable inline span.
+                code = f"`{code}`"
+            display_url = re.sub(r"([_*`\[])", r"\\\1", url) if telegram else url
             try:
                 message_id = await send(
-                    f"🐶 Connect your ChatGPT account\n\n🔑 {code}\n🔗 {url}\n\n"
+                    f"🐶 Connect your ChatGPT account\n\n🔑 {code}\n🔗 {display_url}\n\n"
                     "Enter this code only on OpenAI’s site. Never forward it. "
                     "Selecting a model shares plan usage across this LEO instance.\n"
                     "⏳ Waiting for authorization…\n/chatgpt cancel",
                     [[{"text": "🔗 Continue with ChatGPT", "url": url}],
                      [{"text": "❌ Cancel", "callback_data": "gpt:cancel:" + attempt.nonce}]],
+                    **({"markdown": True} if telegram else {}),
                 )
                 async with asyncio.timeout(900):
                     while True:
@@ -197,10 +203,10 @@ async def handle(settings, adapter, channel, sender, target, text, *, private=Fa
             await adapter.send(target, LOCKED)
         return True
 
-    async def send(message, rows=None):
+    async def send(message, rows=None, *, markdown=False):
         options = {}
         if channel == "telegram":
-            options["plain_text"] = True
+            options["plain_text"] = not markdown
             if rows:
                 options["reply_markup"] = {"inline_keyboard": rows}
         result = await adapter.send(target, message, **options)

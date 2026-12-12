@@ -95,10 +95,12 @@ async def test_telegram_device_to_worker_and_logout(setup):
     router = ModelRouter(settings)
     attempt = await start(settings, adapter)
     card = adapter.send.await_args
-    assert "🔑 TEST-1234" in card.args[1] and "⏳" in card.args[1]
+    assert card.kwargs["plain_text"] is False
+    assert "🔑 `TEST-1234`" in card.args[1] and "⏳" in card.args[1]
     assert card.kwargs["reply_markup"]["inline_keyboard"][0][0]["url"] == runtime.link
     await login.handle(settings, adapter, "telegram", "123", "123", "/chatgpt login")
     assert "pending" in adapter.send.await_args.args[1]
+    assert adapter.send.await_args.kwargs["plain_text"] is True
     await runtime.events.put(("account/login/completed", {"loginId": "other", "success": True}))
     await asyncio.sleep(0)
     assert not attempt.task.done()
@@ -223,3 +225,25 @@ async def test_expiration_erases_prompt_and_does_not_activate(setup):
     adapter.delete_message.assert_awaited_once()
     assert "expired" in adapter.send.await_args.args[1]
     assert not login._pending and not device.catalog(settings.paths.data)
+
+
+async def test_telegram_device_code_markdown_payload(setup, monkeypatch):
+    import httpx
+
+    from leo.integrations.messaging import TelegramAdapter
+
+    settings, _, runtime = setup
+    runtime.link += "?source=test_app"
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "fake")
+    client = AsyncMock()
+    client.post.return_value = httpx.Response(200, json={"ok": True, "result": {"message_id": 44}})
+    adapter = TelegramAdapter(client=client)
+    attempt = await start(settings, adapter)
+    try:
+        payload = client.post.await_args.kwargs["json"]
+        assert payload["parse_mode"] == "Markdown"
+        assert payload["text"].split("`")[1::2] == ["TEST-1234"]
+        assert r"source=test\_app" in payload["text"]
+        assert payload["reply_markup"]["inline_keyboard"][0][0]["url"] == runtime.link
+    finally:
+        await login.handle(settings, adapter, "telegram", "123", "123", "/chatgpt cancel")
