@@ -689,9 +689,8 @@ class CommandRegistry:
             if getattr(decision, "requires_approval", False):
                 return finish(CommandResult.pending(
                     spec.name,
-                    f"Approval required for /{spec.name} (approval_id={decision.approval_id}). "
-                    "An operator can run /approve <id> in the CLI, then retry this command with "
-                    f"--approval {decision.approval_id}.",
+                    f"Approval required for /{spec.name}. "
+                    "An operator can approve it in the CLI (/approvals), then retry this command.",
                     decision.approval_id,
                 ))
             if not getattr(decision, "allowed", False):

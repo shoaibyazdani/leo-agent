@@ -857,6 +857,20 @@ async def test_command_approval_goes_to_origin_chat_when_answerable(monkeypatch)
     assert notifier.stats()["sent"] == 1
 
 
+def test_command_shown_keeps_the_command_the_operator_is_approving():
+    """A command card names the exact command, bounded, and nothing when
+    the approval carries no command (a memory delete, a file write)."""
+    from leo.security.approval_cards import command_shown
+
+    assert command_shown({
+        "action": "tool:shell",
+        "command": "git pull origin main --ff-only",
+    }) == "git pull origin main --ff-only"
+    assert command_shown({"action": "tool:memory_forget"}) == ""
+    long = command_shown({"command": "x" * 400})
+    assert len(long) == 300 and long.endswith("\u2026")
+
+
 def test_friendly_what_says_what_leo_wants_to_do():
     """The friendly approval sentence is plain English: the action as a
     phrase, a file tool naming the file, a shell command carrying the risk

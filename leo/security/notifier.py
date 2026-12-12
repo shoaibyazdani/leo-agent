@@ -52,6 +52,7 @@ from .approval_cards import (
     KIND_COMMAND,
     choices_for_kind,
     command_risk_line,
+    command_shown as _command_shown,
     command_what as _friendly_what,
     is_schedule_kind,
     kind_config,
@@ -300,6 +301,9 @@ class ApprovalNotifier:
         timeout = int(getattr(self.settings.security, "approval_timeout_seconds", 900))
         minutes = max(1, timeout // 60)
         lines = [APPROVAL_PREFIX, "", _friendly_what(payload, include_reason=False)]
+        shown = _command_shown(payload)
+        if shown:
+            lines += ["", f"Command: {shown}"]
         if reason:
             lines += ["", f"Why: {reason}"]
         lines.append(command_risk_line(risk))

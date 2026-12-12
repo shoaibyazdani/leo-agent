@@ -408,7 +408,16 @@ async def handle_tap(
     ok = bool(result.get("success"))
     verdict = "approved" if approved else "rejected"
     update = channel == "telegram" and row["action"] == "slash.update"
-    note = f"Update request {verdict}" if update else f"{verdict}: {approval_id}"
+    try:
+        decided = json.loads(row["metadata"] or "{}")
+    except (TypeError, ValueError):
+        decided = {}
+    shown = " ".join(str(decided.get("command_preview") or decided.get("command") or "").split())
+    if len(shown) > 300:
+        shown = shown[:299].rstrip() + chr(8230)
+    if not shown:
+        shown = str(row["action"] or "").removeprefix("tool:").replace(":", " ") or "action"
+    note = f"Update request {verdict}" if update else f"{verdict.capitalize()}: {shown}"
     if granted:
         note += f" · {grant_label}"
     await reply(note if ok else f"Failed: {result.get('error') or 'unknown error'}")
@@ -416,7 +425,7 @@ async def handle_tap(
     # The message keeps the record; the buttons go away so a resolved approval
     # cannot be tapped twice.
     text = "\n".join(filter(None, [
-        "🔐 Approval", f"id: {approval_id}",
+        "🔐 Approval",
         ("✅ " + verdict) if ok else "⚠️ could not resolve",
         note if not ok else "",
     ]))
@@ -504,7 +513,7 @@ async def _resolve_schedule_tap(
 
     ok = resolution.status == "approved"
     verdict = "approved" if ok else "rejected"
-    note = f"{verdict}: {approval_id} · {resolution.outcome or resolution.status}"
+    note = f"{verdict.capitalize()}: {resolution.outcome or resolution.status}"
     if resolution.grant_id:
         note += " · standing allowance recorded"
     await reply(note)
@@ -518,7 +527,7 @@ async def _resolve_schedule_tap(
             ),
         )
     else:
-        text = f"⏰ Schedule approval\nid: {approval_id}\n{verdict}"
+        text = f"⏰ Schedule approval\n{verdict}"
     if chat_id and message_id and hasattr(adapter, "edit_message_text"):
         if str(channel) == "telegram":
             from ..integrations.messaging import TELEGRAM_MAX_CHARS
@@ -528,7 +537,6 @@ async def _resolve_schedule_tap(
                 # The full literal text remains in the row/dashboard.
                 text = "\n".join([
                     str(card.title or "⏰ Schedule approval"),
-                    f"id: {approval_id}",
                     "Full approval text is in the LEO dashboard.",
                     f"{verdict} · {resolution.outcome or resolution.status}",
                 ])

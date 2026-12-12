@@ -149,9 +149,8 @@ async def _check_risk(
     if getattr(decision, "requires_approval", False):
         return CommandResult.pending(
             ctx.raw.split()[0].lstrip("/") or action,
-            f"Approval required for {action} (approval_id={decision.approval_id}). "
-            "An operator can run /approve <id> in the CLI, then retry with "
-            f"--approval {decision.approval_id}.",
+            f"Approval required for {action}. "
+            "An operator can approve it in the CLI (/approvals), then retry with ",
             decision.approval_id,
         )
     if not getattr(decision, "allowed", False):
