@@ -2111,7 +2111,8 @@ async def test_update_controls_use_approved_commit_and_respect_auto_check(
         assert (await client.post("/updates/check")).json() == report
         for channel, surface in [("cli", "cli"), ("telegram", "chat"), ("discord", "chat")]:
             checked = await offline_app.commands.dispatch(
-                "/update", app=offline_app, channel=channel, surface=surface, principal="chat",
+                "/update check", app=offline_app, channel=channel, surface=surface,
+                principal="chat",
             )
             assert checked.data["behind"] == 1
 

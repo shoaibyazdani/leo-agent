@@ -1118,8 +1118,8 @@ def _update_manager() -> UpdateManager:
 
 _UPDATE_USAGE = (
     "Usage: /update [check [channel] [--offline] | "
-    "apply [--no-snapshot] [--offline] [channel] | channel [name] | "
-    "status | history [--limit N] | rollback yes]"
+    "apply [--no-snapshot] [--offline] [--stash] [--switch-main] [channel] | "
+    "channel [name] | status | history [--limit N] | rollback yes]"
 )
 
 
@@ -1190,6 +1190,8 @@ class _UpdateArgs:
     no_snapshot: bool = False
     confirmed: bool = False
     offline: bool = False
+    stash: bool = False
+    switch_main: bool = False
     channel: str | None = None
     unknown: tuple[str, ...] = ()
 
@@ -1208,6 +1210,8 @@ def _update_action(ctx: CommandContext) -> _UpdateArgs:
     no_snapshot = False
     confirmed = False
     offline = False
+    stash = False
+    switch_main = False
     channel: str | None = None
     unknown: list[str] = []
     for raw in (str(arg) for arg in ctx.argv):
@@ -1220,6 +1224,10 @@ def _update_action(ctx: CommandContext) -> _UpdateArgs:
             no_snapshot = True
         elif token == "--offline":
             offline = True
+        elif token == "--stash":
+            stash = True
+        elif token == "--switch-main":
+            switch_main = True
         elif token == "yes":
             confirmed = True
         elif token in ("--limit", "-n"):
@@ -1230,6 +1238,10 @@ def _update_action(ctx: CommandContext) -> _UpdateArgs:
             no_snapshot = True
         elif token.startswith("--offline="):
             offline = True
+        elif token.startswith("--stash="):
+            stash = token.split("=", 1)[1] not in ("0", "false", "no", "off")
+        elif token.startswith("--switch-main="):
+            switch_main = token.split("=", 1)[1] not in ("0", "false", "no", "off")
         elif token.startswith("-"):
             unknown.append(raw)
         elif channel is None and action in ("check", "apply", "channel"):
@@ -1240,7 +1252,8 @@ def _update_action(ctx: CommandContext) -> _UpdateArgs:
         action = "apply"
     return _UpdateArgs(
         action=action, no_snapshot=no_snapshot, confirmed=confirmed,
-        offline=offline, channel=channel, unknown=tuple(unknown),
+        offline=offline, stash=stash, switch_main=switch_main,
+        channel=channel, unknown=tuple(unknown),
     )
 
 
@@ -1316,6 +1329,7 @@ async def _update_check(
 
 async def _update_apply(
     ctx: CommandContext, *, no_snapshot: bool, offline: bool, channel: str | None,
+    stash: bool = False, switch_main: bool = False,
 ) -> CommandResult:
     root = _install_root()
     if not (root / ".git").exists():
@@ -1346,6 +1360,7 @@ async def _update_apply(
         _update_manager().apply,
         no_snapshot=no_snapshot, target_ref=target_ref,
         channel=resolved.channel, offline=offline,
+        stash=stash, switch_main=switch_main,
     )
     data = report.data
     if data.get("receipt_id"):
@@ -1472,6 +1487,7 @@ async def update_command(ctx: CommandContext) -> CommandResult:
         return await _update_apply(
             ctx, no_snapshot=args.no_snapshot,
             offline=args.offline, channel=args.channel,
+            stash=args.stash, switch_main=args.switch_main,
         )
     if args.action == "channel":
         return await _update_channel(ctx, name=args.channel)

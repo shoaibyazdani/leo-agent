@@ -126,8 +126,10 @@ async def test_dirty_tree_refuses(repo, monkeypatch):
     result = await builtins.update_command(_context(registry, ["apply"]))
 
     assert result.data["updated"] is False
-    assert result.data["dirty_files"] == 2
-    assert "uncommitted change" in result.message
+    # Only tracked work blocks; the untracked note is reported but not the reason.
+    assert result.data["tracked_files"] == 1
+    assert "leo/core/app.py" in result.message
+    assert "tracked file" in result.message
 
 
 async def test_not_a_checkout_refuses(tmp_path, monkeypatch):
@@ -614,3 +616,26 @@ async def test_telegram_apply_without_a_card_shows_fallback_then_progress(monkey
         progress.stage("approved")
         progress.stage("guard")
     assert seen == ["approval", "approved", "guard"]
+
+
+async def test_stash_and_switch_main_flags_reach_the_manager(repo, monkeypatch):
+    captured: dict = {}
+
+    class FakeManager:
+        def apply(self, **kwargs):
+            captured.update(kwargs)
+            from leo.update.manager import UpdateReport
+
+            return UpdateReport(True, False, "noop", {"updated": False})
+
+    monkeypatch.setattr(builtins, "_update_manager", lambda: FakeManager())
+    monkeypatch.setattr(builtins, "_git", _git_map())
+    registry = CommandRegistry()
+
+    result = await builtins.update_command(
+        _context(registry, ["apply", "--stash", "--switch-main"])
+    )
+
+    assert result.success is True
+    assert captured["stash"] is True
+    assert captured["switch_main"] is True
