@@ -15,6 +15,8 @@ from contextvars import ContextVar
 STAGES = {
     "received": "🐶 Update command received",
     "working": "⏳ Working on your command",
+    "approval": "🔐 Waiting for approval to install and restart. Use the approval card or dashboard",
+    "approved": "✅ Approved. Starting update",
     "check": "🔎 Checking for updates",
     "fetch": "📡 Fetching the latest changes",
     "compare": "🔍 Comparing versions",

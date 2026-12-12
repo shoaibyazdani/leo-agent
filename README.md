@@ -98,7 +98,11 @@ environment (for the launcher, put `export OPENROUTER_API_KEY=...` lines in
 Send `/update` or `/update check` to check the configured channel. LEO
 acknowledges the request and reports the fetch and comparison as they run.
 Use `/update apply` to request installation. The existing approval rules
-still apply. After authorization, the log follows the steps actually run,
+still apply. In a gateway chat, approve the request on the card or in the
+dashboard. The waiting command verifies and consumes that decision once,
+then continues automatically. Rejection or timeout stops the request.
+If the process stops while waiting, start a fresh request after restart.
+After authorization, the log follows the steps actually run,
 including backup, code changes, dependencies, and restart scheduling.
 
 Telegram edits one message and shows elapsed time during long steps.

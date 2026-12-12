@@ -397,7 +397,8 @@ async def handle_tap(
             decision_obj = await permissions.resolve_approval(
                 approval_id, approved, resolver=actor
             )
-            result = {"success": bool(decision_obj.allowed), "error": decision_obj.reason}
+            # A recorded rejection is a successful tap with allowed=False.
+            result = {"success": decision_obj.allowed == approved, "error": decision_obj.reason}
     except Exception as exc:  # noqa: BLE001 - a tap must never crash the poller
         await reply(f"Could not resolve: {type(exc).__name__}")
         _LOG.warning("approval tap failed", extra={
