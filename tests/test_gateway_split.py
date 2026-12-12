@@ -1046,7 +1046,7 @@ async def test_worker_streams_stages_to_one_telegram_card(monkeypatch):
     adapter = _CardAdapter()
     store = GatewayStore()
     api = _api(store, adapters={"telegram": adapter})
-    await store.admit(channel="telegram", subject="session", reply_target="42", payload=payload("/update"))
+    await store.admit(channel="telegram", subject="session", reply_target="42", payload=payload("/update check"))
 
     class Brain:
         async def initialize(self):
