@@ -119,6 +119,13 @@ class RenewRequest(BaseModel):
     lease_seconds: int = Field(default=30, ge=1, le=900)
 
 
+class ProgressRequest(BaseModel):
+    admission_id: str
+    worker: str = Field(min_length=1)
+    stage: str
+    elapsed: int = Field(ge=0)
+
+
 class CompleteRequest(BaseModel):
     admission_id: str
     answer: str = ""
@@ -226,6 +233,9 @@ def create_api(
     channels = adapters if adapters is not None else default_adapters()
 
     sessions = SessionStore()
+    from ..update.progress import ChannelCard, STAGES
+
+    progress_cards: dict[str, ChannelCard] = {}
     typing_tasks: dict[str, asyncio.Task[Any]] = {}
     # Transport state of cards this gateway actually delivered. Not an approval
     # authority: the shared approvals row stays the one durable authority.
@@ -287,6 +297,7 @@ def create_api(
         )
 
     def _stop_typing(admission_id: str) -> None:
+        progress_cards.pop(admission_id, None)
         task = typing_tasks.pop(admission_id, None)
         if task is not None:
             task.cancel()
@@ -325,6 +336,7 @@ def create_api(
                 admission["conversation_id"] = await store.route(
                     admission["channel"], admission["subject"]
                 )
+                progress_cards.pop(admission["admission_id"], None)
                 _start_typing(admission["admission_id"], admission["channel"],
                               admission["subject"],
                               thread_id=(str(admission["thread_id"])
@@ -347,6 +359,30 @@ def create_api(
         held = await store.renew(request.admission_id, request.worker, request.lease_seconds)
         return {"renewed": held}
 
+    @api.post("/v1/progress")
+    async def progress(request: ProgressRequest,
+                       authorization: str | None = Header(default=None)) -> dict[str, Any]:
+        await auth(authorization)
+        if request.stage not in STAGES:
+            raise HTTPException(400, "unknown command stage")
+        if not await store.holds_lease(request.admission_id, request.worker):
+            raise HTTPException(409, "inactive worker lease")
+        admission = await store.admission(request.admission_id)
+        if not admission or not str(admission["payload"].get("text") or "").lstrip().startswith("/"):
+            raise HTTPException(409, "not a command admission")
+        adapter = channels.get(admission["channel"])
+        if not adapter:
+            return {"delivered": False}
+        card = progress_cards.setdefault(request.admission_id, ChannelCard(
+            adapter, str(admission.get("reply_target") or admission["subject"]),
+            admission.get("thread_id"),
+        ))
+        try:
+            await asyncio.wait_for(card.publish(request.stage, request.elapsed), 2.5)
+        except Exception:
+            return {"delivered": False}
+        return {"delivered": True}
+
     @api.post("/v1/complete")
     async def complete(request: CompleteRequest,
                        authorization: str | None = Header(default=None)) -> dict[str, Any]:
@@ -365,6 +401,10 @@ def create_api(
             str(request.thread_id) != str(admission["thread_id"])
         ):
             raise HTTPException(status_code=409, detail="thread does not match admission")
+        card = progress_cards.get(request.admission_id)
+        if card and card.message_id and not request.edit_message_id:
+            request.edit_message_id = card.message_id
+            request.answer = card.final(request.answer)
         delivered, error = True, ""
         target = str(admission.get("reply_target") or admission["subject"])
         if request.answer.strip():
@@ -385,7 +425,7 @@ def create_api(
                                 target, request.edit_message_id,
                                 # The tap consumed the choice: keep the result
                                 # text, remove the buttons.
-                                request.answer, {"inline_keyboard": []},
+                                request.answer, request.reply_markup if card and request.reply_markup else {"inline_keyboard": []},
                             ),
                             timeout=DELIVERY_TIMEOUT_SECONDS,
                         ))
@@ -400,9 +440,11 @@ def create_api(
                         # live menu.
                         extra = (
                             {"reply_markup": request.reply_markup}
-                            if request.reply_markup and not request.edit_message_id
+                            if request.reply_markup and (card or not request.edit_message_id)
                             else {}
                         )
+                        if admission.get("thread_id") and getattr(adapter, "supports_threaded_text", False):
+                            extra["thread_id"] = str(admission["thread_id"])
                         await asyncio.wait_for(
                             adapter.send(target, request.answer, **extra),
                             timeout=DELIVERY_TIMEOUT_SECONDS,
@@ -700,7 +742,10 @@ async def transcribe_inbound_voice(
 async def poll_loop(store: GatewayStore, adapters: dict[str, Any],
                     interval: float = 2.0, attachment_sink: Any | None = None) -> None:
     """Pull from every credentialed poll channel and queue what arrives."""
+    from ..update.notices import deliver
+
     while True:
+        await deliver(adapters)
         for channel in polling_channels():
             adapter = adapters.get(channel)
             if adapter is None or not implements_polling(adapter):

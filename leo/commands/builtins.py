@@ -1346,6 +1346,10 @@ async def _update_apply(
             f"({data.get('restart_source')})",
         )
     if data.get("supervisor_pid"):
+        if data.get("restarted") and data.get("receipt_id"):
+            from ..update.notices import remember
+
+            await remember(data["receipt_id"])
         await _audit(
             ctx, "slash.update.verify", str(data.get("receipt_id")),
             f"supervisor pid {data['supervisor_pid']} watching "
@@ -1406,7 +1410,7 @@ async def _update_channel(ctx: CommandContext, *, name: str | None) -> CommandRe
 async def _update_rollback(
     ctx: CommandContext, manager: UpdateManager, *, confirmed: bool,
 ) -> CommandResult:
-    report = manager.rollback(confirmed=confirmed)
+    report = await asyncio.to_thread(manager.rollback, confirmed=confirmed)
     if confirmed:
         await _audit(
             ctx, "slash.update.rollback", str(_install_root()),
@@ -1434,7 +1438,11 @@ async def update_command(ctx: CommandContext) -> CommandResult:
     moves the checkout backwards. Every precondition fails closed and every
     message only claims what the receipt can prove.
     """
+    from ..update.progress import stage
+
     args = _update_action(ctx)
+    if args.action in {"status", "history"}:
+        stage("status")
     if args.unknown:
         return _summary(
             ctx, "update",

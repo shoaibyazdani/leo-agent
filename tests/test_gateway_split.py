@@ -1037,3 +1037,57 @@ async def test_oversized_rewrite_verdict_comes_from_the_recorded_decision() -> N
     assert "⛔ denied" in text
     assert "approved" not in text
     assert "a trailing operator note" not in text
+
+
+async def test_worker_streams_stages_to_one_telegram_card(monkeypatch):
+    from leo.gateway import worker
+    from leo.update.progress import stage
+
+    adapter = _CardAdapter()
+    store = GatewayStore()
+    api = _api(store, adapters={"telegram": adapter})
+    await store.admit(channel="telegram", subject="session", reply_target="42", payload=payload("/update"))
+
+    class Brain:
+        async def initialize(self):
+            pass
+
+        async def ask(self, text, **kwargs):
+            assert len(adapter.sent) == 1 and "received" in adapter.sent[0][1]
+            await asyncio.to_thread(stage, "fetch")
+            await asyncio.to_thread(stage, "compare")
+            return {"content": "Up to date"}
+
+    async with _client(api) as transport:
+        original = worker.GatewayClient
+
+        class Client(original):
+            def __init__(self, base_url, token):
+                super().__init__(base_url, token, client=transport)
+
+        monkeypatch.setattr(worker, "GatewayClient", Client)
+        assert await worker.run_worker("http://gateway", token="t0ken", wait_seconds=0,
+                                       once=True, brain=Brain()) == 1
+    assert [target for target, _ in adapter.sent] == ["42"]
+    assert all(e[:2] == ("42", "m-1") for e in adapter.edits)
+    assert "Fetching" in adapter.edits[0][2]
+    assert "Comparing" in adapter.edits[1][2]
+    assert "Update log" in adapter.edits[-1][2]
+    assert adapter.edits[-1][2].endswith("Up to date")
+
+
+async def test_progress_rejects_stale_worker_unknown_stage_and_untrusted_target():
+    store = GatewayStore()
+    adapter = _FakeAdapter()
+    api = _api(store, adapters={"telegram": adapter})
+    aid, _ = await store.admit(channel="telegram", subject="session", reply_target="42",
+                               payload=payload("/update check"))
+    await store.claim("worker")
+    packet = dict(admission_id=aid, worker="worker", stage="fetch", elapsed=2)
+    async with _client(api) as client:
+        for extra, expected in [({"worker": "other"}, 409), ({"stage": "raw logs"}, 400),
+                                ({"target": "999"}, 200)]:
+            assert (await client.post("/v1/progress", json={**packet, **extra})).status_code == expected
+        await store.complete(aid)
+        assert (await client.post("/v1/progress", json=packet)).status_code == 409
+    assert len(adapter.sent) == 1 and adapter.sent[0][0] == "42"

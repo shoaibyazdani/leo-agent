@@ -151,6 +151,14 @@ class GatewayStore:
             record["lease_expires_at"] = _iso(now + timedelta(seconds=lease_seconds))
         return record
 
+    async def holds_lease(self, admission_id: str, worker: str) -> bool:
+        row = await db.fetchone(
+            "SELECT 1 FROM gateway_queue WHERE admission_id=? AND status=? "
+            "AND claimed_by=? AND claim_expires_at > ?",
+            (admission_id, ADMISSION_CLAIMED, worker, _iso(_now())),
+        )
+        return row is not None
+
     async def renew(self, admission_id: str, worker: str, lease_seconds: int = 30) -> bool:
         """Extend a live lease. False when the caller no longer holds it.
 

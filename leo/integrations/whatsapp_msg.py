@@ -635,13 +635,19 @@ async def run_message_agent(
                     # The subject is the full chat JID (not the bare sender key)
                     # so the turn's origin target is a sendable address: the
                     # approval notifier uses it to reach this chat.
-                    answer = await app.ask(
-                        body,
-                        channel=CHANNEL,
-                        subject=reply_to,
-                        conversation_id=f"wa-web:{reply_to if message.get('is_group') else sender}",
-                        attachments=attachment_ids or None,
-                    )
+                    from ..update.progress import follow, label
+
+                    async def report(stage: str, elapsed: int) -> None:
+                        await manager.send(owner_id=owner, to=reply_to, text=label(stage, elapsed), auth=auth)
+
+                    async with follow(body, report):
+                        answer = await app.ask(
+                            body,
+                            channel=CHANNEL,
+                            subject=reply_to,
+                            conversation_id=f"wa-web:{reply_to if message.get('is_group') else sender}",
+                            attachments=attachment_ids or None,
+                        )
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:  # one bad turn must not stop the loop

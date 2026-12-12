@@ -71,6 +71,11 @@ class GatewayClient:
             raise GatewayClientError(f"claim failed: HTTP {response.status_code}")
         return response.json().get("admission")
 
+    async def progress(self, admission_id: str, worker: str, stage: str, elapsed: int) -> None:
+        await self._http().post("/v1/progress", json={
+            "admission_id": admission_id, "worker": worker, "stage": stage, "elapsed": elapsed,
+        })
+
     async def complete(self, admission_id: str, answer: str,
                        conversation_id: str = "",
                        reply_markup: dict[str, Any] | None = None,
@@ -485,16 +490,23 @@ async def _claim_loop(
                 with presenting_cards_via(
                     present if turn_ctx.capabilities.can_present_card else None
                 ):
-                    turn = asyncio.create_task(
-                        app.ask(
-                            text,
-                            channel=str(admission.get("channel") or "gateway"),
-                            subject=str(admission.get("subject") or ""),
-                            conversation_id=admission.get("conversation_id") or None,
-                            **ask_kwargs,
-                        ),
-                        name="leo-turn",
-                    )
+                    from ..update.progress import follow
+
+                    async def report(stage: str, elapsed: int) -> None:
+                        await client.progress(admission_id, me, stage, elapsed)
+
+                    async def run_turn():
+                        sink = report if callable(getattr(client, "progress", None)) else None
+                        async with follow(text, sink):
+                            return await app.ask(
+                                text,
+                                channel=str(admission.get("channel") or "gateway"),
+                                subject=str(admission.get("subject") or ""),
+                                conversation_id=admission.get("conversation_id") or None,
+                                **ask_kwargs,
+                            )
+
+                    turn = asyncio.create_task(run_turn(), name="leo-turn")
                 try:
                     # Whichever finishes first decides the fate of the turn. Without this
                     # race the ceiling only stopped RENEWING: the worker kept working,

@@ -1229,6 +1229,15 @@ class InteractiveTUI(ChatTUI):
         box.set_text(self._last_answer_text)
         self._commit(*box.render(self._width(), streaming=False))
 
+    async def _command_progress(self, stage: str, elapsed: int) -> None:
+        if not self._interactive:
+            return await super()._command_progress(stage, elapsed)
+        from ..update.progress import label
+
+        # The command console is captured until the final result.
+        self._commit_text(label(stage, elapsed))
+        self._draw()
+
     async def _run_command_captured(self, name: str, args: list[str]) -> None:
         buffer = io.StringIO()
         saved = self.console

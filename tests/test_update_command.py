@@ -495,3 +495,102 @@ async def test_channel_without_name_reports_current(repo):
 
     assert result.data["channel"] == "extended"
     assert "Current channel: extended" in result.message
+
+
+async def test_update_stages_are_live_and_failure_stops_progress(repo, monkeypatch):
+    from leo.update.progress import follow
+
+    seen = []
+
+    async def publish(stage, elapsed):
+        seen.append(stage)
+
+    monkeypatch.setattr(builtins, "_git", _git_map({
+        ("rev-list", "--count", "HEAD..origin/main"): (0, "1"),
+        ("diff", "--name-only", "HEAD..origin/main"): (0, "uv.lock"),
+    }))
+    monkeypatch.setattr(update_manager, "_install_deps_default", lambda root: (False, "failed"))
+    async with follow("/update apply", publish):
+        result = await builtins.update_command(_context(CommandRegistry(), ["apply"]))
+    assert seen == ["received", "guard", "fetch", "compare", "snapshot", "merge", "deps"]
+    assert result.data["restarted"] is False
+
+
+async def test_check_stream_reports_steps_and_no_network_stage_offline(repo, monkeypatch):
+    from leo.update.progress import stream_command
+
+    monkeypatch.setattr(builtins, "_git", _git_map())
+    async def check():
+        return await builtins.update_command(_context(CommandRegistry(), ["check", "--offline"]))
+
+    events = [e async for e in stream_command("/update check --offline", check)]
+    assert "received" in events[0]
+    assert "Checking" in events[1] and "Comparing" in events[2]
+    assert all("Fetching" not in e for e in events[:-1])
+    assert not events[-1].data["updated"]
+
+
+async def test_update_notice_waits_for_supervisor_and_answers_only_original_topic(repo):
+    from unittest.mock import AsyncMock
+    from leo.contracts import TurnContext, surface_capabilities, turn_context
+    from leo.update.notices import deliver, remember
+
+    receipt = ReceiptStore(repo / "home").create(branch="main", from_commit="a"*40, to_commit="b"*40)
+    turn = TurnContext(channel="telegram", principal="17", target="42", thread_id="3",
+                       source="gateway", capabilities=surface_capabilities("telegram"))
+    with turn_context(turn):
+        await remember(receipt.id)
+    adapter = SimpleNamespace(send=AsyncMock(), supports_threaded_text=True)
+    await deliver({"telegram": adapter})
+    adapter.send.assert_not_awaited()
+    receipt.finish("success", verified=True)
+    await deliver({"telegram": adapter})
+    await deliver({"telegram": adapter})
+    adapter.send.assert_awaited_once()
+    assert adapter.send.await_args.args[0] == "42"
+    assert "passed the health check" in adapter.send.await_args.args[1]
+    assert adapter.send.await_args.kwargs == {"thread_id": "3"}
+
+
+async def test_slow_slash_heartbeat_and_no_cross_talk(monkeypatch):
+    import asyncio
+    from leo.update import progress
+
+    monkeypatch.setattr(progress, "SLOW_COMMAND", 0.01)
+    monkeypatch.setattr(progress, "HEARTBEAT", 0.01)
+
+    async def run(command, step):
+        seen = []
+        twice = asyncio.Event()
+
+        async def send(name, elapsed):
+            seen.append(name)
+            if seen.count(step) >= 2:
+                twice.set()
+
+        async with progress.follow(command, send):
+            if step != "working":
+                await asyncio.to_thread(progress.stage, step)
+            await asyncio.wait_for(twice.wait(), timeout=1)
+        return seen
+
+    slow, checking = await asyncio.gather(run("/status", "working"), run("/update@LEObot", "compare"))
+    assert set(slow) == {"working"}
+    assert checking[0] == "received"
+    assert set(checking) == {"received", "compare"}
+
+
+async def test_non_edit_transport_and_progress_failure_are_best_effort():
+    from unittest.mock import AsyncMock
+    from leo.update.progress import ChannelCard, follow, stage
+
+    adapter = SimpleNamespace(send=AsyncMock(return_value={"success": True}))
+    card = ChannelCard(adapter, "owner")
+    async with follow("/update", card.publish):
+        stage("fetch")
+        stage("compare")
+    assert len(adapter.send.await_args_list) == 3
+    assert all(call.args[0] == "owner" for call in adapter.send.await_args_list)
+    adapter.send.side_effect = RuntimeError("offline")
+    async with follow("/update apply", card.publish):
+        stage("guard")

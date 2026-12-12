@@ -216,5 +216,9 @@ async def handle(settings, adapter, channel, sender, target, text, *, private=Fa
         if hasattr(adapter, "edit_message_text"):
             await adapter.edit_message_text(target, message_id, "🔒 Code closed.", {"inline_keyboard": []})
 
+    # This path bypasses the normal worker and its typing loop.
+    if channel == "telegram" and callable(getattr(adapter, "send_typing", None)):
+        with suppress(Exception):
+            await asyncio.wait_for(adapter.send_typing(target), timeout=1)
     await command(settings.paths.data.resolve(), (matched[1] or "status").lower(), (channel, sender), send, erase)
     return True

@@ -910,3 +910,31 @@ def test_the_model_picker_pages_instead_of_flooding_the_keyboard() -> None:
 
     # an out-of-range page clamps instead of rendering an empty keyboard
     assert _model_picker(providers, "model-07", page=99)["inline_keyboard"] == last
+
+
+@pytest.mark.parametrize("command", ["/update", "/update check"])
+async def test_update_chat_stream_shows_progress_before_result(app, monkeypatch, tmp_path, command):
+    monkeypatch.setenv("LEO_INSTALL_ROOT", str(tmp_path))
+    events = [event async for event in app.ask_stream(command, channel="web", subject="owner")]
+    types = [event["type"] for event in events]
+    assert types.index("command.progress") < types.index("command.result") < types.index("message.finished")
+    assert not next(e for e in events if e["type"] == "command.result").get("approval_id")
+
+
+async def test_telegram_update_in_reply_uses_one_card_and_ignores_quote(app, monkeypatch, tmp_path):
+    from unittest.mock import AsyncMock
+    from types import SimpleNamespace
+
+    monkeypatch.setenv("LEO_INSTALL_ROOT", str(tmp_path))
+    adapter = SimpleNamespace(send=AsyncMock(return_value={"success": True, "message_id": "55"}),
+                              edit_message_text=AsyncMock(return_value=True), supports_threaded_text=True)
+    app.gateway.adapters["telegram"] = adapter
+    await app._gateway_reply({
+        "channel": "telegram", "text": "/update check", "reply_target": "123",
+        "sender_id": "123", "thread": "7", "reply_text": "/update apply", "reply_ref": "39",
+    })
+    assert "received" in adapter.send.await_args_list[0].args[1]
+    assert adapter.send.await_args_list[0].kwargs["thread_id"] == "7"
+    assert adapter.edit_message_text.await_args.args[:2] == ("123", "55")
+    assert "Approval required" not in adapter.edit_message_text.await_args.args[2]
+    assert "Unknown /update" not in adapter.edit_message_text.await_args.args[2]
