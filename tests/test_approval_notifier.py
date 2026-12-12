@@ -1245,9 +1245,10 @@ async def test_whatsapp_origin_gets_the_full_plaintext_approval() -> None:
     assert "apr_wa" in wa_text
     assert "APPROVE apr_wa" in wa_text
     assert "DENY apr_wa" in wa_text
-    # Friendly, not a log line: plain English, no raw command, no action code.
+    # Friendly, not a log line: plain English, no action code, and the exact
+    # command the operator is deciding on (that is the point of the card).
     assert "LEO wants to run a shell command" in wa_text
-    assert "rm -rf /tmp/x" not in wa_text
+    assert "Command: rm -rf /tmp/x" in wa_text
     assert "tool:shell" not in wa_text
     assert "Risk: high" in wa_text
     assert "Tap Approve or Deny in the poll below" in wa_text
