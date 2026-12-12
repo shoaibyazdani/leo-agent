@@ -1051,6 +1051,19 @@ def command_what(payload: Mapping[str, Any], *, include_reason: bool = True) -> 
     return sentence
 
 
+def command_shown(payload: Mapping[str, Any], *, max_chars: int = 300) -> str:
+    """The exact command behind a command approval, redacted and bounded.
+
+    Without it the card only says what kind of action it is, and the operator
+    cannot see which command they are approving. The value is already redacted
+    where the approval was raised; this only bounds it.
+    """
+    command = " ".join(str(payload.get("command") or "").split())
+    if len(command) > max_chars:
+        command = command[: max_chars - 1].rstrip() + "…"
+    return command
+
+
 def command_risk_line(risk: str) -> str:
     """The risk line, saying why a memory/trust button may be missing.
 
