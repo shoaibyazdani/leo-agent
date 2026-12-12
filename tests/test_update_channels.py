@@ -382,7 +382,7 @@ def test_updates_defaults():
     updates = Settings().updates
 
     assert updates.channel == "stable"
-    assert updates.auto_check is False
+    assert updates.auto_check is True
     assert updates.check_interval_hours == 24
 
 

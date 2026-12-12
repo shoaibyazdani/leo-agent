@@ -1098,9 +1098,8 @@ class UpdatesConfig(BaseModel):
     resolve. No value here can invent a ref; an unknown one fails closed at
     resolution time.
 
-    ``auto_check`` is off by default because a background fetch is network
-    activity the operator did not ask for. When a scheduler is wired it must
-    honor ``check_interval_hours``, bounded so a typo cannot hammer the remote.
+    The WebUI and desktop check while open. Set auto_check to false to
+    disable background fetches. Manual checks remain available.
     """
 
     # Env overrides assign after construction, so assignment has to re-run the
@@ -1108,7 +1107,7 @@ class UpdatesConfig(BaseModel):
     model_config = {"validate_assignment": True}
 
     channel: str = "stable"
-    auto_check: bool = False
+    auto_check: bool = True
     check_interval_hours: int = Field(default=24, ge=1, le=168)
 
     @field_validator("channel")

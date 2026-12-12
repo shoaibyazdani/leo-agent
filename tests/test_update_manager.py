@@ -524,3 +524,27 @@ def test_supervisor_rolls_back_at_deadline(tmp_path):
     assert final["verified"] is False
     assert any(step["name"] == "rollback" for step in final["steps"])
     assert "STILL DOWN" not in final["steps"][-1]["detail"]
+
+
+def test_desktop_build_failure_stops_restart(root, home, monkeypatch):
+    renderer = root / "leo/interfaces/desktop"
+    (renderer / "assets/app").mkdir(parents=True)
+    (renderer / "assets/app/main.js").touch()
+    calls = []
+
+    def build(argv, **kwargs):
+        calls.append(argv)
+        assert kwargs["cwd"] == renderer
+        if "build" in argv:
+            raise subprocess.CalledProcessError(1, argv)
+
+    monkeypatch.setattr("leo.update.manager.shutil.which", lambda name: "/bin/npm")
+    monkeypatch.setattr(subprocess, "run", build)
+    manager = UpdateManager(_deps(root, home, _git_map({
+        ("rev-list", "--count", "HEAD..origin/main"): (0, "1"),
+        ("diff", "--name-only", "HEAD..origin/main"): (0, "leo/interfaces/desktop/src/main.tsx"),
+    })))
+    report = manager.apply(no_snapshot=True)
+    assert [args[1] for args in calls] == ["ci", "run"]
+    assert report.updated and not report.ok and not report.data["restarted"]
+    assert ReceiptStore(home).latest().outcome == "failed"

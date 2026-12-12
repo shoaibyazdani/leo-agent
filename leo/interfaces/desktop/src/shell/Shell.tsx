@@ -4,7 +4,8 @@
  * Sandboxed renderer rules: no node APIs, every server-derived string is a
  * React text child (never HTML), and no network beyond the local backend. */
 
-import { Suspense, lazy, useCallback, useEffect, useMemo, useState, type ReactNode } from 'react';
+import '../../../static/ui/updates.js';
+import { createElement, Suspense, lazy, useCallback, useEffect, useMemo, useState, type ReactNode } from 'react';
 import { get } from '@/lib/api';
 import { Icon, type IconName } from '@/lib/icons';
 import { useHashRoute } from '@/lib/useHashRoute';
@@ -211,6 +212,7 @@ export function Shell() {
             <Icon name="sidebar" />
           </button>
           <span className="titlebar__title">LEO Agent</span>
+          {createElement('leo-updates')}
           <button type="button" className="titlebar__button" aria-label={`Theme: ${theme}. Switch theme`} onClick={cycleTheme}>
             <Icon name={THEME_ICON[theme]} />
           </button>

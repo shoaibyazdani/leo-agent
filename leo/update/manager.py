@@ -96,6 +96,30 @@ def _install_deps_default(root: Path) -> tuple[bool, str]:
     return False, " | ".join(tail)[:500]
 
 
+def _rebuild_desktop(root: Path, changed: tuple[str, ...]) -> None:
+    """Refresh a previously built desktop renderer when its sources change."""
+    renderer = root / "leo/interfaces/desktop"
+    if not (renderer / "assets/app/main.js").is_file():
+        return
+    if not any(path.startswith("leo/interfaces/desktop/") or
+               path == "leo/interfaces/static/ui/updates.js" for path in changed):
+        return
+    npm = shutil.which("npm")
+    if not npm:
+        raise FileNotFoundError("npm is required to rebuild the desktop UI")
+    commands = [["run", "build"]]
+    if not (renderer / "node_modules").is_dir() or any(
+        path in changed for path in (
+            "leo/interfaces/desktop/package.json", "leo/interfaces/desktop/package-lock.json",
+        )
+    ):
+        commands.insert(0, ["ci", "--no-audit", "--no-fund"])
+    for args in commands:
+        subprocess.run(
+            [npm, *args], cwd=renderer, capture_output=True, timeout=900, check=True,
+        )
+
+
 def _terminate(pid: int | None) -> None:
     """Best-effort stop of a supervisor that is no longer needed."""
     if not pid or int(pid) == os.getpid():
@@ -327,6 +351,17 @@ class UpdateManager:
                 )
         else:
             receipt.step("deps", "skipped", "dependencies unchanged", now=now)
+        try:
+            _rebuild_desktop(root, target.changed_files)
+        except (OSError, subprocess.SubprocessError) as exc:
+            receipt.step("deps", "failed", f"Desktop build failed: {exc}", now=now)
+            receipt.finish("failed", now=now, deps_ok=False)
+            return UpdateReport(
+                False, True,
+                "Code updated, but the desktop build failed. Run npm ci and npm run build "
+                "in leo/interfaces/desktop before restarting LEO.",
+                {**base, "updated": True, "deps_ok": False, "restarted": False},
+            )
         base["deps_ok"] = deps_ok
 
         # -- verify supervisor + restart ------------------------------------
