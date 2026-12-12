@@ -1879,6 +1879,95 @@ async def execute_tool(name: str, req: ToolRunRequest, request: Request) -> dict
         )
     return payload
 
+class UpdateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    target: str = Field(pattern=r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
+    approval_id: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_-]{1,128}$")
+
+
+def _update_operator(request: Request) -> str:
+    _require_decision_origin(request)
+    principal = request.state.principal
+    if request.headers.get("x-leo-update") != "1":
+        raise HTTPException(403, "Missing update request header")
+    if principal != "api-token" and (
+        principal != "local" or request.url.hostname not in _LOCAL_HOSTS
+        or not request.client or request.client.host not in _LOCAL_HOSTS
+    ):
+        raise HTTPException(403, "Updates require a local operator or API token")
+    return principal
+
+
+@api.post("/updates/check")
+async def check_updates(request: Request, manual: bool = False) -> dict[str, Any]:
+    from ..commands import builtins
+
+    _update_operator(request)
+    app = get_app()
+    settings = app.settings.updates
+    root = builtins._install_root()
+    if not (root / ".git").exists():
+        source = builtins.detect_install_source(install_root=root)
+        return {"available": False, "message": source.update_hint, "install_kind": source.kind}
+
+    # Coalesce checks across tabs and the Electron shell for this server.
+    if not hasattr(app, "_update_check_lock"):
+        app._update_check_lock = asyncio.Lock()
+    async with app._update_check_lock:
+        cached = getattr(app, "_update_check_cache", None)
+        if not manual:
+            if cached and cached[0] == settings.channel and time.monotonic() < cached[1]:
+                return cached[2]
+            if not settings.auto_check:
+                return {"available": False, "message": "Automatic checks are off."}
+        result = await asyncio.to_thread(
+            builtins.check_for_update, settings=app.settings, git=builtins._update_git(root),
+        )
+        message, _ = builtins._update_check_report(settings.channel, result)
+        response = {
+            "available": bool(result.behind and not result.ahead and not result.error),
+            "target": result.target,
+            "message": "Could not check for updates. Check the configured channel and connection."
+            if result.error else app._redact(message),
+        }
+        ttl = 300 if result.error else settings.check_interval_hours * 3600
+        app._update_check_cache = (settings.channel, time.monotonic() + ttl, response)
+        return response
+
+
+@api.post("/updates/apply")
+async def apply_update(req: UpdateRequest, request: Request) -> dict[str, Any]:
+    principal = _update_operator(request)
+    app = get_app()
+    command = "/update apply"
+    if req.approval_id:
+        command += f" --approval {req.approval_id}"
+    result = await app.commands.dispatch(
+        command, app=app, principal=principal, surface="api", channel="dashboard",
+        metadata={"update_target": req.target},
+    )
+    app._update_check_cache = None
+    return {
+        "message": result.message, "approval_id": result.approval_id if result.code == "approval_required" else None,
+        "updated": bool(result.data.get("updated")), "restarted": bool(result.data.get("restarted")),
+        "deps_ok": result.data.get("deps_ok"), "receipt_id": result.data.get("receipt_id"),
+    }
+
+
+@api.post("/updates/status")
+async def update_status(request: Request) -> dict[str, Any]:
+    from ..commands import builtins
+
+    _update_operator(request)
+    report = builtins._update_manager().status()
+    receipt = report.data.get("receipt") or {}
+    return {
+        "id": receipt.get("id"), "outcome": receipt.get("outcome"),
+        "verified": receipt.get("verified"), "rolled_back": receipt.get("rolled_back"),
+        "message": get_app()._redact(report.message),
+    }
+
+
 @api.get("/commands")
 async def list_commands() -> dict[str, Any]:
     """Slash-command catalog for the chat composer palette.

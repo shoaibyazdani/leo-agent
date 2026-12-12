@@ -2074,3 +2074,66 @@ async def test_recall_setting_routes_round_trip(
         assert empty.status_code == 400
         long_id = await client.get("/memory/recall", params={"conversation_id": "x" * 257})
         assert long_id.status_code == 400
+
+
+@pytest.mark.asyncio
+async def test_update_controls_use_approved_commit_and_respect_auto_check(
+    offline_app, tmp_path, monkeypatch
+):
+    from leo.commands import builtins
+
+    upstream = tmp_path / "upstream"
+    checkout = tmp_path / "checkout"
+    upstream.mkdir()
+
+    def git(*args, cwd=upstream):
+        return subprocess.check_output(["git", *args], cwd=cwd, text=True).strip()
+
+    git("init", "-b", "main")
+    git("config", "user.name", "Test")
+    git("config", "user.email", "test@example.com")
+    git("commit", "--allow-empty", "-m", "Initial")
+    git("clone", str(upstream), str(checkout))
+    git("commit", "--allow-empty", "-m", "First update")
+    monkeypatch.setenv("LEO_INSTALL_ROOT", str(checkout))
+    monkeypatch.setenv("LEO_HOME", str(tmp_path / "home"))
+    monkeypatch.setattr(builtins, "_restart_targets", lambda: ([], "test"))
+    offline_app.settings.security.high_risk_requires_approval = True
+    offline_app.settings.updates.auto_check = False
+    transport = httpx.ASGITransport(app=api_module.api)
+    async with httpx.AsyncClient(transport=transport, base_url="http://localhost") as client:
+        assert (await client.post("/updates/check")).status_code == 403
+        client.headers["X-Leo-Update"] = "1"
+        assert (await client.post("/updates/check")).json()["available"] is False
+        assert (await client.post("/updates/check", headers={"Origin": "https://other.example"})).status_code == 403
+        report = (await client.post("/updates/check?manual=true")).json()
+        assert report["available"] and report["target"] == git("rev-parse", "HEAD")
+        assert (await client.post("/updates/check")).json() == report
+        for channel, surface in [("cli", "cli"), ("telegram", "chat"), ("discord", "chat")]:
+            checked = await offline_app.commands.dispatch(
+                "/update", app=offline_app, channel=channel, surface=surface, principal="chat",
+            )
+            assert checked.data["behind"] == 1
+
+        async def approve(target):
+            pending = (await client.post("/updates/apply", json={"target": target})).json()
+            assert pending["approval_id"] and not pending["updated"], pending
+            decision = await client.post(
+                f"/approvals/{pending['approval_id']}/resolve",
+                json={"approved": True, "confirm_action": "slash.update"},
+            )
+            assert decision.status_code == 200, decision.text
+            return {"target": target, "approval_id": pending["approval_id"]}
+
+        original = git("rev-parse", "HEAD", cwd=checkout)
+        approved = await approve(report["target"])
+        git("commit", "--allow-empty", "-m", "Second update")
+        result = (await client.post("/updates/apply", json=approved)).json()
+        assert not result["updated"] and git("rev-parse", "HEAD", cwd=checkout) == original
+        target = git("rev-parse", "HEAD")
+        approved = await approve(target)
+        result = (await client.post("/updates/apply", json=approved)).json()
+        assert result["updated"] and not result["restarted"], result
+        assert git("rev-parse", "HEAD", cwd=checkout) == target
+        receipt = (await client.post("/updates/status")).json()
+        assert receipt["id"] == result["receipt_id"] and receipt["outcome"] == "success"

@@ -1,0 +1,178 @@
+// Shared by the dashboard and Electron. Only a human click can start an install.
+class LeoUpdates extends HTMLElement {
+  constructor() {
+    super();
+    const root = this.attachShadow({ mode: 'open' });
+    root.innerHTML = `
+      <style>
+        :host { display:inline-flex; -webkit-app-region:no-drag; font:13px/1.5 system-ui; }
+        button { font:inherit; cursor:pointer; color:inherit; background:transparent;
+          border:1px solid #9395ad55; padding:5px 11px; border-radius:16px; }
+        button:hover { background:#989fc42a; }
+        button:disabled { opacity:.6; cursor:wait; }
+        #trigger { font-size:12px; padding:3px 10px; white-space:nowrap; }
+        #trigger.available, .primary { background:#b8dcff; color:#10182d; font-weight:600; }
+        dialog { margin:auto; background:#171b27; color:#f2f5ff; width:min(430px, 82vw);
+          border:1px solid #929bc250; border-radius:18px; padding:22px; box-sizing:border-box; }
+        dialog::backdrop { background:#06091499; }
+        h2 { margin:0; font-size:18px; }
+        p { white-space:pre-wrap; overflow-wrap:anywhere; max-height:48vh; overflow:auto; }
+        footer { display:flex; flex-wrap:wrap; gap:8px; justify-content:flex-end; }
+        @media(max-width:700px) { #trigger { font-size:11px; padding:3px 6px; } }
+      </style>
+      <button id="trigger" type="button" aria-haspopup="dialog" aria-live="polite">Updates</button>
+      <dialog aria-labelledby="title">
+        <h2 id="title">LEO updates</h2>
+        <p role="status"></p>
+        <footer></footer>
+      </dialog>`;
+    this.trigger = root.querySelector('#trigger');
+    this.dialog = root.querySelector('dialog');
+    this.message = root.querySelector('p');
+    this.footer = root.querySelector('footer');
+    this.trigger.onclick = () => {
+      this.dialog.showModal();
+      if (!this.busy && !this.footer.childElementCount) this.check(true);
+    };
+    this.dialog.onclose = () => {
+      if (!this.busy && !this.awaitingDecision) this.footer.replaceChildren();
+    };
+  }
+
+  connectedCallback() {
+    this.check(false);
+    this.timer = setInterval(() => {
+      if (!document.hidden && !this.dialog.open && !this.awaitingDecision) this.check(false);
+    }, 300000);
+  }
+
+  disconnectedCallback() { clearInterval(this.timer); }
+
+  async request(path, body = {}) {
+    const headers = { 'Content-Type': 'application/json', 'X-Leo-Update': '1' };
+    const token = sessionStorage.getItem('leo_api_token');
+    if (token) headers.Authorization = 'Bearer ' + token;
+    const response = await fetch(path, { method: 'POST', headers, body: JSON.stringify(body) });
+    const data = await response.json();
+    if (!response.ok) throw new Error(typeof data.detail === 'string' ? data.detail : 'Update request failed.');
+    return data;
+  }
+
+  show(message, actions = []) {
+    this.message.textContent = message;
+    this.footer.replaceChildren();
+    for (const [label, run] of [['Close', () => this.dialog.close()], ...actions]) {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.textContent = label;
+      if (label !== 'Close') button.className = 'primary';
+      button.onclick = run;
+      this.footer.appendChild(button);
+    }
+  }
+
+  badge(available) {
+    this.trigger.classList.toggle('available', available);
+    this.trigger.textContent = available ? 'Update available' : 'Updates';
+  }
+
+  async run(message, operation) {
+    if (this.busy) return;
+    this.busy = true;
+    this.show(message);
+    try {
+      await operation();
+    } catch (error) {
+      this.awaitingDecision = false;
+      this.show(error.message || 'Could not reach LEO.', [
+        ['Check again', () => this.check(true)], ['Last update', () => this.status()],
+      ]);
+    } finally {
+      this.busy = false;
+    }
+  }
+
+  check(manual) {
+    return this.run('Checking for updates…', async () => {
+      const data = await this.request('/updates/check' + (manual ? '?manual=true' : ''));
+      this.badge(data.available);
+      if (!manual && !this.dialog.open) {
+        this.footer.replaceChildren();
+        return;
+      }
+      const actions = [['Last update', () => this.status()], ['Check again', () => this.check(true)]];
+      if (data.available) actions.push(['Install update', () => this.apply(data.target)]);
+      const details = data.message || 'Update information unavailable.';
+      this.show(data.available ? details + '\n\nSave your work first. Restarting can interrupt active chats.' : details, actions);
+    });
+  }
+
+  apply(target, approvalId) {
+    return this.run('Installing update…', async () => {
+      if (approvalId) {
+        await this.request('/approvals/' + encodeURIComponent(approvalId) + '/resolve', {
+          approved: true, confirm_action: 'slash.update',
+        });
+        this.awaitingDecision = false;
+      }
+      const result = await this.request('/updates/apply', { target, approval_id: approvalId });
+      if (result.approval_id) {
+        this.awaitingDecision = true;
+        this.show('Approval required for slash.update\nInstall commit ' + target + ' and restart LEO?', [
+          ['Deny', () => this.deny(result.approval_id)],
+          ['Approve and install', () => this.apply(target, result.approval_id)],
+        ]);
+        return;
+      }
+      const actions = [['Last update', () => this.status()]];
+      if (result.updated) this.badge(false);
+      if (result.updated && result.deps_ok !== false && !result.restarted && window.leo?.invoke) {
+        const shell = await window.leo.invoke('leo:api-status');
+        if (!shell.external) actions.push(['Restart LEO', () => window.leo.invoke('leo:reload')]);
+      }
+      let message = result.message;
+      if (result.updated && !result.restarted && result.deps_ok !== false) {
+        message = 'Update installed. Restart the LEO service to load the new version.';
+      }
+      this.show(message, actions);
+      if (result.restarted) {
+        this.trigger.textContent = 'Restarting…';
+        await this.watchRestart(result.receipt_id);
+      }
+    });
+  }
+
+  deny(id) {
+    return this.run('Recording decision…', async () => {
+      await this.request('/approvals/' + encodeURIComponent(id) + '/resolve', {
+        approved: false, confirm_action: 'slash.update',
+      });
+      this.awaitingDecision = false;
+      this.show('Update declined.');
+    });
+  }
+
+  status() {
+    return this.run('Reading the last update…', async () => {
+      const result = await this.request('/updates/status');
+      this.show(result.message, [['Check again', () => this.check(true)]]);
+    });
+  }
+
+  async watchRestart(id) {
+    for (let attempt = 0; attempt < 45; attempt++) {
+      await new Promise((resolve) => setTimeout(resolve, 2000));
+      let receipt;
+      try { receipt = await this.request('/updates/status'); }
+      catch { continue; }
+      if (receipt.id !== id || receipt.outcome === 'running') continue;
+      this.trigger.textContent = receipt.verified && !receipt.rolled_back ? 'Updated' : 'Review update';
+      this.show(receipt.message, [['Reload', () => location.reload()]]);
+      return;
+    }
+    this.trigger.textContent = 'Review update';
+    this.show('Restart could not be verified yet.', [['Last update', () => this.status()]]);
+  }
+}
+
+customElements.define('leo-updates', LeoUpdates);

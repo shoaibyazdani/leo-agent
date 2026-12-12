@@ -606,8 +606,16 @@ class CommandRegistry:
         permissions = getattr(app, "permissions", None)
         if permissions is not None and hasattr(permissions, "authorize"):
             try:
+                risk = spec.risk
+                if spec.name == "update":
+                    # Only exact read-only forms qualify. Every install, rollback
+                    # and channel change retains the registered high risk.
+                    if context.argv in ([], ["check"]):
+                        risk = RiskLevel.LOW
+                    if surface == "api" and meta.get("update_target"):
+                        arguments["update_target"] = meta["update_target"]
                 decision = await permissions.authorize(
-                    context.actor, spec.action, resource, spec.risk,
+                    context.actor, spec.action, resource, risk,
                     approval_id=context.approval_id, arguments=arguments,
                     command=spec.name, surface=context.surface, channel=context.channel,
                 )

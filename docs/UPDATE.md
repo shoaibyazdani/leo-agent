@@ -28,26 +28,33 @@ under `~/.local/share/leo-agent` with a private `.venv`. If it was cloned, it is
 a git install; if it came from the archive (no `.git`), it is standalone and you
 update by re-running the installer.
 
-In this tree, `/update` does not yet consume the install-source hints: for a
-non-git install it still says "update with your package manager". Use the table
-above until that wiring lands. Detection is available to other tooling now.
+## WebUI and desktop
+
+Open **Updates** in the top bar to check the configured channel. Both interfaces
+share a check while open, with a 24-hour default interval. Set
+`LEO_UPDATES_AUTO_CHECK=false` to turn off background fetches or set
+`LEO_UPDATES_CHECK_INTERVAL_HOURS` to a value from 1 through 168.
+An **Update available** badge appears for a newer fast-forward target.
+
+Review the incoming commits and save active work before selecting **Install update**.
+If policy requests approval, choose **Approve and install** or **Deny**.
+LEO rechecks the commit before installation. **Last update** shows the latest
+receipt, including verification or rollback. The desktop app can restart its
+own backend. Externally managed services may need a manual restart.
+A checkout with an existing desktop build needs npm to rebuild changed renderer
+sources. Packaged Electron binaries use their own distribution channel.
+
+In the TUI, Telegram and other connected slash-command channels, send
+`/update` to check, `/update apply` to install and `/update status` to
+inspect the last attempt. Follow any approval prompt and retry with the
+provided approval ID.
 
 ## The update pipeline
 
-The four stages are check, apply, verify and rollback. Today LEO implements the
-first two and the restart; verification and rollback are manual.
-
-1. **Check** - `/update` is read-only. It fetches `origin/<branch>` and reports
-   how many commits are behind and their subjects. It changes no files.
-2. **Apply** - `/update apply` refuses unless all preconditions hold: a git
-   checkout, a named branch, a clean working tree, a reachable remote, and a
-   fast-forward only history. It runs `git merge --ff-only origin/<branch>`,
-   then reinstalls dependencies if `pyproject.toml`, `uv.lock`,
-   `requirements.txt` or `install.sh` changed, then schedules a restart.
-3. **Verify** - not automatic today. After the restart, run `/update` again
-   (it should say up to date) and `leo doctor`. Check the journal for a boot
-   failure if the process did not come back.
-4. **Rollback** - not automatic today. See [Rolling back](#rolling-back).
+LEO checks the configured channel, requires a clean checkout and a fast-forward,
+takes a database snapshot and records an update receipt. After moving the code
+it refreshes dependencies as needed. On supported systemd installations, a
+detached supervisor verifies the restart and can roll back a failed update.
 
 The restart is a detached child: it sleeps (`LEO_RESTART_DELAY_SECONDS`,
 default 3) so the reply is delivered first, then runs `systemctl restart` on
@@ -59,11 +66,9 @@ install must be stopped and started by hand.
 
 ### Channels
 
-`stable`, `dev` and `extended` are the planned update channels. **No channel
-selection, channel-aware behavior or channel receipt exists in this tree.**
-Until that lands, `/update` follows whichever branch is checked out (`main`
-for an installer checkout). Do not rely on a channel changing what an update
-does.
+`stable` follows `origin/main`. `dev` follows the checked-out branch.
+`extended` selects the newest locally available stable release tag. Use
+`/update channel` to inspect the active channel.
 
 ## Is it safe while LEO is serving?
 
@@ -85,28 +90,10 @@ does.
 
 ## Receipts and snapshots
 
-Today:
-
-- **Receipts** are audit rows in LEO's SQLite database (`paths.data/leo.db`,
-  by default `.leo/data/leo.db` under the working directory; the service runs
-  in the checkout). A check that finds commits writes `slash.update.check`, a
-  successful apply writes `slash.update.apply`, and the scheduled restart
-  writes `slash.update.restart`, each with the root, commit count and
-  head/reason. Inspect them with:
-
-  ```sql
-  SELECT ts, action, resource, reason FROM audit_log
-  WHERE action LIKE 'slash.update%' ORDER BY id DESC LIMIT 20;
-  ```
-
-- **Code snapshot**: there is no updater snapshot. Git itself keeps the old
-  commit reachable (reflog), so record the pre-update commit yourself:
-  `git rev-parse HEAD`. Recovery uses that value.
-- **Database snapshot**: `leo backup` / `leo backup --list`, restored with
-  `leo restore <file>` while LEO is stopped.
-
-Updater-managed receipts and snapshots on disk are future update-platform
-work; they do not exist in this tree, so do not look for a snapshot directory.
+Use `/update history` to list attempts and `/update status` for details.
+Receipts are stored under `LEO_HOME/update-receipts`. The snapshot path is
+recorded in the receipt. Use `/update rollback yes` to explicitly roll back
+a successful update. Check for dependency and database changes before restarting.
 
 ## Rolling back
 
@@ -135,9 +122,8 @@ version), or re-run the installer from the previous checkout.
 
 - There is no systemd on Windows, so `/update apply` cannot restart LEO and
   `/restart` cannot either. Stop LEO, update, then start it again.
-- The dependency reinstall inside `/update apply` uses the POSIX path
-  `.venv/bin/python`. On Windows that path does not exist, so if
-  `pyproject.toml`/`uv.lock` changed, reinstall manually:
+- The dependency installer uses `.venv\Scripts\python.exe`. If you need to
+  reinstall manually, use the following recovery steps.
 
   ```powershell
   cd $env:USERPROFILE\.local\share\leo-agent
@@ -154,12 +140,8 @@ version), or re-run the installer from the previous checkout.
 
 ## Crash-safety matrix
 
-There is no updater journal in this tree, so after a crash the stage is inferred
-from `git rev-parse HEAD`, `git status --porcelain`, and whether the service is
-running. If the LEO process itself was killed, `Restart=on-failure` boots it
-again with whatever is on disk; the table describes the state you find before
-intervening. The expected states follow from git/uv/systemd semantics plus this
-implementation; they are not a substitute for checking those commands.
+Check `/update status`, the checkout, and the running service together
+when recovering from an interrupted install.
 
 | Killed... | Checkout on disk | Dependencies | Next boot runs | Recovery |
 | --- | --- | --- | --- | --- |

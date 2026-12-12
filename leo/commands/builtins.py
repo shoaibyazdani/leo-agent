@@ -13,6 +13,7 @@ returns an explicit ``unsupported`` result instead of pretending to work.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import re
@@ -1255,8 +1256,8 @@ async def _update_check(
         message, data = _update_install_hint(root, applying=False)
         return _summary(ctx, "update", message, data)
     name = _update_channel_name(ctx, channel)
-    result = check_for_update(
-        channel, settings=_update_settings(ctx), git=_update_git(root),
+    result = await asyncio.to_thread(
+        check_for_update, channel, settings=_update_settings(ctx), git=_update_git(root),
         offline=offline,
     )
     message, data = _update_check_report(name, result)
@@ -1285,8 +1286,20 @@ async def _update_apply(
             f"{resolved.reason or 'unknown reason'}. Nothing was changed.",
             {"updated": False, "channel": resolved.channel, "ref": None},
         )
-    report = _update_manager().apply(
-        no_snapshot=no_snapshot, target_ref=resolved.ref,
+    target_ref = resolved.ref
+    expected = ctx.metadata.get("update_target") if ctx.surface == "api" else None
+    if expected:
+        # Compare against the configured channel again and install the exact
+        # commit reviewed in the dialog, even if another fetch moves the ref.
+        check = await asyncio.to_thread(
+            check_for_update, channel, settings=_update_settings(ctx), git=_update_git(root),
+        )
+        if check.error or check.target != expected or check.ahead or not check.behind:
+            return CommandResult.error("update", "Update target changed or unavailable. Check again.")
+        target_ref = check.target
+    report = await asyncio.to_thread(
+        _update_manager().apply,
+        no_snapshot=no_snapshot, target_ref=target_ref,
         channel=resolved.channel, offline=offline,
     )
     data = report.data
