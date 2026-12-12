@@ -139,11 +139,16 @@ async def test_stop_terminates_a_running_process(env):
 
 
 async def test_status_lists_tracked_processes(env):
-    first = await _start(env, f"{sys.executable} -c \"print(1)\"")
-    listed = await _run(env, "process_status", {})
-    assert listed.success, listed.error
-    assert listed.output["limit"] == MAX_TRACKED_PROCESSES
-    assert any(item["process_id"] == first["process_id"] for item in listed.output["processes"])
+    # Listing reaps exited processes, so keep the child alive until after the check.
+    started = await _start(env, f"{sys.executable} -c \"import time; time.sleep(60)\"")
+    process_id = started["process_id"]
+    try:
+        listed = await _run(env, "process_status", {})
+        assert listed.success, listed.error
+        assert listed.output["limit"] == MAX_TRACKED_PROCESSES
+        assert any(item["process_id"] == process_id for item in listed.output["processes"])
+    finally:
+        await _run(env, "process_stop", {"process_id": process_id})
 
 
 # ---------------------------------------------------------------- approval
