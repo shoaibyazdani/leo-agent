@@ -7543,11 +7543,7 @@ class LeoApp:
         if intent.kind == "remember":
             # A contentless "memory" ("no need" parsed as a fact) is noise:
             # refuse it instead of storing a meaningless one-word record.
-            # A credential-shaped value is refused by the store below, so it is
-            # left to that path to keep its specific "didn't store" reason.
-            from leo.memory.secrets import contains_secret
-
-            if len(intent.content.split()) < 3 and not contains_secret(intent.content):
+            if len(intent.content.split()) < 3:
                 return (
                     "Nothing to remember there: say the fact in a few words "
                     '("remember that ...") and I will store it.'
