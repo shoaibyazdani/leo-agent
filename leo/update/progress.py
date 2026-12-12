@@ -50,7 +50,7 @@ def label(name: str, elapsed: int) -> str:
 
 
 @asynccontextmanager
-async def follow(text: str, send: Callable[[str, int], Awaitable[None]] | None):
+async def follow(text: str, send: Callable[[str, int], Awaitable[None]] | None, *, channel: str = ""):
     """Publish immediately for updates and only after a delay for slow commands."""
     if not send or not text.lstrip().startswith("/") or _sink.get() is not None:
         yield
@@ -76,17 +76,23 @@ async def follow(text: str, send: Callable[[str, int], Awaitable[None]] | None):
             await asyncio.wait_for(send(name, int(loop.time() - started)), 3)
 
     update = is_update(text)
-    if update:
+    # The approval card is the acknowledgement for Telegram installs. Start
+    # the log only on a real stage, or when no card reached this chat.
+    defer = channel == "telegram" and update and text.lower().split()[1:2] in (
+        ["apply"], ["install"], ["yes"],
+    )
+    if update and not defer:
         await publish("received")
 
     async def pump():
-        current = "received" if update else "working"
+        current = None if defer else ("received" if update else "working")
         delay = HEARTBEAT if update else SLOW_COMMAND
         while True:
             try:
                 item = await asyncio.wait_for(queue.get(), delay)
             except TimeoutError:
-                await publish(current)
+                if current is not None:
+                    await publish(current)
             else:
                 if item is None:
                     return
@@ -122,7 +128,7 @@ class ChannelCard:
     def final(self, answer: str) -> str:
         # Keep a compact record after the last edit. Long answers retain the
         # transport's normal splitting behavior.
-        if not self.message_id or len(self.history) < 2 or self.history[0] != "received":
+        if not self.message_id or len(self.history) < 2 or self.history[0] not in {"received", "approved"}:
             return answer
         summary = "\n".join(STAGES[n] for n in self.history[1:])
         result = f"🐶 Update log\n{summary}\n\n{answer}"

@@ -319,6 +319,13 @@ class ApprovalNotifier:
         id stays: typing ``leo approval approve <id>`` is then the only way
         to decide.
         """
+        if (answerable and payload.get("action") == "slash.update"
+                and payload.get("command") == "/update apply" and payload.get("origin_channel") == "telegram"):
+            return (
+                "🐶 Update LEO?\n\n"
+                "LEO will install the update and restart. "
+                "You may lose connection briefly."
+            )
         lines = self._command_body(payload)
         if answerable:
             lines += ["", "Tap a button below to decide."]

@@ -594,3 +594,22 @@ async def test_non_edit_transport_and_progress_failure_are_best_effort():
     adapter.send.side_effect = RuntimeError("offline")
     async with follow("/update apply", card.publish):
         stage("guard")
+
+
+async def test_telegram_apply_without_a_card_shows_fallback_then_progress(monkeypatch):
+    import asyncio
+    from leo.update import progress
+
+    seen = []
+
+    async def send(name, elapsed):
+        seen.append(name)
+
+    monkeypatch.setattr(progress, "HEARTBEAT", 0.01)
+    async with progress.follow("/update apply", send, channel="telegram"):
+        await asyncio.sleep(0.04)
+        assert not seen
+        progress.stage("approval")
+        progress.stage("approved")
+        progress.stage("guard")
+    assert seen == ["approval", "approved", "guard"]

@@ -369,7 +369,18 @@ async def _wait_for_update_decision(approval_id: str, security: Any) -> str:
     from .. import db
     from ..update.progress import stage
 
-    stage("approval")
+    turn = current_turn_context()
+    delivered = False
+    if turn and turn.channel == "telegram" and turn.target:
+        # The notifier records delivery before authorize returns. A fallback
+        # operator DM must not leave the requesting chat without feedback.
+        delivered = await db.fetchone(
+            "SELECT 1 FROM approvals WHERE id=? AND json_extract(metadata, '$.delivered_channel')='telegram' "
+            "AND json_extract(metadata, '$.delivered_target')=?",
+            (approval_id, str(turn.target)),
+        )
+    if not delivered:
+        stage("approval")
     loop = asyncio.get_running_loop()
     deadline = loop.time() + max(0, security.approval_timeout_seconds)
     while True:
@@ -644,6 +655,7 @@ class CommandRegistry:
                     return await permissions.authorize(
                         context.actor, spec.action, resource, risk,
                         approval_id=context.approval_id, arguments=arguments,
+                        **({"command_preview": "/update apply"} if apply and context.argv == ["apply"] else {}),
                         command=spec.name, surface=context.surface, channel=context.channel,
                     )
 

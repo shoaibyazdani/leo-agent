@@ -407,7 +407,8 @@ async def handle_tap(
 
     ok = bool(result.get("success"))
     verdict = "approved" if approved else "rejected"
-    note = f"{verdict}: {approval_id}"
+    update = channel == "telegram" and row["action"] == "slash.update"
+    note = f"Update request {verdict}" if update else f"{verdict}: {approval_id}"
     if granted:
         note += f" · {grant_label}"
     await reply(note if ok else f"Failed: {result.get('error') or 'unknown error'}")
@@ -419,6 +420,8 @@ async def handle_tap(
         ("✅ " + verdict) if ok else "⚠️ could not resolve",
         note if not ok else "",
     ]))
+    if update:
+        text = ("✅ Update approved" if approved else "❌ Update cancelled") if ok else "⚠️ Could not record your decision."
     if chat_id and message_id and hasattr(adapter, "edit_message_text"):
         await adapter.edit_message_text(chat_id, message_id, text, {"inline_keyboard": []})
     _LOG.info("approval tap resolved", extra={

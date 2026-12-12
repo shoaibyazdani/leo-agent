@@ -958,6 +958,11 @@ async def test_telegram_update_apply_waits_for_button_and_runs_once(app, monkeyp
     adapter = SimpleNamespace(send=AsyncMock(return_value={"success": True, "message_id": "55"}),
                               edit_message_text=AsyncMock(return_value=True), answer_callback_query=AsyncMock())
     app.gateway.adapters["telegram"] = adapter
+    monkeypatch.setenv("LEO_DB_PATH", str(db.get_db_path()))
+    monkeypatch.delenv("LEO_NO_NOTIFY", raising=False)
+    notify = app.settings.security.notify
+    notify.enabled, notify.channel, notify.target = True, "telegram", "123"
+    assert app.approval_notifier.start()
     install = AsyncMock(return_value=builtins.CommandResult.ok("update", "installation started"))
     monkeypatch.setattr(builtins, "_update_apply", install)
     async with asyncio.timeout(5):
@@ -968,8 +973,16 @@ async def test_telegram_update_apply_waits_for_button_and_runs_once(app, monkeyp
         try:
             while not (row := await db.fetchone("SELECT id FROM approvals WHERE action='slash.update'")):
                 await asyncio.sleep(0.01)
+            while not adapter.send.await_count:
+                await asyncio.sleep(0.01)
+            await asyncio.sleep(0.1)
             install.assert_not_awaited()
             assert not task.done()
+            adapter.send.assert_awaited_once()
+            card = adapter.send.await_args
+            assert "🐶 Update LEO?" in card.args[1]
+            assert row["id"] not in card.args[1] and "CLI" not in card.args[1]
+            assert len(card.kwargs["reply_markup"]["inline_keyboard"][0]) == 2
             button = {"callback_id": "cb", "data": build_callback_data("tool", choice, row["id"]),
                       "sender_id": "123", "chat_id": "123", "message_id": "71"}
             if split:
@@ -987,7 +1000,9 @@ async def test_telegram_update_apply_waits_for_button_and_runs_once(app, monkeyp
     rows = await db.fetchall("SELECT status FROM approvals WHERE action='slash.update'")
     assert [r["status"] for r in rows] == [terminal]
     edits = str(adapter.edit_message_text.await_args_list)
-    assert "Waiting for approval" in edits
+    assert "Waiting for approval" not in edits
+    assert row["id"] not in edits and "--approval" not in edits
+    assert ("✅ Update approved" if choice == "approve" else "❌ Update cancelled") in edits
     if choice == "approve":
         install.assert_awaited_once()
         assert "installation started" in edits
@@ -998,7 +1013,7 @@ async def test_telegram_update_apply_waits_for_button_and_runs_once(app, monkeyp
         install.assert_awaited_once()
     else:
         install.assert_not_awaited()
-        assert "Update stopped" in edits
+        assert "Update stopped" in str(adapter.send.await_args_list)
 
 
 async def test_gateway_update_timeout_never_installs(app, monkeypatch):

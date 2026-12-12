@@ -2555,7 +2555,7 @@ class LeoApp:
         adapter = getattr(self.gateway, "adapters", {}).get(channel)
         card = ChannelCard(adapter, str(target), turn.thread_id)
         with presenting_cards_via(card_presenter):
-            async with follow(text, card.publish if adapter else None):
+            async with follow(text, card.publish if adapter else None, channel=channel):
                 if live_reporter is None:
                     try:
                         answer = await self.ask(

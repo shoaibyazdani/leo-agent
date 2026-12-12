@@ -498,7 +498,7 @@ async def _claim_loop(
 
                     async def run_turn():
                         sink = report if callable(getattr(client, "progress", None)) else None
-                        async with follow(text, sink):
+                        async with follow(text, sink, channel=turn_ctx.channel):
                             return await app.ask(
                                 text,
                                 channel=str(admission.get("channel") or "gateway"),
