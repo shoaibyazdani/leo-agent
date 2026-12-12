@@ -1300,6 +1300,7 @@ class Settings(BaseModel):
                 raise ValueError(f"Config root must be a mapping: {cfg_path}")
             raw = loaded
         settings = cls.model_validate(raw)
+        requested_default = settings.models.default
 
         # Explicit opt-in for automatic mock injection. Strict parsing: a typo
         # must never silently enable (or disable) mock fallback.
@@ -1474,6 +1475,13 @@ class Settings(BaseModel):
                 except ValueError as exc:
                     raise ValueError(f"{env_name} must be HH:MM; got {value!r}") from exc
             setattr(settings.automation.watcher, field, value)
+        from leo.chatgpt import slots
+
+        for name, slot in slots(settings.paths.data, requested_default).items():
+            settings.models.providers.setdefault(name, slot)
+        if requested_default in settings.models.providers:
+            if settings.models.providers[requested_default].kind == "chatgpt":
+                settings.models.default = requested_default
         return settings
 
     def ensure_dirs(self) -> None:

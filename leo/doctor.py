@@ -175,6 +175,14 @@ def _provider_check(settings: Settings, probe: Callable[..., Any]) -> _Check:
             return False, f"default provider {name!r} is not configured"
         if not provider.enabled:
             return False, f"default provider {name!r} is disabled"
+        if provider.kind == "chatgpt":
+            from leo.chatgpt import PlanError, manage
+
+            try:
+                available = manage(settings.paths.data, "refresh")
+            except PlanError as exc:
+                return False, str(exc)
+            return name in available, f"{name} is {'available' if name in available else 'unavailable'} on this ChatGPT plan"
         if provider.kind == "mock" or not provider.base_url:
             return True, f"{name}: offline provider, no live probe required"
         key = os.getenv(provider.api_key_env) if provider.api_key_env else None

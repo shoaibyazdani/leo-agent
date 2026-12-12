@@ -2140,6 +2140,28 @@ def _persist_default_provider(provider: str) -> tuple[bool, str | None]:
     return True, None
 
 
+@api.post("/models/chatgpt/{action}")
+async def connect_chatgpt(request: Request, action: str) -> dict[str, Any]:
+    """Only a loopback operator can launch the host browser or revoke a grant."""
+    from leo.chatgpt import PlanError, manage
+
+    _require_decision_origin(request)
+    if (not request.client or request.client.host not in _LOCAL_HOSTS
+            or request.url.hostname not in _LOCAL_HOSTS
+            or request.headers.get("x-leo-operator") != "chatgpt"):
+        raise HTTPException(403, "Manage ChatGPT on the LEO host with leo model chatgpt.")
+    if action not in {"login", "refresh", "logout"}:
+        raise HTTPException(404, "Unknown ChatGPT action")
+    app = get_app()
+    try:
+        names = await asyncio.to_thread(manage, app.settings.paths.data, action)
+    except PlanError as exc:
+        raise HTTPException(400, str(exc)) from None
+    finally:
+        await app.router.reload_chatgpt()
+    return {"models": names}
+
+
 @api.post("/models/default")
 async def select_default_model(request: Request, req: ModelSelectRequest) -> dict[str, Any]:
     """Switch the live default model to an existing enabled provider.

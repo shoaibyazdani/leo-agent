@@ -93,6 +93,36 @@ Only the environment-variable NAME is stored; the key itself stays in your
 environment (for the launcher, put `export OPENROUTER_API_KEY=...` lines in
 `~/.config/leo/env`).
 
+## Use a ChatGPT plan on a personal LEO host
+
+On the computer running LEO, open **Models → Continue with ChatGPT** in
+the WebUI or desktop app, or run `leo model chatgpt login`. Approve plan
+usage in the system browser. The redirect goes to a temporary local port
+on that computer. A remote chat or headless server cannot open this flow
+on your phone. Never paste credentials or callback URLs into a conversation.
+
+Choose **Set default** or use `/model` and select a listed `chatgpt-…` slot
+in the TUI or a connected chat such as Telegram. This is one account per
+LEO data directory. All users of that instance who can switch models can
+select the plan, and tasks using the shared default can consume it.
+Connect only trusted channels and restrict access to the API. Separate
+processes should use the same OS user, data directory and configuration.
+Restart other running processes after changing the default.
+
+- **Refresh models** or `leo model chatgpt refresh` updates the available
+  choices. Access tokens renew automatically. Models → Usage shows calls
+  and token counts. Remaining plan allowance is not reported.
+- To use API billing, explicitly select a configured API provider with
+  `/model`. Plan errors never automatically retry on a paid API provider.
+- Select another default before **Disconnect** or `leo model chatgpt logout`.
+  A disconnected default stays blocked until you reconnect or switch.
+  The local session lives under `~/.config/leo/chatgpt/` with owner-only
+  file permissions on Unix. Keep this directory private and out of backups
+  shared with other people.
+
+This uses OpenAI’s [open-source sign-in flow](https://developers.openai.com/siwc/token-sharing-open-source)
+for eligible accounts on self-hosted installations.
+
 ## WhatsApp device linking and chat (opt-in)
 
 The official WhatsApp Cloud API path needs Meta business credentials. To use a

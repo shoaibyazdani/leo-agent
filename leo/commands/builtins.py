@@ -471,7 +471,11 @@ def _persist_default_provider(provider: str) -> tuple[bool, str | None]:
 
 async def model_command(ctx: CommandContext) -> CommandResult:
     app = ctx.app
-    reported = getattr(getattr(app, "router", None), "status", None)
+    router = getattr(app, "router", None)
+    # A separate UI or CLI process can add or revoke the host grant.
+    if callable(getattr(router, "reload_chatgpt", None)):
+        await router.reload_chatgpt()
+    reported = getattr(router, "status", None)
     status = reported() if callable(reported) else app.settings.model_status()
     providers = app.settings.models.providers
     current = app.settings.models.default
@@ -3855,7 +3859,7 @@ def register_builtins(registry: CommandRegistry | None = None) -> CommandRegistr
         ), category="config",
     ))
     registry.register(_spec(
-        "model", "Show model status/providers; runtime switching is not supported",
+        "model", "List providers or switch the shared default model",
         model_command, aliases=("models",), args_hint="[status|list|<name>]", category="models",
     ))
     from ..models.reasoning import EFFORT_LADDER

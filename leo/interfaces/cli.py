@@ -1103,6 +1103,22 @@ def model_add(
     show(result)
 
 
+@model_app.command("chatgpt")
+def model_chatgpt(action: str = typer.Argument("login", help="login, refresh or logout")) -> None:
+    """Connect this LEO instance to a ChatGPT plan for all trusted channels."""
+    from leo.chatgpt import PlanError, manage
+
+    if action not in {"login", "refresh", "logout"}:
+        fail("Choose login, refresh or logout.")
+        return
+    try:
+        names = manage(_settings().paths.data, action)
+    except PlanError as exc:
+        fail(str(exc))
+        return
+    show({"models": names, "next": "Restart running LEO services. Use /model to choose the shared default."})
+
+
 @model_app.command("list")
 def model_list(
     all_models: bool = typer.Option(
@@ -1130,8 +1146,24 @@ def model_list(
     details: dict[str, Any] = {}
     errors: list[dict[str, str]] = []
     every_model: list[str] = []
+    plan_models: list[str] | None = None
+    plan_error = ""
     for name, item in slots.items():
         if provider and name != provider:
+            continue
+        if item.kind == "chatgpt":
+            from leo.chatgpt import PREFIX, PlanError, manage
+
+            if plan_models is None:
+                try:
+                    plan_models = [slot[len(PREFIX):] for slot in manage(_settings().paths.data, "refresh")]
+                except PlanError as exc:
+                    plan_error = str(exc)
+                    plan_models = []
+                    errors.append({"provider": "chatgpt", "detail": plan_error})
+            details["chatgpt"] = {"source": "unavailable" if plan_error else "live",
+                                  "models": plan_models, "detail": plan_error}
+            every_model.extend(value for value in plan_models if value not in every_model)
             continue
         if item.kind == "mock" or not item.base_url:
             details[name] = {

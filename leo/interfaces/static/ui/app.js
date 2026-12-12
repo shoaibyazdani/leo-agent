@@ -354,8 +354,39 @@
       : '<div class="empty"><span class="empty__title">No models configured</span><span class="empty__text">Add a provider in leo.yaml to enable model calls.</span></div>';
   }
 
+  $('chatgpt-plan')?.addEventListener('click', async (e) => {
+    const button = e.target.closest('button[data-plan]');
+    if (!button || button.disabled) return;
+    const action = button.dataset.plan;
+    const provider = button.dataset.provider;
+    if (action === 'logout' && !confirm('Disconnect ChatGPT for all channels? Choose another default to continue chatting.')) return;
+    if (provider && !confirm('Use ' + provider + ' across all channels and background tasks?')) return;
+    const controls = $('chatgpt-plan').querySelectorAll('button');
+    controls.forEach((b) => { b.disabled = true; });
+    const status = $('plan-status');
+    status.textContent = action === 'login' ? 'Finish sign-in in your system browser…' : 'Updating…';
+    try {
+      const result = await api(provider ? '/models/default' : '/models/chatgpt/' + action, {
+        method: 'POST', headers: { 'X-LEO-Operator': 'chatgpt' },
+        body: JSON.stringify(provider ? { provider } : {}),
+      });
+      status.textContent = provider ? (result.warning || 'Default updated') : action === 'logout'
+        ? 'Disconnected' : result.models.length ? 'Choose a model below' : 'No eligible models available';
+      await loadAll();
+    } catch (err) {
+      status.textContent = err.message || 'ChatGPT connection failed';
+    } finally {
+      controls.forEach((b) => { b.disabled = false; });
+    }
+  });
+
   function renderModels() {
     renderProviders();
+    const plans = (state.data.health?.catalog || []).filter((p) => p.provider?.startsWith('ChatGPT · '));
+    if ($('plan-models')) $('plan-models').innerHTML = plans.map((p) => {
+      const current = p.name === state.data.health.default_provider;
+      return `<div class="row"><span class="row__icon">${ico('models')}</span><span>${esc(p.provider)}<br/><span class="row__meta">${esc(p.name)}</span></span><button class="btn btn--secondary" data-plan="select" data-provider="${esc(p.name)}" ${current ? 'disabled' : ''}>${current ? 'Current' : 'Set default'}</button></div>`;
+    }).join('');
     const rows = state.data.usage?.usage || [];
     if (state.data.usage?.__error) return errorState('usage-list', state.data.usage.__error);
     const totalTokens = rows.reduce((n, r) => n + (r.input_tokens || 0) + (r.output_tokens || 0), 0);
