@@ -912,13 +912,19 @@ def test_the_model_picker_pages_instead_of_flooding_the_keyboard() -> None:
     assert _model_picker(providers, "model-07", page=99)["inline_keyboard"] == last
 
 
-@pytest.mark.parametrize("command", ["/update", "/update check"])
-async def test_update_chat_stream_shows_progress_before_result(app, monkeypatch, tmp_path, command):
+@pytest.mark.parametrize("command,needs_approval", [("/update", True), ("/update check", False)])
+async def test_update_chat_stream_shows_progress_before_result(app, monkeypatch, tmp_path, command, needs_approval):
     monkeypatch.setenv("LEO_INSTALL_ROOT", str(tmp_path))
     events = [event async for event in app.ask_stream(command, channel="web", subject="owner")]
     types = [event["type"] for event in events]
     assert types.index("command.progress") < types.index("command.result") < types.index("message.finished")
-    assert not next(e for e in events if e["type"] == "command.result").get("approval_id")
+    # A bare /update installs, so it waits for approval; explicit check does not.
+    result = next(e for e in events if e["type"] == "command.result")
+    if needs_approval:
+        assert result.get("approval_id")
+        assert result["status"] == "pending"
+    else:
+        assert not result.get("approval_id")
 
 
 async def test_telegram_update_in_reply_uses_one_card_and_ignores_quote(app, monkeypatch, tmp_path):
@@ -940,9 +946,10 @@ async def test_telegram_update_in_reply_uses_one_card_and_ignores_quote(app, mon
     assert "Unknown /update" not in adapter.edit_message_text.await_args.args[2]
 
 
+@pytest.mark.parametrize("command", ["/update", "/update apply"])
 @pytest.mark.parametrize("split", [False, True])
 @pytest.mark.parametrize("choice,terminal", [("approve", "consumed"), ("reject", "denied")])
-async def test_telegram_update_apply_waits_for_button_and_runs_once(app, monkeypatch, choice, terminal, split):
+async def test_telegram_update_apply_waits_for_button_and_runs_once(app, monkeypatch, choice, terminal, split, command):
     import asyncio
     from types import SimpleNamespace
     from unittest.mock import AsyncMock
@@ -967,7 +974,7 @@ async def test_telegram_update_apply_waits_for_button_and_runs_once(app, monkeyp
     monkeypatch.setattr(builtins, "_update_apply", install)
     async with asyncio.timeout(5):
         task = asyncio.create_task(app._gateway_reply({
-            "channel": "telegram", "text": "/update apply", "sender_id": "123",
+            "channel": "telegram", "text": command, "sender_id": "123",
             "reply_target": "123", "conversation_id": "conv_install",
         }))
         try:

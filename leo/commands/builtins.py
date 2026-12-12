@@ -1186,7 +1186,7 @@ def _update_history_limit(ctx: CommandContext) -> int:
 class _UpdateArgs:
     """Parsed /update arguments; one field per documented surface token."""
 
-    action: str = "check"
+    action: str = "apply"
     no_snapshot: bool = False
     confirmed: bool = False
     offline: bool = False
@@ -1204,7 +1204,7 @@ def _update_action(ctx: CommandContext) -> _UpdateArgs:
     guessed. Channel tokens keep their original case because git refs are
     case-sensitive.
     """
-    action = "check"
+    action = "apply"
     no_snapshot = False
     confirmed = False
     offline = False
@@ -1448,10 +1448,10 @@ async def _update_rollback(
 async def update_command(ctx: CommandContext) -> CommandResult:
     """/update: check (read-only), apply, channel, status, history, rollback.
 
-    A bare /update never touches the checkout: it resolves the configured
-    release channel and reports direction and incoming commits. ``apply`` is
-    the mutating pipeline (lock, receipt, snapshot, fast-forward, dependency
-    install, verify-and-rollback restart) against that same verified ref;
+    A bare /update checks the configured release channel and applies available
+    updates through the same guarded pipeline as explicit ``apply`` (lock,
+    receipt, snapshot, fast-forward, dependency install, verify-and-rollback
+    restart). Explicit ``check`` remains read-only;
     ``channel`` selects one for this process; ``status``/``history`` read the
     durable receipts; ``rollback`` needs the literal word ``yes`` because it
     moves the checkout backwards. Every precondition fails closed and every
@@ -3950,7 +3950,7 @@ def register_builtins(registry: CommandRegistry | None = None) -> CommandRegistr
     ))
     registry.register(_spec(
         "update",
-        "Check for updates; '/update apply' installs, verifies and can roll back",
+        "Check and apply updates automatically; '/update check' only checks",
         update_command,
         args_hint="[check [channel] [--offline]|apply [--no-snapshot] [--offline] [channel]|channel [name]|status|history|rollback yes]",
         category="session", risk=RiskLevel.HIGH,
