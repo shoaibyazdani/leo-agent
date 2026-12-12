@@ -15,7 +15,7 @@
 <script src="/assets/ui/updates.js" defer></script>
 <script src="/assets/ui/onboarding.js" defer></script>
 <script src="/assets/ui/approvals.js?v=20261126a" defer></script>
-<script src="/assets/ui/app.js?v=20261212b" defer></script>
+<script src="/assets/ui/app.js?v=20261212c" defer></script>
 <script src="/assets/ui/conversation/markdown.js?v=20261122a" defer></script>
 <script src="/assets/ui/conversation/chat.js?v=20261212b" defer></script>
 </head>
@@ -236,6 +236,18 @@
       <!-- models -->
       <section class="view" id="view-models" hidden>
         <div class="view__head"><div><p class="eyebrow">INTELLIGENCE ENGINE</p><p class="lede">Provider-independent routing, bounded escalation and measured usage.</p></div><div class="tabs" role="tablist" aria-label="Model views"><button class="tab is-active" role="tab" aria-selected="true" data-model-tab="usage">Usage</button><button class="tab" role="tab" aria-selected="false" data-model-tab="providers">Providers</button></div></div>
+        <div class="panel" id="chatgpt-plan">
+          <div class="panel__head"><span class="panel__title">ChatGPT plan</span><span class="panel__meta" id="plan-status" aria-live="polite"></span></div>
+          <div class="panel__body">
+            <p class="row__meta">Sign in on this computer. Choosing a ChatGPT model shares your plan usage across all enabled channels and background tasks. Only connect trusted channels.</p>
+            <div class="tag-list mt-4">
+              <button class="btn btn--primary" data-plan="login">Continue with ChatGPT</button>
+              <button class="btn btn--secondary" data-plan="refresh">Refresh models</button>
+              <button class="btn btn--secondary" data-plan="logout">Disconnect</button>
+            </div>
+            <div class="list" id="plan-models"></div>
+          </div>
+        </div>
         <div id="models-usage"><div class="stat-grid" id="usage-stats"></div><div class="panel mt-4"><div class="panel__head"><span class="panel__title">Measured calls</span><span class="panel__meta">estimated tokens are labelled</span></div><div id="usage-list"></div></div></div>
         <div id="models-providers" hidden><div class="panel panel--flush"><div class="panel__head"><span class="panel__title">Configured providers</span></div><div class="panel__body" id="provider-list"></div></div></div>
       </section>

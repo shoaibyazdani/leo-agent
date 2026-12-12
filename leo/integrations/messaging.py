@@ -257,6 +257,7 @@ class NormalizedMessage(BaseRecord):
     reply_text: str | None = None
     reply_sender: str | None = None
     reply_is_bot: bool | None = None
+    private_chat: bool = False
     message_id: str | None = None
     sender_id: str | None = None
     conversation_ref: str | None = None
@@ -1120,6 +1121,9 @@ class TelegramAdapter(MessagingAdapter):
             reply = message.get("reply_to_message") if isinstance(message.get("reply_to_message"), dict) else {}
             reply_sender_data = reply.get("from") if isinstance(reply.get("from"), dict) else {}
             reply_text = str(reply.get("text") or reply.get("caption") or "").strip()[:600]
+            # A quoted device prompt must not re-enter durable history.
+            if reply_sender_data.get("is_bot") and "🐶 Connect your ChatGPT account" in reply_text:
+                reply_text = ""
             reply_sender = (
                 str(reply_sender_data.get("username") or reply_sender_data.get("first_name") or "").strip()
                 or None
@@ -1529,6 +1533,7 @@ class DiscordAdapter(MessagingAdapter):
                     "timestamp": data.get("timestamp"),
                     "id": data.get("id"),
                     "channel_id": data.get("channel_id"),
+                    "channel": data.get("channel"),
                 }
             )
         elif isinstance(data.get("d"), dict) and data.get("t") == "MESSAGE_CREATE":
@@ -1556,6 +1561,8 @@ class DiscordAdapter(MessagingAdapter):
                     sender_id=sender_id,
                     conversation_ref=conversation_ref,
                     thread=_ref(body.get("thread_id")) or conversation_ref,
+                    private_chat=(isinstance(body.get("channel"), dict)
+                                  and body["channel"].get("type") == 1 and not body.get("guild_id")),
                 )
             )
         return messages

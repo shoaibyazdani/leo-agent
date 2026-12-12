@@ -93,6 +93,72 @@ Only the environment-variable NAME is stored; the key itself stays in your
 environment (for the launcher, put `export OPENROUTER_API_KEY=...` lines in
 `~/.config/leo/env`).
 
+## Use a ChatGPT plan on a personal LEO host
+
+### 🐶 Telegram and headless VPS login
+
+1. Enable device-code sign-in in ChatGPT security settings or ask your
+   workspace admin to enable it. Open a **private chat** with your LEO bot.
+2. Send `/chatgpt login`. Tap **🔗 Continue with ChatGPT**, check the OpenAI
+   domain and enter the **🔑 temporary code** on the sign-in page. Only
+   authorize a login you started. Never forward the code.
+3. Wait for **✅ Connected**, tap **🤖 Select Model**, then **⭐ Set default**
+   for the model you want. The default is shared across channels and tasks.
+   Only connect a personal installation with trusted users.
+4. Use **📊 Check Usage** or `/chatgpt usage` for reported Codex limits.
+   Use `/chatgpt status`, `/chatgpt models`, `/chatgpt cancel` or
+   `/chatgpt logout` to manage the connection. Switch with `/model`
+   before disconnecting to keep chatting.
+
+The sole allowlisted sender is the default owner. With multiple allowed
+users, set `LEO_TELEGRAM_OWNER_ID` to one allowed numeric ID during deployment.
+Open or wildcard policies cannot manage sign-in. Telegram removes the code
+card on completion, cancellation or timeout when the bot has permission.
+Pending requests last at most 15 minutes and end on gateway restart.
+
+The same text commands work in the local TUI, WhatsApp Cloud direct messages,
+Slack IMs and verified Discord DMs with bot delivery. Use the matching
+`LEO_<CHANNEL>_OWNER_ID` for multiple allowed senders. Other channels can
+use the selected model. Run gateway and worker as the same OS user with
+the same LEO data directory. No public redirect endpoint is required.
+
+This uses [Codex device authentication](https://learn.chatgpt.com/docs/auth)
+and a pinned Codex app-server binary on supported x64 and ARM64 systems.
+Codex manages its own session under the LEO connection directory. Device
+models have a `leo-codex-` prefix. LEO buffers the response to validate
+proposed calls before its existing tool and approval loop handles them.
+The browser connection below is separate and has its own disconnect action.
+
+### Browser login on a local host
+
+On the computer running LEO, open **Models → Continue with ChatGPT** in
+the WebUI or desktop app, or run `leo model chatgpt login`. Approve plan
+usage in the system browser. The redirect goes to a temporary local port
+on that computer. A remote chat or headless server cannot open this flow
+on your phone. Never paste credentials or callback URLs into a conversation.
+
+Choose **Set default** or use `/model` and select a listed `chatgpt-…` slot
+in the TUI or a connected chat such as Telegram. This is one account per
+LEO data directory. All users of that instance who can switch models can
+select the plan, and tasks using the shared default can consume it.
+Connect only trusted channels and restrict access to the API. Separate
+processes should use the same OS user, data directory and configuration.
+Restart other running processes after changing the default.
+
+- **Refresh models** or `leo model chatgpt refresh` updates the available
+  choices. Access tokens renew automatically. Models → Usage shows calls
+  and token counts. Remaining plan allowance is not reported.
+- To use API billing, explicitly select a configured API provider with
+  `/model`. Plan errors never automatically retry on a paid API provider.
+- Select another default before **Disconnect** or `leo model chatgpt logout`.
+  A disconnected default stays blocked until you reconnect or switch.
+  The local session lives under `~/.config/leo/chatgpt/` with owner-only
+  file permissions on Unix. Keep this directory private and out of backups
+  shared with other people.
+
+This uses OpenAI’s [open-source sign-in flow](https://developers.openai.com/siwc/token-sharing-open-source)
+for eligible accounts on self-hosted installations.
+
 ## WhatsApp device linking and chat (opt-in)
 
 The official WhatsApp Cloud API path needs Meta business credentials. To use a

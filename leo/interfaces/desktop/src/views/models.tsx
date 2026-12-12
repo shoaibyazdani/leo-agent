@@ -19,7 +19,7 @@ import { Icon } from '@/lib/icons';
 
 type UsageRow = { provider?: string; model?: string; input_tokens?: number; output_tokens?: number; cost?: number; success?: number | boolean; ts?: string };
 type UsageEntry = { key: string; provider: string; model: string; requests: number; tokens: number; cost: number; failures: number; lastSeen: string };
-type CatalogEntry = { name: string; model?: string };
+type CatalogEntry = { name: string; provider?: string; model?: string };
 type Health = { catalog?: CatalogEntry[]; default_provider?: string };
 type DefaultResult = { persisted?: boolean; warning?: string };
 
@@ -62,6 +62,24 @@ export default function ModelsView() {
   const providers = Array.isArray(health.data?.catalog) ? health.data.catalog.filter((p) => p && p.name) : [];
   const defaultProvider = health.data?.default_provider ?? '';
 
+  async function managePlan(action: 'login' | 'refresh' | 'logout') {
+    if (action === 'logout' && !globalThis.confirm?.('Disconnect ChatGPT for all channels? Choose another default to continue chatting.')) return;
+    setSetting(action);
+    try {
+      const result = await post<{ models: string[] }>(`/models/chatgpt/${action}`, {}, {
+        headers: { 'X-LEO-Operator': 'chatgpt' },
+      });
+      health.reload();
+      toast(action === 'logout' ? 'Disconnected' : result.models.length
+        ? 'Choose a ChatGPT model under Default model.' : 'No eligible models available.', { kind: 'info' });
+    } catch (err) {
+      const e = err as { detail?: unknown; message?: string };
+      toast(detailText(e.detail) || e.message || 'ChatGPT connection failed.', { kind: 'danger' });
+    } finally {
+      setSetting(null);
+    }
+  }
+
   async function setDefault(name: string) {
     // Confirm before switching: it changes what every next turn runs on.
     if (!globalThis.confirm?.(`Make "${name}" the default model? New messages will use it immediately.`)) return;
@@ -84,6 +102,17 @@ export default function ModelsView() {
 
   return (
     <div className="models-view">
+      <ViewSection title="ChatGPT plan" description="Selecting a ChatGPT model shares your plan usage across all enabled channels and background tasks. Only connect trusted channels.">
+        <div className="card models-default">
+          <div className="models-default__current">
+            <button type="button" className="btn btn--primary" disabled={setting !== null} onClick={() => void managePlan('login')}>
+              {setting === 'login' ? 'Finish sign-in in your browser…' : 'Continue with ChatGPT'}
+            </button>
+            <button type="button" className="btn btn--secondary" disabled={setting !== null} onClick={() => void managePlan('refresh')}>Refresh models</button>
+            <button type="button" className="btn btn--secondary" disabled={setting !== null} onClick={() => void managePlan('logout')}>Disconnect</button>
+          </div>
+        </div>
+      </ViewSection>
       <ViewSection
         title="Default model"
         description={defaultProvider ? undefined : 'The current default is not reported by this API yet. Pick one below to set it.'}
@@ -115,7 +144,7 @@ export default function ModelsView() {
                   return (
                     <li key={provider.name} className="models-provider">
                       <div className="models-provider__label">
-                        <span className="models-provider__name">{provider.name}</span>
+                        <span className="models-provider__name">{provider.provider?.startsWith('ChatGPT · ') ? provider.provider : provider.name}</span>
                         {provider.model && <span className="muted">{provider.model}</span>}
                       </div>
                       <button

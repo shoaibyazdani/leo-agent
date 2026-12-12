@@ -330,9 +330,10 @@ async def test_discord_interaction_freshness_and_ping_detection(monkeypatch):
     stale = {"x-signature-ed25519": "cd" * 32, "x-signature-timestamp": str(int(time.time()) - 3600)}
     with pytest.raises(WebhookVerificationError, match="freshness window"):
         await adapter.handle_webhook(payload, stale)
-    # A fresh timestamp passes the freshness gate (crypto is optional/offline).
+    # A fresh timestamp reaches signature verification. The OAuth dependency
+    # supplies cryptography, so these fabricated bytes must be rejected.
     fresh = {"x-signature-ed25519": "cd" * 32, "x-signature-timestamp": str(int(time.time()))}
-    with pytest.raises(WebhookVerificationError, match="Ed25519 verification unavailable"):
+    with pytest.raises(WebhookVerificationError, match="discord webhook signature verification failed"):
         await adapter.handle_webhook(payload, fresh)
     assert discord_timestamp_is_fresh(time.time()) is True
     assert discord_timestamp_is_fresh(time.time() - 3600) is False

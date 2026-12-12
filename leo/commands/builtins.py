@@ -469,9 +469,35 @@ def _persist_default_provider(provider: str) -> tuple[bool, str | None]:
     return True, None
 
 
+async def chatgpt_command(ctx: CommandContext) -> CommandResult:
+    from ..gateway.device_login import LOCKED, command
+
+    # Remote operations must originate at authenticated adapter ingress.
+    if not _operator(ctx):
+        return CommandResult.denied("chatgpt", LOCKED)
+    response = asyncio.get_running_loop().create_future()
+
+    async def show(message, rows=None):
+        if not response.done():
+            response.set_result(message)
+
+    async def erase(message_id):
+        pass
+
+    await command(ctx.app.settings.paths.data.resolve(), " ".join(ctx.argv).lower() or "status",
+                  ("cli", ctx.principal), show, erase)
+    message = await response
+    await ctx.app.router.reload_chatgpt()
+    return CommandResult.ok("chatgpt", message)
+
+
 async def model_command(ctx: CommandContext) -> CommandResult:
     app = ctx.app
-    reported = getattr(getattr(app, "router", None), "status", None)
+    router = getattr(app, "router", None)
+    # A separate UI or CLI process can add or revoke the host grant.
+    if callable(getattr(router, "reload_chatgpt", None)):
+        await router.reload_chatgpt()
+    reported = getattr(router, "status", None)
     status = reported() if callable(reported) else app.settings.model_status()
     providers = app.settings.models.providers
     current = app.settings.models.default
@@ -3855,7 +3881,11 @@ def register_builtins(registry: CommandRegistry | None = None) -> CommandRegistr
         ), category="config",
     ))
     registry.register(_spec(
-        "model", "Show model status/providers; runtime switching is not supported",
+        "chatgpt", "🐶 Manage the ChatGPT device connection in a private owner chat",
+        chatgpt_command, args_hint="[login|status|models|usage|cancel|logout]", category="models",
+    ))
+    registry.register(_spec(
+        "model", "List providers or switch the shared default model",
         model_command, aliases=("models",), args_hint="[status|list|<name>]", category="models",
     ))
     from ..models.reasoning import EFFORT_LADDER

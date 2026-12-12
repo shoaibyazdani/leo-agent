@@ -334,6 +334,33 @@ class ModelRouter:
             ],
         }
 
+    def _plan_provider(self, cfg, name):
+        from leo.models.chatgpt import ChatGPTProvider
+        from leo.models.codex_device import CodexProvider
+
+        cls = CodexProvider if cfg.kind == "chatgpt-device" else ChatGPTProvider
+        return cls(cfg, name, self.settings.paths.data)
+
+    async def reload_chatgpt(self) -> None:
+        from leo.chatgpt import slots
+
+        models = self.settings.models
+        fresh = slots(self.settings.paths.data, models.default)
+        retired = []
+        for name, cfg in list(models.providers.items()):
+            if cfg.kind in {"chatgpt", "chatgpt-device"} and name not in fresh:
+                del models.providers[name]
+                if name in self.providers:
+                    retired.append(self.providers.pop(name))
+        for name, cfg in fresh.items():
+            if name in models.providers and models.providers[name].kind not in {"chatgpt", "chatgpt-device"}:
+                continue
+            models.providers[name] = cfg
+            if name not in self.providers:
+                self.providers[name] = self._plan_provider(cfg, name)
+        for provider in retired:
+            await provider.aclose()
+
     def _build_providers(self) -> dict[str, Any]:
         providers: dict[str, Any] = {}
         for name, cfg in self.settings.models.providers.items():
@@ -342,6 +369,8 @@ class ModelRouter:
             if cfg.kind == "mock":
                 # Explicitly configured mocks stay legal without the opt-in.
                 providers[name] = MockProvider(cfg, name=name)
+            elif cfg.kind in {"chatgpt", "chatgpt-device"}:
+                providers[name] = self._plan_provider(cfg, name)
             elif cfg.kind in {"anthropic-compatible", "openai-compatible", "openai-responses"}:
                 if not cfg.base_url:
                     reason = "missing base_url"
@@ -571,7 +600,13 @@ class ModelRouter:
             required = required | {"streaming"}
         needed_tokens = estimate_request_tokens(request) + max(0, request.max_tokens or 0)
         candidates: list[tuple[int, float, str, str, Any]] = []
+        # Subscription usage requires an explicit selection. Never escalate
+        # across the billing boundary in either direction.
+        selected = only or self.settings.models.default
+        plan = getattr(self.settings.models.providers.get(selected), "kind", None) in {"chatgpt", "chatgpt-device"}
         for name, provider in self.providers.items():
+            if (plan or self._config(provider).kind in {"chatgpt", "chatgpt-device"}) and name != selected:
+                continue
             if only is not None and name != only:
                 continue
             config = self._config(provider)

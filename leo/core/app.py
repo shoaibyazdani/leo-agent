@@ -2460,6 +2460,15 @@ class LeoApp:
                 "status": "skipped", "success": False, "delivered": False,
                 "reason": "missing channel or reply target",
             }
+        if text.strip().lower().startswith("/chatgpt"):
+            from ..gateway.device_login import handle
+
+            adapter = self.gateway.adapters.get(channel)
+            if adapter and await handle(
+                self.settings, adapter, channel, str(payload.get("sender_id") or ""),
+                str(target), text, private=payload.get("private_chat") is True,
+            ):
+                return {"status": "sent", "success": True, "delivered": True}
         subject = payload.get("subject") or str(target)
         # A single-process server owns the channel adapters itself, so the
         # schedule-card flow has a real transport right here. Without this

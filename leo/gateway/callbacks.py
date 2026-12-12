@@ -224,6 +224,19 @@ async def handle_tap(
         return {"ok": False, "reason": "not authorized"}
 
     raw_data = str(descriptor.get("data") or "")
+    if raw_data.startswith("gpt:"):
+        from .device_login import handle, owner
+
+        if not owner(settings, channel, sender_id, chat_id):
+            await reply("🔒 Private owner chat only")
+            return {"ok": False, "reason": "private owner only"}
+        action = raw_data[4:]
+        if action not in {"models", "usage", "logout"} and not action.startswith("cancel:"):
+            await reply("Unknown action")
+            return {"ok": False, "reason": "unknown action"}
+        await reply("🐶 Working…")
+        await handle(settings, adapter, channel, sender_id, chat_id, "/chatgpt " + action)
+        return {"ok": True}
     if raw_data.startswith(REASONING_TAP_PREFIX):
         command = reasoning_tap_command(raw_data[len(REASONING_TAP_PREFIX):])
         if command is None:
