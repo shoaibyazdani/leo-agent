@@ -1,3 +1,5 @@
+import { Cinema, cinemaSchema } from './Cinema';
+import cinema from '../presets/cinema.json';
 import { demo, demoSchema, Command } from './Command';
 import { z } from 'zod';
 import React from 'react';
@@ -263,7 +265,16 @@ export const Campaign: React.FC<Props> = ({
 };
 const Root = () => (
   <>
-    {' '}
+    <Composition
+      id="LeoCinema"
+      width={1200}
+      height={1200}
+      fps={30}
+      durationInFrames={300}
+      component={Cinema}
+      schema={cinemaSchema}
+      defaultProps={cinema}
+    />{' '}
     <Composition
       id="LeoCommand"
       width={1920}

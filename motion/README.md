@@ -1,5 +1,7 @@
 # LEO Motion
 
+For the ten-second Telegram approval film with 3D felt and original sound, follow the [Studio 2.0 setup](studio/README.md) before opening LeoCinema.
+
 Four seven-second Remotion compositions share the [LEO brand kit](../docs/brand/README.md). Inspect [the announcement](../docs/brand/announcement.png) and [homepage](../docs/brand/homepage.png) before making a new shot.
 
 ## First render

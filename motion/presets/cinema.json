@@ -1,0 +1,6 @@
+{
+  "request": "Run the tests.",
+  "action": "Run project tests?",
+  "command": "python -m pytest",
+  "sound": true
+}
