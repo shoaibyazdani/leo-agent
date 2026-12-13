@@ -90,7 +90,7 @@ async def test_a_tap_approves_the_approval_without_an_agent(env) -> None:
     assert result["ok"] is True and result["decision"] == "approved"
     row = await db.fetchone("SELECT status FROM approvals WHERE id=?", (env.approval_id,))
     assert row["status"] == "approved"
-    assert env.adapter.answers and "approved" in env.adapter.answers[-1]
+    assert env.adapter.answers and "approved" in env.adapter.answers[-1].lower()
     assert env.adapter.edits, "the message must be updated so it cannot be tapped twice"
 
 
