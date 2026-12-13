@@ -1117,7 +1117,7 @@ def _update_manager() -> UpdateManager:
 
 _UPDATE_USAGE = (
     "Usage: /update [check [channel] [--offline] | "
-    "apply [--no-snapshot] [--offline] [--stash] [--switch-main] [channel] | "
+    "apply [--no-snapshot] [--offline] [--no-stash] [--switch-main] [channel] | "
     "channel [name] | status | history [--limit N] | rollback yes]"
 )
 
@@ -1189,7 +1189,7 @@ class _UpdateArgs:
     no_snapshot: bool = False
     confirmed: bool = False
     offline: bool = False
-    stash: bool = False
+    stash: bool = True
     switch_main: bool = False
     channel: str | None = None
     unknown: tuple[str, ...] = ()
@@ -1209,7 +1209,9 @@ def _update_action(ctx: CommandContext) -> _UpdateArgs:
     no_snapshot = False
     confirmed = False
     offline = False
-    stash = False
+    # Local work is parked by default: a non-technical operator should never
+    # be blocked on a dirty checkout. --no-stash restores the old strictness.
+    stash = True
     switch_main = False
     channel: str | None = None
     unknown: list[str] = []
@@ -1225,6 +1227,8 @@ def _update_action(ctx: CommandContext) -> _UpdateArgs:
             offline = True
         elif token == "--stash":
             stash = True
+        elif token == "--no-stash":
+            stash = False
         elif token == "--switch-main":
             switch_main = True
         elif token == "yes":
@@ -1239,6 +1243,8 @@ def _update_action(ctx: CommandContext) -> _UpdateArgs:
             offline = True
         elif token.startswith("--stash="):
             stash = token.split("=", 1)[1] not in ("0", "false", "no", "off")
+        elif token.startswith("--no-stash="):
+            stash = token.split("=", 1)[1] in ("0", "false", "no", "off")
         elif token.startswith("--switch-main="):
             switch_main = token.split("=", 1)[1] not in ("0", "false", "no", "off")
         elif token.startswith("-"):

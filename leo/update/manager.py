@@ -30,7 +30,13 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
 
-from .guard import GitRunner, UpdateRefused, plan_update
+from .guard import (
+    GitRunner,
+    UpdateRefused,
+    parse_status,
+    plan_update,
+    untracked_collisions,
+)
 from .lock import LockHeld, UpdateLock, lock_path
 from .receipt import ReceiptStore, utcnow
 from .snapshot import snapshot_database
@@ -245,6 +251,88 @@ class UpdateManager:
         finally:
             lock.release()
 
+    def _switch_to_main(self, root: Path) -> str | None:
+        """Move the checkout to main; returns the branch left behind.
+
+        Git itself refuses when local work would be overwritten, so that
+        refusal is reported with its own reason and the --stash remedy.
+        """
+        code, before = self.deps.git("rev-parse", "--abbrev-ref", "HEAD", cwd=root)
+        previous = before.strip() if code == 0 and before.strip() else None
+        if previous == "main":
+            return None
+        code, out = self.deps.git("switch", "main", cwd=root)
+        if code != 0:
+            first = (out or "git switch failed").splitlines()[0][:160]
+            raise UpdateRefused(
+                f"Could not switch the checkout to main ({first}). "
+                "Commit or stash local work first (/update --stash).",
+                data={"updated": False, "switched": False, "branch": previous},
+            )
+        # A detached HEAD has no branch name to show; the receipt still records
+        # that the checkout was moved.
+        return None if previous == "HEAD" else previous
+
+    def _park_for_switch(
+        self, root: Path, home: Path, now: datetime
+    ) -> dict[str, Any]:
+        """Park what blocks a branch switch: tracked work and colliding untracked.
+
+        Used when ``--stash`` was requested and the checkout must move to main
+        but git refuses because local changes would be overwritten. The stash is
+        restored after the update by the same path that handles a normal park.
+        """
+        stamp = now.strftime("%Y%m%d-%H%M%S")
+        parked: dict[str, Any] = {}
+        code, status_out = self.deps.git("status", "--porcelain", cwd=root)
+        if code != 0:
+            return {
+                "error": "Update refused: cannot read the working tree "
+                f"({status_out[:160]})."
+            }
+        tree = parse_status(status_out)
+        if tree.tracked:
+            label = f"leo-update-autostash-{stamp}"
+            code, out = self.deps.git("stash", "push", "-m", label, cwd=root)
+            if code != 0:
+                first = (out or "git stash failed").splitlines()[0][:160]
+                return {
+                    "error": "Update refused: could not stash local changes "
+                    f"({first}). Nothing was changed."
+                }
+            parked["stash"] = label
+        if tree.untracked:
+            code, incoming = self.deps.git(
+                "diff", "--name-only", "HEAD", "origin/main", cwd=root
+            )
+            collisions = (
+                untracked_collisions(tree.untracked, tuple(incoming.splitlines()))
+                if code == 0
+                else ()
+            )
+            park_root = Path(home) / "update-parked" / stamp
+            moved: list[str] = []
+            for rel in collisions:
+                source = Path(root) / rel.rstrip("/")
+                destination = park_root / rel.rstrip("/")
+                try:
+                    destination.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.move(str(source), str(destination))
+                except OSError as exc:
+                    return {
+                        "error": (
+                            f"Update refused: could not park untracked {rel!r} "
+                            f"({exc}). Already parked under {park_root}."
+                        ),
+                        "parked_dir": str(park_root),
+                        "parked": moved,
+                    }
+                moved.append(rel)
+            if moved:
+                parked["parked_dir"] = str(park_root)
+                parked["parked"] = moved
+        return parked
+
     def _park_local_changes(
         self, root: Path, home: Path, target: Any, now: datetime
     ) -> dict[str, Any]:
@@ -320,18 +408,17 @@ class UpdateManager:
             )
 
         switched_from: str | None = None
+        parked: dict[str, Any] = {}
+
+        def switch() -> None:
+            nonlocal switched_from
+            switched_from = self._switch_to_main(root)
+
         if switch_main:
-            code, before = self.deps.git("rev-parse", "--abbrev-ref", "HEAD", cwd=root)
-            switched_from = before.strip() if code == 0 and before.strip() else None
-            code, out = self.deps.git("switch", "main", cwd=root)
-            if code != 0:
-                first = (out or "git switch failed").splitlines()[0][:160]
-                return UpdateReport(
-                    False, False,
-                    "Update refused: could not switch the checkout to main "
-                    f"({first}). Commit or stash local work first.",
-                    {"updated": False, "switched": False},
-                )
+            try:
+                switch()
+            except UpdateRefused as exc:
+                return UpdateReport(False, False, str(exc), {**exc.data, "updated": False})
 
         try:
             target = plan_update(
@@ -339,7 +426,41 @@ class UpdateManager:
                 channel=channel, offline=offline, allow_local_changes=stash,
             )
         except UpdateRefused as exc:
-            return UpdateReport(False, False, str(exc), {**exc.data, "updated": False})
+            if not exc.data.get("needs_switch_main") or switch_main:
+                return UpdateReport(False, False, str(exc), {**exc.data, "updated": False})
+            # The target is main while the checkout sits on a feature branch.
+            # The update is already approved, so take the documented remedy
+            # instead of stalling: switch to main and judge again once.
+            try:
+                switch()
+            except UpdateRefused as switch_exc:
+                if not stash:
+                    return UpdateReport(
+                        False, False, str(switch_exc), {**switch_exc.data, "updated": False}
+                    )
+                # --stash asked for local work to be parked: do it *before*
+                # retrying the switch, or a conflicting change would refuse
+                # the switch and the remedy in the message would not exist.
+                parked = self._park_for_switch(root, home, now)
+                if parked.get("error"):
+                    return UpdateReport(
+                        False, False, str(parked["error"]), {**parked, "updated": False}
+                    )
+                try:
+                    switch()
+                except UpdateRefused as retry:
+                    return UpdateReport(
+                        False, False, str(retry), {**retry.data, **parked, "updated": False}
+                    )
+            try:
+                target = plan_update(
+                    root, self.deps.git, target_ref=target_ref,
+                    channel=channel, offline=offline, allow_local_changes=stash,
+                )
+            except UpdateRefused as retry:
+                return UpdateReport(
+                    False, False, str(retry), {**retry.data, **parked, "updated": False}
+                )
 
         if target.behind == 0:
             return UpdateReport(
@@ -349,8 +470,7 @@ class UpdateManager:
                  **({"switched_from": switched_from} if switched_from else {})},
             )
 
-        parked: dict[str, Any] = {}
-        if stash and (target.tracked_changes or target.untracked_collisions):
+        if stash and not parked and (target.tracked_changes or target.untracked_collisions):
             parked = self._park_local_changes(root, home, target, now)
             if parked.get("error"):
                 return UpdateReport(

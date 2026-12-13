@@ -59,18 +59,25 @@ failed update.
 
 ### Local changes and untracked files
 
-Tracked modifications are real local work and still block an update: commit
-them, or run `/update --stash`, which parks them in a named git stash
-(`leo-update-autostash-<timestamp>`) and restores it after the fast-forward.
+Tracked modifications are real local work and are parked automatically: the
+update stashes them in a named git stash (`leo-update-autostash-<timestamp>`)
+and restores them after the fast-forward; `--no-stash` refuses instead.
 Untracked files never block unless an incoming tracked file would take the same
-path; those are named in the refusal, and `/update --stash` moves them to
+path; those are named in the refusal, and the update moves them to
 `<LEO_HOME>/update-parked/<timestamp>/` instead - nothing is deleted. If the
 stash cannot be restored cleanly, the update stops before restarting LEO and
 the receipt names the stash.
 
-A checkout on a feature branch is refused when the target is `origin/main`:
-fast-forwarding there would move the feature branch onto main's merge commit.
-`/update --switch-main` switches a clean checkout to `main` first.
+A checkout on a feature branch is switched to `main` before the update when the
+target is `origin/main` - fast-forwarding the feature branch onto main's merge
+commit would abandon its history. The switch happens inside the already
+approved update and is recorded in the receipt (`switched_from`); the branch
+itself is untouched. `--switch-main` performs the same switch explicitly
+before the guard runs. If git refuses the switch because local work is in the
+way, LEO parks that work first (tracked changes in the stash, colliding
+untracked paths in the park directory) and retries the switch; `--no-stash`
+keeps the strict refusal with git's reason. A detached HEAD is switched back to
+`main` the same way.
 
 The restart is a detached child: it sleeps (`LEO_RESTART_DELAY_SECONDS`,
 default 3) so the reply is delivered first, then runs `systemctl restart` on

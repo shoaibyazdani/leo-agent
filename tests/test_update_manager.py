@@ -667,3 +667,94 @@ def test_apply_switch_main_moves_a_feature_checkout(root, home):
     assert report.ok is True
     assert ("switch", "main") in calls
     assert report.data["switched_from"] == "feat/update-check-and-apply-default"
+
+
+def test_apply_switches_to_main_when_the_guard_requires_it(root, home):
+    calls: list[tuple[str, ...]] = []
+    state = {"branch": "fix/ci-after-269"}
+    base = _git_map({("rev-list", "--count", "HEAD..origin/main"): (0, "0")})
+
+    def git(*args, cwd):
+        calls.append(args)
+        if args == ("rev-parse", "--abbrev-ref", "HEAD"):
+            return (0, state["branch"])
+        if args == ("switch", "main"):
+            state["branch"] = "main"
+            return (0, "Switched to branch 'main'")
+        return base(*args, cwd=cwd)
+
+    report = UpdateManager(_deps(root, home, git)).apply(target_ref="origin/main")
+
+    assert report.ok is True
+    assert ("switch", "main") in calls
+    assert report.data["switched_from"] == "fix/ci-after-269"
+
+
+def test_apply_stash_parks_before_switching_branch(root, home):
+    """A conflicting dirty tree must not defeat --stash during the switch."""
+    calls: list[tuple[str, ...]] = []
+    state = {"branch": "fix/ci-after-269", "status": " M leo/x.py", "stash": None}
+    base = _git_map({
+        ("rev-list", "--count", "HEAD..origin/main"): (0, "1"),
+        ("log", "--oneline", "-n", "8", "HEAD..origin/main"): (0, "one"),
+        ("diff", "--name-only", "HEAD..origin/main"): (0, "leo/y.py"),
+    })
+
+    def git(*args, cwd):
+        calls.append(args)
+        if args == ("rev-parse", "--abbrev-ref", "HEAD"):
+            return (0, state["branch"])
+        if args == ("switch", "main"):
+            if state["status"]:
+                return (1, "error: Your local changes would be overwritten by checkout")
+            state["branch"] = "main"
+            return (0, "Switched to branch 'main'")
+        if args == ("status", "--porcelain"):
+            return (0, state["status"])
+        if args[:2] == ("stash", "push"):
+            state["status"] = ""
+            state["stash"] = args[3]
+            return (0, "Saved working directory and index state")
+        if args[:2] == ("stash", "apply"):
+            return (0, "")
+        if args[:2] == ("stash", "drop"):
+            state["stash"] = None
+            return (0, "")
+        return base(*args, cwd=cwd)
+
+    manager = UpdateManager(_deps(
+        root, home, git,
+        spawn_restart=lambda units, delay: True,
+        restart_targets=lambda: (["leo-brain.service"], "test"),
+        which=lambda name: "/usr/bin/systemctl",
+        popen=lambda argv, **kwargs: _Process(4242),
+    ))
+
+    report = manager.apply(target_ref="origin/main", stash=True, no_snapshot=True)
+
+    assert report.data["updated"] is True
+    stash_label = report.data["parked"]["stash"]
+    stash_at = calls.index(("stash", "push", "-m", stash_label))
+    last_switch = max(i for i, call in enumerate(calls) if call == ("switch", "main"))
+    assert stash_at < last_switch
+    assert ("stash", "apply") in calls and ("stash", "drop") in calls
+
+
+def test_apply_recovers_a_detached_head(root, home):
+    calls: list[tuple[str, ...]] = []
+    state = {"head": "HEAD"}
+    base = _git_map({("rev-list", "--count", "HEAD..origin/main"): (0, "0")})
+
+    def git(*args, cwd):
+        calls.append(args)
+        if args == ("rev-parse", "--abbrev-ref", "HEAD"):
+            return (0, state["head"])
+        if args == ("switch", "main"):
+            state["head"] = "main"
+            return (0, "Switched to branch 'main'")
+        return base(*args, cwd=cwd)
+
+    report = UpdateManager(_deps(root, home, git)).apply()
+
+    assert report.ok is True
+    assert ("switch", "main") in calls
