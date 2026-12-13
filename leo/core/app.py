@@ -5763,16 +5763,19 @@ class LeoApp:
         if is_slash:
             # Slash input is an explicit command invocation, not a prompt. One
             # user row and one assistant row bracket the dispatch; no model call
-            # and no tool-spec payload is ever constructed for this turn.
+            # and no tool-spec payload is ever constructed for this turn. When
+            # the transport already stored the inbound message (gateway
+            # ingress), reuse that row instead of storing the command twice.
             await db.execute(
                 "INSERT OR IGNORE INTO conversations(id,channel,subject,created_at,updated_at) VALUES(?,?,?,?,?)",
                 (conversation_id, channel, subject, utcnow(), utcnow()),
             )
-            await db.execute(
-                "INSERT INTO messages(conversation_id,role,content,metadata,created_at) VALUES(?,?,?,?,?)",
-                (conversation_id, "user", text,
-                 json.dumps({"slash": True, "role_kind": "command"}, default=str), utcnow()),
-            )
+            if persist_user:
+                await db.execute(
+                    "INSERT INTO messages(conversation_id,role,content,metadata,created_at) VALUES(?,?,?,?,?)",
+                    (conversation_id, "user", text,
+                     json.dumps({"slash": True, "role_kind": "command"}, default=str), utcnow()),
+                )
             result, content, status = await self._dispatch_slash(
                 text, conversation_id=conversation_id, channel=channel
             )
@@ -6459,11 +6462,14 @@ class LeoApp:
                     "INSERT OR IGNORE INTO conversations(id,channel,subject,created_at,updated_at) VALUES(?,?,?,?,?)",
                     (conversation_id, channel, subject, utcnow(), utcnow()),
                 )
-                await db.execute(
-                    "INSERT INTO messages(conversation_id,role,content,metadata,created_at) VALUES(?,?,?,?,?)",
-                    (conversation_id, "user", text,
-                     json.dumps({"slash": True, "role_kind": "command"}, default=str), utcnow()),
-                )
+                if persist_user:
+                    # Gateway ingress keeps the one durable user row (#127);
+                    # a slash turn must not write the command a second time.
+                    await db.execute(
+                        "INSERT INTO messages(conversation_id,role,content,metadata,created_at) VALUES(?,?,?,?,?)",
+                        (conversation_id, "user", text,
+                         json.dumps({"slash": True, "role_kind": "command"}, default=str), utcnow()),
+                    )
                 yield ev(type="run.started", conversation_id=conversation_id)
                 cancellation_guard()
                 from ..update.progress import stream_command
