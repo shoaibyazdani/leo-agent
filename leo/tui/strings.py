@@ -33,6 +33,26 @@ BUSY_VERBS: tuple[str, ...] = (
     "Thinking", "Working", "Reasoning", "Reading", "Writing", "Checking",
 )
 
+# Two pixel rows per terminal cell. Dots preserve the terminal background.
+PUPPY = (
+    ".....vvv................",
+    "...vvlllv...............",
+    "..vlllllpv...ppppp......",
+    ".vlppppppppplllllppvv...",
+    "vpppppvpplllllllpppvvv..",
+    "vpppvvpppppppppppppvvvv.",
+    ".vvvd.pppkkpppppkkpvvpvv",
+    "..dd..pppkkpppkkppppvppv",
+    "......pppkkpppppkkppvppv",
+    "......ppssppwwwppsspvppv",
+    "......pppwwkkkwwppp.vvv.",
+    "......vppwwwkwwwppv.....",
+    ".......vpwkwkwkwpv......",
+    "........vpwkwkwpv.......",
+    ".........vpppppv........",
+    "...........vvv..........",
+)
+
 STRINGS: dict[str, str] = {
     # -- banner ----------------------------------------------------------
     "banner.wordmark": "LEO",

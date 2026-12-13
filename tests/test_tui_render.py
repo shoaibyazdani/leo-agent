@@ -48,6 +48,8 @@ def _allowed_styles(theme: Theme) -> set[str]:
     for token in TOKENS:
         styles.add(theme.style(token))
         styles.add(theme.style(token, bold=True))
+    fur = [token for token in TOKENS if token.startswith("puppy")]
+    styles.update(theme.style_on(a, b) for a in fur for b in fur)
     return styles
 
 
@@ -67,8 +69,20 @@ def _header_row(rows: list[Text]) -> Text:
     return next(row for row in rows if row.plain.startswith(t("banner.wordmark")))
 
 
-def test_banner_shows_puppy_logo_first() -> None:
+def test_banner_shows_pixel_puppy_first() -> None:
     rows = startup_banner(BannerInfo(), THEME, timestamps=False)
+    assert rows.index(_header_row(rows)) == 8
+    assert all(row.cell_len == 24 for row in rows[:8])
+    assert all(set(row.plain) <= set(" ▄▀█") for row in rows[:8])
+    styles = {span.style for row in rows[:8] for span in row.spans}
+    assert THEME.style("puppyFur") in styles
+    assert THEME.style_on("puppyInk", "puppyMuzzle") in styles
+
+
+@pytest.mark.parametrize("skin", ["leo", "contrast", "mono"])
+def test_banner_compact_puppy(skin: str) -> None:
+    theme = Theme(resolve_skin(skin))
+    rows = startup_banner(BannerInfo(), theme, timestamps=False, pixel_logo=skin != "leo")
     logo = _logo_lines()
 
     assert len(logo) == 6
@@ -78,7 +92,7 @@ def test_banner_shows_puppy_logo_first() -> None:
 
     assert all(cell_len(line) == 12 for line in logo)
     # The logo wears the same accent as the wordmark.
-    assert all(row.style == THEME.style("primary", bold=True) for row in rows[: len(logo)])
+    assert all(row.style == theme.style("primary", bold=True) for row in rows[: len(logo)])
 
 
 def test_banner_shows_identity_environment_and_capabilities() -> None:

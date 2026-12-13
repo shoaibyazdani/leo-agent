@@ -25,7 +25,7 @@ from rich.text import Text
 
 from .statusbar import context_token, format_tokens
 from .safety import clean
-from .strings import t
+from .strings import PUPPY, t
 from .theme import Theme
 
 
@@ -95,15 +95,44 @@ def _clock() -> str:
     return datetime.now().strftime("%H:%M")
 
 
+_FUR = {
+    "p": "puppyFur", "l": "puppyHighlight", "v": "puppyEar",
+    "d": "puppyShadow", "k": "puppyInk", "w": "puppyMuzzle", "s": "puppyBlush",
+}
+
+
+def _pixel_puppy(theme: Theme) -> list[Text]:
+    """Pack each vertical pair into one block, keeping the edges transparent."""
+    rows = []
+    for top, bottom in zip(PUPPY[::2], PUPPY[1::2], strict=True):
+        row = Text()
+        for a, b in zip(top, bottom, strict=True):
+            if a == b == ".":
+                row.append(" ")
+            elif a == ".":
+                row.append("▄", theme.style(_FUR[b]))
+            elif b == ".":
+                row.append("▀", theme.style(_FUR[a]))
+            elif a == b:
+                row.append("█", theme.style(_FUR[a]))
+            else:
+                row.append("▀", theme.style_on(_FUR[a], _FUR[b]))
+        rows.append(row)
+    return rows
+
+
 def startup_banner(
-    info: BannerInfo, theme: Theme, *, timestamps: bool = True
+    info: BannerInfo, theme: Theme, *, timestamps: bool = True, pixel_logo: bool = True
 ) -> list[Text]:
     """The launch banner: identity, environment, capabilities and hint."""
     lines: list[Text] = []
     accent = _status_token(info.status)
 
-    for art_line in t("banner.logo").split("\n"):
-        lines.append(Text(art_line, style=theme.style(accent, bold=True)))
+    if pixel_logo and theme.name == "leo":
+        lines.extend(_pixel_puppy(theme))
+    else:
+        for art_line in t("banner.logo").split("\n"):
+            lines.append(Text(art_line, style=theme.style(accent, bold=True)))
 
     header = Text()
     mark = (

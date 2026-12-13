@@ -289,7 +289,15 @@ class InteractiveTUI(ChatTUI):
             agents=await self._count_agents(),
             status=status,
         )
-        self._commit(*render_mod.startup_banner(info, self.theme, timestamps=self._timestamps()))
+        console = self.screen.console
+        pixel_logo = (
+            self._width() >= 24
+            and not console.no_color
+            and console.color_system in ("truecolor", "256")
+        )
+        self._commit(*render_mod.startup_banner(
+            info, self.theme, timestamps=self._timestamps(), pixel_logo=pixel_logo,
+        ))
 
     def _count_tools(self) -> int:
         registry = getattr(self.app, "registry", None)
