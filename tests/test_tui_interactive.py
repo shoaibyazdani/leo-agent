@@ -187,6 +187,32 @@ async def _run(tui: InteractiveTUI, driver: _Driver, task: asyncio.Task[Any]) ->
 # banner, composer and status
 # --------------------------------------------------------------------------- #
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "width,colors,disabled,pixels",
+    [
+        (80, "truecolor", False, True),
+        (24, "256", False, True),
+        (23, "truecolor", False, False),
+        (80, "truecolor", True, False),
+        (80, "standard", False, False),
+    ],
+)
+async def test_banner_terminal_capabilities(tmp_path, width, colors, disabled, pixels) -> None:
+    terminal = _FakeTerminal(width=width)
+    terminal.console = Console(
+        file=terminal.stdout, force_terminal=True, color_system=colors,
+        no_color=disabled, width=width, highlight=False,
+    )
+    tui = InteractiveTUI(_FakeApp(_settings(tmp_path)), terminal=terminal, key_source=_Driver())
+    await tui._commit_banner()
+    output = terminal.output()
+    assert ("▄" in output) is pixels
+    assert ("▽" in output) is not pixels
+    if pixels:
+        assert "48;" in output  # Mixed cells use a background for the lower pixel.
+
+
+@pytest.mark.asyncio
 async def test_banner_status_and_composer_are_visible_before_the_first_prompt(tmp_path) -> None:
     app = _FakeApp(_settings(tmp_path))
     tui, terminal, driver = _tui(tmp_path, app)
