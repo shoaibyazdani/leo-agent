@@ -245,6 +245,26 @@ class UpdateManager:
         finally:
             lock.release()
 
+    def _switch_to_main(self, root: Path) -> str | None:
+        """Move the checkout to main; returns the branch left behind.
+
+        Git itself refuses when local work would be overwritten, so that
+        refusal is reported with its own reason and the --stash remedy.
+        """
+        code, before = self.deps.git("rev-parse", "--abbrev-ref", "HEAD", cwd=root)
+        previous = before.strip() if code == 0 and before.strip() else None
+        if previous == "main":
+            return None
+        code, out = self.deps.git("switch", "main", cwd=root)
+        if code != 0:
+            first = (out or "git switch failed").splitlines()[0][:160]
+            raise UpdateRefused(
+                f"Could not switch the checkout to main ({first}). "
+                "Commit or stash local work first (/update --stash).",
+                data={"updated": False, "switched": False, "branch": previous},
+            )
+        return previous
+
     def _park_local_changes(
         self, root: Path, home: Path, target: Any, now: datetime
     ) -> dict[str, Any]:
@@ -321,17 +341,10 @@ class UpdateManager:
 
         switched_from: str | None = None
         if switch_main:
-            code, before = self.deps.git("rev-parse", "--abbrev-ref", "HEAD", cwd=root)
-            switched_from = before.strip() if code == 0 and before.strip() else None
-            code, out = self.deps.git("switch", "main", cwd=root)
-            if code != 0:
-                first = (out or "git switch failed").splitlines()[0][:160]
-                return UpdateReport(
-                    False, False,
-                    "Update refused: could not switch the checkout to main "
-                    f"({first}). Commit or stash local work first.",
-                    {"updated": False, "switched": False},
-                )
+            try:
+                switched_from = self._switch_to_main(root)
+            except UpdateRefused as exc:
+                return UpdateReport(False, False, str(exc), {**exc.data, "updated": False})
 
         try:
             target = plan_update(
@@ -339,7 +352,19 @@ class UpdateManager:
                 channel=channel, offline=offline, allow_local_changes=stash,
             )
         except UpdateRefused as exc:
-            return UpdateReport(False, False, str(exc), {**exc.data, "updated": False})
+            if not exc.data.get("needs_switch_main") or switch_main:
+                return UpdateReport(False, False, str(exc), {**exc.data, "updated": False})
+            # The target is main while the checkout sits on a feature branch.
+            # The update is already approved, so take the documented remedy
+            # instead of stalling: switch to main and judge again once.
+            try:
+                switched_from = self._switch_to_main(root)
+                target = plan_update(
+                    root, self.deps.git, target_ref=target_ref,
+                    channel=channel, offline=offline, allow_local_changes=stash,
+                )
+            except UpdateRefused as retry:
+                return UpdateReport(False, False, str(retry), {**retry.data, "updated": False})
 
         if target.behind == 0:
             return UpdateReport(
