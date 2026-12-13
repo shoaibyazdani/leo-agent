@@ -1,0 +1,24 @@
+{
+  "name": "leo-motion",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "studio": "remotion studio src/index.tsx",
+    "check": "tsc --noEmit",
+    "render": "remotion render src/index.tsx",
+    "still": "remotion still src/index.tsx"
+  },
+  "dependencies": {
+    "@fontsource/inter": "5.3.2",
+    "@remotion/cli": "4.0.549",
+    "@types/react": "19.3.3",
+    "@types/react-dom": "19.3.0",
+    "@types/three": "0.187.0",
+    "react": "19.2.3",
+    "react-dom": "19.2.3",
+    "remotion": "4.0.549",
+    "three": "0.187.0",
+    "typescript": "5.9.3",
+    "zod": "4.6.7"
+  }
+}

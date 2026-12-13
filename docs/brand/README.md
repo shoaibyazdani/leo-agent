@@ -65,6 +65,10 @@ the actual background. Keep functional UI labels clear without relying on color.
 
 ## Motion direction
 
+For videos, start with the [Remotion project](../../motion/README.md).
+Use its shared components, inspect the first and last frames, and preserve
+the fine fibers of the approved pack. Keep the original plates unchanged.
+
 For animated posts and homepage loops, let the pack tell one small story.
 Lock the camera, headline, logo and controls in place. Keep the feature
 visible in the center. Start with a frame that works as a standalone poster.

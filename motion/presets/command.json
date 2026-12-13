@@ -1,0 +1,5 @@
+{
+  "headline": "Check for updates",
+  "command": "/update check",
+  "result": "Already up to date"
+}
