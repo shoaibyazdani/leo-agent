@@ -73,8 +73,10 @@ target is `origin/main` - fast-forwarding the feature branch onto main's merge
 commit would abandon its history. The switch happens inside the already
 approved update and is recorded in the receipt (`switched_from`); the branch
 itself is untouched. `--switch-main` performs the same switch explicitly
-before the guard runs. If git refuses the switch (local work in the way), the
-refusal is reported with the `--stash` remedy.
+before the guard runs. If git refuses the switch because local work is in the
+way, `--stash` parks that work first (tracked changes in the stash, colliding
+untracked paths in the park directory) and retries the switch; without
+`--stash` the refusal names git's reason.
 
 The restart is a detached child: it sleeps (`LEO_RESTART_DELAY_SECONDS`,
 default 3) so the reply is delivered first, then runs `systemctl restart` on
