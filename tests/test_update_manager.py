@@ -738,3 +738,23 @@ def test_apply_stash_parks_before_switching_branch(root, home):
     last_switch = max(i for i, call in enumerate(calls) if call == ("switch", "main"))
     assert stash_at < last_switch
     assert ("stash", "apply") in calls and ("stash", "drop") in calls
+
+
+def test_apply_recovers_a_detached_head(root, home):
+    calls: list[tuple[str, ...]] = []
+    state = {"head": "HEAD"}
+    base = _git_map({("rev-list", "--count", "HEAD..origin/main"): (0, "0")})
+
+    def git(*args, cwd):
+        calls.append(args)
+        if args == ("rev-parse", "--abbrev-ref", "HEAD"):
+            return (0, state["head"])
+        if args == ("switch", "main"):
+            state["head"] = "main"
+            return (0, "Switched to branch 'main'")
+        return base(*args, cwd=cwd)
+
+    report = UpdateManager(_deps(root, home, git)).apply()
+
+    assert report.ok is True
+    assert ("switch", "main") in calls

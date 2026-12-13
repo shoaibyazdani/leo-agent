@@ -269,7 +269,9 @@ class UpdateManager:
                 "Commit or stash local work first (/update --stash).",
                 data={"updated": False, "switched": False, "branch": previous},
             )
-        return previous
+        # A detached HEAD has no branch name to show; the receipt still records
+        # that the checkout was moved.
+        return None if previous == "HEAD" else previous
 
     def _park_for_switch(
         self, root: Path, home: Path, now: datetime

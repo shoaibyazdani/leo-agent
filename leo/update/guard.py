@@ -215,8 +215,9 @@ def plan_update(
     if code != 0 or not branch or branch == "HEAD":
         raise UpdateRefused(
             f"Cannot determine the checked-out branch in {root}. "
-            "A detached HEAD has no branch to fast-forward - check out a branch first.",
-            data={"root": str(root)},
+            "A detached HEAD has no branch to fast-forward - /update switches "
+            "the checkout to main first, or check out a branch manually.",
+            data={"root": str(root), "needs_switch_main": True},
         )
 
     code, dirty = git("status", "--porcelain", cwd=root)

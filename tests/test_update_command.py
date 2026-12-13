@@ -117,13 +117,14 @@ async def test_explicit_check_reports_without_installing(repo, monkeypatch):
     assert not any(args[0] == "merge" for args in calls)
 
 
-async def test_dirty_tree_refuses(repo, monkeypatch):
+async def test_dirty_tree_refuses_with_no_stash(repo, monkeypatch):
     monkeypatch.setattr(builtins, "_git", _git_map({
         ("status", "--porcelain"): (0, " M leo/core/app.py\n?? notes.md"),
     }))
     registry = CommandRegistry()
 
-    result = await builtins.update_command(_context(registry, ["apply"]))
+    # Parking is the default; --no-stash is the explicit strict mode.
+    result = await builtins.update_command(_context(registry, ["apply", "--no-stash"]))
 
     assert result.data["updated"] is False
     # Only tracked work blocks; the untracked note is reported but not the reason.
@@ -639,3 +640,24 @@ async def test_stash_and_switch_main_flags_reach_the_manager(repo, monkeypatch):
     assert result.success is True
     assert captured["stash"] is True
     assert captured["switch_main"] is True
+
+
+async def test_update_parks_local_work_by_default(repo, monkeypatch):
+    captured: dict = {}
+
+    class FakeManager:
+        def apply(self, **kwargs):
+            captured.update(kwargs)
+            from leo.update.manager import UpdateReport
+
+            return UpdateReport(True, False, "noop", {"updated": False})
+
+    monkeypatch.setattr(builtins, "_update_manager", lambda: FakeManager())
+    monkeypatch.setattr(builtins, "_git", _git_map())
+    registry = CommandRegistry()
+
+    await builtins.update_command(_context(registry, ["apply"]))
+    assert captured["stash"] is True
+
+    await builtins.update_command(_context(registry, ["apply", "--no-stash"]))
+    assert captured["stash"] is False
