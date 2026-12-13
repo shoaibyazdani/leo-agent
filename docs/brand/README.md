@@ -63,6 +63,29 @@ final color and lighting. Use a heavy, closely spaced sans serif for short
 headlines and regular, readable text for instructions. Check contrast on
 the actual background. Keep functional UI labels clear without relying on color.
 
+## Motion direction
+
+For animated posts and homepage loops, let the pack tell one small story.
+Lock the camera, headline, logo and controls in place. Keep the feature
+visible in the center. Start with a frame that works as a standalone poster.
+
+### Example loop for approvals (7 seconds)
+
+| Time | Action |
+| --- | --- |
+| 0–1 s | Butter yellow peeks over the checklist and tilts its head toward the empty box. |
+| 1–2.5 s | Lavender LEO glances at yellow, lifts one paw and taps the box. A green check appears on contact. |
+| 2.5–5 s | Hold the result. Blue nudges its glasses. Mint and coral rest while the viewer reads. |
+| 5–6 s | The pack gives one small celebratory hop. Coral lands a beat late. |
+| 6–7 s | The next blank card slides up as the puppies settle back into their opening poses. |
+
+Use a slight crouch before each jump. Let floppy ears follow the head
+and settle a few frames later. Keep paws planted during the hold and let
+contact shadows soften as the puppies lift off. Avoid continuous bouncing.
+Check the loop twice on a phone with sound off. For reduced motion, show
+the still with the check visible. Keep this animation in promotional art,
+away from real approval controls.
+
 ## Brief for another agent
 
 Attach both images to the design request. Fill in the brackets before sending.
