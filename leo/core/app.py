@@ -572,6 +572,19 @@ class LeoApp:
             return False
         key = str(conversation_id)
         requested_at = utcnow()
+        # Durable first: a waiter woken by the event below may consume the
+        # request immediately, and its delete must not race this insert.
+        try:
+            await db.execute(
+                "INSERT INTO turn_cancels(conversation_id, requested_at, requested_by) "
+                "VALUES(?,?,?) ON CONFLICT(conversation_id) DO UPDATE SET "
+                "requested_at=excluded.requested_at, requested_by=excluded.requested_by",
+                (key, requested_at, str(requested_by)),
+            )
+        except Exception as exc:  # noqa: BLE001 - stopping must still happen
+            _LOG.warning(
+                "turn stop could not be persisted", extra={"error": str(exc)[:200]}
+            )
         self._stop_requested_at[key] = requested_at
         self._stop_requested_by[key] = str(requested_by)
         self._stop_event(conversation_id).set()
@@ -586,12 +599,6 @@ class LeoApp:
             if str(info.get("conversation_id")) == key:
                 self._stop_runs.add(run_id)
                 stopped_runs.append(run_id)
-        await db.execute(
-            "INSERT INTO turn_cancels(conversation_id, requested_at, requested_by) "
-            "VALUES(?,?,?) ON CONFLICT(conversation_id) DO UPDATE SET "
-            "requested_at=excluded.requested_at, requested_by=excluded.requested_by",
-            (key, requested_at, str(requested_by)),
-        )
         # A schedule card presented by a turn that is being stopped must not
         # survive as an answerable decision, and must never be committed by the
         # stop itself. Withdraw exactly that run's pending card/proposal.
@@ -610,9 +617,10 @@ class LeoApp:
                     "could not withdraw stopped-turn schedule cards",
                     extra={"error": f"{type(exc).__name__}: {exc}"},
                 )
-        # True only when a live turn in this process was actually marked. The
-        # durable request is written either way (another worker may own it).
-        return bool(stopped_runs)
+        # True when something can still produce the terminal acknowledgement:
+        # a marked run, or a stream the API is already serving for this chat.
+        # The durable request is written either way (another worker may own it).
+        return bool(stopped_runs) or key in getattr(self, "_active_conversations", set())
 
     async def _turn_stop_requested(self, conversation_id: str, since: str) -> bool:
         """True when a stop was requested after this turn started."""
