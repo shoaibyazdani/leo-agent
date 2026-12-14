@@ -29,7 +29,7 @@ def test_wal_compressed_round_trip_and_safe_rotation(tmp_path):
         conn.execute("INSERT INTO history VALUES ('from WAL')")
         conn.commit()
         copies = [snapshot.snapshot_database(
-            source, tmp_path, "abc1234", compress=i != 1,
+            source, tmp_path, "abc1234", compress=i != 1, keep=2,
             now=datetime(2026, 12, 14, 1, 1, i, tzinfo=UTC)
         ) for i in range(3)]
     first, second, last = copies
@@ -52,7 +52,7 @@ def test_corruption_and_failed_publication_do_not_prune(tmp_path, monkeypatch):
     src = tmp_path / "example.db"
     with closing(sqlite3.connect(src)) as conn:
         conn.execute("CREATE TABLE sample (n INTEGER)")
-    good = snapshot.snapshot_database(src, tmp_path, "a123456")
+    good = snapshot.snapshot_database(src, tmp_path, "a123456", compress=True)
     assert good.ok
     broken = tmp_path / "broken.db.gz"
     broken.write_bytes(good.path.read_bytes()[:-5])
@@ -64,7 +64,8 @@ def test_corruption_and_failed_publication_do_not_prune(tmp_path, monkeypatch):
         raise OSError("disk full")
     monkeypatch.setattr(snapshot, "_publish", full)
     assert not snapshot.snapshot_database(src, tmp_path, "b123456", keep=1).ok
-    assert list(good.path.parent.iterdir()) == [good.path]
+    assert list(good.path.parent.glob("*.db*gz")) == [good.path]
+    assert snapshot._managed(good.path)
 
 
 def test_systemd_lock_conflict_is_not_retried(monkeypatch):
@@ -91,3 +92,48 @@ async def test_alerts_escalate_and_rearm_without_real_messages(monkeypatch):
     monkeypatch.setenv("LEO_NO_NOTIFY", "1")
     await storage_monitor.check_disk(app, 0)
     assert send.await_count == 4
+
+
+def test_upgrade_defaults_and_explicit_shrink(tmp_path, monkeypatch):
+    cfg = Settings().storage
+    assert cfg.snapshot_keep == 5 and not cfg.snapshot_compress and not cfg.disk_alerts
+    folder = snapshot.snapshot_dir(tmp_path)
+    folder.mkdir()
+    legacy = [folder / f"20261101T00000{i}Z_1234567.db" for i in range(5)]
+    for path in legacy:
+        path.write_bytes(b"existing")
+    source = tmp_path / "db"
+    with closing(sqlite3.connect(source)) as conn:
+        conn.execute("CREATE TABLE sample (n INTEGER)")
+    def create(i, **kwargs):
+        result = snapshot.snapshot_database(source, tmp_path, "a123456",
+            now=datetime(2026, 12, 1, 0, 0, i, tzinfo=UTC), **kwargs)
+        assert result.ok, result.reason
+        return result
+    copies = [create(i) for i in range(5)]
+    assert all(c.path.exists() and c.path.suffix == ".db" for c in copies)
+    assert create(5, keep=2).pruned == 4
+    assert all(path.read_bytes() == b"existing" for path in legacy)
+    protected = copies[-1].path
+    protected.with_name(protected.name + "-wal").touch()
+    assert create(6, keep=1).pruned == 1
+    status = snapshot.snapshot_status(tmp_path, cfg)
+    assert status["sidecars"] == [protected.name]
+    assert status["unmanaged"] == [p.name for p in legacy]
+    monkeypatch.setenv("LEO_HOME", str(tmp_path))
+    result = CliRunner().invoke(cli, ["maintenance", "status"])
+    assert result.exit_code == 0 and protected.name in result.output
+    monkeypatch.setattr(snapshot.shutil, "disk_usage", lambda _: SimpleNamespace(free=0))
+    failure = snapshot.snapshot_database(source, tmp_path, "a123456", compress=True)
+    assert not failure.ok and "temporary gzip space" in failure.reason
+
+
+def test_service_templates_bound_duplicate_retries():
+    from pathlib import Path
+    from leo.onboarding_wizard import _UNIT
+    deploy = Path(__file__).resolve().parents[1] / "deploy"
+    for template in [_UNIT, *(p.read_text() for p in
+                            (deploy / "leo-agent@.service", deploy / "leo-gateway@.service"))]:
+        unit, service = template.split("[Service]")
+        assert "StartLimitIntervalSec=120" in unit and "StartLimitBurst=5" in unit
+        assert "RestartPreventExitStatus=78" in service

@@ -1364,8 +1364,8 @@ async def _update_apply(
     storage = getattr(_update_settings(ctx), "storage", None)
     report = await asyncio.to_thread(
         _update_manager().apply,
-        snapshot_keep=getattr(storage, "snapshot_keep", 2),
-        snapshot_compress=getattr(storage, "snapshot_compress", True),
+        snapshot_keep=getattr(storage, "snapshot_keep", 5),
+        snapshot_compress=getattr(storage, "snapshot_compress", False),
         no_snapshot=no_snapshot, target_ref=target_ref,
         channel=resolved.channel, offline=offline,
         stash=stash, switch_main=switch_main,
@@ -3381,6 +3381,8 @@ async def maintenance_command(ctx: CommandContext) -> CommandResult:
     settings = getattr(ctx.app, "settings", Settings())
     cfg = settings.storage
     if sub in ("status", "show"):
+        from ..update.snapshot import snapshot_status
+        snapshots = snapshot_status(_update_home(), cfg)
         sizes: dict[str, int] = {}
         for table in ("events", "event_deliveries", "event_outbox", "tasks", "agent_runs", "messages", "model_usage"):
             try:
@@ -3409,6 +3411,7 @@ async def maintenance_command(ctx: CommandContext) -> CommandResult:
                 "cron": cfg.retention_cron,
                 "timezone": getattr(cfg, "retention_timezone", "Asia/Karachi"),
             },
+            "snapshots": snapshots,
             "rows": sizes,
             "storage": storage,
         }
@@ -3427,6 +3430,8 @@ async def maintenance_command(ctx: CommandContext) -> CommandResult:
             f"messages>{getattr(cfg, 'message_days', 0)}d, "
             f"tool output>{cfg.tool_content_days}d "
             f"(keeping {cfg.tool_keep_recent_turns} recent turns). "
+            f"Snapshots protected: {len(snapshots['unmanaged'])} unmarked, "
+            f"{len(snapshots['sidecars'])} with SQLite sidecars. "
             f"{sum(sizes.values())} rows stored. Run /maintenance retention to prune.",
             data,
         )

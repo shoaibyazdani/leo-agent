@@ -217,7 +217,7 @@ class UpdateManager:
         *,
         no_snapshot: bool = False,
         snapshot_keep: int = KEEP_DEFAULT,
-        snapshot_compress: bool = True,
+        snapshot_compress: bool = False,
         target_ref: str | None = None,
         channel: str | None = None,
         offline: bool = False,

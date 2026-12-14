@@ -1533,6 +1533,9 @@ def maintenance_status() -> None:
         settings = Settings.load()
         cfg = settings.storage
         sizes: dict[str, int] = {}
+        from pathlib import Path
+        from ..update.snapshot import snapshot_status
+        home = Path(os.getenv("LEO_HOME") or Path.home() / ".config" / "leo")
         for table in _MAINTENANCE_TABLES:
             try:
                 row = await db.fetchone(f"SELECT COUNT(*) AS n FROM {table}")  # noqa: S608 - fixed names
@@ -1560,6 +1563,7 @@ def maintenance_status() -> None:
                 "timezone": getattr(cfg, "retention_timezone", "Asia/Karachi"),
             },
             "rows": sizes,
+            "snapshots": snapshot_status(home, cfg),
             "total_rows": sum(sizes.values()),
             "storage": await storage_stats(max_age=0),
         }

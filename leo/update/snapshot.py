@@ -7,13 +7,14 @@ The copy is then opened and integrity-checked before it is accepted: an
 unreadable "backup" is worse than none, because it would be trusted during an
 incident.
 
-Retention is deliberately tiny (newest two automatic copies). These files contain the whole
+Retention is deliberately tiny (newest five automatic copies). These files contain the whole
 personal agent database, and an unbounded pile of them is both a disk and a
 privacy problem.
 """
 
 from __future__ import annotations
 
+import errno
 import gzip
 import hashlib
 import logging
@@ -32,7 +33,7 @@ from .receipt import utc_stamp
 
 _log = logging.getLogger("leo.update.snapshot")
 
-KEEP_DEFAULT = 2
+KEEP_DEFAULT = 5
 
 
 @dataclass(frozen=True)
@@ -59,7 +60,7 @@ def snapshot_database(
     from_commit: str,
     *,
     keep: int = KEEP_DEFAULT,
-    compress: bool = True,
+    compress: bool = False,
     now: datetime | None = None,
 ) -> SnapshotResult:
     """Copy ``db_path`` into the snapshot dir and verify the copy.
@@ -79,6 +80,13 @@ def snapshot_database(
     directory = snapshot_dir(home)
     try:
         directory.mkdir(parents=True, exist_ok=True)
+        free = shutil.disk_usage(directory).free
+        raw_bytes = source_path.stat().st_size
+        if free < raw_bytes:
+            return SnapshotResult(False, reason=(
+                f"Insufficient snapshot space: {free} bytes free, raw database is "
+                f"{raw_bytes} bytes" + (" plus temporary gzip space" if compress else "")
+            ))
     except OSError as exc:
         return SnapshotResult(False, reason=f"cannot create {directory}: {exc}")
 
@@ -104,13 +112,22 @@ def snapshot_database(
             for index in range(1000):
                 name = stem if not index else f"{stem}-{index}"
                 target = directory / (name + suffix)
+                if _marker(target).exists() or _sidecars(target):
+                    continue
                 if not any((directory / (name + ext)).exists() for ext in (".db", ".db.gz")):
                     _publish(artifact, target)
                     break
             else:
                 raise ValueError("too many snapshots in the same second")
             size = target.stat().st_size
+            marker = Path(staging) / "owner"
+            marker.write_text(_identity(target), encoding="ascii")
+            _publish(marker, _marker(target))
     except (sqlite3.Error, OSError, EOFError, zlib.error, ValueError) as exc:
+        if (getattr(exc, "errno", None) == errno.ENOSPC or
+                getattr(exc, "sqlite_errorcode", None) == sqlite3.SQLITE_FULL):
+            need = "raw database and gzip archive simultaneously" if compress else "raw database"
+            return SnapshotResult(False, reason=f"Insufficient disk space for {need}. No pruning performed.")
         return SnapshotResult(False, reason=f"snapshot failed: {exc}")
 
     pruned = _prune(directory, max(1, int(keep)), target)
@@ -165,6 +182,47 @@ def _sidecars(path: Path) -> bool:
 _AUTO = re.compile(r"(\d{8}T\d{6}Z)_[a-fA-F0-9]{7,12}(?:-\d+)?\.db(?:\.gz)?")
 
 
+def _marker(path: Path) -> Path:
+    return path.with_name(path.name + ".leo-owner")
+
+
+def _identity(path: Path) -> str:
+    stat = path.stat()
+    return f"{path.name}:{stat.st_dev}:{stat.st_ino}:{stat.st_size}:{stat.st_mtime_ns}"
+
+
+def _managed(path: Path) -> bool:
+    marker = _marker(path)
+    try:
+        return (not path.is_symlink() and path.is_file() and not marker.is_symlink()
+                and marker.is_file() and marker.stat().st_size < 512
+                and marker.read_bytes() == _identity(path).encode("ascii"))
+    except OSError:
+        return False
+
+
+def snapshot_status(home: Path, cfg) -> dict:
+    """List protected exceptions without opening any database."""
+    status = {"keep": cfg.snapshot_keep, "compress": cfg.snapshot_compress,
+              "managed": 0, "unmanaged": [], "sidecars": []}
+    directory = snapshot_dir(home)
+    try:
+        for path in sorted(directory.iterdir()):
+            if not _AUTO.fullmatch(path.name):
+                continue
+            if _sidecars(path):
+                status["sidecars"].append(path.name)
+            elif not _managed(path):
+                status["unmanaged"].append(path.name)
+            else:
+                status["managed"] += 1
+    except FileNotFoundError:
+        pass
+    except OSError:
+        status["unavailable"] = True
+    return status
+
+
 def _prune(directory: Path, keep: int, current: Path) -> int:
     """Only rotate updater-owned names. Always protect this update's rollback."""
     removed = 0
@@ -177,15 +235,16 @@ def _prune(directory: Path, keep: int, current: Path) -> int:
                     datetime.strptime(match[1], "%Y%m%dT%H%M%SZ")
                 except ValueError:
                     continue
-                if not _sidecars(path):
+                if not _sidecars(path) and _managed(path):
                     candidates.append((match[1], path.stat().st_mtime_ns, path))
     except OSError:
         return 0
     for _, _, stale in sorted(candidates, reverse=True)[keep - 1:]:
         try:
-            if not _sidecars(stale):
+            if not _sidecars(stale) and _managed(stale):
                 stale.unlink()
                 removed += 1
+                _marker(stale).unlink(missing_ok=True)
         except OSError as exc:
             _log.warning("Could not prune %s: %s", stale, exc)
     return removed

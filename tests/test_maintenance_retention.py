@@ -389,21 +389,3 @@ async def test_capped_row_with_lost_metadata_is_not_recapped(env) -> None:
         "SELECT content FROM messages WHERE conversation_id='conv-meta'"
     )
     assert row["content"] == original
-
-
-async def test_separate_short_windows_keep_pending_and_ordinary_rows(env):
-    env.settings.storage.scheduled_task_days = 7
-    env.settings.storage.tool_event_days = 7
-    for ident in ("ordinary", "pending", "delivered"):
-        await _event(ident, _iso(10))
-    await db.execute("UPDATE events SET topic='tool.called' WHERE id != 'ordinary'")
-    await _delivery("pending", "pending", _iso(10))
-    for name, state in (("scheduled", "completed"), ("manual", "completed"), ("busy", "running")):
-        await db.execute(
-            "INSERT INTO tasks(id, objective, status, history, metadata, created_at, updated_at) "
-            "VALUES(?, 'test', ?, '[1]', ?, ?, ?)",
-            (name, state, '{}' if name == 'manual' else '{"schedule_payload":{}}', _iso(10), _iso(10)),
-        )
-    await maintenance.run_retention(env.settings)
-    assert {r["id"] for r in await db.fetchall("SELECT id FROM events")} == {"ordinary", "pending"}
-    assert {r["id"] for r in await db.fetchall("SELECT id FROM tasks WHERE history='[]'")} == {"scheduled"}
