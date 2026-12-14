@@ -33,10 +33,14 @@ from ..integrations.attachments import AttachmentStore
 from ..logging import configure_logging, get_logger
 from ..models import compaction
 from ..models.answer_stream import sanitize_answer_text, sanitize_stream
-from ..models.dsml import (
-    contains_dsml,
-    dsml_index,
-    extract_dsml_tool_calls,
+from ..models.output_guard import (
+    DEGENERATE_NOTICE,
+    TRUNCATED_NOTICE,
+    contains_tool_markup,
+    degeneration_reason,
+    extract_tool_markup,
+    strip_internal_markers,
+    tool_markup_index,
 )
 from ..models.provider import CHARS_PER_TOKEN, ModelEmptyOutputError, ModelError, estimate_tokens
 from ..models.overflow import is_context_overflow
@@ -6364,6 +6368,7 @@ class LeoApp:
             stall_nudges = 0
             carried_replies: list[str] = []
             final_instruction_added = False
+            truncated_tail = False
             while model_calls < max_model_calls:
                 model_calls += 1
                 if await self._turn_stop_requested(conversation_id, turn_started):
@@ -6388,14 +6393,17 @@ class LeoApp:
                 # strip the markup so it is executed, never shown as an answer.
                 # Parsing runs before sanitizing: a reasoning marker inside a
                 # tool argument must not truncate the tool-call block.
-                content, dsml_calls = extract_dsml_tool_calls(content)
+                markup = extract_tool_markup(content)
                 # Inline reasoning and chat-template tokens are model
                 # plumbing, never an answer: strip them before the text is
                 # persisted, delivered or replayed.
-                content = sanitize_answer_text(content)
+                content = sanitize_answer_text(strip_internal_markers(markup.text))
                 response_calls = list(response.tool_calls)
-                if dsml_calls and not response_calls:
-                    response_calls = dsml_calls
+                if markup.calls and not response_calls:
+                    response_calls = markup.calls
+                truncated_tail = markup.truncated and not response_calls
+                if truncated_tail:
+                    content = TRUNCATED_NOTICE
                 if not response_calls:
                     if (
                         stall_nudges < max_nudges
@@ -6604,7 +6612,16 @@ class LeoApp:
             # above removed every thinking field (including nested raw payloads).
             # An interim reply that could not be delivered is carried here, never
             # left as a persisted-only row.
-            content = self._merge_carried_replies(content, carried_replies)
+            content = sanitize_answer_text(
+                strip_internal_markers(
+                    self._merge_carried_replies(content, carried_replies)
+                )
+            )
+            degradation = degeneration_reason(content)
+            if degradation:
+                content = DEGENERATE_NOTICE
+            if truncated_tail:
+                content = TRUNCATED_NOTICE
             assistant_meta["content"] = content
             assistant_meta["reasoning"] = ""
             final_status, final_content = self._final_answer(
@@ -6612,6 +6629,8 @@ class LeoApp:
                 done_names=[str(item.get("name") or "") for item in tool_results],
                 call_cap=call_cap,
             )
+            if degradation or truncated_tail:
+                final_status = "incomplete"
             if discipline_failure:
                 final_status = "incomplete"
                 final_content = (
@@ -6638,10 +6657,11 @@ class LeoApp:
             assistant_meta["reasoning_effort"] = selection["effort"]
             assistant_meta["reasoning_source"] = selection["effort_source"]
             assistant_meta["reasoning_display"] = "summary" if selection["show"] else "hidden"
-            await db.execute(
-                "INSERT INTO messages(conversation_id,role,content,metadata,created_at) VALUES(?,?,?,?,?)",
-                (conversation_id, "assistant", final_content, json.dumps(assistant_meta, default=str), utcnow()),
-            )
+            if final_content.strip() or pending_names:
+                await db.execute(
+                    "INSERT INTO messages(conversation_id,role,content,metadata,created_at) VALUES(?,?,?,?,?)",
+                    (conversation_id, "assistant", final_content, json.dumps(assistant_meta, default=str), utcnow()),
+                )
             await db.execute("UPDATE conversations SET updated_at=? WHERE id=?", (utcnow(), conversation_id))
             await self.progress.end("done")
             await self.events.emit("chat.completed", conversation_id=conversation_id, channel=channel, provider=response.provider)
@@ -7186,6 +7206,10 @@ class LeoApp:
             stall_nudges = 0
             carried_replies: list[str] = []
             final_instruction_added = False
+            # Delivery-guard verdicts for this turn: a dropped stream or a
+            # degenerated reply must never be reported as a completed answer.
+            malformed_tail = False
+            degradation: str | None = None
             while model_calls < max_model_calls:
                 model_calls += 1
                 cancellation_guard()
@@ -7203,7 +7227,7 @@ class LeoApp:
                 pieces: list[str] = []
                 tail = ""
                 held: list[str] = []
-                dsml_seen = False
+                markup_seen = False
                 reason_tail = ""
                 round_reasoning_seen = False
                 # The live view is sanitized per fragment: the text channel is
@@ -7247,17 +7271,17 @@ class LeoApp:
                             reason_tail = safe_thought
                         continue
                     safe = self._redact(tail + delta)
-                    if dsml_seen:
-                        # Already inside a DSML block: keep the raw text for
-                        # parsing at the end of the round, but never stream it.
+                    if markup_seen:
+                        # Already inside a tool-markup block: keep the raw text
+                        # for parsing at the end of the round, never stream it.
                         pieces.append(safe)
                         held.append(safe)
                         tail = ""
                         continue
-                    if contains_dsml(safe):
-                        # Hold everything from the sentinel on. Text before it
+                    if contains_tool_markup(safe):
+                        # Hold everything from the opener on. Text before it
                         # is ordinary prose and may still be delivered now.
-                        marker = dsml_index(safe)
+                        marker = tool_markup_index(safe)
                         lead = safe[:marker]
                         if lead:
                             await reporter.stream(lead)
@@ -7266,7 +7290,7 @@ class LeoApp:
                         pieces.append(safe)
                         held.append(safe[marker:])
                         tail = ""
-                        dsml_seen = True
+                        markup_seen = True
                         continue
                     if len(safe) > 128:
                         chunk_text, tail = safe[:-128], safe[-128:]
@@ -7312,11 +7336,17 @@ class LeoApp:
                 # that was held back while the block streamed. Parsing runs
                 # before sanitizing so a reasoning marker inside a tool
                 # argument cannot truncate the block.
-                content, dsml_calls = extract_dsml_tool_calls(content)
-                content = sanitize_answer_text(content)
-                if dsml_seen and held:
-                    trailing, _ = extract_dsml_tool_calls("".join(held))
-                    trailing = sanitize_answer_text(trailing)
+                markup = extract_tool_markup(content)
+                markup_calls = markup.calls
+                content = sanitize_answer_text(strip_internal_markers(markup.text))
+                if markup.truncated and not markup_calls:
+                    # A dropped stream must never be delivered as a complete
+                    # answer: say it was truncated and let the turn end short.
+                    malformed_tail = True
+                    content = TRUNCATED_NOTICE
+                if markup_seen and held:
+                    trailing = extract_tool_markup("".join(held)).text
+                    trailing = sanitize_answer_text(strip_internal_markers(trailing))
                     if trailing:
                         await reporter.stream(trailing)
                         yield ev(type="message.delta", delta=trailing,
@@ -7350,8 +7380,8 @@ class LeoApp:
                     if getattr(self.router, "last_stream_model", None):
                         turn_model = str(self.router.last_stream_model)
                 calls = list(self.router.last_stream_tool_calls or [])
-                if dsml_calls and not calls:
-                    calls = dsml_calls
+                if markup_calls and not calls:
+                    calls = markup_calls
                 # (b) after collecting tool calls, before the no-tool break:
                 # a cancellation inside the final stream must not be mistaken
                 # for a completed, tool-free answer.
@@ -7596,13 +7626,25 @@ class LeoApp:
             # A tool round ending the budget is not an answer even when the
             # model emitted narration; a blank answer is never "completed".
             content = sanitize_answer_text(
-                self._merge_carried_replies(content, carried_replies)
+                strip_internal_markers(
+                    self._merge_carried_replies(content, carried_replies)
+                )
             )
+            # Last delivery gate: a degenerated answer or a dropped stream is
+            # replaced by a short clean notice, never shown as the model wrote
+            # it. The notice is what gets persisted, streamed and sent.
+            degradation = degeneration_reason(content)
+            if degradation:
+                content = DEGENERATE_NOTICE
+            if malformed_tail:
+                content = TRUNCATED_NOTICE
             final_status, content = self._final_answer(
                 content, pending_names,
                 done_names=[str(item.get("name") or "") for item in tool_results],
                 call_cap=call_cap,
             )
+            if degradation or malformed_tail:
+                final_status = "incomplete"
             if discipline_failure:
                 final_status = "incomplete"
                 content = (
@@ -7618,27 +7660,30 @@ class LeoApp:
             # emitting terminal events: a cancelled run must leave no durable
             # completed answer, even when the model streamed a full reply.
             cancellation_guard()
-            final_row = await db.execute(
-                "INSERT INTO messages(conversation_id,role,content,metadata,created_at) VALUES(?,?,?,?,?)",
-                (conversation_id, "assistant", content,
-                 json.dumps({
-                     "provider": provider_name, "model": model_name,
-                     # Executed calls already have their own assistant tool-use
-                     # row; unexecuted calls must never appear here because
-                     # they have no tool_result and break the next request.
-                     "tool_calls": [],
-                     "tool_calls_pending": pending_names,
-                     "tools_sent": len(tool_specs),
-                     "tool_spec_tokens": estimate_tool_spec_tokens(tool_specs),
-                     **({"context_breakdown": turn_breakdown.payload()}
-                        if turn_breakdown is not None else {}),
-                     "run_status": final_status,
-                     "reasoning_effort": selection["effort"],
-                     "reasoning_source": selection["effort_source"],
-                     "reasoning_display": "summary" if selection["show"] else "hidden",
-                 }, default=str), utcnow()),
-            )
-            final_row_id = getattr(final_row, "lastrowid", None)
+            # An empty assistant message is not a reply: storing it fills the
+            # transcript with blank bubbles (issue #281).
+            if content.strip() or pending_names:
+                final_row = await db.execute(
+                    "INSERT INTO messages(conversation_id,role,content,metadata,created_at) VALUES(?,?,?,?,?)",
+                    (conversation_id, "assistant", content,
+                     json.dumps({
+                         "provider": provider_name, "model": model_name,
+                         # Executed calls already have their own assistant tool-use
+                         # row; unexecuted calls must never appear here because
+                         # they have no tool_result and break the next request.
+                         "tool_calls": [],
+                         "tool_calls_pending": pending_names,
+                         "tools_sent": len(tool_specs),
+                         "tool_spec_tokens": estimate_tool_spec_tokens(tool_specs),
+                         **({"context_breakdown": turn_breakdown.payload()}
+                            if turn_breakdown is not None else {}),
+                         "run_status": final_status,
+                         "reasoning_effort": selection["effort"],
+                         "reasoning_source": selection["effort_source"],
+                         "reasoning_display": "summary" if selection["show"] else "hidden",
+                     }, default=str), utcnow()),
+                )
+                final_row_id = getattr(final_row, "lastrowid", None)
             breakdown_outcome = final_status
             await db.execute("UPDATE conversations SET updated_at=? WHERE id=?", (utcnow(), conversation_id))
             # (c2) Cancellation can also land while the persistence awaits are
