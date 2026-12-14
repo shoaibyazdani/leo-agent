@@ -5341,6 +5341,14 @@ class LeoApp:
             "web lookup, JSON parsing or the current time, call the matching tool instead of "
             "guessing. Tool results are facts: report them faithfully and concisely. If a tool "
             "fails or needs approval, say so plainly and never invent its result.\n"
+            "BATCHING: when you need multiple independent pieces of information or actions, "
+            "emit ALL the tool calls in one block so they run in parallel. Never wait for one "
+            "result before requesting the next if they do not depend on each other. Never chain "
+            "independent shell commands into a single command with ; or && just to save calls: "
+            "separate calls in one batch run in parallel, a chained command runs sequentially and "
+            "is slower. Only go sequential when a later call genuinely needs an earlier result. "
+            "Before each tool phase, ask yourself what else you already know you will need and "
+            "include it in the same batch.\n"
         )
         outbound_line = (
             "OUTBOUND: Your normal assistant message is the reply to the chat you are in. "
