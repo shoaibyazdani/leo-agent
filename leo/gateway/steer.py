@@ -27,6 +27,8 @@ from ..contracts import new_id, utcnow
 STEER_PENDING = "pending"
 STEER_APPLIED = "applied"
 STEER_CANCELLED = "cancelled"
+# A follow-up the turn never reached: its parked turn is back on the queue.
+STEER_RELEASED = "released"
 
 # A plain follow-up is the same durable row with a different intent: the user
 # wrote it mid-turn and it must join that turn instead of becoming a new one.
@@ -163,3 +165,31 @@ async def list_steers(
         (str(conversation_id or ""), bounded),
     )
     return [_row(row) for row in rows]
+
+
+async def pending_followups(
+    conversation_id: str, *, limit: int = 20
+) -> list[dict[str, Any]]:
+    """Follow-ups a finished turn never reached, oldest first."""
+    bounded = max(1, min(int(limit), 100))
+    rows = await db.fetchall(
+        "SELECT id,conversation_id,created_at,content,status,metadata "
+        "FROM turn_steers WHERE conversation_id=? AND status=? "
+        "AND json_extract(metadata,'$.kind')=? "
+        "ORDER BY created_at ASC, rowid ASC LIMIT ?",
+        (str(conversation_id or ""), STEER_PENDING, KIND_FOLLOWUP, bounded),
+    )
+    return [_row(row) for row in rows]
+
+
+async def release_followup(steer_id: str) -> bool:
+    """Atomically retire a follow-up whose parked turn is back on the queue.
+
+    Returns False when another turn already claimed it (status is no longer
+    ``pending``), so only one path ever acts on the same row.
+    """
+    cursor = await db.execute(
+        "UPDATE turn_steers SET status=?, applied_at=? WHERE id=? AND status=?",
+        (STEER_RELEASED, utcnow(), str(steer_id), STEER_PENDING),
+    )
+    return int(getattr(cursor, "rowcount", 0) or 0) == 1

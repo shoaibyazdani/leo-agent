@@ -75,9 +75,10 @@ async def test_plain_message_mid_turn_joins_it_instead_of_queueing():
     steers = await list_steers(conversation_id)
     assert [s["content"] for s in steers] == ["Lahore only"]
     assert steer_kind(steers[0]) == KIND_FOLLOWUP
-    # No second turn was queued: the only outbox row is the running one.
+    # The follow-up's own row is parked, never claimable as a second turn
+    # while the first one runs.
     rows = await _outbox_rows(conversation_id)
-    assert len(rows) == 1 and rows[0]["status"] == "processing"
+    assert [row["status"] for row in rows] == ["processing", "interrupt"]
     # The inbound message is still a durable transcript row.
     stored = await db.fetchone(
         "SELECT role FROM messages WHERE conversation_id=? AND content=?",
@@ -150,6 +151,8 @@ def _settings() -> Settings:
     settings.models = ModelConfig(
         default="mock", providers={"mock": ModelProviderConfig(kind="mock", model="mock-1")}
     )
+    # These tests admit messages on a fake channel; persistence is the point.
+    settings.channels = ChannelsConfig(default_mode="open")
     return settings
 
 
@@ -182,5 +185,61 @@ async def test_followup_survives_context_optimization():
         applied = await app._apply_pending_steers(request, "conv-keep")
         kept = app._keep_steers([], applied)
         assert [m.content for m in kept] == applied
+    finally:
+        await app.shutdown()
+
+
+async def test_followup_arriving_after_the_last_boundary_is_readmitted():
+    """The race the review found: the turn ends before claiming the follow-up.
+
+    The follow-up's parked queue row is released back to ``pending`` so the
+    message still gets an answer, and the steer row is retired so the
+    re-admitted turn cannot show it twice.
+    """
+    gateway = _gateway()
+    first = await gateway.receive(_msg("hello", mid="m-1"))
+    conversation_id = first["conversation_id"]
+    await db.execute(
+        "UPDATE gateway_outbox SET status='processing' WHERE id=?", (first["outbox_id"],)
+    )
+    await gateway.receive(_msg("Lahore only", mid="m-2"))
+
+    app = LeoApp(_settings())
+    await app.initialize()
+    app.gateway = gateway
+    try:
+        await app._cancel_pending_steers(conversation_id)
+
+        statuses = [
+            row["status"] for row in await _outbox_rows(conversation_id)
+        ]
+        assert "pending" in statuses, "the follow-up turn must be back on the queue"
+        steer = (await list_steers(conversation_id))[0]
+        assert steer["status"] == "released"
+        # The re-admitted turn claims nothing stale: no pending follow-up left.
+        assert await list_steers(conversation_id, limit=1) == [steer]
+    finally:
+        await app.shutdown()
+
+
+async def test_applied_followup_retires_its_parked_row():
+    app = LeoApp(_settings())
+    await app.initialize()
+    gateway = app.gateway
+    try:
+        first = await gateway.receive(_msg("hello", mid="m-1"))
+        conversation_id = first["conversation_id"]
+        await db.execute(
+            "UPDATE gateway_outbox SET status='processing' WHERE id=?", (first["outbox_id"],)
+        )
+        await gateway.receive(_msg("Lahore only", mid="m-2"))
+        request = SimpleNamespace(messages=[])
+        await app._apply_pending_steers(request, conversation_id)
+
+        parked = await db.fetchone(
+            "SELECT status FROM gateway_outbox WHERE conversation_id=? AND id != ?",
+            (conversation_id, first["outbox_id"]),
+        )
+        assert parked["status"] == "processed"
     finally:
         await app.shutdown()

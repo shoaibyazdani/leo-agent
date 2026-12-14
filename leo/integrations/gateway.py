@@ -554,10 +554,37 @@ class Gateway:
                 # A plain message sent while a turn is already running joins
                 # that turn (the Muse behaviour, issue #278): it becomes a
                 # durable follow-up row the running turn folds in before its
-                # next model call, and no second turn is queued for it.
+                # next model call. Its outbox row is parked as ``interrupt`` -
+                # never claimed - so it can be retired once the turn applies
+                # it, or released back to ``pending`` if the turn ends first.
                 if await self._joins_running_turn(
                     conn, conversation_id, message, item.attachment_ids
                 ):
+                    outbox_id = new_id("outbox")
+                    payload = {
+                        "channel": message.channel,
+                        "subject": item.subject,
+                        "conversation_id": conversation_id,
+                        "message_id": db_message_id,
+                        "sender": message.sender,
+                        "sender_id": message.sender_id,
+                        "conversation_ref": message.conversation_ref,
+                        "thread": message.thread,
+                        "reply_ref": message.reply_ref,
+                        "reply_text": message.reply_text,
+                        "reply_sender": message.reply_sender,
+                        "reply_is_bot": message.reply_is_bot,
+                        "private_chat": message.private_chat,
+                        "reply_target": reply_target,
+                        "outbox_id": outbox_id,
+                        "idempotency_key": outbox_id,
+                        "text": message.text,
+                        "timestamp": message.timestamp,
+                        "metadata": metadata,
+                        "attachments": list(item.attachment_ids),
+                        "duplicate": False,
+                        "joined_turn": True,
+                    }
                     steer_id = new_id("steer")
                     await conn.execute(
                         "INSERT INTO turn_steers(id,conversation_id,run_id,created_at,"
@@ -567,26 +594,23 @@ class Gateway:
                             "pending",
                             _dump({"kind": "followup", "source": "gateway",
                                    "channel": message.channel,
-                                   "message_id": db_message_id}),
+                                   "message_id": db_message_id,
+                                   "outbox_id": outbox_id}),
                         ),
                     )
-                    payload = {
-                        "channel": message.channel,
-                        "subject": item.subject,
-                        "conversation_id": conversation_id,
-                        "message_id": db_message_id,
-                        "sender": message.sender,
-                        "sender_id": message.sender_id,
-                        "reply_target": reply_target,
-                        "text": message.text,
-                        "timestamp": message.timestamp,
-                        "metadata": metadata,
-                        "attachments": list(item.attachment_ids),
-                        "duplicate": False,
-                        "joined_turn": True,
-                        "steer_id": steer_id,
-                    }
                     encoded = _dump(payload)
+                    await conn.execute(
+                        "INSERT INTO gateway_outbox("
+                        "id,channel,subject,conversation_id,source_message_id,sender_id,sender,"
+                        "reply_ref,reply_target,text,payload,status,attempts,created_at,updated_at"
+                        ") VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                        (
+                            outbox_id, message.channel, item.subject, conversation_id,
+                            message.message_id, message.sender_id, message.sender,
+                            message.reply_ref, reply_target, message.text, encoded,
+                            "interrupt", 0, now, now,
+                        ),
+                    )
                     await conn.execute(
                         "INSERT INTO kv(key,value,updated_at) VALUES(?,?,?) "
                         "ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",

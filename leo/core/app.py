@@ -5362,6 +5362,16 @@ class LeoApp:
                     "too and keep its answer separate from the original one. Address "
                     "this before finishing the turn; do not drop it."
                 )
+                # The message is now handled inside this turn: its parked
+                # queue row must never run as a second turn.
+                outbox_id = str((item.get("metadata") or {}).get("outbox_id") or "")
+                gateway = getattr(self, "gateway", None)
+                retire = getattr(gateway, "retire_outbox", None)
+                if outbox_id and callable(retire):
+                    try:
+                        await retire(outbox_id)
+                    except Exception:  # noqa: BLE001 - bookkeeping, not the turn
+                        _LOG.debug("could not retire joined follow-up", exc_info=True)
             else:
                 content = (
                     "[Operator correction sent while you were working] "
@@ -5400,7 +5410,10 @@ class LeoApp:
 
         Only the last live turn of a conversation may do this: an overlapping
         turn (for example a /stop dispatch finishing while the main turn runs)
-        would otherwise cancel a steer the main turn has not claimed yet.
+        would otherwise cancel a steer the main turn has not claimed yet. A
+        follow-up is never cancelled: its parked queue row is released back to
+        ``pending`` so the message still runs as an ordinary turn - the turn
+        ended before it could join, and the user must not be left unanswered.
         """
         if not conversation_id:
             return
@@ -5412,6 +5425,29 @@ class LeoApp:
             await cancel_pending_steers(conversation_id)
         except Exception:  # noqa: BLE001 - bookkeeping must never fail a turn
             _LOG.debug("pending steer cancellation failed", exc_info=True)
+        await self._release_pending_followups(conversation_id)
+
+    async def _release_pending_followups(self, conversation_id: str) -> None:
+        """Put follow-ups this turn never reached back on the durable queue."""
+        gateway = getattr(self, "gateway", None)
+        activate = getattr(gateway, "activate_outbox", None)
+        if not callable(activate):
+            return
+        try:
+            from ..gateway.steer import pending_followups, release_followup
+
+            for item in await pending_followups(conversation_id):
+                outbox_id = str((item.get("metadata") or {}).get("outbox_id") or "")
+                if not outbox_id:
+                    continue
+                # Mark first: a crash before the activate is recovered by the
+                # startup pass that requeues parked rows. The reverse order
+                # could let the re-admitted turn claim a still-pending
+                # follow-up and show the message twice.
+                if await release_followup(str(item["id"])):
+                    await activate(outbox_id)
+        except Exception:  # noqa: BLE001 - bookkeeping must never fail a turn
+            _LOG.debug("follow-up release failed", exc_info=True)
 
     @staticmethod
     def _slash_row_metadata(result: Any, status: str, *, role: str) -> dict[str, Any]:

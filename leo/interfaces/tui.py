@@ -312,7 +312,11 @@ class ChatTUI:
                                         metadata={"kind": "followup", "source": "tui"},
                                     )
                                     folded = True
-                                except Exception:  # noqa: BLE001 - fall back to the queue
+                                except Exception as exc:  # noqa: BLE001 - fall back to the queue
+                                    _LOG.warning(
+                                        "could not fold mid-turn input into the running turn: %s",
+                                        exc,
+                                    )
                                     folded = False
                             if folded:
                                 self.console.print(
