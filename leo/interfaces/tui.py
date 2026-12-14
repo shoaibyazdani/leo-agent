@@ -297,8 +297,30 @@ class ChatTUI:
                             # still running; ordinary input stays queued.
                             await self.run_command(parsed[0], parsed[1])
                         else:
-                            self._queued.append(line)
-                            self.console.print(Text(t("composer.queued"), style=self.theme.style("muted")))
+                            # A plain message joins the running turn (issue
+                            # #278) instead of waiting behind it. Without a
+                            # conversation there is nothing to join, so the
+                            # old queue remains the fallback.
+                            folded = False
+                            if self.conversation_id and not line.lstrip().startswith("/"):
+                                from ..gateway.steer import enqueue_steer
+
+                                try:
+                                    await enqueue_steer(
+                                        self.conversation_id,
+                                        line,
+                                        metadata={"kind": "followup", "source": "tui"},
+                                    )
+                                    folded = True
+                                except Exception:  # noqa: BLE001 - fall back to the queue
+                                    folded = False
+                            if folded:
+                                self.console.print(
+                                    Text(t("composer.joined"), style=self.theme.style("muted"))
+                                )
+                            else:
+                                self._queued.append(line)
+                                self.console.print(Text(t("composer.queued"), style=self.theme.style("muted")))
                     continue
                 getter.cancel()
                 with contextlib.suppress(asyncio.CancelledError):

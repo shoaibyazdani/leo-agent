@@ -5343,18 +5343,33 @@ class LeoApp:
         Returns the exact contents appended so later optimization cannot
         silently evict them.
         """
-        from ..gateway.steer import claim_pending_steers
+        from ..gateway.steer import KIND_FOLLOWUP, claim_pending_steers, steer_kind
 
         claimed = await claim_pending_steers(conversation_id, run_id=run_id)
         applied: list[str] = []
         for item in claimed:
-            content = (
-                "[Operator correction sent while you were working] "
-                f"{item.get('content', '')}\n\n"
-                "Apply this correction to the remaining work. Keep the results "
-                "you already have; do not repeat completed tool calls unless the "
-                "correction requires it."
-            )
+            text = str(item.get("content", ""))
+            if steer_kind(item) == KIND_FOLLOWUP:
+                # A plain message, not a command: the model decides what it is
+                # and must account for it before the turn ends (issue #278).
+                content = (
+                    "[Follow-up message sent while you were working] "
+                    f"{text}\n\n"
+                    "Treat this as part of the current turn, not a new one. Decide "
+                    "what it is: a correction that redirects the work (steer), extra "
+                    "context for the task, or a separate new task. Then act: adjust "
+                    "the in-flight work, fold the context in, or handle the new task "
+                    "too and keep its answer separate from the original one. Address "
+                    "this before finishing the turn; do not drop it."
+                )
+            else:
+                content = (
+                    "[Operator correction sent while you were working] "
+                    f"{text}\n\n"
+                    "Apply this correction to the remaining work. Keep the results "
+                    "you already have; do not repeat completed tool calls unless the "
+                    "correction requires it."
+                )
             request.messages.append(
                 ChatMessage(role="user", content=content, name=self.STEER_MESSAGE_NAME)
             )

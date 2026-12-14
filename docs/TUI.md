@@ -54,7 +54,10 @@ catalog. Every command the terminal does not handle itself is dispatched
 through the backend registry exactly as before.
 
 `/steer` typed during a turn is applied to that turn at its next model
-boundary; it is never queued for the next turn. `/stop`, `/approve` and
+boundary; it is never queued for the next turn. A plain message typed during a
+turn now does the same (it joins the turn as a follow-up the agent must
+classify - correction, context or new task - and handle before finishing), so
+`/steer` is only an explicit alias. `/stop`, `/approve` and
 `/deny` also act inline. `/bg` and `/btw` are dispatched inline rather than
 queued; their backend primitives remain unavailable exactly as the command
 catalog reports.

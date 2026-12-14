@@ -79,6 +79,7 @@ STRINGS: dict[str, str] = {
     "prompt.continuation": "… ",
     "prompt.shell": "!",
     "composer.queued": "(queued for the next turn)",
+    "composer.joined": "(added to the running turn)",
     "composer.queue.edit_hint": "↑/↓ choose · Enter edit · Esc cancel · Ctrl+K dequeue",
     "composer.paste_chip": "📎 pasted {lines} lines — Ctrl+P to expand",
     "composer.ghost_hint": "Tab accepts",

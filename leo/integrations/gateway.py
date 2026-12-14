@@ -551,6 +551,49 @@ class Gateway:
                 await conn.execute(
                     "UPDATE conversations SET updated_at=? WHERE id=?", (utcnow(), conversation_id)
                 )
+                # A plain message sent while a turn is already running joins
+                # that turn (the Muse behaviour, issue #278): it becomes a
+                # durable follow-up row the running turn folds in before its
+                # next model call, and no second turn is queued for it.
+                if await self._joins_running_turn(
+                    conn, conversation_id, message, item.attachment_ids
+                ):
+                    steer_id = new_id("steer")
+                    await conn.execute(
+                        "INSERT INTO turn_steers(id,conversation_id,run_id,created_at,"
+                        "content,status,metadata) VALUES(?,?,?,?,?,?,?)",
+                        (
+                            steer_id, conversation_id, None, utcnow(), message.text,
+                            "pending",
+                            _dump({"kind": "followup", "source": "gateway",
+                                   "channel": message.channel,
+                                   "message_id": db_message_id}),
+                        ),
+                    )
+                    payload = {
+                        "channel": message.channel,
+                        "subject": item.subject,
+                        "conversation_id": conversation_id,
+                        "message_id": db_message_id,
+                        "sender": message.sender,
+                        "sender_id": message.sender_id,
+                        "reply_target": reply_target,
+                        "text": message.text,
+                        "timestamp": message.timestamp,
+                        "metadata": metadata,
+                        "attachments": list(item.attachment_ids),
+                        "duplicate": False,
+                        "joined_turn": True,
+                        "steer_id": steer_id,
+                    }
+                    encoded = _dump(payload)
+                    await conn.execute(
+                        "INSERT INTO kv(key,value,updated_at) VALUES(?,?,?) "
+                        "ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
+                        (item.dedupe_key, encoded, now),
+                    )
+                    results.append(payload)
+                    continue
                 outbox_id = new_id("outbox")
                 payload = {
                     "channel": message.channel,
@@ -1031,6 +1074,35 @@ class Gateway:
             except Exception:
                 return
             await asyncio.sleep(self.TYPING_INTERVAL_SECONDS)
+
+    @staticmethod
+    async def _joins_running_turn(
+        conn: Any,
+        conversation_id: str,
+        message: NormalizedMessage,
+        attachment_ids: tuple[str, ...],
+    ) -> bool:
+        """True when this plain message belongs to the turn already running.
+
+        Only text-only messages without a slash command qualify: a command is
+        a separate instruction, and an attachment would need its own handling
+        the steer row cannot carry. "Running" is read from the durable outbox
+        (a row in ``processing`` for the same conversation), so the answer is
+        the same in a single-process install and a split gateway/worker one.
+        """
+        text = str(message.text or "").strip()
+        if not text or text.startswith("/") or attachment_ids:
+            return False
+        cursor = await conn.execute(
+            "SELECT text FROM " + GATEWAY_OUTBOX_TABLE
+            + " WHERE conversation_id=? AND status='processing' LIMIT 1",
+            (str(conversation_id),),
+        )
+        row = await cursor.fetchone()
+        if row is None:
+            return False
+        running = str(row["text"] or "").strip()
+        return not running.startswith("/")
 
     def _conversation_lock(self, conversation_id: str) -> asyncio.Lock:
         """One FIFO lock per conversation; idle locks are garbage collected."""

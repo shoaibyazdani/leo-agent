@@ -28,6 +28,23 @@ STEER_PENDING = "pending"
 STEER_APPLIED = "applied"
 STEER_CANCELLED = "cancelled"
 
+# A plain follow-up is the same durable row with a different intent: the user
+# wrote it mid-turn and it must join that turn instead of becoming a new one.
+KIND_STEER = "steer"
+KIND_FOLLOWUP = "followup"
+
+
+def steer_kind(item: Any) -> str:
+    """The recorded kind of a steer row ('steer' unless marked follow-up)."""
+    metadata = item.get("metadata") if isinstance(item, dict) else None
+    if isinstance(metadata, str):
+        try:
+            metadata = json.loads(metadata or "{}")
+        except (TypeError, ValueError):
+            metadata = {}
+    kind = str((metadata or {}).get("kind") or "") if isinstance(metadata, dict) else ""
+    return kind or KIND_STEER
+
 # One model boundary consumes a bounded batch; a burst of corrections must not
 # grow a single request without limit.
 DEFAULT_CLAIM_LIMIT = 20
@@ -119,13 +136,17 @@ async def cancel_pending_steers(conversation_id: str) -> int:
 
     Returns how many rows moved. Only ``pending`` rows are touched: a steer the
     turn already applied is a fact of that run's request and stays applied.
+    Follow-ups are exempt: the user's message has no other copy waiting in the
+    queue, so the next turn claims it before its first model call instead of
+    losing it.
     """
     conversation = str(conversation_id or "").strip()
     if not conversation:
         return 0
     cursor = await db.execute(
-        "UPDATE turn_steers SET status=? WHERE conversation_id=? AND status=?",
-        (STEER_CANCELLED, conversation, STEER_PENDING),
+        "UPDATE turn_steers SET status=? WHERE conversation_id=? AND status=? "
+        "AND COALESCE(json_extract(metadata,'$.kind'),'') != ?",
+        (STEER_CANCELLED, conversation, STEER_PENDING, KIND_FOLLOWUP),
     )
     return int(getattr(cursor, "rowcount", 0) or 0)
 
