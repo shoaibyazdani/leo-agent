@@ -338,7 +338,72 @@ async def test_background_preamble_asks_the_turn_to_judge_relevance():
         content = applied[0]
         assert "[Background result arrived while you were working]" in content
         assert "stay quiet" in content and "already told the user" in content
-        # Background results survive a turn ending before claiming them.
-        assert await cancel_pending_steers("conv-bg3") == 0
+    finally:
+        await app.shutdown()
+
+
+async def test_background_result_after_the_last_boundary_is_delivered():
+    """Zoe's gap: an unclaimed background result must still reach the user."""
+    app = LeoApp(_settings())
+    await app.initialize()
+    try:
+        app._active_turns["conv-late"] = 1
+        await app._channel_delivery(
+            _terminal_task(), "local", "conv-late",
+            _local_delivery("nightly brief: 2 flagged invoices", chat="conv-late"),
+        )
+        # The turn ends without ever claiming it.
+        app._active_turns.clear()
+        await app._cancel_pending_steers("conv-late")
+
+        row = await db.fetchone(
+            "SELECT role,content FROM messages WHERE conversation_id='conv-late'"
+        )
+        assert row is not None and row["role"] == "assistant"
+        # Same note format as the ordinary local delivery path.
+        assert "nightly brief: 2 flagged invoices" in row["content"]
+        steer = (await list_steers("conv-late"))[0]
+        assert steer["status"] == "released"
+    finally:
+        await app.shutdown()
+
+
+async def test_external_target_folds_through_a_forum_topic_conversation():
+    app = LeoApp(_settings())
+    await app.initialize()
+    try:
+        await db.execute(
+            "INSERT INTO conversations(id,channel,subject,created_at,updated_at) "
+            "VALUES(?,?,?,?,?)",
+            ("telegram:123:topic:9", "telegram", "123:topic:9",
+             "2026-12-14T00:00:00+00:00", "2026-12-14T00:00:00+00:00"),
+        )
+        app._active_turns["telegram:123:topic:9"] = 1
+        result = await app._channel_delivery(
+            _terminal_task(), "telegram", "123",
+            {
+                "status": "completed",
+                "delivery_text_override": "monitor: price dropped",
+                "delivery_target": {"kind": "chat", "thread_id": "9"},
+            },
+        )
+        assert result == "in-turn:telegram:123:topic:9"
+        assert [s["content"] for s in await list_steers("telegram:123:topic:9")] == [
+            "monitor: price dropped"
+        ]
+    finally:
+        await app.shutdown()
+
+
+async def test_redelivery_mid_turn_does_not_queue_the_background_twice():
+    app = LeoApp(_settings())
+    await app.initialize()
+    try:
+        app._active_turns["conv-dup"] = 1
+        context = _local_delivery("same result", chat="conv-dup")
+        first = await app._channel_delivery(_terminal_task(), "local", "conv-dup", context)
+        again = await app._channel_delivery(_terminal_task(), "local", "conv-dup", context)
+        assert first == again == "in-turn:conv-dup"
+        assert len(await list_steers("conv-dup")) == 1
     finally:
         await app.shutdown()

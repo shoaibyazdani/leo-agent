@@ -1835,15 +1835,24 @@ class LeoApp:
         # decides whether it is owed to the user or already heard.
         if kind not in ("room",) and channel not in ("room",) and address not in ("", "None", "null"):
             text = context.get("delivery_text_override") or self._delivery_text(task, status, context)
+            thread_id = str(info.get("thread_id") or "") or None
+            local_target = kind in ("local", "bot_chat") or channel in ("local", "bot-chat")
             conversation_id = (
                 self._local_conversation_id(task, info)
-                if kind in ("local", "bot_chat") or channel in ("local", "bot-chat")
-                else await self._conversation_for_target(str(channel), address)
+                if local_target
+                else await self._conversation_for_target(str(channel), address, thread_id)
             )
             if conversation_id and await self._conversation_turn_live(conversation_id):
+                deliver = (
+                    {"conversation_id": conversation_id}
+                    if local_target
+                    else {"channel": str(channel), "address": address,
+                          "thread_id": thread_id}
+                )
                 if await self._fold_background_result(
                     conversation_id, text,
                     source=str(channel), task_id=str(getattr(task, "id", "") or ""),
+                    name=self._delivery_label(task), deliver=deliver,
                 ):
                     return f"in-turn:{conversation_id}"
         if kind in ("local", "bot_chat") or channel in ("local", "bot-chat"):
@@ -1912,18 +1921,32 @@ class LeoApp:
         return chat or f"schedule-{schedule_id}"
 
     @staticmethod
-    async def _conversation_for_target(channel: str, address: str) -> str | None:
+    async def _conversation_for_target(
+        channel: str, address: str, thread_id: str | None = None
+    ) -> str | None:
         """The conversation a channel address belongs to, if one exists.
 
         Routing metadata keeps display names on the message, but a
-        conversation is keyed by its stable channel + subject, so this is a
-        lookup, not a guess. No match simply means "no running turn to join".
+        conversation is keyed by its stable channel + subject. A forum topic
+        is its own conversation (``<base>:topic:<thread>``), so an exact
+        topic subject is preferred, a bare address matches the base
+        conversation, and a prefix match covers a topic when the caller has
+        no thread id. No match simply means "no running turn to join".
         """
         try:
+            if thread_id:
+                row = await db.fetchone(
+                    "SELECT id FROM conversations WHERE channel=? AND subject=? "
+                    "ORDER BY updated_at DESC LIMIT 1",
+                    (str(channel), f"{address}:topic:{thread_id}"),
+                )
+                if row is not None:
+                    return str(row["id"])
             row = await db.fetchone(
-                "SELECT id FROM conversations WHERE channel=? AND subject=? "
-                "ORDER BY updated_at DESC LIMIT 1",
-                (str(channel), str(address)),
+                "SELECT id FROM conversations WHERE channel=? "
+                "AND (subject=? OR subject LIKE ?) "
+                "ORDER BY (subject=?) DESC, updated_at DESC LIMIT 1",
+                (str(channel), str(address), f"{address}:topic:%", str(address)),
             )
         except Exception:  # noqa: BLE001 - folding is an optimisation, never a gate
             return None
@@ -1952,14 +1975,17 @@ class LeoApp:
 
     async def _fold_background_result(
         self, conversation_id: str, text: str, *, source: str, task_id: str,
+        name: str = "", deliver: dict[str, Any] | None = None,
     ) -> bool:
         """Hand a background result to the running turn, or say it was heard.
 
         Returns True when the caller must not deliver it separately: either it
-        is already in the conversation (the user has heard it) or it is now a
-        pending steer the running turn will judge. The identical-text check is
-        the deterministic half of the dedupe; the turn's own prompt asks the
-        model to stay quiet when the note adds nothing new.
+        is already in the conversation (the user has heard it), it is already
+        queued, or it is now a pending steer the running turn will judge. The
+        identical-text checks against messages and pending steers are the
+        deterministic half of the dedupe; the turn's own prompt asks the model
+        to stay quiet when the note adds nothing new. ``deliver`` records where
+        the result would have gone, so a turn that ends first can still send it.
         """
         note = str(text or "").strip()
         if not note:
@@ -1969,16 +1995,24 @@ class LeoApp:
                 "SELECT 1 FROM messages WHERE conversation_id=? AND content=? LIMIT 1",
                 (conversation_id, note),
             )
-        except Exception:  # noqa: BLE001
-            heard = None
-        if heard is not None:
+            queued = await db.fetchone(
+                "SELECT 1 FROM turn_steers WHERE conversation_id=? AND status=? "
+                "AND content=? LIMIT 1",
+                (conversation_id, "pending", note),
+            )
+        except Exception:  # noqa: BLE001 - unknown is not a reason to block delivery
+            heard, queued = None, None
+        if heard is not None or queued is not None:
             return True
         try:
             from ..gateway.steer import enqueue_steer
 
             await enqueue_steer(
                 conversation_id, note,
-                metadata={"kind": "background", "source": source, "task_id": task_id},
+                metadata={
+                    "kind": "background", "source": source, "task_id": task_id,
+                    "name": name, "deliver": dict(deliver or {}),
+                },
             )
         except Exception:  # noqa: BLE001 - fall back to ordinary delivery
             _LOG.debug("could not fold background result", exc_info=True)
@@ -5543,7 +5577,7 @@ class LeoApp:
         if not callable(activate):
             return
         try:
-            from ..gateway.steer import pending_followups, release_followup
+            from ..gateway.steer import pending_followups, release_steer
 
             for item in await pending_followups(conversation_id):
                 outbox_id = str((item.get("metadata") or {}).get("outbox_id") or "")
@@ -5553,10 +5587,59 @@ class LeoApp:
                 # startup pass that requeues parked rows. The reverse order
                 # could let the re-admitted turn claim a still-pending
                 # follow-up and show the message twice.
-                if await release_followup(str(item["id"])):
+                if await release_steer(str(item["id"])):
                     await activate(outbox_id)
         except Exception:  # noqa: BLE001 - bookkeeping must never fail a turn
             _LOG.debug("follow-up release failed", exc_info=True)
+        await self._deliver_pending_background(conversation_id)
+
+    async def _deliver_pending_background(self, conversation_id: str) -> None:
+        """Send background results this turn never reached.
+
+        A background steer has no queue row of its own, so unlike a follow-up
+        it cannot be re-admitted: the delivery it displaced is performed here,
+        with the destination recorded when it was folded in. The row is marked
+        released only after the send, so a failure retries on the next turn
+        rather than losing the result.
+        """
+        gateway = getattr(self, "gateway", None)
+        try:
+            from ..gateway.steer import pending_background, release_steer
+
+            for item in await pending_background(conversation_id):
+                meta = item.get("metadata") or {}
+                deliver = meta.get("deliver") if isinstance(meta.get("deliver"), dict) else {}
+                text = str(item.get("content") or "")
+                try:
+                    if deliver.get("conversation_id"):
+                        await record_session_note(
+                            schedule_id="",
+                            name=str(meta.get("name") or "Background result"),
+                            task_id=str(meta.get("task_id") or ""),
+                            status="completed",
+                            text=text,
+                            conversation_id=str(deliver["conversation_id"]),
+                            channel="local",
+                        )
+                    elif deliver.get("channel") and deliver.get("address"):
+                        response = await self.gateway.send(
+                            str(deliver["channel"]), str(deliver["address"]), text,
+                            subject=f"task:{meta.get('task_id', '')}",
+                            thread_id=deliver.get("thread_id") or None,
+                        )
+                        if isinstance(response, dict) and response.get("success") is False:
+                            raise RuntimeError(str(response.get("error") or "send failed"))
+                    else:
+                        continue
+                except Exception as exc:  # noqa: BLE001 - retried next turn
+                    _LOG.warning(
+                        "could not deliver pending background result",
+                        extra={"error": f"{type(exc).__name__}: {exc}"[:200]},
+                    )
+                    continue
+                await release_steer(str(item["id"]))
+        except Exception:  # noqa: BLE001 - bookkeeping must never fail a turn
+            _LOG.debug("background release failed", exc_info=True)
 
     @staticmethod
     def _slash_row_metadata(result: Any, status: str, *, role: str) -> dict[str, Any]:

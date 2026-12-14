@@ -175,19 +175,32 @@ async def pending_followups(
     conversation_id: str, *, limit: int = 20
 ) -> list[dict[str, Any]]:
     """Follow-ups a finished turn never reached, oldest first."""
+    return await _pending_of_kind(conversation_id, KIND_FOLLOWUP, limit=limit)
+
+
+async def pending_background(
+    conversation_id: str, *, limit: int = 20
+) -> list[dict[str, Any]]:
+    """Background results a finished turn never reached, oldest first."""
+    return await _pending_of_kind(conversation_id, KIND_BACKGROUND, limit=limit)
+
+
+async def _pending_of_kind(
+    conversation_id: str, kind: str, *, limit: int
+) -> list[dict[str, Any]]:
     bounded = max(1, min(int(limit), 100))
     rows = await db.fetchall(
         "SELECT id,conversation_id,created_at,content,status,metadata "
         "FROM turn_steers WHERE conversation_id=? AND status=? "
         "AND json_extract(metadata,'$.kind')=? "
         "ORDER BY created_at ASC, rowid ASC LIMIT ?",
-        (str(conversation_id or ""), STEER_PENDING, KIND_FOLLOWUP, bounded),
+        (str(conversation_id or ""), STEER_PENDING, kind, bounded),
     )
     return [_row(row) for row in rows]
 
 
-async def release_followup(steer_id: str) -> bool:
-    """Atomically retire a follow-up whose parked turn is back on the queue.
+async def release_steer(steer_id: str) -> bool:
+    """Atomically retire a steer whose turn fallback already handled it.
 
     Returns False when another turn already claimed it (status is no longer
     ``pending``), so only one path ever acts on the same row.
