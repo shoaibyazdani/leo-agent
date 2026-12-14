@@ -1524,23 +1524,25 @@ def maintenance_status() -> None:
             "policy": {
                 "event_days": cfg.event_days,
                 "delivery_days": cfg.delivery_days,
+                "failed_delivery_days": getattr(cfg, "failed_delivery_days", 30),
                 "task_days": cfg.task_days,
-                "task_retention_days": getattr(cfg, "task_retention_days", 365),
-                "agent_run_days": getattr(cfg, "agent_run_days", 90),
-                "message_days": getattr(cfg, "message_days", 365),
-                "message_keep_recent": getattr(cfg, "message_keep_recent", 0),
+                "task_retention_days": getattr(cfg, "task_retention_days", 0),
+                "agent_run_days": getattr(cfg, "agent_run_days", 0),
+                "message_days": getattr(cfg, "message_days", 0),
+                "message_keep_recent": getattr(cfg, "message_keep_recent", 200),
                 "task_payload_chars": cfg.task_payload_chars,
                 "tool_content_days": cfg.tool_content_days,
                 "tool_content_chars": cfg.tool_content_chars,
                 "tool_keep_recent_turns": cfg.tool_keep_recent_turns,
                 "usage_days": cfg.usage_days,
-                "vacuum_enabled": getattr(cfg, "vacuum_enabled", True),
+                "vacuum_enabled": getattr(cfg, "vacuum_enabled", False),
                 "scheduled": bool(cfg.retention_enabled),
                 "cron": cfg.retention_cron,
+                "timezone": getattr(cfg, "retention_timezone", "Asia/Karachi"),
             },
             "rows": sizes,
             "total_rows": sum(sizes.values()),
-            "storage": await storage_stats(),
+            "storage": await storage_stats(max_age=0),
         }
 
     with _handle_errors("maintenance status"):
@@ -1548,12 +1550,19 @@ def maintenance_status() -> None:
 
 
 @maintenance_app.command("retention")
-def maintenance_retention() -> None:
+def maintenance_retention(
+    dry_run: bool = typer.Option(
+        False, "--dry-run", help="Count what would change without deleting anything."
+    ),
+) -> None:
     """Run the retention pass now and print the per-table counts."""
     from ..maintenance import run_retention
 
     with _handle_errors("maintenance retention"):
-        report = run(run_retention, Settings.load())
+        if dry_run:
+            report = run(run_retention, Settings.load(), dry_run=True)
+        else:
+            report = run(run_retention, Settings.load())
     show(report.as_dict())
 
 

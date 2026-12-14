@@ -16,42 +16,55 @@ implementation of that pass:
   large results are replaced by a short marker that still records the tool
   name, original size and digest.
 
-Retention windows are per table (defaults, all configurable under ``storage``):
+Retention windows are per table (shipped defaults, all configurable under
+``storage``). A window of ``0`` disables that deletion; an upgrade never
+tightens a window on its own:
 
 ==========================  =========================  ============================================
-Table                       Default window             What is removed
+Table                       Shipped default            What is removed
 ==========================  =========================  ============================================
-``events``                  7 days (``event_days``)    Events no pending delivery/outbox references
-``event_deliveries``        3 days (``delivery_days``)  Terminal deliveries only
-``event_outbox``            3 days (``delivery_days``)  Processed/failed/cancelled rows
-``agent_runs``              90 days (``agent_run_days``) Finished runs
-``tasks``                   365 days                   Terminal rows with no agent run
+``events``                  30 days (``event_days``)   Events no pending delivery/outbox references
+``event_deliveries``        14 days (``delivery_days``) Delivered/processed/cancelled rows
+``event_deliveries`` failed 30 days                    Failed/dead-letter rows
+                            (``failed_delivery_days``)
+``event_outbox``            14 days (``delivery_days``) Processed/cancelled rows
+``event_outbox`` failed     30 days                    Failed (still retryable) rows
+                            (``failed_delivery_days``)
+``agent_runs``              0 = disabled               Finished runs (set ``agent_run_days``)
+                            (``agent_run_days``)
+``tasks``                   0 = disabled               Terminal rows with no agent run
                             (``task_retention_days``)
 ``tasks`` payloads          180 days (``task_days``)    plan/history/checkpoints/evidence/result
-``messages``                365 days (``message_days``) Old rows (optional newest-N floor)
+``messages``                0 = disabled               Whole old rows; ``message_keep_recent``
+                            (``message_days``)         (default 200) always protects the newest
 ``messages`` tool output    30 days                    Tool results capped (``tool_content_days``)
 ``model_usage``             365 days (``usage_days``)   Counter rows
 ``context_breakdowns``      newest 20k rows            Older per-turn breakdowns
+``inbound_updates``         14 days (``delivery_days``) Dedup bookkeeping, only if the table exists
+``kv gateway:message:*``    14 days (``delivery_days``) Orphaned inbound-dedup keys
 ==========================  =========================  ============================================
 
-Delivered events are deliberately short-lived audit noise (days); tasks,
-agent runs and messages are memory-bearing and keep much longer windows. The
-prune is idempotent: a second run over already-pruned state deletes and
-rewrites nothing, so the nightly schedule and a manual ``leo maintenance`` can
-run back to back without double counting or losing text twice.
+Events and deliveries are audit/outbox noise; tasks, agent runs and messages
+are memory-bearing, so their deletion is opt-in and keeps much longer windows
+when enabled. The prune is idempotent: a second run over already-pruned state
+deletes and rewrites nothing, so the nightly schedule and a manual
+``leo maintenance`` can run back to back without double counting or losing
+text twice.
 
-Nothing here rewrites conversation text. Only ``tool`` rows are capped, old
-whole rows are removed by the message retention window (optionally keeping the
-newest rows of each conversation), and the transcript's recent
-user/assistant turns are never touched.
+Nothing here rewrites conversation text. Only ``tool`` rows are capped; whole
+old rows are removed only when ``message_days`` is explicitly configured
+(protecting the newest ``message_keep_recent`` rows per conversation); the
+transcript's recent user/assistant turns are never touched.
 """
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import shutil
 import sqlite3
+import time
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any, Mapping
@@ -86,6 +99,18 @@ AUTO_VACUUM_INCREMENTAL = 2
 # nearly-full disk into a failed VACUUM (which would only grow the WAL).
 VACUUM_HEADROOM_BYTES = 16 * 1024 * 1024
 VACUUM_HEADROOM_RATIO = 0.10
+
+# A checkpoint that cannot complete means a reader/writer is active. Refusing
+# the rewrite is safer than queueing an exclusive lock behind it.
+RECLAIM_BUSY_TIMEOUT_MS = 5_000
+
+# Health is polled; a dbstat scan of a multi-GB file is not. Cache the report
+# briefly so repeated /health calls stay cheap (status commands ask fresh).
+STATS_CACHE_SECONDS = 30.0
+_STATS_CACHE: dict[tuple[str, int], tuple[float, dict[str, Any]]] = {}
+
+GATEWAY_DEDUPE_PREFIX = "gateway:message:"
+OPTIONAL_INBOUND_TABLE = "inbound_updates"
 
 
 def _iso(days_ago: float) -> str:
@@ -220,12 +245,29 @@ async def reclaim_space(*, force: bool = False) -> ReclaimReport:
     try:
         conn = await aiosqlite.connect(path, timeout=10.0, isolation_level=None)
         conn.row_factory = sqlite3.Row
-        await conn.execute("PRAGMA busy_timeout=5000")
+        await conn.execute(f"PRAGMA busy_timeout={int(RECLAIM_BUSY_TIMEOUT_MS)}")
         report.auto_vacuum = await _pragma_int(conn, "auto_vacuum")
         report.checkpointed = await _checkpoint_wal(conn)
         free_pages = await _pragma_int(conn, "freelist_count")
 
-        if report.auto_vacuum == AUTO_VACUUM_INCREMENTAL:
+        if report.auto_vacuum == AUTO_VACUUM_FULL:
+            # FULL moves freed pages to the end of the file and truncates them
+            # at commit; an explicit VACUUM would only block writers.
+            report.status = "auto"
+            report.message = "auto_vacuum=FULL reclaims at commit; no VACUUM needed"
+        elif free_pages <= 0 and not force:
+            report.status = "clean"
+            report.message = "no free pages to reclaim"
+        elif not report.checkpointed:
+            # A busy checkpoint means another reader/writer is active. Taking
+            # the exclusive lock anyway would stall every writer on the 5s
+            # busy timeout, so leave the database alone and say why.
+            report.status = "busy"
+            report.message = (
+                "WAL checkpoint is busy (active reader/writer); refusing to "
+                "reclaim space right now"
+            )
+        elif report.auto_vacuum == AUTO_VACUUM_INCREMENTAL:
             # incremental_vacuum returns one row per released page. The
             # cursor must be drained: an open statement keeps a read lock and
             # the following checkpoint would block (or never truncate).
@@ -234,14 +276,6 @@ async def reclaim_space(*, force: bool = False) -> ReclaimReport:
             report.checkpointed = await _checkpoint_wal(conn) and report.checkpointed
             report.status = "incremental"
             report.message = f"incremental_vacuum released {free_pages} free page(s)"
-        elif report.auto_vacuum == AUTO_VACUUM_FULL:
-            # FULL moves freed pages to the end of the file and truncates them
-            # at commit; an explicit VACUUM would only block writers.
-            report.status = "auto"
-            report.message = "auto_vacuum=FULL reclaims at commit; no VACUUM needed"
-        elif free_pages <= 0 and not force:
-            report.status = "clean"
-            report.message = "no free pages to reclaim"
         else:
             db_bytes = _db_bytes(path)
             free = shutil.disk_usage(path.parent).free
@@ -257,9 +291,27 @@ async def reclaim_space(*, force: bool = False) -> ReclaimReport:
                     "free disk space and retry"
                 )
             else:
+                # A legacy database is auto_vacuum=0. The one expensive
+                # rewrite is the right moment to switch it to INCREMENTAL:
+                # afterwards every prune releases pages incrementally instead
+                # of taking an exclusive lock again.
+                convert = report.auto_vacuum == AUTO_VACUUM_NONE
+                if convert:
+                    try:
+                        await conn.execute(
+                            f"PRAGMA auto_vacuum={AUTO_VACUUM_INCREMENTAL}"
+                        )
+                    except Exception:  # noqa: BLE001 - keep the plain VACUUM path
+                        convert = False
                 try:
                     await conn.execute("VACUUM")
                     report.status = "vacuumed"
+                    if convert:
+                        report.auto_vacuum = await _pragma_int(conn, "auto_vacuum")
+                        report.message = (
+                            "VACUUM reclaimed space and enabled "
+                            "auto_vacuum=INCREMENTAL for future prunes"
+                        )
                 except Exception as exc:  # noqa: BLE001 - a failed VACUUM must not raise
                     report.status = "failed"
                     report.message = (
@@ -288,7 +340,13 @@ async def reclaim_space(*, force: bool = False) -> ReclaimReport:
     if report.status in ("vacuumed", "incremental"):
         freed = max(0, report.db_bytes_before - report.db_bytes_after)
         verb = "VACUUM" if report.status == "vacuumed" else "incremental_vacuum"
-        report.message = f"{verb} reclaimed {_mib(freed)}"
+        suffix = (
+            " and enabled auto_vacuum=INCREMENTAL"
+            if report.status == "vacuumed"
+            and report.auto_vacuum == AUTO_VACUUM_INCREMENTAL
+            else ""
+        )
+        report.message = f"{verb} reclaimed {_mib(freed)}{suffix}"
     return report
 
 
@@ -319,14 +377,34 @@ async def _table_sizes(conn: Any) -> list[dict[str, Any]]:
     ]
 
 
-async def storage_stats(top: int = 5) -> dict[str, Any]:
+def clear_storage_stats_cache() -> None:
+    """Drop the health-report cache (tests and explicit status commands)."""
+    _STATS_CACHE.clear()
+
+
+async def storage_stats(top: int = 5, *, max_age: float | None = None) -> dict[str, Any]:
     """Current database size, reclaimable pages and the largest tables.
 
-    Read-only and resilient: a missing database or a build without dbstat
-    still returns the file size instead of failing health.
+    Cached for :data:`STATS_CACHE_SECONDS` by default because health is
+    polled and the table breakdown walks the database. Pass ``max_age=0`` for
+    a fresh report. Read-only and resilient: a missing database or a build
+    without dbstat still returns the file size instead of failing health.
     """
     if not db.database_path_configured():
         return {"available": False}
+    ttl = STATS_CACHE_SECONDS if max_age is None else float(max_age)
+    key = (str(db.get_db_path()), max(1, int(top)))
+    if ttl > 0:
+        cached = _STATS_CACHE.get(key)
+        if cached is not None and time.monotonic() - cached[0] < ttl:
+            return copy.deepcopy(cached[1])
+    result = await _collect_storage_stats(top)
+    if ttl > 0:
+        _STATS_CACHE[key] = (time.monotonic(), copy.deepcopy(result))
+    return result
+
+
+async def _collect_storage_stats(top: int = 5) -> dict[str, Any]:
     path = db.get_db_path()
     main = path.stat().st_size if path.exists() else 0
     wal_path = path.with_name(path.name + "-wal")
@@ -367,12 +445,13 @@ async def storage_stats(top: int = 5) -> dict[str, Any]:
     return result
 
 
-async def run_retention(settings: Any) -> RetentionReport:
+async def run_retention(settings: Any, *, dry_run: bool = False) -> RetentionReport:
     """Prune old terminal state, cap bulky payloads and reclaim pages.
 
     ``settings`` is ``Settings`` (only ``settings.storage`` is read). The
     per-table windows are documented in the module docstring; a table not
-    listed there is untouched.
+    listed there is untouched. ``dry_run`` counts exactly what would change
+    without writing anything (and never reclaims space).
     """
     cfg = getattr(settings, "storage", None)
     if cfg is None:
@@ -380,11 +459,12 @@ async def run_retention(settings: Any) -> RetentionReport:
 
     event_cutoff = _iso(int(cfg.event_days))
     delivery_cutoff = _iso(int(cfg.delivery_days))
+    failed_cutoff = _iso(int(getattr(cfg, "failed_delivery_days", 30)))
     task_cutoff = _iso(int(cfg.task_days))
-    task_retention_cutoff = _iso(int(getattr(cfg, "task_retention_days", 365)))
-    agent_run_cutoff = _iso(int(getattr(cfg, "agent_run_days", 90)))
-    message_cutoff = _iso(int(getattr(cfg, "message_days", 365)))
-    keep_messages = int(getattr(cfg, "message_keep_recent", 0))
+    task_retention_days = int(getattr(cfg, "task_retention_days", 0) or 0)
+    agent_run_days = int(getattr(cfg, "agent_run_days", 0) or 0)
+    message_days = int(getattr(cfg, "message_days", 0) or 0)
+    keep_messages = int(getattr(cfg, "message_keep_recent", 200))
     tool_cutoff = _iso(int(cfg.tool_content_days))
     payload_cap = int(cfg.task_payload_chars)
     tool_cap = int(cfg.tool_content_chars)
@@ -392,110 +472,157 @@ async def run_retention(settings: Any) -> RetentionReport:
     counts = {
         "events": 0, "deliveries": 0, "outbox": 0, "tasks": 0, "tasks_deleted": 0,
         "agent_runs": 0, "messages": 0, "messages_deleted": 0, "usage": 0,
+        "inbound_updates": 0, "gateway_dedupe": 0,
     }
 
+    async def step(
+        conn: Any, table: str, where: str, params: tuple[Any, ...],
+        *, set_clause: str | None = None, set_params: tuple[Any, ...] = (),
+    ) -> int:
+        """Run one delete/update, or just count it in a dry run."""
+        if dry_run:
+            row = await (
+                await conn.execute(f"SELECT COUNT(*) FROM {table} WHERE {where}", params)
+            ).fetchone()
+            return int(row[0] or 0) if row is not None else 0
+        prefix = f"UPDATE {table} SET {set_clause} " if set_clause else f"DELETE FROM {table} "
+        cursor = await conn.execute(prefix + f"WHERE {where}", (*set_params, *params))
+        return max(0, int(cursor.rowcount or 0))
+
     async with db.connection() as conn:
-        # Deliveries: only terminal states, and only past the window. A pending
-        # or retrying delivery may still be replayed, so it is kept forever.
-        cursor = await conn.execute(
-            f"DELETE FROM event_deliveries WHERE created_at < ? "
-            f"AND status IN ({_in_clause(TERMINAL_DELIVERY_STATUSES)})",
-            (delivery_cutoff, *TERMINAL_DELIVERY_STATUSES),
-        )
-        counts["deliveries"] = max(0, int(cursor.rowcount or 0))
-        cursor = await conn.execute(
-            "DELETE FROM event_outbox WHERE created_at < ? "
-            "AND status IN ('processed','failed','cancelled')",
+        # Deliveries: pending/retrying rows may still be replayed and are kept
+        # forever. Successful terminal rows go first; failed/dead-letter rows
+        # are replay evidence and keep a longer window.
+        counts["deliveries"] = await step(
+            conn, "event_deliveries",
+            "created_at < ? AND status IN ('delivered','processed','cancelled')",
             (delivery_cutoff,),
         )
-        counts["outbox"] = max(0, int(cursor.rowcount or 0))
+        counts["deliveries"] += await step(
+            conn, "event_deliveries", "created_at < ? AND status='failed'",
+            (failed_cutoff,),
+        )
+        counts["outbox"] = await step(
+            conn, "event_outbox",
+            "created_at < ? AND status IN ('processed','cancelled')",
+            (delivery_cutoff,),
+        )
+        counts["outbox"] += await step(
+            conn, "event_outbox", "created_at < ? AND status='failed'",
+            (failed_cutoff,),
+        )
         # An event is kept while any delivery/outbox row still references it,
         # so a pending or failed consumer can still replay it.
-        cursor = await conn.execute(
-            "DELETE FROM events WHERE created_at < ? "
+        counts["events"] = await step(
+            conn, "events",
+            "created_at < ? "
             "AND NOT EXISTS (SELECT 1 FROM event_deliveries d WHERE d.event_id = events.id) "
             "AND NOT EXISTS (SELECT 1 FROM event_outbox o WHERE o.id = events.id)",
             (event_cutoff,),
         )
-        counts["events"] = max(0, int(cursor.rowcount or 0))
 
         # Agent runs are execution evidence, not memory: finished runs go
         # before the tasks they point at, so an old task can be removed too.
-        cursor = await conn.execute(
-            f"DELETE FROM agent_runs "
-            f"WHERE status NOT IN ({_in_clause(LIVE_AGENT_RUN_STATUSES)}) "
-            "AND COALESCE(finished_at, started_at) < ?",
-            (*LIVE_AGENT_RUN_STATUSES, agent_run_cutoff),
-        )
-        counts["agent_runs"] = max(0, int(cursor.rowcount or 0))
+        # 0 keeps them forever.
+        if agent_run_days > 0:
+            counts["agent_runs"] = await step(
+                conn, "agent_runs",
+                f"status NOT IN ({_in_clause(LIVE_AGENT_RUN_STATUSES)}) "
+                "AND COALESCE(finished_at, started_at) < ?",
+                (*LIVE_AGENT_RUN_STATUSES, _iso(agent_run_days)),
+            )
 
         # Tasks: keep the identity/audit row, compact the bulky JSON columns.
         # Only terminal rows past the window; a live task keeps everything.
-        cursor = await conn.execute(
-            "UPDATE tasks SET plan='[]', history='[]', checkpoints='[]', evidence='[]', "
-            "result=CASE WHEN result IS NULL THEN NULL ELSE substr(result, 1, ?) END "
-            f"WHERE status NOT IN ({_in_clause(LIVE_TASK_STATUSES)}) AND updated_at < ? "
+        counts["tasks"] = await step(
+            conn, "tasks",
+            f"status NOT IN ({_in_clause(LIVE_TASK_STATUSES)}) AND updated_at < ? "
             "AND (plan != '[]' OR history != '[]' OR checkpoints != '[]' "
             "OR evidence != '[]' OR length(result) > ?)",
-            (payload_cap, *LIVE_TASK_STATUSES, task_cutoff, payload_cap),
+            (*LIVE_TASK_STATUSES, task_cutoff, payload_cap),
+            set_clause=(
+                "plan='[]', history='[]', checkpoints='[]', evidence='[]', "
+                "result=CASE WHEN result IS NULL THEN NULL ELSE substr(result, 1, ?) END"
+            ),
+            set_params=(payload_cap,),
         )
-        counts["tasks"] = max(0, int(cursor.rowcount or 0))
 
-        # Then the terminal row itself. A task still referenced by an agent run
-        # is kept: the run may be recent even when the task is old.
-        cursor = await conn.execute(
-            f"DELETE FROM tasks WHERE status NOT IN ({_in_clause(LIVE_TASK_STATUSES)}) "
-            "AND updated_at < ? "
-            "AND NOT EXISTS (SELECT 1 FROM agent_runs r WHERE r.task_id = tasks.id)",
-            (*LIVE_TASK_STATUSES, task_retention_cutoff),
+        # Then the terminal row itself, only when explicitly enabled. A task
+        # still referenced by an agent run is kept.
+        if task_retention_days > 0:
+            counts["tasks_deleted"] = await step(
+                conn, "tasks",
+                f"status NOT IN ({_in_clause(LIVE_TASK_STATUSES)}) AND updated_at < ? "
+                "AND NOT EXISTS (SELECT 1 FROM agent_runs r WHERE r.task_id = tasks.id)",
+                (*LIVE_TASK_STATUSES, _iso(task_retention_days)),
+            )
+
+        # Messages: whole-row deletion is opt-in (0 disables). When enabled,
+        # the newest ``message_keep_recent`` rows of every conversation always
+        # survive the age cutoff. Conversation text is never rewritten here.
+        if message_days > 0:
+            message_cutoff = _iso(message_days)
+            if keep_messages > 0:
+                counts["messages_deleted"] = await step(
+                    conn, "messages",
+                    "created_at < ? AND id NOT IN ("
+                    "  SELECT id FROM ("
+                    "    SELECT id, ROW_NUMBER() OVER ("
+                    "      PARTITION BY conversation_id ORDER BY id DESC) AS rn"
+                    "    FROM messages"
+                    "  ) WHERE rn <= ?"
+                    ")",
+                    (message_cutoff, keep_messages),
+                )
+            else:
+                counts["messages_deleted"] = await step(
+                    conn, "messages", "created_at < ?", (message_cutoff,)
+                )
+
+        # Inbound dedupe bookkeeping is pure ephemera; the table belongs to a
+        # sibling change, so it is pruned only when present.
+        counts["inbound_updates"] = await _prune_optional_table(
+            conn, OPTIONAL_INBOUND_TABLE, int(cfg.delivery_days), dry_run=dry_run
         )
-        counts["tasks_deleted"] = max(0, int(cursor.rowcount or 0))
-
-        # Messages: memory-bearing, so the window is long and the newest rows
-        # of every conversation are always kept. This removes whole old rows
-        # only; conversation text is never rewritten here.
-        if keep_messages > 0:
-            cursor = await conn.execute(
-                "DELETE FROM messages WHERE created_at < ? AND id NOT IN ("
-                "  SELECT id FROM ("
-                "    SELECT id, ROW_NUMBER() OVER ("
-                "      PARTITION BY conversation_id ORDER BY id DESC) AS rn"
-                "    FROM messages"
-                "  ) WHERE rn <= ?"
-                ")",
-                (message_cutoff, keep_messages),
-            )
-        else:
-            cursor = await conn.execute(
-                "DELETE FROM messages WHERE created_at < ?", (message_cutoff,)
-            )
-        counts["messages_deleted"] = max(0, int(cursor.rowcount or 0))
+        counts["gateway_dedupe"] = await _prune_gateway_dedupe(
+            conn, delivery_cutoff, dry_run=dry_run
+        )
 
         # Model usage is a counter, not evidence: old rows only inflate the DB.
         usage_days = int(getattr(cfg, "usage_days", 0) or 0)
         if usage_days > 0:
-            cursor = await conn.execute(
-                "DELETE FROM model_usage WHERE ts < ?", (_iso(usage_days),)
+            counts["usage"] = await step(
+                conn, "model_usage", "ts < ?", (_iso(usage_days),)
             )
-            counts["usage"] = max(0, int(cursor.rowcount or 0))
 
         # Tool output in durable history: the newest N turns stay verbatim.
         counts["messages"] = await _cap_tool_rows(
             conn, cutoff=tool_cutoff, cap=tool_cap, keep_recent_turns=keep_recent_turns,
-            marker=DEFAULT_CAP_MARKER,
+            marker=DEFAULT_CAP_MARKER, dry_run=dry_run,
         )
         page_size, free_pages = await _reclaimable(conn)
 
     # Per-turn breakdowns are one small row per turn but append forever. This
     # lives in the single retention pass so the nightly schedule and the
     # operator's /maintenance retention both bound the table.
-    from .models.breakdown import ContextBreakdownStore
+    keep_breakdowns = int(getattr(cfg, "context_breakdown_rows", 20_000))
+    if dry_run:
+        row = await db.fetchone(
+            "SELECT COUNT(*) AS n FROM context_breakdowns WHERE id NOT IN "
+            "(SELECT id FROM context_breakdowns ORDER BY id DESC LIMIT ?)",
+            (max(0, keep_breakdowns),),
+        )
+        counts["context_breakdowns"] = int(row["n"] or 0) if row is not None else 0
+    else:
+        from .models.breakdown import ContextBreakdownStore
 
-    counts["context_breakdowns"] = await ContextBreakdownStore().prune(
-        keep=int(getattr(cfg, "context_breakdown_rows", 20_000))
-    )
+        counts["context_breakdowns"] = await ContextBreakdownStore().prune(
+            keep=keep_breakdowns
+        )
 
-    if getattr(cfg, "vacuum_enabled", True):
+    if dry_run:
+        reclaim = ReclaimReport(status="dry-run", message="no changes made")
+    elif getattr(cfg, "vacuum_enabled", False):
         reclaim = await reclaim_space()
     else:
         reclaim = ReclaimReport(
@@ -511,8 +638,78 @@ async def run_retention(settings: Any) -> RetentionReport:
     )
 
 
+async def _table_exists(conn: Any, table: str) -> bool:
+    row = await (
+        await conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name=?", (table,)
+        )
+    ).fetchone()
+    return row is not None
+
+
+async def _prune_optional_table(
+    conn: Any, table: str, days: int, *, dry_run: bool = False,
+) -> int:
+    """Prune an optional sibling-owned table by its timestamp column.
+
+    The table may not exist on this branch (it is added by another change), so
+    nothing is assumed beyond a discoverable timestamp column. Both ISO text
+    and numeric epoch (seconds/milliseconds/microseconds) values are handled.
+    """
+    if days <= 0 or not await _table_exists(conn, table):
+        return 0
+    info = await (await conn.execute(f"PRAGMA table_info({table})")).fetchall()
+    columns = {str(row[1]): str(row[2] or "") for row in info}
+    column = next(
+        (name for name in ("received_at", "created_at", "updated_at", "ts") if name in columns),
+        None,
+    )
+    if column is None:
+        return 0
+    cutoff = datetime.now(UTC) - timedelta(days=int(days))
+    row = await (await conn.execute(f"SELECT MAX({column}) FROM {table}")).fetchone()
+    maximum = row[0] if row is not None else None
+    if isinstance(maximum, (int, float)) and not isinstance(maximum, bool):
+        # Match the stored epoch scale instead of comparing seconds to millis,
+        # which would delete everything.
+        if maximum > 10**14:
+            value: Any = cutoff.timestamp() * 1_000_000
+        elif maximum > 10**11:
+            value = cutoff.timestamp() * 1_000
+        else:
+            value = cutoff.timestamp()
+    elif maximum is not None:
+        value = cutoff.isoformat()
+    else:
+        return 0
+    where = f"{column} < ?"
+    if dry_run:
+        counted = await (
+            await conn.execute(f"SELECT COUNT(*) FROM {table} WHERE {where}", (value,))
+        ).fetchone()
+        return int(counted[0] or 0) if counted is not None else 0
+    cursor = await conn.execute(f"DELETE FROM {table} WHERE {where}", (value,))
+    return max(0, int(cursor.rowcount or 0))
+
+
+async def _prune_gateway_dedupe(conn: Any, cutoff: str, *, dry_run: bool = False) -> int:
+    """Drop old ``gateway:message:*`` inbound-dedup keys from ``kv``."""
+    if not await _table_exists(conn, "kv"):
+        return 0
+    where = "key LIKE ? AND updated_at < ?"
+    params = (GATEWAY_DEDUPE_PREFIX + "%", cutoff)
+    if dry_run:
+        row = await (
+            await conn.execute(f"SELECT COUNT(*) FROM kv WHERE {where}", params)
+        ).fetchone()
+        return int(row[0] or 0) if row is not None else 0
+    cursor = await conn.execute(f"DELETE FROM kv WHERE {where}", params)
+    return max(0, int(cursor.rowcount or 0))
+
+
 async def _cap_tool_rows(
     conn: Any, *, cutoff: str, cap: int, keep_recent_turns: int, marker: str,
+    dry_run: bool = False,
 ) -> int:
     """Replace old, large tool rows with a bounded, auditable marker.
 
@@ -553,9 +750,10 @@ async def _cap_tool_rows(
             value = int(row_id)
             floors[key] = min(floors.get(key, value), value)
 
+    columns = "id, conversation_id" if dry_run else "id, conversation_id, content, metadata"
     rows = await (
         await conn.execute(
-            "SELECT id, conversation_id, content, metadata FROM messages "
+            f"SELECT {columns} FROM messages "
             "WHERE role='tool' AND created_at < ? AND length(content) > ? "
             f"AND COALESCE(CASE WHEN json_valid(metadata) "
             f"THEN json_extract(metadata,'$.{CAP_MARKER_KEY}') ELSE 0 END, 0) = 0 "
@@ -568,10 +766,13 @@ async def _cap_tool_rows(
     capped = 0
     for row in rows:
         row_id, conversation_id = int(row[0]), str(row[1] or "")
-        content = str(row[2] or "")
         if row_id >= floors.get(conversation_id, 2**63 - 1):
             # Inside this conversation's recent-turn floor: keep verbatim.
             continue
+        if dry_run:
+            capped += 1
+            continue
+        content = str(row[2] or "")
         try:
             metadata = json.loads(row[3] or "{}")
         except (TypeError, ValueError):

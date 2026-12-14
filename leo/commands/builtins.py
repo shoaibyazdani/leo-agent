@@ -3372,7 +3372,9 @@ async def maintenance_command(ctx: CommandContext) -> CommandResult:
     the counts per table; ``status`` only reports the configured windows and
     current table sizes, so inspecting never deletes anything.
     """
-    sub = ctx.argv[0].lower() if ctx.argv else "status"
+    args = [str(item).lower() for item in ctx.argv]
+    dry_run = "--dry-run" in args or "dry-run" in args
+    sub = next((item for item in args if not item.startswith("-")), "status")
     settings = getattr(ctx.app, "settings", Settings())
     cfg = settings.storage
     if sub in ("status", "show"):
@@ -3383,24 +3385,26 @@ async def maintenance_command(ctx: CommandContext) -> CommandResult:
             except Exception:  # noqa: BLE001 - a missing table is simply zero
                 row = None
             sizes[table] = int(row["n"] or 0) if row is not None else 0
-        storage = await maintenance.storage_stats()
+        storage = await maintenance.storage_stats(max_age=0)
         data = {
             "policy": {
                 "event_days": cfg.event_days,
                 "delivery_days": cfg.delivery_days,
+                "failed_delivery_days": getattr(cfg, "failed_delivery_days", 30),
                 "task_days": cfg.task_days,
-                "task_retention_days": getattr(cfg, "task_retention_days", 365),
-                "agent_run_days": getattr(cfg, "agent_run_days", 90),
-                "message_days": getattr(cfg, "message_days", 365),
-                "message_keep_recent": getattr(cfg, "message_keep_recent", 0),
+                "task_retention_days": getattr(cfg, "task_retention_days", 0),
+                "agent_run_days": getattr(cfg, "agent_run_days", 0),
+                "message_days": getattr(cfg, "message_days", 0),
+                "message_keep_recent": getattr(cfg, "message_keep_recent", 200),
                 "task_payload_chars": cfg.task_payload_chars,
                 "tool_content_days": cfg.tool_content_days,
                 "tool_content_chars": cfg.tool_content_chars,
                 "tool_keep_recent_turns": cfg.tool_keep_recent_turns,
                 "usage_days": cfg.usage_days,
-                "vacuum_enabled": getattr(cfg, "vacuum_enabled", True),
+                "vacuum_enabled": getattr(cfg, "vacuum_enabled", False),
                 "scheduled": bool(cfg.retention_enabled),
                 "cron": cfg.retention_cron,
+                "timezone": getattr(cfg, "retention_timezone", "Asia/Karachi"),
             },
             "rows": sizes,
             "storage": storage,
@@ -3415,25 +3419,28 @@ async def maintenance_command(ctx: CommandContext) -> CommandResult:
             f"Database {mib:.1f} MiB"
             + (f" (largest: {largest})" if largest else "")
             + f". Retention: events>{cfg.event_days}d, deliveries>{cfg.delivery_days}d, "
-            f"terminal tasks>{getattr(cfg, 'task_retention_days', 365)}d, "
-            f"agent runs>{getattr(cfg, 'agent_run_days', 90)}d, "
-            f"messages>{getattr(cfg, 'message_days', 365)}d, "
+            f"terminal tasks>{getattr(cfg, 'task_retention_days', 0)}d, "
+            f"agent runs>{getattr(cfg, 'agent_run_days', 0)}d, "
+            f"messages>{getattr(cfg, 'message_days', 0)}d, "
             f"tool output>{cfg.tool_content_days}d "
             f"(keeping {cfg.tool_keep_recent_turns} recent turns). "
             f"{sum(sizes.values())} rows stored. Run /maintenance retention to prune.",
             data,
         )
     if sub not in ("retention", "prune", "run"):
-        raise ValueError("usage: /maintenance [status|retention]")
-    report = await maintenance.run_retention(settings)
+        raise ValueError("usage: /maintenance [status|retention] [--dry-run]")
+    report = await maintenance.run_retention(settings, dry_run=dry_run)
     counts = report.as_dict()
+    verb = "would prune" if dry_run else "pruned"
     message = (
-        "Retention pruned "
+        f"Retention {verb} "
         f"{counts['events']} events, {counts['deliveries']} deliveries, "
         f"{counts['outbox']} outbox rows, {counts['agent_runs']} agent runs, "
         f"{counts['tasks_deleted']} tasks, {counts['messages_deleted']} messages, "
-        f"{counts['usage']} usage rows; "
-        f"compacted {counts['tasks']} tasks and {counts['messages']} tool rows. "
+        f"{counts['usage']} usage rows, {counts['inbound_updates']} inbound updates, "
+        f"{counts['gateway_dedupe']} gateway dedupe keys; "
+        f"{'would compact' if dry_run else 'compacted'} {counts['tasks']} tasks and "
+        f"{counts['messages']} tool rows. "
         f"~{report.reclaimed_bytes} bytes reclaimable "
         f"({report.reclaim.status}: {report.reclaim.message or 'no action'})."
     )

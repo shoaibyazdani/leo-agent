@@ -10,10 +10,12 @@ from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
 
+import aiosqlite
 import pytest
 
 from leo import db, maintenance
-from leo.config import Settings
+from leo.config import Settings, StorageConfig
+from leo.core import LeoApp
 from leo.events import EventBus
 from leo.events_outbox import EventOutbox
 
@@ -202,7 +204,7 @@ async def test_disk_guard_refuses_vacuum_safely(
     assert int(after[0]) == int(before[0])
 
 
-async def test_reclaim_checkpoints_the_wal(settings: Settings) -> None:
+async def test_reclaim_checkpoints_the_wal_and_vacuums(settings: Settings) -> None:
     # A few larger writes leave a non-empty WAL before the checkpoint.
     for index in range(40):
         await _event(f"ev-{index}", _iso(1), topic="test")
@@ -216,7 +218,36 @@ async def test_reclaim_checkpoints_the_wal(settings: Settings) -> None:
     report = await maintenance.reclaim_space(force=True)
 
     assert report.checkpointed is True
+    assert report.status == "vacuumed"
     assert (not wal.exists()) or wal.stat().st_size == 0
+    # The first guarded VACUUM converts the database so future prunes can use
+    # cheap incremental vacuum instead of taking an exclusive lock again.
+    assert report.auto_vacuum == maintenance.AUTO_VACUUM_INCREMENTAL
+    fresh = await aiosqlite.connect(db.get_db_path(), isolation_level=None)
+    try:
+        mode = await (await fresh.execute("PRAGMA auto_vacuum")).fetchone()
+    finally:
+        await fresh.close()
+    assert int(mode[0]) == maintenance.AUTO_VACUUM_INCREMENTAL
+
+
+async def test_reclaim_refuses_when_checkpoint_is_busy(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(maintenance, "RECLAIM_BUSY_TIMEOUT_MS", 50)
+    reader = await aiosqlite.connect(db.get_db_path(), isolation_level=None)
+    try:
+        # An open read transaction in WAL mode makes a TRUNCATE checkpoint
+        # return busy; the pass must refuse rather than queue an exclusive lock.
+        await reader.execute("BEGIN")
+        await (await reader.execute("SELECT COUNT(*) FROM events")).fetchall()
+        report = await maintenance.reclaim_space(force=True)
+    finally:
+        await reader.execute("ROLLBACK")
+        await reader.close()
+
+    assert report.status == "busy"
+    assert "busy" in report.message
 
 
 async def test_reclaim_uses_incremental_vacuum_when_enabled(tmp_path: Any) -> None:
@@ -286,6 +317,14 @@ async def test_delivery_failure_events_are_aggregated(settings: Settings) -> Non
         target="chat-1",
         error="timeout",
     )
+    # A changed error text is new information: same key, different error.
+    await bus.emit(
+        "task.delivery_failed",
+        task_id="task-1",
+        channel="telegram",
+        target="chat-1",
+        error="connection reset",
+    )
     # Normal topics are never aggregated.
     for _ in range(3):
         await bus.emit("task.delivered", task_id="task-1", channel="telegram")
@@ -294,15 +333,15 @@ async def test_delivery_failure_events_are_aggregated(settings: Settings) -> Non
         "SELECT topic, COUNT(*) AS n FROM events GROUP BY topic ORDER BY topic"
     )
     counts = {row["topic"]: int(row["n"]) for row in rows}
-    assert counts["task.delivery_failed"] == 2
+    assert counts["task.delivery_failed"] == 3
     assert counts["task.delivered"] == 3
     # In-process subscribers still saw every emission.
-    assert seen.count("task.delivery_failed") == 6
-    # Only the two persisted failures queued a durable delivery.
+    assert seen.count("task.delivery_failed") == 7
+    # Only the three persisted failures queued a durable delivery.
     deliveries = await db.fetchone(
         "SELECT COUNT(*) AS n FROM event_deliveries WHERE topic='task.delivery_failed'"
     )
-    assert int(deliveries["n"]) == 2
+    assert int(deliveries["n"]) == 3
     assert (await bus.stats())["aggregated_events"] == 4
 
 
@@ -320,3 +359,172 @@ async def test_aggregation_window_expires(settings: Settings, monkeypatch: pytes
         "SELECT COUNT(*) AS n FROM events WHERE topic='task.delivery_failed'"
     )
     assert int(row["n"]) == 2
+
+
+def test_shipped_defaults_preserve_existing_behavior() -> None:
+    cfg = StorageConfig()
+    # Pre-#279 effective defaults: an upgrade tightens nothing on its own.
+    assert (cfg.event_days, cfg.delivery_days) == (30, 14)
+    assert cfg.failed_delivery_days == 30
+    assert cfg.task_retention_days == 0
+    assert cfg.agent_run_days == 0
+    assert cfg.message_days == 0
+    assert cfg.message_keep_recent == 200
+    assert cfg.vacuum_enabled is False
+    assert cfg.retention_timezone == "Asia/Karachi"
+
+
+async def test_shipped_defaults_keep_memory_and_skip_vacuum(settings: Settings) -> None:
+    settings.storage = StorageConfig()
+    await _event("ev-old", _iso(40))
+    await _agent_run("run-old", "completed", _iso(400))
+    await _task("task-old", "completed", _iso(400))
+    await _message("conv", "user", _iso(400))
+
+    report = await maintenance.run_retention(settings)
+
+    assert report.counts["events"] == 1
+    assert report.counts["agent_runs"] == 0
+    assert report.counts["tasks_deleted"] == 0
+    assert report.counts["messages_deleted"] == 0
+    assert report.reclaim.status == "disabled"
+    assert await db.fetchone("SELECT id FROM agent_runs WHERE id='run-old'") is not None
+    assert await db.fetchone("SELECT id FROM tasks WHERE id='task-old'") is not None
+    assert await db.fetchone("SELECT id FROM messages WHERE conversation_id='conv'") is not None
+
+
+async def test_dry_run_reports_without_writing(settings: Settings) -> None:
+    await _event("ev-old", _iso(40))
+    await _task("task-old", "completed", _iso(60))
+    await _message("conv", "tool", _iso(20), content="z" * 5000)
+
+    report = await maintenance.run_retention(settings, dry_run=True)
+
+    assert report.counts["events"] == 1
+    assert report.counts["tasks"] == 1
+    assert report.counts["messages"] == 1
+    assert report.reclaim.status == "dry-run"
+    # Nothing changed.
+    assert await db.fetchone("SELECT id FROM events WHERE id='ev-old'") is not None
+    task = await db.fetchone("SELECT history FROM tasks WHERE id='task-old'")
+    assert task["history"] != "[]"
+    message = await db.fetchone("SELECT content FROM messages WHERE conversation_id='conv'")
+    assert len(message["content"]) == 5000
+
+    real = await maintenance.run_retention(settings)
+    assert real.counts["events"] == 1
+    assert await db.fetchone("SELECT id FROM events WHERE id='ev-old'") is None
+
+
+async def test_message_retention_keep_recent_zero_removes_whole_old_conversation(
+    settings: Settings,
+) -> None:
+    settings.storage.message_keep_recent = 0
+    await _message("conv-all-old", "user", _iso(400))
+    await _message("conv-all-old", "assistant", _iso(400))
+    await _message("conv-mixed", "user", _iso(400))
+    await _message("conv-mixed", "user", _iso(1))
+
+    report = await maintenance.run_retention(settings)
+
+    assert report.counts["messages_deleted"] == 3
+    assert not await db.fetchall(
+        "SELECT id FROM messages WHERE conversation_id='conv-all-old'"
+    )
+    mixed = await db.fetchall("SELECT id FROM messages WHERE conversation_id='conv-mixed'")
+    assert len(mixed) == 1
+
+
+async def test_failed_delivery_rows_keep_a_longer_window(settings: Settings) -> None:
+    # delivery_days=14, failed_delivery_days=30.
+    await _event("ev-ok", _iso(20))
+    await _delivery("ev-ok", "delivered", _iso(20))
+    await _event("ev-fail-old", _iso(40))
+    await _delivery("ev-fail-old", "failed", _iso(40))
+    await _event("ev-fail-mid", _iso(20))
+    await _delivery("ev-fail-mid", "failed", _iso(20))
+    await db.execute(
+        "INSERT INTO event_outbox(id,topic,source,payload,created_at,status,attempts,updated_at) "
+        "VALUES(?,?,?,?,?,?,?,?)",
+        ("ob-fail-mid", "test", "t", "{}", _iso(20), "failed", 2, _iso(20)),
+    )
+
+    report = await maintenance.run_retention(settings)
+
+    assert report.counts["deliveries"] == 2  # delivered 20d + failed 40d
+    left = {row["event_id"] for row in await db.fetchall("SELECT event_id FROM event_deliveries")}
+    assert left == {"ev-fail-mid"}
+    assert await db.fetchone("SELECT id FROM event_outbox WHERE id='ob-fail-mid'") is not None
+
+
+async def test_prunes_inbound_updates_and_gateway_dedupe(settings: Settings) -> None:
+    # inbound_updates is owned by a sibling change; simulate it being present.
+    await db.execute(
+        "CREATE TABLE IF NOT EXISTS inbound_updates("
+        "id TEXT PRIMARY KEY, received_at TEXT NOT NULL, payload TEXT NOT NULL DEFAULT '{}')"
+    )
+    await db.execute(
+        "INSERT INTO inbound_updates(id,received_at) VALUES(?,?)", ("in-old", _iso(40))
+    )
+    await db.execute(
+        "INSERT INTO inbound_updates(id,received_at) VALUES(?,?)", ("in-new", _iso(1))
+    )
+    for key, created in (
+        ("gateway:message:telegram:old", _iso(40)),
+        ("gateway:message:telegram:new", _iso(1)),
+        ("unrelated:old", _iso(40)),
+    ):
+        await db.execute(
+            "INSERT INTO kv(key,value,updated_at) VALUES(?,?,?)", (key, "{}", created)
+        )
+
+    report = await maintenance.run_retention(settings)
+
+    assert report.counts["inbound_updates"] == 1
+    assert report.counts["gateway_dedupe"] == 1
+    inbound = {row["id"] for row in await db.fetchall("SELECT id FROM inbound_updates")}
+    assert inbound == {"in-new"}
+    keys = {
+        row["key"]
+        for row in await db.fetchall(
+            "SELECT key FROM kv WHERE key LIKE 'gateway:message:%'"
+        )
+    }
+    assert keys == {"gateway:message:telegram:new"}
+    assert await db.fetchone("SELECT key FROM kv WHERE key='unrelated:old'") is not None
+
+
+async def test_storage_stats_is_cached(settings: Settings) -> None:
+    maintenance.clear_storage_stats_cache()
+    first = await maintenance.storage_stats()
+    await db.execute(
+        "INSERT INTO events(id,topic,source,payload,created_at) VALUES(?,?,?,?,?)",
+        ("ev-big", "test", "t", "x" * 500_000, _iso(1)),
+    )
+    cached = await maintenance.storage_stats()
+    fresh = await maintenance.storage_stats(max_age=0)
+
+    assert cached["total_bytes"] == first["total_bytes"]
+    assert fresh["total_bytes"] > first["total_bytes"]
+
+
+async def test_retention_schedule_uses_pkt_wall_clock() -> None:
+    class FakeScheduler:
+        def __init__(self) -> None:
+            self.calls: list[dict[str, Any]] = []
+
+        async def register_cron(self, name: str, expression: str, objective: str, **kwargs: Any):
+            self.calls.append({"name": name, "expression": expression, **kwargs})
+
+    class FakeTasks:
+        def register_worker(self, *args: Any, **kwargs: Any) -> None:
+            pass
+
+    app = LeoApp.__new__(LeoApp)
+    app.settings = Settings()
+    app.scheduler = FakeScheduler()
+    app.tasks = FakeTasks()
+
+    await app._register_state_retention_schedule()
+
+    assert app.scheduler.calls[0]["payload"]["timezone"] == "Asia/Karachi"

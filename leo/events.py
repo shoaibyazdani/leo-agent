@@ -141,15 +141,18 @@ class EventBus:
             payload.get("task_id"),
             payload.get("channel"),
             payload.get("delivery_key") or payload.get("target"),
+            # A changed error text is new information, not a repeat: keep it
+            # visible instead of aggregating it into the first failure.
+            str(payload.get("error") or ""),
         )
 
     async def _recent_noise_exists(self, event: Event) -> bool:
-        """Whether this failure was already recorded inside the window."""
+        """Whether this exact failure was already recorded inside the window."""
         since = (
             datetime.now(timezone.utc)
             - timedelta(seconds=self._NOISY_WINDOW_SECONDS)
         ).isoformat()
-        _, task_id, channel, target = self._noise_key(event)
+        _, task_id, channel, target, error = self._noise_key(event)
         # ``payload`` is the serialized Event, so the aggregation fields live
         # under ``$.payload``.
         row = await db.fetchone(
@@ -157,8 +160,9 @@ class EventBus:
             "AND json_extract(payload,'$.payload.task_id') IS ? "
             "AND json_extract(payload,'$.payload.channel') IS ? "
             "AND COALESCE(json_extract(payload,'$.payload.delivery_key'),"
-            " json_extract(payload,'$.payload.target')) IS ? LIMIT 1",
-            (event.topic, since, task_id, channel, target),
+            " json_extract(payload,'$.payload.target')) IS ? "
+            "AND COALESCE(json_extract(payload,'$.payload.error'),'') IS ? LIMIT 1",
+            (event.topic, since, task_id, channel, target, error),
         )
         return row is not None
 

@@ -597,25 +597,31 @@ class StorageConfig(BaseModel):
     """
 
     retention_enabled: bool = True
-    # Daily at 03:30 UTC, after the nightly review at 03:00.
+    # Daily at 03:30 local (Asia/Karachi by default), after the nightly review.
+    # The cron is wall-clock text; ``retention_timezone`` decides which clock.
     retention_cron: str = "30 3 * * *"
-    # Events and deliveries are audit/outbox noise: keep them short. A pending
-    # delivery still pins its event, so nothing replayable is ever removed.
-    event_days: int = Field(default=7, ge=1, le=3650)
-    delivery_days: int = Field(default=3, ge=1, le=3650)
+    retention_timezone: str = "Asia/Karachi"
+    # These defaults are the pre-#279 behavior: an upgrade never tightens a
+    # window on its own. Operators can shorten them (7d events / 3d deliveries
+    # is the recommended profile for a busy gateway).
+    event_days: int = Field(default=30, ge=1, le=3650)
+    delivery_days: int = Field(default=14, ge=1, le=3650)
+    # Failed/dead-letter rows are replay evidence: keep them longer than
+    # successful terminal rows (delivered/processed/cancelled).
+    failed_delivery_days: int = Field(default=30, ge=1, le=3650)
     # Terminal task payloads keep their identity and audit row, but the bulky
     # plan/history/evidence/result JSON is capped after this window.
     task_days: int = Field(default=180, ge=7, le=3650)
-    # Then the terminal row itself goes. A task referenced by an agent run is
-    # kept until that run is old enough to prune too.
-    task_retention_days: int = Field(default=365, ge=7, le=3650)
-    # Finished agent runs are execution evidence, not memory.
-    agent_run_days: int = Field(default=90, ge=1, le=3650)
-    # Conversation memory is kept much longer than audit state. The optional
-    # ``message_keep_recent`` floor (0 = plain age cutoff) protects the newest
-    # rows of every conversation from an otherwise aggressive window.
-    message_days: int = Field(default=365, ge=7, le=3650)
-    message_keep_recent: int = Field(default=0, ge=0, le=100_000)
+    # 0 disables deleting terminal task rows (the payload cap above still
+    # applies). A task referenced by an agent run is kept until that run goes.
+    task_retention_days: int = Field(default=0, ge=0, le=3650)
+    # 0 disables deleting finished agent runs. They are execution evidence.
+    agent_run_days: int = Field(default=0, ge=0, le=3650)
+    # 0 disables deleting whole message rows; tool-output capping still runs.
+    # When enabled, ``message_keep_recent`` always protects the newest rows of
+    # every conversation from the age cutoff.
+    message_days: int = Field(default=0, ge=0, le=3650)
+    message_keep_recent: int = Field(default=200, ge=0, le=100_000)
     task_payload_chars: int = Field(default=4_000, ge=500, le=100_000)
     # Old tool output is data, not conversation: cap it after this window.
     tool_content_days: int = Field(default=30, ge=1, le=3650)
@@ -625,10 +631,10 @@ class StorageConfig(BaseModel):
     tool_keep_recent_turns: int = Field(default=40, ge=0, le=10_000)
     # model_usage is a counter, not evidence; 0 keeps it forever.
     usage_days: int = Field(default=365, ge=0, le=36_500)
-    # Reclaim the pages pruning freed. The pass checkpoints the WAL first and
-    # refuses a VACUUM that would not fit on disk; disable for a read-only or
-    # disk-constrained host.
-    vacuum_enabled: bool = True
+    # Off by default: an upgrade must not start taking an exclusive lock on the
+    # database. When enabled, the first guarded VACUUM also converts the
+    # database to auto_vacuum=INCREMENTAL so later passes are cheap.
+    vacuum_enabled: bool = False
 
     # Per-turn token breakdowns are one small row per turn; keep the newest
     # rows and drop the rest so the table stays bounded.

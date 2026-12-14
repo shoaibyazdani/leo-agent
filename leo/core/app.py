@@ -3366,10 +3366,19 @@ class LeoApp:
                 return result
 
             self.tasks.register_worker(worker, retention_worker)
+            # The cron is wall-clock text: carry the zone so 03:30 means
+            # 03:30 PKT (default), not 03:30 UTC / 08:30 PKT.
             await self.scheduler.register_cron(
                 "state-retention", expression,
                 "Prune delivered events and compact old terminal task/tool payloads",
-                payload={"worker": worker, "source": "state-retention"},
+                payload={
+                    "worker": worker,
+                    "source": "state-retention",
+                    "timezone": str(
+                        getattr(cfg, "retention_timezone", "Asia/Karachi")
+                        or "Asia/Karachi"
+                    ),
+                },
             )
         except Exception as exc:  # noqa: BLE001 - optional upkeep never blocks boot
             _LOG.warning("state retention could not be registered", extra={"error": str(exc)})
@@ -3377,9 +3386,12 @@ class LeoApp:
     async def state_retention(self) -> dict[str, int]:
         """Prune delivered state and cap old task/tool payloads.
 
-        Never deletes pending deliveries, live tasks or recent rows. Tool
-        output is data, so only old tool rows are capped (with an audit
-        marker); user/assistant messages are untouched. The work lives in
+        Never deletes pending deliveries or live tasks. Tool output is data,
+        so only old tool rows are capped (with an audit marker). Whole
+        message rows are removed only when ``storage.message_days`` is
+        explicitly configured, and ``message_keep_recent`` (default 200)
+        protects the newest rows of every conversation; inside that window
+        user/assistant messages are untouched. The work lives in
         :mod:`leo.maintenance`; this method keeps the app-facing name and
         emits the durable summary event.
         """
@@ -3404,10 +3416,11 @@ class LeoApp:
             "reclaim_status": report.reclaim.status,
             "event_days": cfg.event_days,
             "delivery_days": cfg.delivery_days,
+            "failed_delivery_days": getattr(cfg, "failed_delivery_days", 30),
             "task_days": cfg.task_days,
-            "task_retention_days": getattr(cfg, "task_retention_days", 365),
-            "agent_run_days": getattr(cfg, "agent_run_days", 90),
-            "message_days": getattr(cfg, "message_days", 365),
+            "task_retention_days": getattr(cfg, "task_retention_days", 0),
+            "agent_run_days": getattr(cfg, "agent_run_days", 0),
+            "message_days": getattr(cfg, "message_days", 0),
             "tool_content_days": cfg.tool_content_days,
         })
         return counts
