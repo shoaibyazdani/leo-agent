@@ -1944,16 +1944,29 @@ async def stop_command(ctx: CommandContext) -> CommandResult:
     conversation_id = ctx.conversation_id
     if not conversation_id:
         raise ValueError("/stop needs a run id here; no conversation is attached to this surface")
-    await ctx.app.request_turn_stop(
+    stopping = await ctx.app.request_turn_stop(
         conversation_id,
         requested_by=f"slash:{ctx.principal or ctx.channel}",
         exclude_run_id=ctx.run_id,
     )
+    active = stopping or await ctx.app._conversation_turn_active(conversation_id)
+    if not active:
+        # Nothing is running: never leave a request that would silently
+        # cancel the next turn.
+        await ctx.app._clear_turn_stop(conversation_id)
     await _audit(ctx, "slash.stop", conversation_id, "turn stop requested via slash")
+    # Never claim more than was observed: a live turn in this process is being
+    # stopped; otherwise only the durable request exists (another worker may
+    # own the turn).
+    message = (
+        "⏹ Stopping the running turn."
+        if stopping
+        else "⏹ Stop requested."
+    )
     return _summary(
-        ctx, "stop",
-        "⏹ Stopping — this turn ends at its next step.",
-        {"conversation_id": conversation_id, "stopping": True},
+        ctx, "stop", message,
+        {"conversation_id": conversation_id, "stopping": bool(stopping),
+         "active": bool(active)},
     )
 
 

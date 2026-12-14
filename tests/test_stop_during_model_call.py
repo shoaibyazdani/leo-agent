@@ -31,6 +31,9 @@ class _StopFlag:
     async def _clear_turn_stop(self, conversation_id: str) -> None:
         self.cleared = True
 
+    async def _turn_stop_requested_by(self, conversation_id: str) -> str:
+        return "test"
+
 
 @pytest.mark.asyncio
 async def test_a_stop_interrupts_a_long_model_call() -> None:

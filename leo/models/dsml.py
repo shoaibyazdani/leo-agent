@@ -65,6 +65,16 @@ def dsml_index(text: str | None) -> int:
     return match.start() if match is not None else -1
 
 
+def parse_attributes(raw: str) -> dict[str, str]:
+    """Public wrapper: attributes of one invoke/parameter tag."""
+    return _attributes(raw)
+
+
+def decode_value(raw: str, string_flag: str | None) -> Any:
+    """Public wrapper: decode a parameter body (see :func:`_value`)."""
+    return _value(raw, string_flag)
+
+
 def _attributes(raw: str) -> dict[str, str]:
     found: dict[str, str] = {}
     for match in _ATTRIBUTE.finditer(raw or ""):

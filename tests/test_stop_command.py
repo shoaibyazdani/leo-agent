@@ -7,6 +7,8 @@ between steps. These tests pin both halves.
 
 from __future__ import annotations
 
+import asyncio
+import time
 from pathlib import Path
 
 import pytest
@@ -15,8 +17,9 @@ from leo import db
 from leo.commands.builtins import stop_command
 from leo.commands.registry import CommandContext, CommandRegistry
 from leo.config import ModelConfig, ModelProviderConfig, Settings
-from leo.contracts import ModelResponse, Usage
+from leo.contracts import ModelResponse, Usage, utcnow
 from leo.core import LeoApp
+from leo.core.app import TurnStopped
 
 
 def _settings(tmp_path: Path) -> Settings:
@@ -102,7 +105,8 @@ async def test_a_mid_turn_stop_ends_the_turn_as_cancelled(app) -> None:
     assert await db.fetchone("SELECT requested_at FROM turn_cancels LIMIT 1") is None
 
 
-async def test_slash_stop_without_an_id_stops_the_turn(app) -> None:
+async def test_slash_stop_without_a_running_turn_leaves_no_request(app) -> None:
+    """An idle /stop must not leave a request that cancels the next turn."""
     ctx = CommandContext(
         app=app, principal="operator", surface="chat", channel="telegram",
         argv=[], raw="/stop", registry=CommandRegistry(), conversation_id="conv-slash",
@@ -111,8 +115,29 @@ async def test_slash_stop_without_an_id_stops_the_turn(app) -> None:
     result = await stop_command(ctx)
 
     assert result is not None
-    assert "Stopping" in str(getattr(result, "message", "") or getattr(result, "text", "") or result)
-    assert await app._turn_stop_requested("conv-slash", "2000-01-01T00:00:00+00:00") is True
+    assert "Stop" in str(getattr(result, "message", "") or getattr(result, "text", "") or result)
+    assert await db.fetchone(
+        "SELECT 1 FROM turn_cancels WHERE conversation_id='conv-slash'"
+    ) is None
+
+
+async def test_slash_stop_marks_a_live_turn(app) -> None:
+    conversation_id = "conv-live"
+    app._start_run("run-live", conversation_id)
+    ctx = CommandContext(
+        app=app, principal="operator", surface="chat", channel="telegram",
+        argv=[], raw="/stop", registry=CommandRegistry(),
+        conversation_id=conversation_id, run_id="run-stop",
+    )
+
+    result = await stop_command(ctx)
+
+    assert "Stopping" in str(getattr(result, "message", "") or "")
+    row = await db.fetchone(
+        "SELECT requested_by FROM turn_cancels WHERE conversation_id=?",
+        (conversation_id,),
+    )
+    assert row is not None and str(row["requested_by"]).startswith("slash:")
 
 
 async def test_bare_stop_never_cancels_the_command_run_itself(app) -> None:
@@ -132,10 +157,135 @@ async def test_bare_stop_never_cancels_the_command_run_itself(app) -> None:
 
     result = await stop_command(ctx)
 
-    assert "Stopping" in str(getattr(result, "message", "") or "")
+    assert "Stop" in str(getattr(result, "message", "") or "")
     assert app._runs["run-stop-command"]["status"] == "running"
     assert "run-stop-command" not in app._cancelled_runs
-    assert await app._turn_stop_requested(conversation_id, "2000-01-01T00:00:00+00:00") is True
+    # No other turn was running, so nothing is left to cancel the next one.
+    assert await db.fetchone(
+        "SELECT 1 FROM turn_cancels WHERE conversation_id=?", (conversation_id,)
+    ) is None
+
+
+class _DurableStopRouter:
+    """Plants a stop from 'another process' and returns an instant tool call."""
+
+    def __init__(self, conversation_id: str) -> None:
+        self.conversation_id = conversation_id
+        self.calls = 0
+
+    async def complete(self, request) -> ModelResponse:
+        self.calls += 1
+        if self.calls == 1:
+            await db.execute(
+                "INSERT INTO turn_cancels(conversation_id, requested_at, requested_by) "
+                "VALUES(?,?,?)",
+                (self.conversation_id, utcnow(), "other-process"),
+            )
+            return ModelResponse(
+                content="working", model="fake", provider="fake",
+                usage=Usage(input_tokens=1, output_tokens=1),
+                tool_calls=[{
+                    "id": "call_1", "type": "function",
+                    "function": {"name": "current_time", "arguments": "{}"},
+                }],
+            )
+        return ModelResponse(
+            content="FINAL REPORT", model="fake", provider="fake",
+            usage=Usage(input_tokens=1, output_tokens=1),
+        )
+
+
+async def test_a_durable_only_stop_is_observed_before_the_next_fast_step(app) -> None:
+    """A /stop from another worker is only a row; fast steps must still see it."""
+    conversation_id = "conv-durable-stop"
+    router = _DurableStopRouter(conversation_id)
+    app.router = router
+
+    result = await app.ask("do something", channel="cli", conversation_id=conversation_id)
+
+    assert result["status"] == "cancelled", result
+    assert router.calls == 1, "the stop must win before the next model call"
+    assert "FINAL REPORT" not in result["content"]
+    assert await db.fetchone("SELECT requested_at FROM turn_cancels LIMIT 1") is None
+
+
+async def test_a_stop_interrupts_a_long_tool_wait_and_carries_its_requester(app) -> None:
+    """A stop must wake a long tool wait, and the terminal path must know who."""
+    conversation_id = "conv-slow-tool"
+
+    async def slow() -> str:
+        await asyncio.sleep(30)
+        return "finished"
+
+    async def stopper() -> None:
+        await asyncio.sleep(0.1)
+        await app.request_turn_stop(conversation_id, requested_by="slash:operator")
+
+    stopping = asyncio.create_task(stopper())
+    started = time.monotonic()
+    try:
+        with pytest.raises(TurnStopped) as caught:
+            await app._await_with_stop(
+                slow(), conversation_id, "2000-01-01T00:00:00+00:00"
+            )
+    finally:
+        await stopping
+    assert time.monotonic() - started < 5, "the stop must not wait out the tool"
+    assert caught.value.requested_by == "slash:operator"
+    assert await db.fetchone(
+        "SELECT requested_at FROM turn_cancels WHERE conversation_id=?", (conversation_id,)
+    ) is None
+
+
+class _SlowFirstRouter:
+    """A slow first model call; the channel /stop lands while it waits."""
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    async def complete(self, request) -> ModelResponse:
+        self.calls += 1
+        if self.calls == 1:
+            await asyncio.sleep(5)
+        return ModelResponse(
+            content="FINAL REPORT", model="fake", provider="fake",
+            usage=Usage(input_tokens=1, output_tokens=1),
+        )
+
+
+async def test_a_channel_stop_ends_the_turn_with_one_terminal_ack(app) -> None:
+    """The channel interrupt is fully handled and the turn's ack is the one message."""
+    conversation_id = "conv-channel-stop"
+    router = _SlowFirstRouter()
+    app.router = router
+    # A real channel turn is admitted through the durable outbox: its claimed
+    # row is the cross-process evidence that a turn is running.
+    try:
+        await app.gateway._ensure_outbox()
+    except Exception:  # noqa: BLE001 - app fixture may not expose the outbox API
+        pass
+    await db.execute(
+        "INSERT INTO gateway_outbox(id,channel,conversation_id,text,payload,status,"
+        "attempts,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?)",
+        ("out-1", "telegram", conversation_id, "do something", "{}", "processing",
+         1, utcnow(), utcnow()),
+    )
+    receipts: list[bool] = []
+
+    async def channel_stop() -> None:
+        await asyncio.sleep(0.2)
+        receipts.append(
+            await app._channel_interrupt(conversation_id, "/stop", {"channel": "telegram"})
+        )
+
+    stopping = asyncio.create_task(channel_stop())
+    result = await app.ask("do something", channel="telegram", conversation_id=conversation_id)
+    await stopping
+
+    assert receipts == [True], "the queued /stop row must be retired"
+    assert result["status"] == "cancelled"
+    assert "Stopped" in result["content"], "the turn's terminal ack is the one message"
+    assert "FINAL REPORT" not in result["content"]
 
 
 async def test_a_streaming_turn_observes_a_stop_request(app) -> None:

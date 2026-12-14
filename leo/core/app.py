@@ -33,10 +33,14 @@ from ..integrations.attachments import AttachmentStore
 from ..logging import configure_logging, get_logger
 from ..models import compaction
 from ..models.answer_stream import sanitize_answer_text, sanitize_stream
-from ..models.dsml import (
-    contains_dsml,
-    dsml_index,
-    extract_dsml_tool_calls,
+from ..models.output_guard import (
+    DEGENERATE_NOTICE,
+    TRUNCATED_NOTICE,
+    contains_tool_markup,
+    degeneration_reason,
+    extract_tool_markup,
+    strip_internal_markers,
+    tool_markup_index,
 )
 from ..models.provider import CHARS_PER_TOKEN, ModelEmptyOutputError, ModelError, estimate_tokens
 from ..models.overflow import is_context_overflow
@@ -110,7 +114,17 @@ DURABLE_SUBSCRIPTIONS: tuple[tuple[str, str], ...] = (
 # The last allowed model call can therefore only answer; if it asks for more
 # tools those calls are left unexecuted and reported as pending.
 class TurnStopped(Exception):
-    """The operator asked the live turn to stop; not a model or tool failure."""
+    """The operator asked the live turn to stop; not a model or tool failure.
+
+    ``requested_by`` is captured before the durable request is consumed, so the
+    terminal handler can tell a ``/stop`` receipt (already acknowledged) from a
+    bare API cancel.
+    """
+
+    def __init__(self, conversation_id: str = "", requested_by: str = "") -> None:
+        super().__init__(conversation_id)
+        self.conversation_id = conversation_id
+        self.requested_by = requested_by
 
 
 # Default tool-executing rounds per chat turn. An operator can raise it with
@@ -451,6 +465,9 @@ class LeoApp:
         # When the in-process request landed, for the same "only this turn"
         # window the durable row uses. Cleared with the row when consumed.
         self._stop_requested_at: dict[str, str] = {}
+        # Who asked, kept beside the timestamp: the event is set before the
+        # durable row commits, so the terminal path cannot rely on the DB alone.
+        self._stop_requested_by: dict[str, str] = {}
         # Origin chat of the turn in flight: {channel, target, conversation_id}.
         # Used by task_create(background=true) so progress reaches the chat
         # that asked, and cleared when the turn ends.
@@ -556,7 +573,21 @@ class LeoApp:
             return False
         key = str(conversation_id)
         requested_at = utcnow()
+        # Durable first: a waiter woken by the event below may consume the
+        # request immediately, and its delete must not race this insert.
+        try:
+            await db.execute(
+                "INSERT INTO turn_cancels(conversation_id, requested_at, requested_by) "
+                "VALUES(?,?,?) ON CONFLICT(conversation_id) DO UPDATE SET "
+                "requested_at=excluded.requested_at, requested_by=excluded.requested_by",
+                (key, requested_at, str(requested_by)),
+            )
+        except Exception as exc:  # noqa: BLE001 - stopping must still happen
+            _LOG.warning(
+                "turn stop could not be persisted", extra={"error": str(exc)[:200]}
+            )
         self._stop_requested_at[key] = requested_at
+        self._stop_requested_by[key] = str(requested_by)
         self._stop_event(conversation_id).set()
         stopped_runs: list[str] = []
         for run_id, info in tuple(self._runs.items()):
@@ -569,12 +600,6 @@ class LeoApp:
             if str(info.get("conversation_id")) == key:
                 self._stop_runs.add(run_id)
                 stopped_runs.append(run_id)
-        await db.execute(
-            "INSERT INTO turn_cancels(conversation_id, requested_at, requested_by) "
-            "VALUES(?,?,?) ON CONFLICT(conversation_id) DO UPDATE SET "
-            "requested_at=excluded.requested_at, requested_by=excluded.requested_by",
-            (key, requested_at, str(requested_by)),
-        )
         # A schedule card presented by a turn that is being stopped must not
         # survive as an answerable decision, and must never be committed by the
         # stop itself. Withdraw exactly that run's pending card/proposal.
@@ -593,7 +618,10 @@ class LeoApp:
                     "could not withdraw stopped-turn schedule cards",
                     extra={"error": f"{type(exc).__name__}: {exc}"},
                 )
-        return True
+        # True when something can still produce the terminal acknowledgement:
+        # a marked run, or a stream the API is already serving for this chat.
+        # The durable request is written either way (another worker may own it).
+        return bool(stopped_runs) or key in getattr(self, "_active_conversations", set())
 
     async def _turn_stop_requested(self, conversation_id: str, since: str) -> bool:
         """True when a stop was requested after this turn started."""
@@ -612,6 +640,43 @@ class LeoApp:
             return False
         return str(row["requested_at"]) >= str(since)
 
+    async def _turn_stop_requested_by(self, conversation_id: str) -> str:
+        """Who asked for the pending stop ('' when unknown).
+
+        Read before consuming the request so the terminal path can tell a
+        ``/stop`` receipt (already acknowledged) from a bare API cancel.
+        """
+        remembered = self._stop_requested_by.get(str(conversation_id))
+        if remembered:
+            return remembered
+        try:
+            row = await db.fetchone(
+                "SELECT requested_by FROM turn_cancels WHERE conversation_id=?",
+                (str(conversation_id),),
+            )
+        except Exception:  # noqa: BLE001 - attribution must never break a stop
+            return ""
+        return str(row["requested_by"] or "") if row is not None else ""
+
+    async def _conversation_turn_active(self, conversation_id: str) -> bool:
+        """True when a durable processing outbox row owns this conversation.
+
+        ``request_turn_stop`` can only mark runs in this process. In a split
+        gateway/worker install the turn runs elsewhere, and its claimed outbox
+        row is the durable evidence that something is still working.
+        """
+        from ..integrations.gateway import GATEWAY_OUTBOX_TABLE
+
+        try:
+            row = await db.fetchone(
+                "SELECT 1 FROM " + GATEWAY_OUTBOX_TABLE
+                + " WHERE status='processing' AND conversation_id=? LIMIT 1",
+                (str(conversation_id),),
+            )
+        except Exception:  # noqa: BLE001 - liveness is advisory, never fatal
+            return False
+        return row is not None
+
     async def _await_with_stop(self, awaitable: Any, conversation_id: str, since: str) -> Any:
         """Await a long call while watching for a stop request.
 
@@ -622,6 +687,17 @@ class LeoApp:
         polls the durable flag (cross-process), then cancels the call and raises
         the same TurnStopped the caller handles.
         """
+        # Check before awaiting: a fast call (an instant model reply or tool)
+        # would otherwise finish before the 0.75 s poll ever runs, so a burst
+        # of quick steps could ignore a /stop from another process forever.
+        if await self._turn_stop_requested(conversation_id, since):
+            if inspect.iscoroutine(awaitable):
+                awaitable.close()
+            elif hasattr(awaitable, "cancel"):
+                awaitable.cancel()
+            requested_by = await self._turn_stop_requested_by(conversation_id)
+            await self._clear_turn_stop(conversation_id)
+            raise TurnStopped(conversation_id, requested_by)
         task = asyncio.ensure_future(awaitable)
         # Real app turns share an asyncio.Event, so a stop wakes this wait at
         # once. A test double without that registry still works through the
@@ -651,8 +727,9 @@ class LeoApp:
                         await asyncio.wait_for(task, timeout=2.0)
                     except (asyncio.CancelledError, asyncio.TimeoutError, Exception):  # noqa: BLE001
                         pass
+                    requested_by = await self._turn_stop_requested_by(conversation_id)
                     await self._clear_turn_stop(conversation_id)
-                    raise TurnStopped(conversation_id)
+                    raise TurnStopped(conversation_id, requested_by)
                 if waiter is not None and waiter.done():
                     # The event fired outside this turn's window (a request the
                     # turn did not own): re-arm instead of spinning on the
@@ -675,6 +752,7 @@ class LeoApp:
         if event is not None:
             event.clear()
         self._stop_requested_at.pop(str(conversation_id), None)
+        self._stop_requested_by.pop(str(conversation_id), None)
         try:
             await db.execute("DELETE FROM turn_cancels WHERE conversation_id=?",
                              (str(conversation_id),))
@@ -2404,13 +2482,23 @@ class LeoApp:
         if spec is None:
             return False
         if spec.name == "stop":
-            await self.request_turn_stop(conversation_id, requested_by="channel:stop")
+            stopping = await self.request_turn_stop(
+                conversation_id, requested_by="channel:stop"
+            )
             await self.events.emit(
                 "chat.stop_requested",
                 conversation_id=conversation_id,
                 channel="gateway",
                 command=str(text or "")[:80],
             )
+            if stopping or await self._conversation_turn_active(conversation_id):
+                # A turn will produce the terminal acknowledgement (here or in
+                # another worker): retire the queued row so no late "Stopping"
+                # notice follows it.
+                return True
+            # Nothing is running. Let the queued /stop receipt answer, and do
+            # not leave a request that would silently cancel the next turn.
+            await self._clear_turn_stop(conversation_id)
             return False
         if spec.name == "steer":
             correction = " ".join(str(part) for part in parsed.argv).strip()
@@ -2729,8 +2817,17 @@ class LeoApp:
                 streamed_reply = live_reporter.message_id
             else:
                 await live_reporter.discard()
+        final_text = card.final(str(answer.get("content") or ""))
+        if not final_text.strip() and reply_markup is None:
+            # Nothing to say (for example the /stop receipt already covered the
+            # turn): never deliver a blank chat bubble (issue #281).
+            return {
+                "status": "skipped", "success": True, "delivered": False,
+                "duplicate": False, "conversation_id": answer.get("conversation_id"),
+                "send": None,
+            }
         sent = await self.gateway.send(
-            channel, str(target), card.final(str(answer.get("content") or "")),
+            channel, str(target), final_text,
             subject=str(subject), idempotency_key=idempotency_key,
             reply_markup=reply_markup, reply_to=reply_to,
             # A forum topic is a destination, not decoration: without it the
@@ -6371,6 +6468,7 @@ class LeoApp:
             stall_nudges = 0
             carried_replies: list[str] = []
             final_instruction_added = False
+            truncated_tail = False
             while model_calls < max_model_calls:
                 model_calls += 1
                 if await self._turn_stop_requested(conversation_id, turn_started):
@@ -6395,14 +6493,27 @@ class LeoApp:
                 # strip the markup so it is executed, never shown as an answer.
                 # Parsing runs before sanitizing: a reasoning marker inside a
                 # tool argument must not truncate the tool-call block.
-                content, dsml_calls = extract_dsml_tool_calls(content)
+                markup = extract_tool_markup(content)
                 # Inline reasoning and chat-template tokens are model
                 # plumbing, never an answer: strip them before the text is
                 # persisted, delivered or replayed.
-                content = sanitize_answer_text(content)
-                response_calls = list(response.tool_calls)
-                if dsml_calls and not response_calls:
-                    response_calls = dsml_calls
+                content = sanitize_answer_text(strip_internal_markers(markup.text))
+                # Judge the cleaned text before acting on anything it claims:
+                # a degenerated reply's "tool calls" are hallucinated plumbing,
+                # not work to execute.
+                degradation = degeneration_reason(content)
+                if degradation:
+                    content = DEGENERATE_NOTICE
+                if markup.truncated:
+                    truncated_tail = True
+                    content = TRUNCATED_NOTICE
+                unsafe_reply = bool(degradation or truncated_tail)
+                response_calls = [] if unsafe_reply else list(response.tool_calls)
+                if markup.calls and not response_calls and not unsafe_reply:
+                    response_calls = markup.calls
+                if unsafe_reply:
+                    pending_calls = []
+                    break
                 if not response_calls:
                     if (
                         stall_nudges < max_nudges
@@ -6611,7 +6722,19 @@ class LeoApp:
             # above removed every thinking field (including nested raw payloads).
             # An interim reply that could not be delivered is carried here, never
             # left as a persisted-only row.
-            content = self._merge_carried_replies(content, carried_replies)
+            content = sanitize_answer_text(
+                strip_internal_markers(
+                    self._merge_carried_replies(content, carried_replies)
+                )
+            )
+            # Keep a verdict already reached on the round's raw text: the
+            # content may already be the replacement notice, which is not
+            # degenerate by itself.
+            degradation = degradation or degeneration_reason(content)
+            if degradation:
+                content = DEGENERATE_NOTICE
+            if truncated_tail:
+                content = TRUNCATED_NOTICE
             assistant_meta["content"] = content
             assistant_meta["reasoning"] = ""
             final_status, final_content = self._final_answer(
@@ -6619,6 +6742,8 @@ class LeoApp:
                 done_names=[str(item.get("name") or "") for item in tool_results],
                 call_cap=call_cap,
             )
+            if degradation or truncated_tail:
+                final_status = "incomplete"
             if discipline_failure:
                 final_status = "incomplete"
                 final_content = (
@@ -6645,10 +6770,11 @@ class LeoApp:
             assistant_meta["reasoning_effort"] = selection["effort"]
             assistant_meta["reasoning_source"] = selection["effort_source"]
             assistant_meta["reasoning_display"] = "summary" if selection["show"] else "hidden"
-            await db.execute(
-                "INSERT INTO messages(conversation_id,role,content,metadata,created_at) VALUES(?,?,?,?,?)",
-                (conversation_id, "assistant", final_content, json.dumps(assistant_meta, default=str), utcnow()),
-            )
+            if final_content.strip() or pending_names:
+                await db.execute(
+                    "INSERT INTO messages(conversation_id,role,content,metadata,created_at) VALUES(?,?,?,?,?)",
+                    (conversation_id, "assistant", final_content, json.dumps(assistant_meta, default=str), utcnow()),
+                )
             await db.execute("UPDATE conversations SET updated_at=? WHERE id=?", (utcnow(), conversation_id))
             await self.progress.end("done")
             await self.events.emit("chat.completed", conversation_id=conversation_id, channel=channel, provider=response.provider)
@@ -6679,21 +6805,31 @@ class LeoApp:
                 "simulated": self._model_provenance()[0],
                 "model_status": self._model_provenance()[1],
             }
-        except TurnStopped:
+        except TurnStopped as exc:
             # The operator asked for this. Persist one truthful row, close the
             # progress message, and report "cancelled" - never "error".
+            # The requester rides on the exception because lower layers consume
+            # the durable row before raising.
+            requested_by = (
+                getattr(exc, "requested_by", "")
+                or await self._turn_stop_requested_by(conversation_id)
+            )
             await self._clear_turn_stop(conversation_id)
             await self.progress.end("stopped")
-            stopped_content = "⏹ Stopped at your request."
-            await db.execute(
-                "INSERT INTO messages(conversation_id,role,content,metadata,created_at) "
-                "VALUES(?,?,?,?,?)",
-                (conversation_id, "assistant", stopped_content,
-                 json.dumps({"run_status": "cancelled", "tool_calls": [],
-                             "tool_calls_pending": []}, default=str), utcnow()),
-            )
-            await db.execute("UPDATE conversations SET updated_at=? WHERE id=?",
-                             (utcnow(), conversation_id))
+            # A /stop receipt is already the one acknowledgement the operator
+            # sees; adding a terminal "stopped" row would be a second one.
+            slash_stop = requested_by.startswith("slash:")
+            stopped_content = "" if slash_stop else "⏹ Stopped at your request."
+            if not slash_stop:
+                await db.execute(
+                    "INSERT INTO messages(conversation_id,role,content,metadata,created_at) "
+                    "VALUES(?,?,?,?,?)",
+                    (conversation_id, "assistant", stopped_content,
+                     json.dumps({"run_status": "cancelled", "tool_calls": [],
+                                 "tool_calls_pending": []}, default=str), utcnow()),
+                )
+                await db.execute("UPDATE conversations SET updated_at=? WHERE id=?",
+                                 (utcnow(), conversation_id))
             await self.events.emit("chat.stopped", conversation_id=conversation_id,
                                    channel=channel)
             return {
@@ -7106,8 +7242,9 @@ class LeoApp:
                     # abort path; a /stop ends with a truthful Stopped row.
                     cancellation_guard()
                     if await self._turn_stop_requested(conversation_id, turn_started):
+                        requested_by = await self._turn_stop_requested_by(conversation_id)
                         await self._clear_turn_stop(conversation_id)
-                        raise TurnStopped(conversation_id)
+                        raise TurnStopped(conversation_id, requested_by)
                     nxt = asyncio.ensure_future(iterator.__anext__())
                     try:
                         while True:
@@ -7142,8 +7279,9 @@ class LeoApp:
                                     await nxt
                                 except BaseException:  # noqa: BLE001 - the stream is being abandoned
                                     pass
+                                requested_by = await self._turn_stop_requested_by(conversation_id)
                                 await self._clear_turn_stop(conversation_id)
-                                raise TurnStopped(conversation_id)
+                                raise TurnStopped(conversation_id, requested_by)
                             if waiter.done():
                                 # A stale event outside this turn's window:
                                 # clear it and wait again for the same chunk.
@@ -7193,6 +7331,10 @@ class LeoApp:
             stall_nudges = 0
             carried_replies: list[str] = []
             final_instruction_added = False
+            # Delivery-guard verdicts for this turn: a dropped stream or a
+            # degenerated reply must never be reported as a completed answer.
+            malformed_tail = False
+            degradation: str | None = None
             while model_calls < max_model_calls:
                 model_calls += 1
                 cancellation_guard()
@@ -7210,7 +7352,7 @@ class LeoApp:
                 pieces: list[str] = []
                 tail = ""
                 held: list[str] = []
-                dsml_seen = False
+                markup_seen = False
                 reason_tail = ""
                 round_reasoning_seen = False
                 # The live view is sanitized per fragment: the text channel is
@@ -7254,17 +7396,17 @@ class LeoApp:
                             reason_tail = safe_thought
                         continue
                     safe = self._redact(tail + delta)
-                    if dsml_seen:
-                        # Already inside a DSML block: keep the raw text for
-                        # parsing at the end of the round, but never stream it.
+                    if markup_seen:
+                        # Already inside a tool-markup block: keep the raw text
+                        # for parsing at the end of the round, never stream it.
                         pieces.append(safe)
                         held.append(safe)
                         tail = ""
                         continue
-                    if contains_dsml(safe):
-                        # Hold everything from the sentinel on. Text before it
+                    if contains_tool_markup(safe):
+                        # Hold everything from the opener on. Text before it
                         # is ordinary prose and may still be delivered now.
-                        marker = dsml_index(safe)
+                        marker = tool_markup_index(safe)
                         lead = safe[:marker]
                         if lead:
                             await reporter.stream(lead)
@@ -7273,7 +7415,7 @@ class LeoApp:
                         pieces.append(safe)
                         held.append(safe[marker:])
                         tail = ""
-                        dsml_seen = True
+                        markup_seen = True
                         continue
                     if len(safe) > 128:
                         chunk_text, tail = safe[:-128], safe[-128:]
@@ -7319,11 +7461,26 @@ class LeoApp:
                 # that was held back while the block streamed. Parsing runs
                 # before sanitizing so a reasoning marker inside a tool
                 # argument cannot truncate the block.
-                content, dsml_calls = extract_dsml_tool_calls(content)
-                content = sanitize_answer_text(content)
-                if dsml_seen and held:
-                    trailing, _ = extract_dsml_tool_calls("".join(held))
-                    trailing = sanitize_answer_text(trailing)
+                markup = extract_tool_markup(content)
+                markup_calls = markup.calls
+                content = sanitize_answer_text(strip_internal_markers(markup.text))
+                # Judge the cleaned text before acting on anything it claims:
+                # a degenerated reply's "tool calls" are hallucinated plumbing,
+                # not work to execute.
+                round_degradation = degeneration_reason(content)
+                if round_degradation:
+                    degradation = round_degradation
+                    markup_calls = []
+                    content = DEGENERATE_NOTICE
+                if markup.truncated:
+                    # A dropped stream must never be delivered as a complete
+                    # answer, and none of its recovered calls is trustworthy.
+                    malformed_tail = True
+                    markup_calls = []
+                    content = TRUNCATED_NOTICE
+                if markup_seen and held and not (degradation or malformed_tail):
+                    trailing = extract_tool_markup("".join(held)).text
+                    trailing = sanitize_answer_text(strip_internal_markers(trailing))
                     if trailing:
                         await reporter.stream(trailing)
                         yield ev(type="message.delta", delta=trailing,
@@ -7357,12 +7514,15 @@ class LeoApp:
                     if getattr(self.router, "last_stream_model", None):
                         turn_model = str(self.router.last_stream_model)
                 calls = list(self.router.last_stream_tool_calls or [])
-                if dsml_calls and not calls:
-                    calls = dsml_calls
+                if markup_calls and not calls:
+                    calls = markup_calls
                 # (b) after collecting tool calls, before the no-tool break:
                 # a cancellation inside the final stream must not be mistaken
                 # for a completed, tool-free answer.
                 cancellation_guard()
+                if degradation or malformed_tail:
+                    pending_calls = []
+                    break
                 if not calls:
                     if (
                         stall_nudges < max_nudges
@@ -7459,7 +7619,17 @@ class LeoApp:
                 round_ids = [new_id("call") for _ in round_calls]
                 schedule_rounds = schedule_round_tags(round_calls, round_ids)
                 for position, raw_call in enumerate(round_calls):
-                    if run_id in self._cancelled_runs or run_id in self._stop_runs:
+                    # A /stop from another worker is only a durable row, and a
+                    # fast tool round can finish before _await_with_stop's poll.
+                    # Check it at every tool boundary too.
+                    durable_stop = await self._turn_stop_requested(
+                        conversation_id, turn_started
+                    )
+                    if (
+                        run_id in self._cancelled_runs
+                        or run_id in self._stop_runs
+                        or durable_stop
+                    ):
                         # The assistant(tool_calls) row may already be durable;
                         # if it was skipped (#279) the result rows carry the
                         # call. Close every call that never ran with an
@@ -7470,7 +7640,11 @@ class LeoApp:
                             opener_persisted=persist_opener,
                             round_token=round_token,
                         )
-                        cancellation_guard()  # raises; handled once below
+                        cancellation_guard()  # raises for an in-process cancel
+                        if durable_stop:
+                            requested_by = await self._turn_stop_requested_by(conversation_id)
+                            await self._clear_turn_stop(conversation_id)
+                            raise TurnStopped(conversation_id, requested_by)
                     call_id = self._call_id(raw_call) or new_id("call")
                     name = str(raw_call.get("name") or raw_call.get("function", {}).get("name", ""))
                     arguments = raw_call.get("arguments") or raw_call.get("function", {}).get("arguments", {})
@@ -7603,13 +7777,28 @@ class LeoApp:
             # A tool round ending the budget is not an answer even when the
             # model emitted narration; a blank answer is never "completed".
             content = sanitize_answer_text(
-                self._merge_carried_replies(content, carried_replies)
+                strip_internal_markers(
+                    self._merge_carried_replies(content, carried_replies)
+                )
             )
+            # Last delivery gate: a degenerated answer or a dropped stream is
+            # replaced by a short clean notice, never shown as the model wrote
+            # it. The notice is what gets persisted, streamed and sent.
+            # Keep a verdict already reached on the round's raw text: the
+            # content may already be the replacement notice, which is not
+            # degenerate by itself.
+            degradation = degradation or degeneration_reason(content)
+            if degradation:
+                content = DEGENERATE_NOTICE
+            if malformed_tail:
+                content = TRUNCATED_NOTICE
             final_status, content = self._final_answer(
                 content, pending_names,
                 done_names=[str(item.get("name") or "") for item in tool_results],
                 call_cap=call_cap,
             )
+            if degradation or malformed_tail:
+                final_status = "incomplete"
             if discipline_failure:
                 final_status = "incomplete"
                 content = (
@@ -7625,27 +7814,30 @@ class LeoApp:
             # emitting terminal events: a cancelled run must leave no durable
             # completed answer, even when the model streamed a full reply.
             cancellation_guard()
-            final_row = await db.execute(
-                "INSERT INTO messages(conversation_id,role,content,metadata,created_at) VALUES(?,?,?,?,?)",
-                (conversation_id, "assistant", content,
-                 json.dumps({
-                     "provider": provider_name, "model": model_name,
-                     # Executed calls already have their own assistant tool-use
-                     # row; unexecuted calls must never appear here because
-                     # they have no tool_result and break the next request.
-                     "tool_calls": [],
-                     "tool_calls_pending": pending_names,
-                     "tools_sent": len(tool_specs),
-                     "tool_spec_tokens": estimate_tool_spec_tokens(tool_specs),
-                     **({"context_breakdown": turn_breakdown.payload()}
-                        if turn_breakdown is not None else {}),
-                     "run_status": final_status,
-                     "reasoning_effort": selection["effort"],
-                     "reasoning_source": selection["effort_source"],
-                     "reasoning_display": "summary" if selection["show"] else "hidden",
-                 }, default=str), utcnow()),
-            )
-            final_row_id = getattr(final_row, "lastrowid", None)
+            # An empty assistant message is not a reply: storing it fills the
+            # transcript with blank bubbles (issue #281).
+            if content.strip() or pending_names:
+                final_row = await db.execute(
+                    "INSERT INTO messages(conversation_id,role,content,metadata,created_at) VALUES(?,?,?,?,?)",
+                    (conversation_id, "assistant", content,
+                     json.dumps({
+                         "provider": provider_name, "model": model_name,
+                         # Executed calls already have their own assistant tool-use
+                         # row; unexecuted calls must never appear here because
+                         # they have no tool_result and break the next request.
+                         "tool_calls": [],
+                         "tool_calls_pending": pending_names,
+                         "tools_sent": len(tool_specs),
+                         "tool_spec_tokens": estimate_tool_spec_tokens(tool_specs),
+                         **({"context_breakdown": turn_breakdown.payload()}
+                            if turn_breakdown is not None else {}),
+                         "run_status": final_status,
+                         "reasoning_effort": selection["effort"],
+                         "reasoning_source": selection["effort_source"],
+                         "reasoning_display": "summary" if selection["show"] else "hidden",
+                     }, default=str), utcnow()),
+                )
+                final_row_id = getattr(final_row, "lastrowid", None)
             breakdown_outcome = final_status
             await db.execute("UPDATE conversations SET updated_at=? WHERE id=?", (utcnow(), conversation_id))
             # (c2) Cancellation can also land while the persistence awaits are
@@ -7706,6 +7898,10 @@ class LeoApp:
             # Single terminal path for every cancellation checkpoint. If the
             # guard fired after the final row was written, undo that row so
             # durable history and emitted events both say "cancelled".
+            if run_id in self._stop_runs:
+                # A turn-level /stop was consumed: remove its durable request
+                # so it cannot leak into the next turn.
+                await self._clear_turn_stop(conversation_id)
             if final_row_id is not None:
                 try:
                     await db.execute("DELETE FROM messages WHERE id=?", (final_row_id,))
@@ -7715,29 +7911,38 @@ class LeoApp:
             yield ev(type="status", status="cancelled")
             self._end_run(run_id, "cancelled")
             yield ev(type="run.finished", status="cancelled")
-        except TurnStopped:
+        except TurnStopped as exc:
             # Same truthful terminal path as ask(): one durable row, the run
             # closed in the registry, and a message.finished the client can
             # seal on. Leaving the run registered made a later /stop target a
             # turn that no longer existed.
+            requested_by = (
+                getattr(exc, "requested_by", "")
+                or await self._turn_stop_requested_by(conversation_id)
+            )
             await self._clear_turn_stop(conversation_id)
             await reporter.end("stopped")
-            stopped_content = "⏹ Stopped at your request."
-            await db.execute(
-                "INSERT INTO messages(conversation_id,role,content,metadata,created_at) "
-                "VALUES(?,?,?,?,?)",
-                (conversation_id, "assistant", stopped_content,
-                 json.dumps({"run_status": "cancelled", "tool_calls": [],
-                             "tool_calls_pending": []}, default=str), utcnow()),
-            )
-            await db.execute(
-                "UPDATE conversations SET updated_at=? WHERE id=?", (utcnow(), conversation_id)
-            )
+            # A /stop receipt is already the one acknowledgement; do not add a
+            # second terminal "stopped" message after it.
+            slash_stop = requested_by.startswith("slash:")
+            stopped_content = "" if slash_stop else "⏹ Stopped at your request."
+            if not slash_stop:
+                await db.execute(
+                    "INSERT INTO messages(conversation_id,role,content,metadata,created_at) "
+                    "VALUES(?,?,?,?,?)",
+                    (conversation_id, "assistant", stopped_content,
+                     json.dumps({"run_status": "cancelled", "tool_calls": [],
+                                 "tool_calls_pending": []}, default=str), utcnow()),
+                )
+                await db.execute(
+                    "UPDATE conversations SET updated_at=? WHERE id=?", (utcnow(), conversation_id)
+                )
             await self.events.emit(
                 "chat.stopped", conversation_id=conversation_id, channel=channel
             )
             self._end_run(run_id, "cancelled")
-            yield ev(type="assistant.message", content=stopped_content)
+            if not slash_stop:
+                yield ev(type="assistant.message", content=stopped_content)
             yield ev(
                 type="message.finished", content=stopped_content, provider="", model="",
                 usage={}, memories_used=[], tool_results=[], tool_calls_pending=[],
