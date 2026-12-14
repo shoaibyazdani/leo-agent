@@ -417,6 +417,7 @@ class Gateway:
                 text=message.text,
                 reply_ref=message.reply_ref,
                 attachments=message.attachments,
+                update_kind=message.update_kind,
             )
             decision = self.admission.decide(message.channel, identity)
             if not decision.allowed:

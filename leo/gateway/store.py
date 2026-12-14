@@ -70,8 +70,13 @@ class GatewayStore:
         request_id: str = "",
         thread_id: str | None = None,
         reply_target: str | None = None,
-    ) -> tuple[str, bool]:
+    ) -> tuple[str | None, bool]:
         """Record an inbound payload. Returns (admission_id, created).
+
+        ``admission_id`` is None when another ingress (the single-process
+        gateway) already owns this platform update: nothing was queued, so
+        there is no admission to name. Callers must treat ``created=False`` as
+        "already accepted" and never use the id as a lease.
 
         ``principal`` is the provider's immutable sender id, ``thread_id`` the
         finer-grained topic, and ``reply_target`` the transport target a reply
@@ -96,7 +101,7 @@ class GatewayStore:
                 if not claimed.created:
                     # The same platform update was already admitted (or is
                     # already being handled by the single-process gateway).
-                    return claimed.admission_id or "", False
+                    return claimed.admission_id, False
             if identity is not None:
                 # Rows admitted before the identity table existed still carry
                 # the platform id in request_id: honour them instead of
@@ -112,22 +117,29 @@ class GatewayStore:
                     await inbound.record(conn, identity, admission_id=str(row[0]))
                     return str(row[0]), False
             cursor = await conn.execute(
-                "SELECT admission_id FROM gateway_admissions WHERE channel=? AND payload_digest=?",
-                (channel, digest),
-            )
-            row = await cursor.fetchone()
-            if row is not None:
-                if identity is not None:
-                    await inbound.record(conn, identity, admission_id=str(row[0]))
-                return str(row[0]), False
-            await conn.execute(
                 "INSERT INTO gateway_admissions(admission_id,request_id,channel,subject,principal,"
                 "thread_id,reply_target,payload,payload_digest,status,created_at,updated_at) "
-                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?) "
+                "ON CONFLICT(channel, payload_digest) DO NOTHING",
                 (admission_id, request_id, channel, subject, principal,
                  thread_id, reply_target, encoded, digest,
                  ADMISSION_QUEUED, now, now),
             )
+            if int(getattr(cursor, "rowcount", 0) or 0) == 0:
+                # Concurrent or earlier admission of the same payload: return
+                # its id instead of raising the UNIQUE violation.
+                existing = await (
+                    await conn.execute(
+                        "SELECT admission_id FROM gateway_admissions "
+                        "WHERE channel=? AND payload_digest=?",
+                        (channel, digest),
+                    )
+                ).fetchone()
+                if existing is None:  # pragma: no cover - a conflict implies a row
+                    raise RuntimeError("admission insert conflicted without an existing row")
+                if identity is not None:
+                    await inbound.record(conn, identity, admission_id=str(existing[0]))
+                return str(existing[0]), False
             await conn.execute(
                 "INSERT INTO gateway_queue(admission_id,status,attempts,created_at,updated_at) "
                 "VALUES(?,?,0,?,?)",

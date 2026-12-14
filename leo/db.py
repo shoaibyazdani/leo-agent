@@ -426,7 +426,8 @@ CREATE TABLE IF NOT EXISTS gateway_admissions (
 CREATE TABLE IF NOT EXISTS inbound_updates (
   channel TEXT NOT NULL, chat_id TEXT NOT NULL DEFAULT '',
   message_id TEXT NOT NULL, admission_id TEXT, outbox_id TEXT,
-  message_row_id INTEGER, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+  message_row_id INTEGER, status TEXT NOT NULL DEFAULT 'done',
+  created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
   PRIMARY KEY(channel, chat_id, message_id)
 );
 CREATE INDEX IF NOT EXISTS idx_inbound_updates_created ON inbound_updates(created_at);
@@ -1290,6 +1291,10 @@ async def _migrate(conn: aiosqlite.Connection) -> None:
         await _add_column(conn, "approval_grants", column, declaration)
     for column, declaration in _GATEWAY_ADMISSION_COLUMNS:
         await _add_column(conn, "gateway_admissions", column, declaration)
+    # inbound_updates gained an execution state after its first release: the
+    # WhatsApp Web loop claims before it processes, so a failed delivery must be
+    # retryable instead of looking permanently handled.
+    await _add_column(conn, "inbound_updates", "status", "TEXT NOT NULL DEFAULT 'done'")
 
     # Standing goals gained an operator scope: conversation_id is nullable and
     # old rows keep scope='conversation'.

@@ -346,5 +346,149 @@ async def test_gateway_first_blocks_a_second_split_admission():
         payload={"message_id": "m-1", "conversation_ref": "chat-1",
                  "sender_id": "u1", "text": "hello"},
     )
-    assert created is False and admission_id == ""
+    assert created is False and admission_id is None
     assert (await store.stats())["queue"] == {}
+
+
+# ---------------------------------------------- WhatsApp Web claim lifecycle
+
+
+async def test_failed_whatsapp_web_claim_is_retried_and_then_settles():
+    """A failure after the claim must not lose the message.
+
+    The Web loop has no durable outbox behind it: it claims, runs, then settles.
+    A failed run is released so the bridge's redelivery can run it again, and a
+    successful run makes the next redelivery a duplicate.
+    """
+    from leo.integrations import inbound
+
+    ident = inbound.identity(
+        channel="whatsapp_web", message_id="W1", chat_id="15551234567@s.whatsapp.net",
+    )
+    assert await inbound.claim_for_processing(ident) is True
+    # A copy arriving while the turn is still running is a duplicate.
+    assert await inbound.claim_for_processing(ident) is False
+    await inbound.settle_once(ident, ok=False)  # the turn failed
+    # The redelivery runs it...
+    assert await inbound.claim_for_processing(ident) is True
+    await inbound.settle_once(ident, ok=True)  # ...and succeeded
+    # ...exactly once: nothing runs it again.
+    assert await inbound.claim_for_processing(ident) is False
+
+
+async def test_a_crashed_whatsapp_web_claim_is_taken_over_after_the_stale_window():
+    from leo.integrations import inbound
+
+    ident = inbound.identity(channel="whatsapp_web", message_id="W2", chat_id="chat")
+    assert await inbound.claim_for_processing(ident, stale_after=3600) is True
+    assert await inbound.claim_for_processing(ident, stale_after=3600) is False
+    # Backdate the claim as if the process died before settling it.
+    await db.execute(
+        "UPDATE inbound_updates SET updated_at=? WHERE channel=? AND chat_id=? AND message_id=?",
+        ("2000-01-01T00:00:00+00:00", *ident.as_key()),
+    )
+    assert await inbound.claim_for_processing(ident, stale_after=3600) is True
+
+
+async def test_whatsapp_bridge_never_forwards_an_id_less_message():
+    """The id-less content fallback cannot apply to the Web loop.
+
+    The bridge manager validates every message before it reaches the runner: an
+    empty id is dropped, so a link message always carries its platform id.
+    """
+    from leo.integrations.whatsapp_bridge.manager import WhatsAppBridgeManager
+
+    base = {
+        "id": "ABCDEF123",
+        "chat": "15551234567@s.whatsapp.net",
+        "sender": "15551234567@s.whatsapp.net",
+        "text": "hello",
+        "timestamp": 1_700_000_000,
+        "is_group": False,
+    }
+    assert WhatsAppBridgeManager._public_message(base)["id"] == "ABCDEF123"
+    assert WhatsAppBridgeManager._public_message({**base, "id": ""}) is None
+
+
+async def test_whatsapp_transport_identities_are_distinct_by_design():
+    """Cloud webhook and the Web loop are different transports, not copies.
+
+    They use different channel names, derive the chat differently (bare phone
+    id vs full JID) and - decisively - carry ids from different namespaces
+    (Meta ``wamid.`` vs the Baileys stanza key). No id-based key can unify them;
+    each path dedupes its own redeliveries, and running both on one number is
+    unsupported. This test pins the reason so a future "fix" cannot silently
+    start dropping real messages.
+    """
+    from leo.integrations import inbound
+
+    cloud = inbound.identity(
+        channel="whatsapp", message_id="wamid.ABC", chat_id="15551234567",
+    )
+    web = inbound.identity(
+        channel="whatsapp_web", message_id="ABCDEF123",
+        chat_id="15551234567@s.whatsapp.net",
+    )
+    assert cloud.channel != web.channel
+    assert cloud.chat_id != web.chat_id
+    assert cloud.message_id != web.message_id
+    # Each is stable for its own transport's redelivery.
+    assert inbound.identity(
+        channel="whatsapp", message_id="wamid.ABC", chat_id="15551234567",
+    ) == cloud
+    assert inbound.identity(
+        channel="whatsapp_web", message_id="ABCDEF123",
+        chat_id="15551234567@s.whatsapp.net",
+    ) == web
+
+
+# ------------------------------------------------------- id-less fallback
+
+
+async def test_id_less_update_uses_content_identity():
+    """No platform id: an exact repeat is a redelivery, different text is not.
+
+    This is the documented trade-off - without an id a genuine repeat and a
+    retry are indistinguishable, so the safe choice is to drop the repeat.
+    Every shipped adapter supplies an id.
+    """
+    gateway = make_gateway()
+    first = await gateway.receive(msg(message_id=None, text="same words"))
+    second = await gateway.receive(msg(message_id=None, text="same words"))
+    third = await gateway.receive(msg(message_id=None, text="different words"))
+    assert first["duplicate"] is False
+    assert second["duplicate"] is True
+    assert third["duplicate"] is False
+    assert await count_rows() == 2
+
+
+async def test_split_gateway_concurrent_id_less_admissions_do_not_raise():
+    store = GatewayStore()
+    payload = {"text": "hello", "sender_id": "1", "conversation_ref": "1"}
+    results = await asyncio.gather(*[
+        store.admit(channel="telegram", subject="1", payload=payload)
+        for _ in range(6)
+    ])
+    assert len({admission_id for admission_id, _ in results}) == 1
+    assert sum(1 for _, created in results if created) == 1
+
+
+# ----------------------------------------------------------- Telegram edits
+
+
+async def test_telegram_edit_is_a_distinct_update():
+    """edited_message keeps the original message id but is new content."""
+    adapter = telegram_adapter()
+    gateway = make_gateway(adapters={"telegram": adapter})
+    original = {"update_id": 100, "message": TELEGRAM_UPDATE["message"]}
+    edited = {
+        "update_id": 101,
+        "edited_message": {**TELEGRAM_UPDATE["message"], "text": "/usage now"},
+    }
+    await gateway.receive_webhook("telegram", original, {})
+    await gateway.receive_webhook("telegram", edited, {})
+    assert await count_rows() == 2
+    # Redelivering the edit is still one edit.
+    await gateway.receive_webhook("telegram", edited, {})
+    assert await count_rows() == 2
+    assert await run_outbox(gateway) == 2
