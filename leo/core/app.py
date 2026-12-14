@@ -615,6 +615,21 @@ class LeoApp:
             return False
         return str(row["requested_at"]) >= str(since)
 
+    async def _turn_stop_requested_by(self, conversation_id: str) -> str:
+        """Who asked for the pending stop ('' when unknown).
+
+        Read before consuming the request so the terminal path can tell a
+        ``/stop`` receipt (already acknowledged) from a bare API cancel.
+        """
+        try:
+            row = await db.fetchone(
+                "SELECT requested_by FROM turn_cancels WHERE conversation_id=?",
+                (str(conversation_id),),
+            )
+        except Exception:  # noqa: BLE001 - attribution must never break a stop
+            return ""
+        return str(row["requested_by"] or "") if row is not None else ""
+
     async def _await_with_stop(self, awaitable: Any, conversation_id: str, since: str) -> Any:
         """Await a long call while watching for a stop request.
 
@@ -2736,8 +2751,17 @@ class LeoApp:
                 streamed_reply = live_reporter.message_id
             else:
                 await live_reporter.discard()
+        final_text = card.final(str(answer.get("content") or ""))
+        if not final_text.strip() and reply_markup is None:
+            # Nothing to say (for example the /stop receipt already covered the
+            # turn): never deliver a blank chat bubble (issue #281).
+            return {
+                "status": "skipped", "success": True, "delivered": False,
+                "duplicate": False, "conversation_id": answer.get("conversation_id"),
+                "send": None,
+            }
         sent = await self.gateway.send(
-            channel, str(target), card.final(str(answer.get("content") or "")),
+            channel, str(target), final_text,
             subject=str(subject), idempotency_key=idempotency_key,
             reply_markup=reply_markup, reply_to=reply_to,
             # A forum topic is a destination, not decoration: without it the
@@ -6718,18 +6742,23 @@ class LeoApp:
         except TurnStopped:
             # The operator asked for this. Persist one truthful row, close the
             # progress message, and report "cancelled" - never "error".
+            requested_by = await self._turn_stop_requested_by(conversation_id)
             await self._clear_turn_stop(conversation_id)
             await self.progress.end("stopped")
-            stopped_content = "⏹ Stopped at your request."
-            await db.execute(
-                "INSERT INTO messages(conversation_id,role,content,metadata,created_at) "
-                "VALUES(?,?,?,?,?)",
-                (conversation_id, "assistant", stopped_content,
-                 json.dumps({"run_status": "cancelled", "tool_calls": [],
-                             "tool_calls_pending": []}, default=str), utcnow()),
-            )
-            await db.execute("UPDATE conversations SET updated_at=? WHERE id=?",
-                             (utcnow(), conversation_id))
+            # A /stop receipt is already the one acknowledgement the operator
+            # sees; adding a terminal "stopped" row would be a second one.
+            slash_stop = requested_by.startswith("slash:")
+            stopped_content = "" if slash_stop else "⏹ Stopped at your request."
+            if not slash_stop:
+                await db.execute(
+                    "INSERT INTO messages(conversation_id,role,content,metadata,created_at) "
+                    "VALUES(?,?,?,?,?)",
+                    (conversation_id, "assistant", stopped_content,
+                     json.dumps({"run_status": "cancelled", "tool_calls": [],
+                                 "tool_calls_pending": []}, default=str), utcnow()),
+                )
+                await db.execute("UPDATE conversations SET updated_at=? WHERE id=?",
+                                 (utcnow(), conversation_id))
             await self.events.emit("chat.stopped", conversation_id=conversation_id,
                                    channel=channel)
             return {
@@ -7813,24 +7842,30 @@ class LeoApp:
             # closed in the registry, and a message.finished the client can
             # seal on. Leaving the run registered made a later /stop target a
             # turn that no longer existed.
+            requested_by = await self._turn_stop_requested_by(conversation_id)
             await self._clear_turn_stop(conversation_id)
             await reporter.end("stopped")
-            stopped_content = "⏹ Stopped at your request."
-            await db.execute(
-                "INSERT INTO messages(conversation_id,role,content,metadata,created_at) "
-                "VALUES(?,?,?,?,?)",
-                (conversation_id, "assistant", stopped_content,
-                 json.dumps({"run_status": "cancelled", "tool_calls": [],
-                             "tool_calls_pending": []}, default=str), utcnow()),
-            )
-            await db.execute(
-                "UPDATE conversations SET updated_at=? WHERE id=?", (utcnow(), conversation_id)
-            )
+            # A /stop receipt is already the one acknowledgement; do not add a
+            # second terminal "stopped" message after it.
+            slash_stop = requested_by.startswith("slash:")
+            stopped_content = "" if slash_stop else "⏹ Stopped at your request."
+            if not slash_stop:
+                await db.execute(
+                    "INSERT INTO messages(conversation_id,role,content,metadata,created_at) "
+                    "VALUES(?,?,?,?,?)",
+                    (conversation_id, "assistant", stopped_content,
+                     json.dumps({"run_status": "cancelled", "tool_calls": [],
+                                 "tool_calls_pending": []}, default=str), utcnow()),
+                )
+                await db.execute(
+                    "UPDATE conversations SET updated_at=? WHERE id=?", (utcnow(), conversation_id)
+                )
             await self.events.emit(
                 "chat.stopped", conversation_id=conversation_id, channel=channel
             )
             self._end_run(run_id, "cancelled")
-            yield ev(type="assistant.message", content=stopped_content)
+            if not slash_stop:
+                yield ev(type="assistant.message", content=stopped_content)
             yield ev(
                 type="message.finished", content=stopped_content, provider="", model="",
                 usage={}, memories_used=[], tool_results=[], tool_calls_pending=[],
