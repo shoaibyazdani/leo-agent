@@ -325,8 +325,9 @@ async def test_channel_interrupt_steers_without_stopping_the_turn() -> None:
             "SELECT 1 FROM turn_cancels WHERE conversation_id=?", (CONV,)
         ) is None
 
-        # /stop keeps the stop path (and its outbox row for the ack).
-        assert await app._channel_interrupt(CONV, "/stop", payload) is False
+        # /stop is fully handled inline: the queued row is retired so no late
+        # "Stopping" notice follows the turn's own terminal message.
+        assert await app._channel_interrupt(CONV, "/stop", payload) is True
         row = await db.fetchone(
             "SELECT requested_by FROM turn_cancels WHERE conversation_id=?", (CONV,)
         )

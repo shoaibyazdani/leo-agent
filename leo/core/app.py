@@ -114,7 +114,17 @@ DURABLE_SUBSCRIPTIONS: tuple[tuple[str, str], ...] = (
 # The last allowed model call can therefore only answer; if it asks for more
 # tools those calls are left unexecuted and reported as pending.
 class TurnStopped(Exception):
-    """The operator asked the live turn to stop; not a model or tool failure."""
+    """The operator asked the live turn to stop; not a model or tool failure.
+
+    ``requested_by`` is captured before the durable request is consumed, so the
+    terminal handler can tell a ``/stop`` receipt (already acknowledged) from a
+    bare API cancel.
+    """
+
+    def __init__(self, conversation_id: str = "", requested_by: str = "") -> None:
+        super().__init__(conversation_id)
+        self.conversation_id = conversation_id
+        self.requested_by = requested_by
 
 
 # Default tool-executing rounds per chat turn. An operator can raise it with
@@ -454,6 +464,9 @@ class LeoApp:
         # When the in-process request landed, for the same "only this turn"
         # window the durable row uses. Cleared with the row when consumed.
         self._stop_requested_at: dict[str, str] = {}
+        # Who asked, kept beside the timestamp: the event is set before the
+        # durable row commits, so the terminal path cannot rely on the DB alone.
+        self._stop_requested_by: dict[str, str] = {}
         # Origin chat of the turn in flight: {channel, target, conversation_id}.
         # Used by task_create(background=true) so progress reaches the chat
         # that asked, and cleared when the turn ends.
@@ -560,6 +573,7 @@ class LeoApp:
         key = str(conversation_id)
         requested_at = utcnow()
         self._stop_requested_at[key] = requested_at
+        self._stop_requested_by[key] = str(requested_by)
         self._stop_event(conversation_id).set()
         stopped_runs: list[str] = []
         for run_id, info in tuple(self._runs.items()):
@@ -596,7 +610,9 @@ class LeoApp:
                     "could not withdraw stopped-turn schedule cards",
                     extra={"error": f"{type(exc).__name__}: {exc}"},
                 )
-        return True
+        # True only when a live turn in this process was actually marked. The
+        # durable request is written either way (another worker may own it).
+        return bool(stopped_runs)
 
     async def _turn_stop_requested(self, conversation_id: str, since: str) -> bool:
         """True when a stop was requested after this turn started."""
@@ -621,6 +637,9 @@ class LeoApp:
         Read before consuming the request so the terminal path can tell a
         ``/stop`` receipt (already acknowledged) from a bare API cancel.
         """
+        remembered = self._stop_requested_by.get(str(conversation_id))
+        if remembered:
+            return remembered
         try:
             row = await db.fetchone(
                 "SELECT requested_by FROM turn_cancels WHERE conversation_id=?",
@@ -648,8 +667,9 @@ class LeoApp:
                 awaitable.close()
             elif hasattr(awaitable, "cancel"):
                 awaitable.cancel()
+            requested_by = await self._turn_stop_requested_by(conversation_id)
             await self._clear_turn_stop(conversation_id)
-            raise TurnStopped(conversation_id)
+            raise TurnStopped(conversation_id, requested_by)
         task = asyncio.ensure_future(awaitable)
         # Real app turns share an asyncio.Event, so a stop wakes this wait at
         # once. A test double without that registry still works through the
@@ -679,8 +699,9 @@ class LeoApp:
                         await asyncio.wait_for(task, timeout=2.0)
                     except (asyncio.CancelledError, asyncio.TimeoutError, Exception):  # noqa: BLE001
                         pass
+                    requested_by = await self._turn_stop_requested_by(conversation_id)
                     await self._clear_turn_stop(conversation_id)
-                    raise TurnStopped(conversation_id)
+                    raise TurnStopped(conversation_id, requested_by)
                 if waiter is not None and waiter.done():
                     # The event fired outside this turn's window (a request the
                     # turn did not own): re-arm instead of spinning on the
@@ -703,6 +724,7 @@ class LeoApp:
         if event is not None:
             event.clear()
         self._stop_requested_at.pop(str(conversation_id), None)
+        self._stop_requested_by.pop(str(conversation_id), None)
         try:
             await db.execute("DELETE FROM turn_cancels WHERE conversation_id=?",
                              (str(conversation_id),))
@@ -2433,7 +2455,10 @@ class LeoApp:
                 channel="gateway",
                 command=str(text or "")[:80],
             )
-            return False
+            # Fully handled: retiring the queued row is what prevents a late
+            # "Stopping" notice after the turn already stopped. The stopped
+            # turn's own terminal message is the single acknowledgement.
+            return True
         if spec.name == "steer":
             correction = " ".join(str(part) for part in parsed.argv).strip()
             if not correction:
@@ -6739,10 +6764,15 @@ class LeoApp:
                 "simulated": self._model_provenance()[0],
                 "model_status": self._model_provenance()[1],
             }
-        except TurnStopped:
+        except TurnStopped as exc:
             # The operator asked for this. Persist one truthful row, close the
             # progress message, and report "cancelled" - never "error".
-            requested_by = await self._turn_stop_requested_by(conversation_id)
+            # The requester rides on the exception because lower layers consume
+            # the durable row before raising.
+            requested_by = (
+                getattr(exc, "requested_by", "")
+                or await self._turn_stop_requested_by(conversation_id)
+            )
             await self._clear_turn_stop(conversation_id)
             await self.progress.end("stopped")
             # A /stop receipt is already the one acknowledgement the operator
@@ -7171,8 +7201,9 @@ class LeoApp:
                     # abort path; a /stop ends with a truthful Stopped row.
                     cancellation_guard()
                     if await self._turn_stop_requested(conversation_id, turn_started):
+                        requested_by = await self._turn_stop_requested_by(conversation_id)
                         await self._clear_turn_stop(conversation_id)
-                        raise TurnStopped(conversation_id)
+                        raise TurnStopped(conversation_id, requested_by)
                     nxt = asyncio.ensure_future(iterator.__anext__())
                     try:
                         while True:
@@ -7207,8 +7238,9 @@ class LeoApp:
                                     await nxt
                                 except BaseException:  # noqa: BLE001 - the stream is being abandoned
                                     pass
+                                requested_by = await self._turn_stop_requested_by(conversation_id)
                                 await self._clear_turn_stop(conversation_id)
-                                raise TurnStopped(conversation_id)
+                                raise TurnStopped(conversation_id, requested_by)
                             if waiter.done():
                                 # A stale event outside this turn's window:
                                 # clear it and wait again for the same chunk.
@@ -7405,7 +7437,7 @@ class LeoApp:
                     malformed_tail = True
                     markup_calls = []
                     content = TRUNCATED_NOTICE
-                if markup_seen and held:
+                if markup_seen and held and not (degradation or malformed_tail):
                     trailing = extract_tool_markup("".join(held)).text
                     trailing = sanitize_answer_text(strip_internal_markers(trailing))
                     if trailing:
@@ -7569,8 +7601,9 @@ class LeoApp:
                         )
                         cancellation_guard()  # raises for an in-process cancel
                         if durable_stop:
+                            requested_by = await self._turn_stop_requested_by(conversation_id)
                             await self._clear_turn_stop(conversation_id)
-                            raise TurnStopped(conversation_id)
+                            raise TurnStopped(conversation_id, requested_by)
                     call_id = self._call_id(raw_call) or new_id("call")
                     name = str(raw_call.get("name") or raw_call.get("function", {}).get("name", ""))
                     arguments = raw_call.get("arguments") or raw_call.get("function", {}).get("arguments", {})
@@ -7837,12 +7870,15 @@ class LeoApp:
             yield ev(type="status", status="cancelled")
             self._end_run(run_id, "cancelled")
             yield ev(type="run.finished", status="cancelled")
-        except TurnStopped:
+        except TurnStopped as exc:
             # Same truthful terminal path as ask(): one durable row, the run
             # closed in the registry, and a message.finished the client can
             # seal on. Leaving the run registered made a later /stop target a
             # turn that no longer existed.
-            requested_by = await self._turn_stop_requested_by(conversation_id)
+            requested_by = (
+                getattr(exc, "requested_by", "")
+                or await self._turn_stop_requested_by(conversation_id)
+            )
             await self._clear_turn_stop(conversation_id)
             await reporter.end("stopped")
             # A /stop receipt is already the one acknowledgement; do not add a
