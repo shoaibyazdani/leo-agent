@@ -248,11 +248,93 @@ async def test_stop_mid_batch_records_partial_results(monkeypatch) -> None:
 
     assert response["status"] == "cancelled"
     assert second_unwound.is_set()
+    # No ghost tasks: the cancelled batch fully unwound before the turn ended.
+    assert not [
+        task for task in asyncio.all_tasks() if task is not asyncio.current_task()
+    ]
     rows = await _tool_rows("conv-stop-batch")
     by_id = {json.loads(row["metadata"])["tool_call_id"]: row for row in rows}
     assert json.loads(by_id["c1"]["content"])["output"] == "first result"
     assert json.loads(by_id["c2"]["metadata"])["not_executed"] is True
     assert "not_executed" in by_id["c2"]["content"]
+    await app.shutdown()
+
+
+def _stop_in_flight(app: LeoApp, monkeypatch, conversation_id: str):
+    """The launched call requests a stop and stays in flight until cancelled."""
+    stop_tasks: list[asyncio.Task] = []
+    unwound = asyncio.Event()
+
+    async def execute(call):
+        if not stop_tasks:
+            stop_tasks.append(
+                asyncio.create_task(app.request_turn_stop(conversation_id))
+            )
+        try:
+            # Shielded: cancelling this call must not cancel the stop request.
+            await asyncio.shield(stop_tasks[0])
+            await asyncio.Event().wait()
+        finally:
+            unwound.set()
+
+    monkeypatch.setattr(app.executor, "execute", execute)
+    return stop_tasks, unwound
+
+
+async def test_ask_duplicate_of_a_cancelled_call_is_not_executed(monkeypatch) -> None:
+    """A repeat whose original was cancelled must not raise KeyError."""
+    app = LeoApp(_settings())
+    await app.initialize()
+    # Identical calls: only the first is launched, the second is a cached repeat
+    # of it. Cancelling the first leaves no result for the repeat to reuse.
+    app.router = _RoundRouter([_call("dup-a", "7*7"), _call("dup-b", "7*7")])
+    stop_tasks, unwound = _stop_in_flight(app, monkeypatch, "conv-dup-cancel")
+
+    response = await app.ask("repeat", channel="test", conversation_id="conv-dup-cancel")
+    for task in stop_tasks:
+        await task
+
+    assert response["status"] == "cancelled"
+    assert unwound.is_set()
+    rows = await _tool_rows("conv-dup-cancel")
+    by_id = {json.loads(row["metadata"])["tool_call_id"]: row for row in rows}
+    assert set(by_id) == {"dup-a", "dup-b"}
+    assert all(json.loads(row["metadata"])["not_executed"] is True for row in rows)
+    assert all("not_executed" in row["content"] for row in rows)
+    # A skipped opener (#279) means the result rows carry their call and round.
+    assert all(json.loads(row["metadata"])["tool_call"]["id"] == call_id
+               for call_id, row in by_id.items())
+    rounds = {json.loads(row["metadata"])["tool_round"] for row in rows}
+    assert len(rounds) == 1 and next(iter(rounds))
+    await app.shutdown()
+
+
+async def test_stream_duplicate_of_a_cancelled_call_is_not_executed(monkeypatch) -> None:
+    app = LeoApp(_settings())
+    await app.initialize()
+    app.router = _RoundStreamRouter([_call("dup-a", "7*7"), _call("dup-b", "7*7")])
+    stop_tasks, unwound = _stop_in_flight(app, monkeypatch, "conv-dup-stream")
+
+    events = [
+        event
+        async for event in app.ask_stream(
+            "repeat", conversation_id="conv-dup-stream"
+        )
+    ]
+    for task in stop_tasks:
+        await task
+
+    assert events[-1]["type"] == "run.finished"
+    assert events[-1]["status"] == "cancelled"
+    assert unwound.is_set()
+    rows = await _tool_rows("conv-dup-stream")
+    by_id = {json.loads(row["metadata"])["tool_call_id"]: row for row in rows}
+    assert set(by_id) == {"dup-a", "dup-b"}
+    assert all(json.loads(row["metadata"])["not_executed"] is True for row in rows)
+    assert all(json.loads(row["metadata"])["tool_call"]["id"] == call_id
+               for call_id, row in by_id.items())
+    rounds = {json.loads(row["metadata"])["tool_round"] for row in rows}
+    assert len(rounds) == 1 and next(iter(rounds))
     await app.shutdown()
 
 

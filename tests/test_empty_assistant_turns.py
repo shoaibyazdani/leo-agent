@@ -9,6 +9,7 @@ of leaving an orphaned tool result.
 
 from __future__ import annotations
 
+import asyncio
 import json
 
 import pytest
@@ -344,12 +345,19 @@ async def test_blocking_cancel_mid_round_keeps_replay_pairable(monkeypatch) -> N
     conversation_id = "conv-empty-blocking-cancel"
     real_execute = app.executor.execute
     seen = {"n": 0}
+    first_done = asyncio.Event()
 
     async def stop_on_second(call):
         seen["n"] += 1
         if seen["n"] == 2:
+            # Calls run concurrently now: let the first one settle so this test
+            # still covers "one executed, one stopped", not a race.
+            await first_done.wait()
             raise TurnStopped(conversation_id)
-        return await real_execute(call)
+        try:
+            return await real_execute(call)
+        finally:
+            first_done.set()
 
     monkeypatch.setattr(app.executor, "execute", stop_on_second)
     try:
@@ -364,11 +372,18 @@ async def test_blocking_cancel_mid_round_keeps_replay_pairable(monkeypatch) -> N
             "⏹ Stopped at your request."
         ]
         tool_rows = [row for row in rows if row["role"] == "tool"]
-        assert len(tool_rows) == 1
-        metadata = json.loads(tool_rows[0]["metadata"] or "{}")
-        assert metadata["tool_call"]["id"] == "multi-1"
+        # One executed result, plus the explicit not-executed row for the call
+        # the stop cancelled. Both carry the round marker (the opener was
+        # suppressed), so replay can rebuild the pair.
+        assert len(tool_rows) == 2
+        metadata = [json.loads(row["metadata"] or "{}") for row in tool_rows]
+        assert len({item.get("tool_round") for item in metadata}) == 1
+        assert {item["tool_call"]["id"] for item in metadata} == {"multi-1", "multi-2"}
+        assert [
+            item["tool_call"]["id"] for item in metadata if item.get("not_executed")
+        ] == ["multi-2"]
         assert _assert_pairs(await app._conversation_history(conversation_id)) == [
-            "multi-1"
+            "multi-1", "multi-2"
         ]
     finally:
         await app.shutdown()

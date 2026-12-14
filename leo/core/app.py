@@ -4593,8 +4593,11 @@ class LeoApp:
         if await self._turn_stop_requested(conversation_id, since):
             return slots, True
         lanes: dict[str, asyncio.Lock] = {}
+        stop_seen = False
+        tasks: list[asyncio.Task] = []
 
         async def run(index: int, call: ToolCall) -> None:
+            nonlocal stop_seen
             scope = getattr(call, "schedule_round", None)
             lane = str(scope.get("id") or "") if isinstance(scope, Mapping) else ""
             try:
@@ -4605,13 +4608,25 @@ class LeoApp:
                     slots[index] = await self.executor.execute(call)
             except asyncio.CancelledError:
                 raise
+            except TurnStopped:
+                # A call asked to stop the turn. It produced no result, and the
+                # remaining calls must not keep the batch waiting: cancel them
+                # (their slots stay unexecuted and are closed by the caller).
+                stop_seen = True
+                for task in tasks:
+                    if task is not asyncio.current_task():
+                        task.cancel()
             except Exception as exc:  # noqa: BLE001 - one failure must not lose siblings
                 slots[index] = exc
 
-        tasks = [asyncio.ensure_future(run(index, call)) for index, call in enumerate(calls)]
+        tasks.extend(
+            asyncio.ensure_future(run(index, call)) for index, call in enumerate(calls)
+        )
         try:
-            await self._await_with_stop(
-                asyncio.gather(*tasks), conversation_id, since
+            # return_exceptions keeps a cancelled sibling from aborting the
+            # gather: its CancelledError is a slot outcome, not a batch error.
+            results = await self._await_with_stop(
+                asyncio.gather(*tasks, return_exceptions=True), conversation_id, since
             )
         except TurnStopped:
             # _await_with_stop cancelled the gather (and with it every child)
@@ -4626,6 +4641,13 @@ class LeoApp:
                         "tool calls ignored cancellation",
                         extra={"count": len(still), "conversation_id": str(conversation_id)[:24]},
                     )
+            return slots, True
+        if stop_seen or any(
+            isinstance(item, asyncio.CancelledError) for item in results or ()
+        ):
+            # A call stopped the turn, or unwound cancelled without a stop we
+            # initiated. Either way the round is over: the caller closes the
+            # announced calls it has no result for.
             return slots, True
         return slots, False
 
@@ -6757,7 +6779,15 @@ class LeoApp:
                     # the executor's generated id here would orphan this result.
                     call_id = self._call_id(raw_call) or new_id("call")
                     if position in duplicate_of:
-                        result_content = round_results[duplicate_of[position]]
+                        source = duplicate_of[position]
+                        if source not in round_results:
+                            # The original call was cancelled in flight, so
+                            # this repeat never ran either. Leave it to
+                            # _record_unexecuted_tools: raising KeyError here
+                            # would kill the turn instead of ending it
+                            # cancelled with pairable rows.
+                            continue
+                        result_content = round_results[source]
                         duplicate = True
                     elif position in round_results:
                         result_content = round_results[position]
@@ -6824,9 +6854,12 @@ class LeoApp:
                 if stopped:
                     # Partial results are already durable; close every call
                     # that never ran so the assistant(tool_calls) row stays
-                    # pairable, then stop the turn.
+                    # pairable, then stop the turn. A skipped opener (#279)
+                    # means the result rows carry their call and round.
                     await self._record_unexecuted_tools(
-                        conversation_id, calls, persisted_ids
+                        conversation_id, calls, persisted_ids,
+                        opener_persisted=persist_opener,
+                        round_token=round_token,
                     )
                     raise TurnStopped(conversation_id)
                 request.messages = self.context.optimize(request.messages, budget=budget, memories=memories, provider=self.router)
@@ -7845,7 +7878,15 @@ class LeoApp:
                 for position, (raw_call, name, arguments, key) in enumerate(parsed):
                     call_id = self._call_id(raw_call) or new_id("call")
                     if position in duplicate_of:
-                        result_content = round_results[duplicate_of[position]]
+                        source = duplicate_of[position]
+                        if source not in round_results:
+                            # The original call was cancelled in flight, so
+                            # this repeat never ran either. Leave it to
+                            # _record_unexecuted_tools: raising KeyError here
+                            # would kill the turn instead of ending it
+                            # cancelled with pairable rows.
+                            continue
+                        result_content = round_results[source]
                         duplicate = True
                     elif position in round_results:
                         result_content = round_results[position]
@@ -7927,8 +7968,13 @@ class LeoApp:
                 if stopped:
                     # Partial results are durable; close the calls a stop
                     # cancelled, then run the normal cancellation checkpoint.
+                    # Same opener contract as the branch above: a skipped
+                    # assistant row (#279) means the result rows must carry
+                    # their call and round so replay can pair the group.
                     await self._record_unexecuted_tools(
-                        conversation_id, current_calls, executed_ids
+                        conversation_id, current_calls, executed_ids,
+                        opener_persisted=persist_opener,
+                        round_token=round_token,
                     )
                     cancellation_guard()
                     raise TurnStopped(conversation_id)
