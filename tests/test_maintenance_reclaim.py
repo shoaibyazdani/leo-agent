@@ -395,25 +395,33 @@ async def test_shipped_defaults_keep_memory_and_skip_vacuum(settings: Settings) 
 
 async def test_dry_run_reports_without_writing(settings: Settings) -> None:
     await _event("ev-old", _iso(40))
+    # Its delivery is also old and terminal, so both rows would go in one
+    # pass; the dry run must count the event even though it is still
+    # referenced at count time.
+    await _event("ev-dependent", _iso(40))
+    await _delivery("ev-dependent", "delivered", _iso(40))
     await _task("task-old", "completed", _iso(60))
     await _message("conv", "tool", _iso(20), content="z" * 5000)
 
     report = await maintenance.run_retention(settings, dry_run=True)
 
-    assert report.counts["events"] == 1
+    assert report.counts["events"] == 2
+    assert report.counts["deliveries"] == 1
     assert report.counts["tasks"] == 1
     assert report.counts["messages"] == 1
     assert report.reclaim.status == "dry-run"
     # Nothing changed.
     assert await db.fetchone("SELECT id FROM events WHERE id='ev-old'") is not None
+    assert await db.fetchone("SELECT id FROM events WHERE id='ev-dependent'") is not None
     task = await db.fetchone("SELECT history FROM tasks WHERE id='task-old'")
     assert task["history"] != "[]"
     message = await db.fetchone("SELECT content FROM messages WHERE conversation_id='conv'")
     assert len(message["content"]) == 5000
 
     real = await maintenance.run_retention(settings)
-    assert real.counts["events"] == 1
+    assert real.counts["events"] == 2
     assert await db.fetchone("SELECT id FROM events WHERE id='ev-old'") is None
+    assert await db.fetchone("SELECT id FROM events WHERE id='ev-dependent'") is None
 
 
 async def test_message_retention_keep_recent_zero_removes_whole_old_conversation(
@@ -461,14 +469,20 @@ async def test_prunes_inbound_updates_and_gateway_dedupe(settings: Settings) -> 
     # inbound_updates is owned by a sibling change; simulate it being present.
     await db.execute(
         "CREATE TABLE IF NOT EXISTS inbound_updates("
-        "id TEXT PRIMARY KEY, received_at TEXT NOT NULL, payload TEXT NOT NULL DEFAULT '{}')"
+        "id TEXT PRIMARY KEY, received_at TEXT NOT NULL, updated_at TEXT, "
+        "payload TEXT NOT NULL DEFAULT '{}')"
     )
-    await db.execute(
-        "INSERT INTO inbound_updates(id,received_at) VALUES(?,?)", ("in-old", _iso(40))
-    )
-    await db.execute(
-        "INSERT INTO inbound_updates(id,received_at) VALUES(?,?)", ("in-new", _iso(1))
-    )
+    for row_id, received, updated in (
+        ("in-old", _iso(40), _iso(40)),
+        ("in-new", _iso(1), _iso(1)),
+        # An old claim retried recently must survive: activity is the newest
+        # timestamp, not the original receipt.
+        ("in-retried", _iso(40), _iso(1)),
+    ):
+        await db.execute(
+            "INSERT INTO inbound_updates(id,received_at,updated_at) VALUES(?,?,?)",
+            (row_id, received, updated),
+        )
     for key, created in (
         ("gateway:message:telegram:old", _iso(40)),
         ("gateway:message:telegram:new", _iso(1)),
@@ -483,7 +497,7 @@ async def test_prunes_inbound_updates_and_gateway_dedupe(settings: Settings) -> 
     assert report.counts["inbound_updates"] == 1
     assert report.counts["gateway_dedupe"] == 1
     inbound = {row["id"] for row in await db.fetchall("SELECT id FROM inbound_updates")}
-    assert inbound == {"in-new"}
+    assert inbound == {"in-new", "in-retried"}
     keys = {
         row["key"]
         for row in await db.fetchall(

@@ -409,19 +409,24 @@ class Scheduler:
             )
         stored = dict(payload or {})
         stored["objective"] = objective
+        # The timezone is schedule state, not just a payload detail: every
+        # later advance in tick() reads schedules.timezone. Persisting it here
+        # keeps a long-running gateway on the same wall clock after the first
+        # occurrence (a NULL column silently falls back to UTC).
+        timezone_name = str(stored.get("timezone") or "").strip() or None
         now = self.clock.now()
-        next_at = next_run(kind, expression, now, stored.get("timezone"))
+        next_at = next_run(kind, expression, now, timezone_name)
         row = await db.fetchone("SELECT * FROM schedules WHERE name=?", (name,))
         if row is None:
             schedule_id = new_id("sch")
             await db.execute(
                 """INSERT INTO schedules(id,name,kind,expression,payload,enabled,next_run_at,last_run_at,created_at,
-                                        schedule_type,status,updated_at,created_by)
-                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                                        schedule_type,status,updated_at,created_by,timezone)
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (
                     schedule_id, name, kind, expression, _dump(stored), 1,
                     next_at.isoformat(), None, now.isoformat(), kind, "active",
-                    now.isoformat(), created_by,
+                    now.isoformat(), created_by, timezone_name,
                 ),
             )
         else:
@@ -430,11 +435,12 @@ class Scheduler:
             # creator is the principal removal will compare against.
             await db.execute(
                 """UPDATE schedules SET kind=?,expression=?,payload=?,enabled=1,
-                          next_run_at=?,schedule_type=?,status='active',updated_at=?
+                          next_run_at=?,schedule_type=?,status='active',updated_at=?,
+                          timezone=?
                    WHERE id=?""",
                 (
                     kind, expression, _dump(stored), next_at.isoformat(), kind,
-                    now.isoformat(), schedule_id,
+                    now.isoformat(), timezone_name, schedule_id,
                 ),
             )
         return await self.get(name)

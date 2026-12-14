@@ -450,8 +450,11 @@ async def run_retention(settings: Any, *, dry_run: bool = False) -> RetentionRep
 
     ``settings`` is ``Settings`` (only ``settings.storage`` is read). The
     per-table windows are documented in the module docstring; a table not
-    listed there is untouched. ``dry_run`` counts exactly what would change
-    without writing anything (and never reclaims space).
+    listed there is untouched. ``dry_run`` counts each step without writing
+    anything (and never reclaims space). Counts are exact per step; where one
+    step's deletions feed another (message deletion before tool capping) the
+    later count is an upper bound. Event deletion already accounts for the
+    deliveries/outbox rows this pass would remove.
     """
     cfg = getattr(settings, "storage", None)
     if cfg is None:
@@ -512,14 +515,37 @@ async def run_retention(settings: Any, *, dry_run: bool = False) -> RetentionRep
             (failed_cutoff,),
         )
         # An event is kept while any delivery/outbox row still references it,
-        # so a pending or failed consumer can still replay it.
-        counts["events"] = await step(
-            conn, "events",
-            "created_at < ? "
-            "AND NOT EXISTS (SELECT 1 FROM event_deliveries d WHERE d.event_id = events.id) "
-            "AND NOT EXISTS (SELECT 1 FROM event_outbox o WHERE o.id = events.id)",
-            (event_cutoff,),
-        )
+        # so a pending or failed consumer can still replay it. A dry run must
+        # count against the rows that would *remain* after this pass, not the
+        # current ones, or an event whose only delivery is about to go would be
+        # undercounted.
+        if dry_run:
+            row = await (
+                await conn.execute(
+                    "SELECT COUNT(*) FROM events e WHERE e.created_at < ? "
+                    "AND NOT EXISTS ("
+                    "  SELECT 1 FROM event_deliveries d WHERE d.event_id = e.id "
+                    "  AND NOT (d.created_at < ? AND d.status IN ('delivered','processed','cancelled')) "
+                    "  AND NOT (d.created_at < ? AND d.status='failed')"
+                    ") "
+                    "AND NOT EXISTS ("
+                    "  SELECT 1 FROM event_outbox o WHERE o.id = e.id "
+                    "  AND NOT (o.created_at < ? AND o.status IN ('processed','cancelled')) "
+                    "  AND NOT (o.created_at < ? AND o.status='failed')"
+                    ")",
+                    (event_cutoff, delivery_cutoff, failed_cutoff,
+                     delivery_cutoff, failed_cutoff),
+                )
+            ).fetchone()
+            counts["events"] = int(row[0] or 0) if row is not None else 0
+        else:
+            counts["events"] = await step(
+                conn, "events",
+                "created_at < ? "
+                "AND NOT EXISTS (SELECT 1 FROM event_deliveries d WHERE d.event_id = events.id) "
+                "AND NOT EXISTS (SELECT 1 FROM event_outbox o WHERE o.id = events.id)",
+                (event_cutoff,),
+            )
 
         # Agent runs are execution evidence, not memory: finished runs go
         # before the tasks they point at, so an old task can be removed too.
@@ -655,17 +681,22 @@ async def _prune_optional_table(
     The table may not exist on this branch (it is added by another change), so
     nothing is assumed beyond a discoverable timestamp column. Both ISO text
     and numeric epoch (seconds/milliseconds/microseconds) values are handled.
+    ``updated_at`` wins when present: a recently retried old claim must not be
+    pruned just because its original ``created_at``/``received_at`` is old.
     """
     if days <= 0 or not await _table_exists(conn, table):
         return 0
     info = await (await conn.execute(f"PRAGMA table_info({table})")).fetchall()
     columns = {str(row[1]): str(row[2] or "") for row in info}
-    column = next(
-        (name for name in ("received_at", "created_at", "updated_at", "ts") if name in columns),
-        None,
-    )
-    if column is None:
+    activity = [
+        name for name in ("updated_at", "received_at", "created_at", "ts")
+        if name in columns
+    ]
+    if not activity:
         return 0
+    # Newest activity per row: a recent retry wins over the original receipt,
+    # and a NULL updated_at falls back instead of making the row immortal.
+    column = activity[0] if len(activity) == 1 else f"COALESCE({', '.join(activity)})"
     cutoff = datetime.now(UTC) - timedelta(days=int(days))
     row = await (await conn.execute(f"SELECT MAX({column}) FROM {table}")).fetchone()
     maximum = row[0] if row is not None else None

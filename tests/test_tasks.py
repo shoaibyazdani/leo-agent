@@ -336,6 +336,36 @@ async def test_scheduler_cron_and_event_triggers(env):
     assert triggered[0].objective == "handle sensor alert"
 
 
+async def test_scheduler_cron_timezone_survives_advance(env):
+    """register -> fire -> next occurrence stays on 03:30 Asia/Karachi.
+
+    The timezone must be schedule state (the column), not only a one-time
+    payload hint: tick() advances every later occurrence from the row.
+    """
+    from zoneinfo import ZoneInfo
+
+    zone = ZoneInfo("Asia/Karachi")
+    scheduler = Scheduler(env.engine, env.settings, env.events)
+    await scheduler.register_cron(
+        "pkt-daily", "30 3 * * *", "daily work", {"timezone": "Asia/Karachi"}
+    )
+    stored = await db.fetchone(
+        "SELECT timezone, next_run_at FROM schedules WHERE name='pkt-daily'"
+    )
+    assert stored["timezone"] == "Asia/Karachi"
+    first = datetime.fromisoformat(stored["next_run_at"])
+    assert first.astimezone(zone).strftime("%H:%M") == "03:30"
+
+    created = await scheduler.tick(now=first + timedelta(seconds=1))
+    assert created
+
+    updated = await scheduler.get("pkt-daily")
+    second = datetime.fromisoformat(updated["next_run_at"])
+    local = second.astimezone(zone)
+    assert (local.hour, local.minute) == (3, 30)
+    assert second - first == timedelta(days=1)
+
+
 # ----------------------------------------------------------------------
 # Webhooks
 # ----------------------------------------------------------------------
