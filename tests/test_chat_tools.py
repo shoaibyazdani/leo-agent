@@ -678,6 +678,31 @@ def _settings() -> Settings:
     return settings
 
 
+def _declared_call_ids(rows: list[Any]) -> list[str]:
+    """Every tool call the durable rows declare, in order.
+
+    An empty tool round stores no assistant opener (#279); its call rides on
+    the result row's ``tool_call`` metadata instead. Both spellings are the
+    same declaration for replay.
+    """
+    import json
+
+    declared: list[str] = []
+    for row in rows:
+        metadata = json.loads(row["metadata"] or "{}")
+        if row["role"] == "assistant":
+            declared.extend(
+                str(call["id"])
+                for call in (metadata.get("tool_calls") or [])
+                if isinstance(call, dict) and call.get("id")
+            )
+        elif row["role"] == "tool":
+            call = metadata.get("tool_call")
+            if isinstance(call, dict) and call.get("id"):
+                declared.append(str(call["id"]))
+    return declared
+
+
 async def _assert_tool_history(executed_ids: list[str], pending_names: list[str]) -> dict:
     """Executed and pending calls must never be confused in durable history."""
     import json
@@ -690,19 +715,14 @@ async def _assert_tool_history(executed_ids: list[str], pending_names: list[str]
     # The final row is excluded: when genuinely truncated it reports pending
     # calls by name and carries NO assistant tool_use. Unexecuted calls there
     # would rehydrate without a tool_result and break the next provider call.
-    assistant_ids = [
-        call["id"]
-        for row in rows[:-1] if row["role"] == "assistant"
-        for call in (json.loads(row["metadata"] or "{}").get("tool_calls") or [])
-        if isinstance(call, dict)
-    ]
+    declared_ids = _declared_call_ids(rows[:-1])
     tool_ids = [
         json.loads(row["metadata"] or "{}")["tool_call_id"]
         for row in rows if row["role"] == "tool"
     ]
-    # Exactly one assistant(tool_calls) row per executed call, each paired
-    # with one tool row; the final row never duplicates an executed call.
-    assert assistant_ids == executed_ids
+    # Exactly one declaration per executed call, each paired with one tool row;
+    # the final row never duplicates an executed call.
+    assert declared_ids == executed_ids
     assert tool_ids == executed_ids
     final_meta = json.loads(rows[-1]["metadata"] or "{}")
     assert final_meta.get("tool_calls") == []
@@ -1414,12 +1434,7 @@ async def test_blocking_ask_second_turn_pairs_legacy_tool_calls(shape: str) -> N
         "SELECT role, metadata FROM messages WHERE conversation_id=? ORDER BY id",
         (conversation_id,),
     )
-    assistant_ids = [
-        str(call["id"])
-        for row in rows if row["role"] == "assistant"
-        for call in (json.loads(row["metadata"] or "{}").get("tool_calls") or [])
-        if isinstance(call, dict)
-    ]
+    assistant_ids = _declared_call_ids(rows)
     tool_ids = [
         str(json.loads(row["metadata"] or "{}")["tool_call_id"])
         for row in rows if row["role"] == "tool"
@@ -1716,10 +1731,7 @@ async def test_blocking_ask_rewrites_duplicate_tool_call_ids() -> None:
         "SELECT role, metadata FROM messages WHERE conversation_id=? AND role IN ('assistant','tool') ORDER BY id",
         (conversation_id,),
     )
-    assistant_ids = [
-        str(call["id"]) for row in rows if row["role"] == "assistant"
-        for call in (json.loads(row["metadata"] or "{}").get("tool_calls") or [])
-    ]
+    assistant_ids = _declared_call_ids(rows)
     tool_ids = [
         str(json.loads(row["metadata"] or "{}")["tool_call_id"])
         for row in rows if row["role"] == "tool"
@@ -1755,10 +1767,7 @@ async def test_stream_rewrites_duplicate_tool_call_ids() -> None:
         "SELECT role, metadata FROM messages WHERE conversation_id=? AND role IN ('assistant','tool') ORDER BY id",
         (conversation_id,),
     )
-    assistant_ids = [
-        str(call["id"]) for row in rows if row["role"] == "assistant"
-        for call in (json.loads(row["metadata"] or "{}").get("tool_calls") or [])
-    ]
+    assistant_ids = _declared_call_ids(rows)
     tool_ids = [
         str(json.loads(row["metadata"] or "{}")["tool_call_id"])
         for row in rows if row["role"] == "tool"
@@ -1799,10 +1808,7 @@ async def test_cancel_mid_duplicate_group_records_distinct_not_executed_id() -> 
         "SELECT role, content, metadata FROM messages WHERE conversation_id=? "
         "AND role IN ('assistant','tool') ORDER BY id", (conversation_id,),
     )
-    assistant_ids = [
-        str(call["id"]) for row in rows if row["role"] == "assistant"
-        for call in (json.loads(row["metadata"] or "{}").get("tool_calls") or [])
-    ]
+    assistant_ids = _declared_call_ids(rows)
     tool_rows = [row for row in rows if row["role"] == "tool"]
     assert len(assistant_ids) == 2 and len(set(assistant_ids)) == 2
     assert [str(json.loads(row["metadata"])["tool_call_id"]) for row in tool_rows] == assistant_ids

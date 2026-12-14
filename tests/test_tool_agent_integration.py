@@ -791,11 +791,22 @@ async def test_streamed_tool_turn_persists_atomic_assistant_and_tool_pair(app: L
         "SELECT role, content, metadata FROM messages WHERE conversation_id=? ORDER BY id",
         ("conv-tools",),
     )
-    assistant = [row for row in rows if row["role"] == "assistant" and json.loads(row["metadata"] or "{}").get("tool_calls")]
+    assistant = [row for row in rows if row["role"] == "assistant"]
     tool = [row for row in rows if row["role"] == "tool"]
-    assert assistant and tool
-    assert assistant[0]["metadata"].find("call-history") >= 0
-    assert json.loads(tool[0]["metadata"])["tool_call_id"] == "call-history"
+    # The empty tool round stores no assistant row (#279). Its call travels on
+    # the result row and replay rebuilds the pair; only the final answer is a
+    # user-facing assistant message.
+    assert [row["content"] for row in assistant] == ["The answer is 42."]
+    assert len(tool) == 1
+    metadata = json.loads(tool[0]["metadata"])
+    assert metadata["tool_call_id"] == "call-history"
+    assert metadata["tool_call"]["id"] == "call-history"
+    history = await app._conversation_history("conv-tools")
+    assert any(
+        message.role == "assistant"
+        and [call.get("id") for call in message.tool_calls] == ["call-history"]
+        for message in history
+    )
 
 
 async def test_action_routes_are_live_and_capabilities_advertised(app: LeoApp, monkeypatch) -> None:
