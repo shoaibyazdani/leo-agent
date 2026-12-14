@@ -243,3 +243,102 @@ async def test_applied_followup_retires_its_parked_row():
         assert parked["status"] == "processed"
     finally:
         await app.shutdown()
+
+
+# ------------------------------------------------------------------ background
+
+
+def _terminal_task(task_id: str = "task-bg") -> SimpleNamespace:
+    return SimpleNamespace(
+        id=task_id, objective="nightly inbox brief", status="completed",
+        metadata={"schedule_id": "sch-bg", "schedule": "nightly brief"},
+    )
+
+
+def _local_delivery(text: str, chat: str = "conv-bg") -> dict:
+    return {
+        "status": "completed",
+        "delivery_text_override": text,
+        "delivery_target": {"kind": "local", "chat_id": chat},
+    }
+
+
+async def test_background_result_folds_into_a_live_turn():
+    app = LeoApp(_settings())
+    await app.initialize()
+    try:
+        app._active_turns["conv-bg"] = 1
+        result = await app._channel_delivery(
+            _terminal_task(), "local", "conv-bg",
+            _local_delivery("nightly brief: 3 unread threads"),
+        )
+        assert result == "in-turn:conv-bg"
+        steers = await list_steers("conv-bg")
+        assert [s["content"] for s in steers] == ["nightly brief: 3 unread threads"]
+        assert steer_kind(steers[0]) == "background"
+        # No separate note was written for it.
+        rows = await db.fetchall(
+            "SELECT content FROM messages WHERE conversation_id='conv-bg'"
+        )
+        assert rows == []
+    finally:
+        await app.shutdown()
+
+
+async def test_background_result_delivers_normally_without_a_live_turn():
+    app = LeoApp(_settings())
+    await app.initialize()
+    try:
+        result = await app._channel_delivery(
+            _terminal_task(), "local", "conv-idle",
+            _local_delivery("nightly brief: all clear", chat="conv-idle"),
+        )
+        assert result == "local:note:conv-idle"
+        assert await list_steers("conv-idle") == []
+        row = await db.fetchone(
+            "SELECT role FROM messages WHERE conversation_id='conv-idle'"
+        )
+        assert row is not None and row["role"] == "assistant"
+    finally:
+        await app.shutdown()
+
+
+async def test_background_result_already_heard_is_not_folded_again():
+    app = LeoApp(_settings())
+    await app.initialize()
+    try:
+        await db.execute(
+            "INSERT INTO conversations(id,channel,subject,created_at,updated_at) "
+            "VALUES(?,?,?,?,?)",
+            ("conv-heard", "local", "conv-heard", "2026-12-14T00:00:00+00:00", "2026-12-14T00:00:00+00:00"),
+        )
+        await db.execute(
+            "INSERT INTO messages(conversation_id,role,content,metadata,created_at) "
+            "VALUES(?,?,?,?,?)",
+            ("conv-heard", "assistant", "nightly brief: all clear", "{}", "2026-12-14T00:00:00+00:00"),
+        )
+        app._active_turns["conv-heard"] = 1
+        result = await app._channel_delivery(
+            _terminal_task(), "local", "conv-heard",
+            _local_delivery("nightly brief: all clear", chat="conv-heard"),
+        )
+        assert result == "in-turn:conv-heard"
+        assert await list_steers("conv-heard") == []
+    finally:
+        await app.shutdown()
+
+
+async def test_background_preamble_asks_the_turn_to_judge_relevance():
+    app = LeoApp(_settings())
+    await app.initialize()
+    try:
+        request = SimpleNamespace(messages=[])
+        await enqueue_steer("conv-bg2", "build finished", metadata={"kind": "background"})
+        applied = await app._apply_pending_steers(request, "conv-bg2")
+        content = applied[0]
+        assert "[Background result arrived while you were working]" in content
+        assert "stay quiet" in content and "already told the user" in content
+        # Background results survive a turn ending before claiming them.
+        assert await cancel_pending_steers("conv-bg3") == 0
+    finally:
+        await app.shutdown()

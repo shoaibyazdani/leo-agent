@@ -1830,6 +1830,22 @@ class LeoApp:
         address = str(target).strip() if target is not None else ""
         info = context.get("delivery_target") if isinstance(context.get("delivery_target"), dict) else {}
         kind = str(info.get("kind") or "")
+        # A result that lands while a turn is running joins that turn instead
+        # of interrupting it with a second message (issue #278): the agent
+        # decides whether it is owed to the user or already heard.
+        if kind not in ("room",) and channel not in ("room",) and address not in ("", "None", "null"):
+            text = context.get("delivery_text_override") or self._delivery_text(task, status, context)
+            conversation_id = (
+                self._local_conversation_id(task, info)
+                if kind in ("local", "bot_chat") or channel in ("local", "bot-chat")
+                else await self._conversation_for_target(str(channel), address)
+            )
+            if conversation_id and await self._conversation_turn_live(conversation_id):
+                if await self._fold_background_result(
+                    conversation_id, text,
+                    source=str(channel), task_id=str(getattr(task, "id", "") or ""),
+                ):
+                    return f"in-turn:{conversation_id}"
         if kind in ("local", "bot_chat") or channel in ("local", "bot-chat"):
             # Local notes go through the same durable transcript path as
             # attach_to_session. The next turn in that conversation rehydrates
@@ -1894,6 +1910,80 @@ class LeoApp:
         if info.get("kind") == "bot_chat":
             return f"bot-chat:{chat or schedule_id or 'own'}"
         return chat or f"schedule-{schedule_id}"
+
+    @staticmethod
+    async def _conversation_for_target(channel: str, address: str) -> str | None:
+        """The conversation a channel address belongs to, if one exists.
+
+        Routing metadata keeps display names on the message, but a
+        conversation is keyed by its stable channel + subject, so this is a
+        lookup, not a guess. No match simply means "no running turn to join".
+        """
+        try:
+            row = await db.fetchone(
+                "SELECT id FROM conversations WHERE channel=? AND subject=? "
+                "ORDER BY updated_at DESC LIMIT 1",
+                (str(channel), str(address)),
+            )
+        except Exception:  # noqa: BLE001 - folding is an optimisation, never a gate
+            return None
+        return str(row["id"]) if row is not None else None
+
+    async def _conversation_turn_live(self, conversation_id: str | None) -> bool:
+        """True while a turn for this conversation is running somewhere.
+
+        The in-process counter answers for this process; the durable outbox
+        row in ``processing`` answers across a split gateway/worker install.
+        """
+        if not conversation_id:
+            return False
+        active = getattr(self, "_active_turns", {})
+        if active.get(conversation_id, 0) > 0:
+            return True
+        try:
+            row = await db.fetchone(
+                "SELECT 1 AS live FROM gateway_outbox WHERE conversation_id=? "
+                "AND status='processing' LIMIT 1",
+                (conversation_id,),
+            )
+        except Exception:  # noqa: BLE001 - no evidence of a turn is the safe default
+            return False
+        return row is not None
+
+    async def _fold_background_result(
+        self, conversation_id: str, text: str, *, source: str, task_id: str,
+    ) -> bool:
+        """Hand a background result to the running turn, or say it was heard.
+
+        Returns True when the caller must not deliver it separately: either it
+        is already in the conversation (the user has heard it) or it is now a
+        pending steer the running turn will judge. The identical-text check is
+        the deterministic half of the dedupe; the turn's own prompt asks the
+        model to stay quiet when the note adds nothing new.
+        """
+        note = str(text or "").strip()
+        if not note:
+            return False
+        try:
+            heard = await db.fetchone(
+                "SELECT 1 FROM messages WHERE conversation_id=? AND content=? LIMIT 1",
+                (conversation_id, note),
+            )
+        except Exception:  # noqa: BLE001
+            heard = None
+        if heard is not None:
+            return True
+        try:
+            from ..gateway.steer import enqueue_steer
+
+            await enqueue_steer(
+                conversation_id, note,
+                metadata={"kind": "background", "source": source, "task_id": task_id},
+            )
+        except Exception:  # noqa: BLE001 - fall back to ordinary delivery
+            _LOG.debug("could not fold background result", exc_info=True)
+            return False
+        return True
 
     @staticmethod
     def _delivery_text(task: Any, status: str, context: dict[str, Any]) -> str:
@@ -5343,13 +5433,19 @@ class LeoApp:
         Returns the exact contents appended so later optimization cannot
         silently evict them.
         """
-        from ..gateway.steer import KIND_FOLLOWUP, claim_pending_steers, steer_kind
+        from ..gateway.steer import (
+            KIND_BACKGROUND,
+            KIND_FOLLOWUP,
+            claim_pending_steers,
+            steer_kind,
+        )
 
         claimed = await claim_pending_steers(conversation_id, run_id=run_id)
         applied: list[str] = []
         for item in claimed:
             text = str(item.get("content", ""))
-            if steer_kind(item) == KIND_FOLLOWUP:
+            kind = steer_kind(item)
+            if kind == KIND_FOLLOWUP:
                 # A plain message, not a command: the model decides what it is
                 # and must account for it before the turn ends (issue #278).
                 content = (
@@ -5372,6 +5468,19 @@ class LeoApp:
                         await retire(outbox_id)
                     except Exception:  # noqa: BLE001 - bookkeeping, not the turn
                         _LOG.debug("could not retire joined follow-up", exc_info=True)
+            elif kind == KIND_BACKGROUND:
+                # A scheduled job or subagent finished mid-turn. The user has
+                # not seen it yet, so the turn decides whether it is owed.
+                content = (
+                    "[Background result arrived while you were working] "
+                    f"{text}\n\n"
+                    "This came from a background job, not from the user. Check it "
+                    "against what you have already told the user in this "
+                    "conversation: if it adds something they have not heard, "
+                    "deliver it in your reply; if it is a duplicate or no longer "
+                    "relevant, stay quiet about it. Do not start unrelated work "
+                    "from it."
+                )
             else:
                 content = (
                     "[Operator correction sent while you were working] "

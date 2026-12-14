@@ -34,6 +34,10 @@ STEER_RELEASED = "released"
 # wrote it mid-turn and it must join that turn instead of becoming a new one.
 KIND_STEER = "steer"
 KIND_FOLLOWUP = "followup"
+KIND_BACKGROUND = "background"
+# Kinds that belong to a message the user has no other copy of: they are never
+# cancelled when a turn ends, so the next turn still handles them.
+SURVIVES_TURN_END = (KIND_FOLLOWUP, KIND_BACKGROUND)
 
 
 def steer_kind(item: Any) -> str:
@@ -138,17 +142,17 @@ async def cancel_pending_steers(conversation_id: str) -> int:
 
     Returns how many rows moved. Only ``pending`` rows are touched: a steer the
     turn already applied is a fact of that run's request and stays applied.
-    Follow-ups are exempt: the user's message has no other copy waiting in the
-    queue, so the next turn claims it before its first model call instead of
-    losing it.
+    Follow-ups and background results are exempt: the user's message has no
+    other copy waiting in the queue, so the next turn claims them before its
+    first model call instead of losing them.
     """
     conversation = str(conversation_id or "").strip()
     if not conversation:
         return 0
     cursor = await db.execute(
         "UPDATE turn_steers SET status=? WHERE conversation_id=? AND status=? "
-        "AND COALESCE(json_extract(metadata,'$.kind'),'') != ?",
-        (STEER_CANCELLED, conversation, STEER_PENDING, KIND_FOLLOWUP),
+        "AND COALESCE(json_extract(metadata,'$.kind'),'') NOT IN (?,?)",
+        (STEER_CANCELLED, conversation, STEER_PENDING, *SURVIVES_TURN_END),
     )
     return int(getattr(cursor, "rowcount", 0) or 0)
 
