@@ -4,10 +4,12 @@ from __future__ import annotations
 
 from leo.models.output_guard import (
     DEFAULT_MAX_ANSWER_CHARS,
+    contains_tool_markup,
     degeneration_reason,
     extract_tool_markup,
     guard_answer,
     strip_internal_markers,
+    tool_markup_index,
 )
 
 INVOKE_OPEN = "<" + "invoke"
@@ -55,6 +57,19 @@ def test_orphan_parameter_tail_is_cut_off():
     result = extract_tool_markup('efine\n' + PARAM_OPEN + ' name="path">0')
     assert result.truncated is True
     assert result.text.strip() == "efine"
+
+
+def test_marker_on_the_same_line_keeps_the_report():
+    text = (
+        "[tool output capped by retention] tool=x original_chars=10 "
+        "digest=abcdef1234567890 Report starts here"
+    )
+    assert strip_internal_markers(text).strip() == "Report starts here"
+
+
+def test_markup_detection_is_case_insensitive():
+    assert contains_tool_markup("<INVOKE name=\"x\">") is True
+    assert tool_markup_index("ab <INVOKE") == 3
 
 
 def test_internal_markers_never_survive():

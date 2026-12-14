@@ -92,3 +92,16 @@ async def test_degenerated_reply_is_replaced_by_a_clean_notice() -> None:
     reply = await _run(["\n".join([line] * 8)])
     assert reply["content"] == DEGENERATE_NOTICE
     assert reply["status"] == "incomplete"
+
+
+@pytest.mark.asyncio
+async def test_degenerated_reply_with_invokes_executes_nothing() -> None:
+    line = "No, sweetheart, the OpenBot one. It stopped replying after the update."
+    invoke = (
+        f'{INVOKE_OPEN} name="calculator">{PARAM_OPEN} name="expression">'
+        f"21*2{PARAM_CLOSE}{INVOKE_CLOSE}"
+    )
+    reply = await _run(["\n".join([line, invoke] * 8)])
+    assert reply["content"] == DEGENERATE_NOTICE
+    assert reply["status"] == "incomplete"
+    assert not reply["tool_results"], "hallucinated calls must not execute"

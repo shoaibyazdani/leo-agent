@@ -15,7 +15,7 @@ from leo import db
 from leo.commands.builtins import stop_command
 from leo.commands.registry import CommandContext, CommandRegistry
 from leo.config import ModelConfig, ModelProviderConfig, Settings
-from leo.contracts import ModelResponse, Usage
+from leo.contracts import ModelResponse, Usage, utcnow
 from leo.core import LeoApp
 
 
@@ -136,6 +136,49 @@ async def test_bare_stop_never_cancels_the_command_run_itself(app) -> None:
     assert app._runs["run-stop-command"]["status"] == "running"
     assert "run-stop-command" not in app._cancelled_runs
     assert await app._turn_stop_requested(conversation_id, "2000-01-01T00:00:00+00:00") is True
+
+
+class _DurableStopRouter:
+    """Plants a stop from 'another process' and returns an instant tool call."""
+
+    def __init__(self, conversation_id: str) -> None:
+        self.conversation_id = conversation_id
+        self.calls = 0
+
+    async def complete(self, request) -> ModelResponse:
+        self.calls += 1
+        if self.calls == 1:
+            await db.execute(
+                "INSERT INTO turn_cancels(conversation_id, requested_at, requested_by) "
+                "VALUES(?,?,?)",
+                (self.conversation_id, utcnow(), "other-process"),
+            )
+            return ModelResponse(
+                content="working", model="fake", provider="fake",
+                usage=Usage(input_tokens=1, output_tokens=1),
+                tool_calls=[{
+                    "id": "call_1", "type": "function",
+                    "function": {"name": "current_time", "arguments": "{}"},
+                }],
+            )
+        return ModelResponse(
+            content="FINAL REPORT", model="fake", provider="fake",
+            usage=Usage(input_tokens=1, output_tokens=1),
+        )
+
+
+async def test_a_durable_only_stop_is_observed_before_the_next_fast_step(app) -> None:
+    """A /stop from another worker is only a row; fast steps must still see it."""
+    conversation_id = "conv-durable-stop"
+    router = _DurableStopRouter(conversation_id)
+    app.router = router
+
+    result = await app.ask("do something", channel="cli", conversation_id=conversation_id)
+
+    assert result["status"] == "cancelled", result
+    assert router.calls == 1, "the stop must win before the next model call"
+    assert "FINAL REPORT" not in result["content"]
+    assert await db.fetchone("SELECT requested_at FROM turn_cancels LIMIT 1") is None
 
 
 async def test_a_streaming_turn_observes_a_stop_request(app) -> None:

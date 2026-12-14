@@ -625,6 +625,16 @@ class LeoApp:
         polls the durable flag (cross-process), then cancels the call and raises
         the same TurnStopped the caller handles.
         """
+        # Check before awaiting: a fast call (an instant model reply or tool)
+        # would otherwise finish before the 0.75 s poll ever runs, so a burst
+        # of quick steps could ignore a /stop from another process forever.
+        if await self._turn_stop_requested(conversation_id, since):
+            if inspect.iscoroutine(awaitable):
+                awaitable.close()
+            elif hasattr(awaitable, "cancel"):
+                awaitable.cancel()
+            await self._clear_turn_stop(conversation_id)
+            raise TurnStopped(conversation_id)
         task = asyncio.ensure_future(awaitable)
         # Real app turns share an asyncio.Event, so a stop wakes this wait at
         # once. A test double without that registry still works through the
@@ -6398,12 +6408,22 @@ class LeoApp:
                 # plumbing, never an answer: strip them before the text is
                 # persisted, delivered or replayed.
                 content = sanitize_answer_text(strip_internal_markers(markup.text))
-                response_calls = list(response.tool_calls)
-                if markup.calls and not response_calls:
-                    response_calls = markup.calls
-                truncated_tail = markup.truncated and not response_calls
-                if truncated_tail:
+                # Judge the cleaned text before acting on anything it claims:
+                # a degenerated reply's "tool calls" are hallucinated plumbing,
+                # not work to execute.
+                degradation = degeneration_reason(content)
+                if degradation:
+                    content = DEGENERATE_NOTICE
+                if markup.truncated:
+                    truncated_tail = True
                     content = TRUNCATED_NOTICE
+                unsafe_reply = bool(degradation or truncated_tail)
+                response_calls = [] if unsafe_reply else list(response.tool_calls)
+                if markup.calls and not response_calls and not unsafe_reply:
+                    response_calls = markup.calls
+                if unsafe_reply:
+                    pending_calls = []
+                    break
                 if not response_calls:
                     if (
                         stall_nudges < max_nudges
@@ -6617,7 +6637,10 @@ class LeoApp:
                     self._merge_carried_replies(content, carried_replies)
                 )
             )
-            degradation = degeneration_reason(content)
+            # Keep a verdict already reached on the round's raw text: the
+            # content may already be the replacement notice, which is not
+            # degenerate by itself.
+            degradation = degradation or degeneration_reason(content)
             if degradation:
                 content = DEGENERATE_NOTICE
             if truncated_tail:
@@ -7339,10 +7362,19 @@ class LeoApp:
                 markup = extract_tool_markup(content)
                 markup_calls = markup.calls
                 content = sanitize_answer_text(strip_internal_markers(markup.text))
-                if markup.truncated and not markup_calls:
+                # Judge the cleaned text before acting on anything it claims:
+                # a degenerated reply's "tool calls" are hallucinated plumbing,
+                # not work to execute.
+                round_degradation = degeneration_reason(content)
+                if round_degradation:
+                    degradation = round_degradation
+                    markup_calls = []
+                    content = DEGENERATE_NOTICE
+                if markup.truncated:
                     # A dropped stream must never be delivered as a complete
-                    # answer: say it was truncated and let the turn end short.
+                    # answer, and none of its recovered calls is trustworthy.
                     malformed_tail = True
+                    markup_calls = []
                     content = TRUNCATED_NOTICE
                 if markup_seen and held:
                     trailing = extract_tool_markup("".join(held)).text
@@ -7386,6 +7418,9 @@ class LeoApp:
                 # a cancellation inside the final stream must not be mistaken
                 # for a completed, tool-free answer.
                 cancellation_guard()
+                if degradation or malformed_tail:
+                    pending_calls = []
+                    break
                 if not calls:
                     if (
                         stall_nudges < max_nudges
@@ -7482,7 +7517,17 @@ class LeoApp:
                 round_ids = [new_id("call") for _ in round_calls]
                 schedule_rounds = schedule_round_tags(round_calls, round_ids)
                 for position, raw_call in enumerate(round_calls):
-                    if run_id in self._cancelled_runs or run_id in self._stop_runs:
+                    # A /stop from another worker is only a durable row, and a
+                    # fast tool round can finish before _await_with_stop's poll.
+                    # Check it at every tool boundary too.
+                    durable_stop = await self._turn_stop_requested(
+                        conversation_id, turn_started
+                    )
+                    if (
+                        run_id in self._cancelled_runs
+                        or run_id in self._stop_runs
+                        or durable_stop
+                    ):
                         # The assistant(tool_calls) row may already be durable;
                         # if it was skipped (#279) the result rows carry the
                         # call. Close every call that never ran with an
@@ -7493,7 +7538,10 @@ class LeoApp:
                             opener_persisted=persist_opener,
                             round_token=round_token,
                         )
-                        cancellation_guard()  # raises; handled once below
+                        cancellation_guard()  # raises for an in-process cancel
+                        if durable_stop:
+                            await self._clear_turn_stop(conversation_id)
+                            raise TurnStopped(conversation_id)
                     call_id = self._call_id(raw_call) or new_id("call")
                     name = str(raw_call.get("name") or raw_call.get("function", {}).get("name", ""))
                     arguments = raw_call.get("arguments") or raw_call.get("function", {}).get("arguments", {})
@@ -7633,7 +7681,10 @@ class LeoApp:
             # Last delivery gate: a degenerated answer or a dropped stream is
             # replaced by a short clean notice, never shown as the model wrote
             # it. The notice is what gets persisted, streamed and sent.
-            degradation = degeneration_reason(content)
+            # Keep a verdict already reached on the round's raw text: the
+            # content may already be the replacement notice, which is not
+            # degenerate by itself.
+            degradation = degradation or degeneration_reason(content)
             if degradation:
                 content = DEGENERATE_NOTICE
             if malformed_tail:
@@ -7744,6 +7795,10 @@ class LeoApp:
             # Single terminal path for every cancellation checkpoint. If the
             # guard fired after the final row was written, undo that row so
             # durable history and emitted events both say "cancelled".
+            if run_id in self._stop_runs:
+                # A turn-level /stop was consumed: remove its durable request
+                # so it cannot leak into the next turn.
+                await self._clear_turn_stop(conversation_id)
             if final_row_id is not None:
                 try:
                     await db.execute("DELETE FROM messages WHERE id=?", (final_row_id,))

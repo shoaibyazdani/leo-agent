@@ -60,7 +60,9 @@ _TOOL_TAG = re.compile(
     re.IGNORECASE,
 )
 _CAP_MARKER = re.compile(
-    re.escape("[tool output capped by retention]") + ".*", re.IGNORECASE | re.MULTILINE
+    re.escape("[tool output capped by retention]")
+    + r"(?: tool=\S+)?(?: original_chars=\d+)?(?: digest=[0-9a-fA-F]+)?",
+    re.IGNORECASE,
 )
 _DIGEST = re.compile(r"digest=[0-9a-fA-F]{8,}")
 
@@ -171,15 +173,21 @@ def guard_answer(
 
 
 def contains_tool_markup(text: str | None) -> bool:
-    """True when text carries tool-call markup that must be held back."""
+    """True when text carries tool-call markup that must be held back.
+
+    Case-insensitive: extraction is, so the stream hold must be too, or
+    ``<INVOKE`` would stream live and only be cleaned afterwards.
+    """
     value = str(text or "")
-    return contains_dsml(value) or _INVOKE_OPEN in value or _PARAM_OPEN in value
+    lowered = value.lower()
+    return contains_dsml(value) or _INVOKE_OPEN in lowered or _PARAM_OPEN in lowered
 
 
 def tool_markup_index(text: str | None) -> int:
     """Offset of the first tool-markup opener, or -1 when absent."""
     value = str(text or "")
+    lowered = value.lower()
     positions = [position for position in (
-        dsml_index(value), value.find(_INVOKE_OPEN), value.find(_PARAM_OPEN),
+        dsml_index(value), lowered.find(_INVOKE_OPEN), lowered.find(_PARAM_OPEN),
     ) if position >= 0]
     return min(positions) if positions else -1
