@@ -53,6 +53,7 @@ class JsonFormatter(logging.Formatter):
     """
 
     _EXTRA_KEYS = (
+        "tool_phase", "batch_size", "phase_wall_ms", "tool_wall_ms",
         "task_id",
         "agent_id",
         "tool",

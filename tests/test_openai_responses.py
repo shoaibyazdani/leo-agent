@@ -357,3 +357,44 @@ def test_router_builds_openai_responses_provider(monkeypatch) -> None:
     assert "subq-savant-1.4-free" in router.providers
     assert isinstance(router.providers["subq-savant-1.4-free"], OpenAIResponsesProvider)
     assert router._build_errors == []
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_parallel_calls_flag_only_for_tool_enabled_chat(stream):
+    from leo.models.provider import OpenAIProvider
+
+    for provider in [OpenAIResponsesProvider(_config()), OpenAIProvider(_config())]:
+        request = _request(tools=[_tool_spec()], task_category="conversation")
+        assert provider._body(request, stream)["parallel_tool_calls"] is True
+        assert "parallel_tool_calls" not in provider._body(_request(), stream)
+        assert "parallel_tool_calls" not in provider._body(_request(tools=[_tool_spec()]), stream)
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_gateway_can_reject_parallel_hint_once(monkeypatch, stream):
+    monkeypatch.setenv("LEO_TEST_RESPONSES_KEY", RESPONSES_TOKEN)
+    sent = []
+
+    def handler(request):
+        body = json.loads(request.content)
+        sent.append(body.get("parallel_tool_calls"))
+        if len(sent) == 1:
+            return httpx.Response(400, json={"error": {"message": "unknown parallel_tool_calls"}})
+        if stream:
+            return httpx.Response(200, text=_sse(
+                {"type": "response.output_text.delta", "delta": "ok"},
+                {"type": "response.completed", "response": {"status": "completed"}},
+            ))
+        return httpx.Response(200, json={"status": "completed", "output": [
+            {"type": "message", "content": [{"type": "output_text", "text": "ok"}]},
+        ]})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        provider = OpenAIResponsesProvider(_config(max_retries=0), client=client)
+        for _ in range(2):
+            request = _request(tools=[_tool_spec()], task_category="conversation")
+            if stream:
+                assert [c.text async for c in provider.stream_events(request)] == ["ok"]
+            else:
+                assert (await provider.complete(request)).content == "ok"
+    assert sent == [True, None, None]

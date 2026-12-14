@@ -524,6 +524,7 @@ class BaseHTTPProvider:
         rand: Callable[[], float] | None = None,
     ) -> None:
         self.config = config
+        self._parallel_rejected = False
         self.name = name or config.model or self.style
         self.model = config.model
         self.capabilities: frozenset[str] = frozenset(config.capabilities)
@@ -721,6 +722,14 @@ class BaseHTTPProvider:
         if not bool(getattr(self.config, "reasoning_summaries", True)):
             return False
         return not self._reasoning_rejected
+
+    def _drop_rejected_parallel_hint(self, error: BaseException, body: dict[str, Any]) -> bool:
+        """Retry only explicit parameter rejections before any output."""
+        if (body.get("parallel_tool_calls") and isinstance(error, ModelHTTPError)
+                and error.status_code in (400, 422) and "parallel_tool_calls" in str(error).lower()):
+            self._parallel_rejected = True
+            return True
+        return False
 
     def _is_reasoning_rejection(self, exc: BaseException, request: ModelRequest) -> bool:
         """True when this 400 is about reasoning and a clean retry is possible."""
@@ -1024,6 +1033,9 @@ class BaseHTTPProvider:
                 error = exc if isinstance(exc, ModelError) else ModelError(
                     self._describe_transport_error(exc)
                 )
+            if self._drop_rejected_parallel_hint(error, body):
+                max_attempts += 1
+                continue
             if self._is_reasoning_rejection(error, request):
                 # A provider that does not understand the reasoning parameter
                 # must still answer. Retry once without it, and remember the
@@ -1110,6 +1122,9 @@ class BaseHTTPProvider:
                     extra={"provider": self.name, "task_id": request.task_id, "attempt": attempt},
                 )
                 return
+            if not emitted and self._drop_rejected_parallel_hint(error, body):
+                max_attempts += 1
+                continue
             if not emitted and self._is_reasoning_rejection(error, request):
                 self._mark_reasoning_rejected(self.last_reasoning_requested)
                 max_attempts += 1
@@ -1539,6 +1554,8 @@ class OpenAIProvider(BaseHTTPProvider):
             body["temperature"] = request.temperature
         if request.tools:
             body["tools"] = [normalize_tool_spec(spec, "openai") for spec in request.tools]
+            if request.task_category == "conversation" and not self._parallel_rejected:
+                body["parallel_tool_calls"] = True
         if request.response_format is not None:
             if not self.supports("structured"):
                 raise ModelUnsupportedError(f"{self.name}: structured output is not a configured capability")
@@ -1845,6 +1862,8 @@ class OpenAIResponsesProvider(BaseHTTPProvider):
             body["temperature"] = request.temperature
         if request.tools:
             body["tools"] = [normalize_tool_spec(spec, "responses") for spec in request.tools]
+            if request.task_category == "conversation" and not self._parallel_rejected:
+                body["parallel_tool_calls"] = True
         if request.response_format is not None:
             if not self.supports("structured"):
                 raise ModelUnsupportedError(f"{self.name}: structured output is not a configured capability")
