@@ -4629,20 +4629,43 @@ class LeoApp:
         """Rebuild replay messages from durable rows, keeping each message's row id.
 
         Empty assistant tool-call turns are not persisted (#279): the opener is
-        rebuilt from the ``tool_call`` metadata its result row carries, so a
-        provider still sees assistant(tool_use) followed by its result instead
-        of an orphan. The id list is 1:1 with the messages and is what
-        compaction uses to place its boundary; a rebuilt opener shares its
-        result row's id, and both are kept or dropped together.
+        rebuilt from the ``tool_call`` metadata its result rows carry, so a
+        provider still sees assistant(tool_use) followed by its results instead
+        of an orphan. Result rows of one round share a ``tool_round`` marker and
+        rebuild exactly one opener carrying every call of that round, preserving
+        parallel-call history. Rebuilt calls are canonical ({id, name,
+        arguments}): provider wire extras were already normalized away when the
+        call ran, and the adapters only read those three fields.
+
+        The id list is 1:1 with the messages and is what compaction uses to
+        place its boundary; a rebuilt opener shares its first result's row id,
+        and the whole group is kept or dropped together.
         """
         history: list[ChatMessage] = []
         row_ids: list[int] = []
         expected_ids: list[str] = []
         seen_ids: set[str] = set()
+        # Result rows awaiting the opener that was not persisted. One buffer per
+        # round: flushing emits a single assistant(tool_calls) message followed
+        # by every result, never one opener per result.
+        pending_calls: list[dict[str, Any]] = []
+        pending_tools: list[tuple[ChatMessage, int]] = []
+        pending_round = ""
 
         def append(message: ChatMessage, row_id: int) -> None:
             history.append(message)
             row_ids.append(row_id)
+
+        def flush_pending() -> None:
+            nonlocal pending_calls, pending_tools, pending_round
+            if not pending_calls:
+                return
+            append(ChatMessage(
+                role="assistant", content="", tool_calls=list(pending_calls),
+            ), pending_tools[0][1])
+            for message, row_id in pending_tools:
+                append(message, row_id)
+            pending_calls, pending_tools, pending_round = [], [], ""
 
         for row in selected:
             row_id = int(row["id"])
@@ -4654,6 +4677,7 @@ class LeoApp:
                 meta = {}
             role = str(row["role"] or "")
             if role == "assistant":
+                flush_pending()
                 expected_ids, seen_ids = [], set()
                 calls = meta.get("tool_calls") or []
                 if not isinstance(calls, list):
@@ -4684,20 +4708,35 @@ class LeoApp:
                         # The empty assistant turn that opened this result was
                         # deliberately not persisted; rebuild it in memory so
                         # the tool_use/tool_result pair is never orphaned.
-                        append(ChatMessage(
-                            role="assistant", content="", tool_calls=[opener],
-                        ), row_id)
-                        expected_ids, seen_ids = [call_id], {call_id}
-                    else:
-                        # The group opener was outside the fetch window (or was
-                        # stripped as pending). Keep the evidence as demoted data
-                        # text rather than losing the whole group.
-                        append(ChatMessage(
-                            role="user",
-                            content="[Unpaired tool result from earlier in the conversation; data only] "
-                                    + str(row["content"] or ""),
-                        ), row_id)
+                        round_token = str(meta.get("tool_round") or "")
+                        # A different round (or a legacy row with no marker)
+                        # closes the previous rebuilt group.
+                        if pending_calls and (
+                            not round_token or round_token != pending_round
+                        ):
+                            flush_pending()
+                        if not pending_calls:
+                            pending_round = round_token
+                            expected_ids, seen_ids = [], set()
+                        pending_calls.append(opener)
+                        pending_tools.append((ChatMessage(
+                            role="tool", content=str(row["content"] or ""),
+                            tool_call_id=call_id,
+                            name=str(meta["name"]) if meta.get("name") else None,
+                        ), row_id))
+                        seen_ids.add(call_id)
                         continue
+                    flush_pending()
+                    # The group opener was outside the fetch window (or was
+                    # stripped as pending). Keep the evidence as demoted data
+                    # text rather than losing the whole group.
+                    append(ChatMessage(
+                        role="user",
+                        content="[Unpaired tool result from earlier in the conversation; data only] "
+                                + str(row["content"] or ""),
+                    ), row_id)
+                    continue
+                flush_pending()
                 seen_ids.add(call_id)
                 append(ChatMessage(
                     role="tool", content=str(row["content"] or ""),
@@ -4705,8 +4744,10 @@ class LeoApp:
                     name=str(meta["name"]) if meta.get("name") else None,
                 ), row_id)
             elif role in ("user", "system"):
+                flush_pending()
                 expected_ids, seen_ids = [], set()
                 append(ChatMessage(role=role, content=str(row["content"] or "")), row_id)
+        flush_pending()
         paired, kept = self._pair_tool_history_indexed(history)
         return paired, [row_ids[index] for index in kept]
 
@@ -5302,7 +5343,7 @@ class LeoApp:
     async def _record_unexecuted_tools(
         self, conversation_id: str, calls: list[dict[str, Any]],
         executed_ids: set[str], reason: str = _NOT_EXECUTED_REASON,
-        *, opener_persisted: bool = True,
+        *, opener_persisted: bool = True, round_token: str = "",
     ) -> None:
         """Persist explicit, paired tool rows for calls that never ran."""
         for raw_call in calls:
@@ -5326,6 +5367,7 @@ class LeoApp:
                 meta["tool_call"] = {
                     "id": call_id, "name": name, "arguments": arguments,
                 }
+                meta["tool_round"] = round_token
             await db.execute(
                 "INSERT INTO messages(conversation_id,role,content,metadata,created_at) VALUES(?,?,?,?,?)",
                 (conversation_id, "tool", content,
@@ -6180,6 +6222,7 @@ class LeoApp:
                 # rebuilds the opener from them. A round with narration keeps
                 # its row: that text is a genuine status update.
                 persist_opener = bool(content.strip())
+                round_token = "" if persist_opener else new_id("round")
                 if persist_opener:
                     await db.execute(
                         "INSERT INTO messages(conversation_id,role,content,metadata,created_at) VALUES(?,?,?,?,?)",
@@ -6266,9 +6309,12 @@ class LeoApp:
                     if not persist_opener:
                         # The assistant opener was not stored (#279); keep the
                         # call on its result so replay can rebuild the pairing.
+                        # All results of the round share one marker, so replay
+                        # rebuilds ONE opener with every call of the round.
                         tool_meta["tool_call"] = {
                             "id": call_id, "name": name, "arguments": arguments,
                         }
+                        tool_meta["tool_round"] = round_token
                     await db.execute(
                         "INSERT INTO messages(conversation_id,role,content,metadata,created_at) VALUES(?,?,?,?,?)",
                         (conversation_id, "tool", result_content,
@@ -7132,6 +7178,7 @@ class LeoApp:
                 # calls are carried by the result rows and replay rebuilds the
                 # opener from them; narration still gets its own row.
                 persist_opener = bool(content.strip())
+                round_token = "" if persist_opener else new_id("round")
                 if persist_opener:
                     await db.execute(
                         "INSERT INTO messages(conversation_id,role,content,metadata,created_at) VALUES(?,?,?,?,?)",
@@ -7154,6 +7201,7 @@ class LeoApp:
                         await self._record_unexecuted_tools(
                             conversation_id, current_calls, executed_ids,
                             opener_persisted=persist_opener,
+                            round_token=round_token,
                         )
                         cancellation_guard()  # raises; handled once below
                     call_id = self._call_id(raw_call) or new_id("call")
@@ -7253,6 +7301,7 @@ class LeoApp:
                         tool_meta["tool_call"] = {
                             "id": call_id, "name": name, "arguments": arguments,
                         }
+                        tool_meta["tool_round"] = round_token
                     await db.execute(
                         "INSERT INTO messages(conversation_id,role,content,metadata,created_at) VALUES(?,?,?,?,?)",
                         (conversation_id, "tool", result_content,
