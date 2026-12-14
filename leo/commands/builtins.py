@@ -3377,31 +3377,48 @@ async def maintenance_command(ctx: CommandContext) -> CommandResult:
     cfg = settings.storage
     if sub in ("status", "show"):
         sizes: dict[str, int] = {}
-        for table in ("events", "event_deliveries", "event_outbox", "tasks", "messages", "model_usage"):
+        for table in ("events", "event_deliveries", "event_outbox", "tasks", "agent_runs", "messages", "model_usage"):
             try:
                 row = await db.fetchone(f"SELECT COUNT(*) AS n FROM {table}")  # noqa: S608 - fixed names
             except Exception:  # noqa: BLE001 - a missing table is simply zero
                 row = None
             sizes[table] = int(row["n"] or 0) if row is not None else 0
+        storage = await maintenance.storage_stats()
         data = {
             "policy": {
                 "event_days": cfg.event_days,
                 "delivery_days": cfg.delivery_days,
                 "task_days": cfg.task_days,
+                "task_retention_days": getattr(cfg, "task_retention_days", 365),
+                "agent_run_days": getattr(cfg, "agent_run_days", 90),
+                "message_days": getattr(cfg, "message_days", 365),
+                "message_keep_recent": getattr(cfg, "message_keep_recent", 0),
                 "task_payload_chars": cfg.task_payload_chars,
                 "tool_content_days": cfg.tool_content_days,
                 "tool_content_chars": cfg.tool_content_chars,
                 "tool_keep_recent_turns": cfg.tool_keep_recent_turns,
                 "usage_days": cfg.usage_days,
+                "vacuum_enabled": getattr(cfg, "vacuum_enabled", True),
                 "scheduled": bool(cfg.retention_enabled),
                 "cron": cfg.retention_cron,
             },
             "rows": sizes,
+            "storage": storage,
         }
+        mib = float(storage.get("total_bytes") or 0) / (1024 * 1024)
+        largest = ", ".join(
+            f"{item['name']} {float(item['bytes']) / (1024 * 1024):.1f} MiB"
+            for item in (storage.get("largest_tables") or [])[:3]
+        )
         return _summary(
             ctx, "maintenance",
-            f"Retention: events>{cfg.event_days}d, deliveries>{cfg.delivery_days}d, "
-            f"terminal tasks>{cfg.task_days}d, tool output>{cfg.tool_content_days}d "
+            f"Database {mib:.1f} MiB"
+            + (f" (largest: {largest})" if largest else "")
+            + f". Retention: events>{cfg.event_days}d, deliveries>{cfg.delivery_days}d, "
+            f"terminal tasks>{getattr(cfg, 'task_retention_days', 365)}d, "
+            f"agent runs>{getattr(cfg, 'agent_run_days', 90)}d, "
+            f"messages>{getattr(cfg, 'message_days', 365)}d, "
+            f"tool output>{cfg.tool_content_days}d "
             f"(keeping {cfg.tool_keep_recent_turns} recent turns). "
             f"{sum(sizes.values())} rows stored. Run /maintenance retention to prune.",
             data,
@@ -3413,9 +3430,12 @@ async def maintenance_command(ctx: CommandContext) -> CommandResult:
     message = (
         "Retention pruned "
         f"{counts['events']} events, {counts['deliveries']} deliveries, "
-        f"{counts['outbox']} outbox rows, {counts['usage']} usage rows; "
+        f"{counts['outbox']} outbox rows, {counts['agent_runs']} agent runs, "
+        f"{counts['tasks_deleted']} tasks, {counts['messages_deleted']} messages, "
+        f"{counts['usage']} usage rows; "
         f"compacted {counts['tasks']} tasks and {counts['messages']} tool rows. "
-        f"~{report.reclaimed_bytes} bytes reclaimable (VACUUM is not run live)."
+        f"~{report.reclaimed_bytes} bytes reclaimable "
+        f"({report.reclaim.status}: {report.reclaim.message or 'no action'})."
     )
     return _summary(ctx, "maintenance", message, counts)
 

@@ -26,6 +26,9 @@ async def test_app_initializes_and_all_engines_attached(mock_settings: Settings)
     await app.initialize()
     health = await app.health()
     assert health["status"] == "ok"
+    # Growth is visible from health: the database size is reported.
+    assert health["storage"]["total_bytes"] > 0
+    assert health["storage"]["page_size"] > 0
     assert health["tools"] >= 9
     assert health["skills"] >= 12
     expected_handlers = sum(

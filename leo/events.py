@@ -9,7 +9,7 @@ import inspect
 import json
 import uuid
 from collections import defaultdict
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Awaitable, Callable
 
 from pydantic import BaseModel, Field
@@ -60,6 +60,13 @@ class EventBus:
     # entire events table through ``/events?limit=-1`` and friends.
     _MAX_HISTORY = 1000
 
+    # Failure topics can be emitted in a retry loop. One durable row per
+    # (topic, task, channel, target) per window is enough for the watcher,
+    # while in-process handlers still see every event. Without aggregation a
+    # retrying delivery wrote an event and a delivery row per attempt.
+    _NOISY_TOPICS = frozenset({"task.delivery_failed"})
+    _NOISY_WINDOW_SECONDS = 3600
+
     def __init__(self, persist: bool = True) -> None:
         self._handlers: dict[str, list[Handler]] = defaultdict(list)
         self._persist = persist
@@ -72,6 +79,7 @@ class EventBus:
         self._draining_depth = 0
         self._outbox_write_failures = 0
         self._durability_errors = 0
+        self._aggregated_events = 0
 
     def subscribe(self, topic: str, handler: Handler) -> None:
         self._handlers[topic].append(handler)
@@ -125,15 +133,53 @@ class EventBus:
         except Exception:  # noqa: BLE001 - unserializable values must not lose the event
             return json.dumps(event.model_dump(), default=str, ensure_ascii=False)
 
-    async def _persist_event(self, event: Event) -> int:
+    @staticmethod
+    def _noise_key(event: Event) -> tuple[Any, ...]:
+        payload = event.payload or {}
+        return (
+            event.topic,
+            payload.get("task_id"),
+            payload.get("channel"),
+            payload.get("delivery_key") or payload.get("target"),
+        )
+
+    async def _recent_noise_exists(self, event: Event) -> bool:
+        """Whether this failure was already recorded inside the window."""
+        since = (
+            datetime.now(timezone.utc)
+            - timedelta(seconds=self._NOISY_WINDOW_SECONDS)
+        ).isoformat()
+        _, task_id, channel, target = self._noise_key(event)
+        # ``payload`` is the serialized Event, so the aggregation fields live
+        # under ``$.payload``.
+        row = await db.fetchone(
+            "SELECT 1 FROM events WHERE topic=? AND created_at >= ? "
+            "AND json_extract(payload,'$.payload.task_id') IS ? "
+            "AND json_extract(payload,'$.payload.channel') IS ? "
+            "AND COALESCE(json_extract(payload,'$.payload.delivery_key'),"
+            " json_extract(payload,'$.payload.target')) IS ? LIMIT 1",
+            (event.topic, since, task_id, channel, target),
+        )
+        return row is not None
+
+    async def _persist_event(self, event: Event) -> int | None:
         """Write history, falling back to the outbox on a transient DB failure.
 
-        Returns the events.rowid sequence (0 when the row is not in history).
+        Returns the events.rowid sequence, 0 when the row is not in history, or
+        ``None`` when a noisy failure topic was deliberately aggregated away
+        (nothing durable should be queued for it).
         In-process delivery continues even when neither write succeeds; the
         failure is logged and counted, never silently swallowed.
         """
         if not self._persist:
             return 0
+        if event.topic in self._NOISY_TOPICS:
+            try:
+                if await self._recent_noise_exists(event):
+                    self._aggregated_events += 1
+                    return None
+            except Exception:  # noqa: BLE001 - aggregation must never lose an event
+                pass
         payload = self._serialize(event)
         try:
             await db.execute(
@@ -204,7 +250,8 @@ class EventBus:
 
     async def _publish_now(self, event: Event) -> Event:
         seq = await self._persist_event(event)
-        await self._queue_durable(event, seq)
+        if seq is not None:
+            await self._queue_durable(event, seq)
 
         extra: dict[str, Any] = {"event": event.topic}
         if event.correlation_id is not None:
@@ -700,6 +747,7 @@ class EventBus:
         result: dict[str, Any] = {
             "outbox_write_failures": self._outbox_write_failures,
             "durability_errors": self._durability_errors,
+            "aggregated_events": self._aggregated_events,
             "attached_subscriptions": len(self._durable_handlers),
         }
         if self._persist:

@@ -3401,9 +3401,13 @@ class LeoApp:
         _LOG.info("state retention completed", extra={
             **counts,
             "reclaimed_bytes": report.reclaimed_bytes,
+            "reclaim_status": report.reclaim.status,
             "event_days": cfg.event_days,
             "delivery_days": cfg.delivery_days,
             "task_days": cfg.task_days,
+            "task_retention_days": getattr(cfg, "task_retention_days", 365),
+            "agent_run_days": getattr(cfg, "agent_run_days", 90),
+            "message_days": getattr(cfg, "message_days", 365),
             "tool_content_days": cfg.tool_content_days,
         })
         return counts
@@ -7661,6 +7665,12 @@ class LeoApp:
             # Truthful, read-only status: proposals and approvals may exist,
             # but no change is ever applied by this composition root.
             report["self_evolution"] = await self._evolution_health()
+            # Database growth is a health signal: size, reclaimable pages and
+            # the largest tables are reported before a full disk becomes an
+            # outage. Read-only and never raises.
+            from ..maintenance import storage_stats
+
+            report["storage"] = await storage_stats()
             # Tool-call counters from the in-memory cache: ``durable`` survives
             # restarts, ``process`` is this process's share since boot. The
             # authoritative durable read is /metrics (fresh SQL, all workers).

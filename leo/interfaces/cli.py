@@ -1498,13 +1498,17 @@ def whatsapp_serve(
         raise typer.Exit(1)
 
 
-_MAINTENANCE_TABLES = ("events", "event_deliveries", "event_outbox", "tasks", "messages", "model_usage")
+_MAINTENANCE_TABLES = (
+    "events", "event_deliveries", "event_outbox", "tasks", "agent_runs",
+    "messages", "model_usage",
+)
 
 
 @maintenance_app.command("status")
 def maintenance_status() -> None:
-    """Report retention windows and current table sizes (read-only)."""
+    """Report retention windows, database size and table sizes (read-only)."""
     from .. import db
+    from ..maintenance import storage_stats
 
     async def _collect() -> dict[str, Any]:
         settings = Settings.load()
@@ -1521,16 +1525,22 @@ def maintenance_status() -> None:
                 "event_days": cfg.event_days,
                 "delivery_days": cfg.delivery_days,
                 "task_days": cfg.task_days,
+                "task_retention_days": getattr(cfg, "task_retention_days", 365),
+                "agent_run_days": getattr(cfg, "agent_run_days", 90),
+                "message_days": getattr(cfg, "message_days", 365),
+                "message_keep_recent": getattr(cfg, "message_keep_recent", 0),
                 "task_payload_chars": cfg.task_payload_chars,
                 "tool_content_days": cfg.tool_content_days,
                 "tool_content_chars": cfg.tool_content_chars,
                 "tool_keep_recent_turns": cfg.tool_keep_recent_turns,
                 "usage_days": cfg.usage_days,
+                "vacuum_enabled": getattr(cfg, "vacuum_enabled", True),
                 "scheduled": bool(cfg.retention_enabled),
                 "cron": cfg.retention_cron,
             },
             "rows": sizes,
             "total_rows": sum(sizes.values()),
+            "storage": await storage_stats(),
         }
 
     with _handle_errors("maintenance status"):
