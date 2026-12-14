@@ -1946,6 +1946,11 @@ async def stop_command(ctx: CommandContext) -> CommandResult:
         requested_by=f"slash:{ctx.principal or ctx.channel}",
         exclude_run_id=ctx.run_id,
     )
+    active = stopping or await ctx.app._conversation_turn_active(conversation_id)
+    if not active:
+        # Nothing is running: never leave a request that would silently
+        # cancel the next turn.
+        await ctx.app._clear_turn_stop(conversation_id)
     await _audit(ctx, "slash.stop", conversation_id, "turn stop requested via slash")
     # Never claim more than was observed: a live turn in this process is being
     # stopped; otherwise only the durable request exists (another worker may
@@ -1957,7 +1962,8 @@ async def stop_command(ctx: CommandContext) -> CommandResult:
     )
     return _summary(
         ctx, "stop", message,
-        {"conversation_id": conversation_id, "stopping": bool(stopping)},
+        {"conversation_id": conversation_id, "stopping": bool(stopping),
+         "active": bool(active)},
     )
 
 

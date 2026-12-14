@@ -325,12 +325,11 @@ async def test_channel_interrupt_steers_without_stopping_the_turn() -> None:
             "SELECT 1 FROM turn_cancels WHERE conversation_id=?", (CONV,)
         ) is None
 
-        # /stop is fully handled inline: the queued row is retired so no late
-        # "Stopping" notice follows the turn's own terminal message.
-        assert await app._channel_interrupt(CONV, "/stop", payload) is True
-        row = await db.fetchone(
-            "SELECT requested_by FROM turn_cancels WHERE conversation_id=?", (CONV,)
-        )
-        assert row is not None and row["requested_by"] == "channel:stop"
+        # An idle /stop is not retired: the queued receipt runs and answers it,
+        # and no request is left behind to cancel the next turn.
+        assert await app._channel_interrupt(CONV, "/stop", payload) is False
+        assert await db.fetchone(
+            "SELECT 1 FROM turn_cancels WHERE conversation_id=?", (CONV,)
+        ) is None
     finally:
         await app.shutdown()

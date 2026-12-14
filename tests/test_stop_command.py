@@ -105,7 +105,8 @@ async def test_a_mid_turn_stop_ends_the_turn_as_cancelled(app) -> None:
     assert await db.fetchone("SELECT requested_at FROM turn_cancels LIMIT 1") is None
 
 
-async def test_slash_stop_without_an_id_stops_the_turn(app) -> None:
+async def test_slash_stop_without_a_running_turn_leaves_no_request(app) -> None:
+    """An idle /stop must not leave a request that cancels the next turn."""
     ctx = CommandContext(
         app=app, principal="operator", surface="chat", channel="telegram",
         argv=[], raw="/stop", registry=CommandRegistry(), conversation_id="conv-slash",
@@ -115,7 +116,28 @@ async def test_slash_stop_without_an_id_stops_the_turn(app) -> None:
 
     assert result is not None
     assert "Stop" in str(getattr(result, "message", "") or getattr(result, "text", "") or result)
-    assert await app._turn_stop_requested("conv-slash", "2000-01-01T00:00:00+00:00") is True
+    assert await db.fetchone(
+        "SELECT 1 FROM turn_cancels WHERE conversation_id='conv-slash'"
+    ) is None
+
+
+async def test_slash_stop_marks_a_live_turn(app) -> None:
+    conversation_id = "conv-live"
+    app._start_run("run-live", conversation_id)
+    ctx = CommandContext(
+        app=app, principal="operator", surface="chat", channel="telegram",
+        argv=[], raw="/stop", registry=CommandRegistry(),
+        conversation_id=conversation_id, run_id="run-stop",
+    )
+
+    result = await stop_command(ctx)
+
+    assert "Stopping" in str(getattr(result, "message", "") or "")
+    row = await db.fetchone(
+        "SELECT requested_by FROM turn_cancels WHERE conversation_id=?",
+        (conversation_id,),
+    )
+    assert row is not None and str(row["requested_by"]).startswith("slash:")
 
 
 async def test_bare_stop_never_cancels_the_command_run_itself(app) -> None:
@@ -138,7 +160,10 @@ async def test_bare_stop_never_cancels_the_command_run_itself(app) -> None:
     assert "Stop" in str(getattr(result, "message", "") or "")
     assert app._runs["run-stop-command"]["status"] == "running"
     assert "run-stop-command" not in app._cancelled_runs
-    assert await app._turn_stop_requested(conversation_id, "2000-01-01T00:00:00+00:00") is True
+    # No other turn was running, so nothing is left to cancel the next one.
+    assert await db.fetchone(
+        "SELECT 1 FROM turn_cancels WHERE conversation_id=?", (conversation_id,)
+    ) is None
 
 
 class _DurableStopRouter:
@@ -233,6 +258,18 @@ async def test_a_channel_stop_ends_the_turn_with_one_terminal_ack(app) -> None:
     conversation_id = "conv-channel-stop"
     router = _SlowFirstRouter()
     app.router = router
+    # A real channel turn is admitted through the durable outbox: its claimed
+    # row is the cross-process evidence that a turn is running.
+    try:
+        await app.gateway._ensure_outbox()
+    except Exception:  # noqa: BLE001 - app fixture may not expose the outbox API
+        pass
+    await db.execute(
+        "INSERT INTO gateway_outbox(id,channel,conversation_id,text,payload,status,"
+        "attempts,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?)",
+        ("out-1", "telegram", conversation_id, "do something", "{}", "processing",
+         1, utcnow(), utcnow()),
+    )
     receipts: list[bool] = []
 
     async def channel_stop() -> None:

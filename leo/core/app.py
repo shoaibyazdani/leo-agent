@@ -649,6 +649,25 @@ class LeoApp:
             return ""
         return str(row["requested_by"] or "") if row is not None else ""
 
+    async def _conversation_turn_active(self, conversation_id: str) -> bool:
+        """True when a durable processing outbox row owns this conversation.
+
+        ``request_turn_stop`` can only mark runs in this process. In a split
+        gateway/worker install the turn runs elsewhere, and its claimed outbox
+        row is the durable evidence that something is still working.
+        """
+        from ..integrations.gateway import GATEWAY_OUTBOX_TABLE
+
+        try:
+            row = await db.fetchone(
+                "SELECT 1 FROM " + GATEWAY_OUTBOX_TABLE
+                + " WHERE status='processing' AND conversation_id=? LIMIT 1",
+                (str(conversation_id),),
+            )
+        except Exception:  # noqa: BLE001 - liveness is advisory, never fatal
+            return False
+        return row is not None
+
     async def _await_with_stop(self, awaitable: Any, conversation_id: str, since: str) -> Any:
         """Await a long call while watching for a stop request.
 
@@ -2448,17 +2467,24 @@ class LeoApp:
         if spec is None:
             return False
         if spec.name == "stop":
-            await self.request_turn_stop(conversation_id, requested_by="channel:stop")
+            stopping = await self.request_turn_stop(
+                conversation_id, requested_by="channel:stop"
+            )
             await self.events.emit(
                 "chat.stop_requested",
                 conversation_id=conversation_id,
                 channel="gateway",
                 command=str(text or "")[:80],
             )
-            # Fully handled: retiring the queued row is what prevents a late
-            # "Stopping" notice after the turn already stopped. The stopped
-            # turn's own terminal message is the single acknowledgement.
-            return True
+            if stopping or await self._conversation_turn_active(conversation_id):
+                # A turn will produce the terminal acknowledgement (here or in
+                # another worker): retire the queued row so no late "Stopping"
+                # notice follows it.
+                return True
+            # Nothing is running. Let the queued /stop receipt answer, and do
+            # not leave a request that would silently cancel the next turn.
+            await self._clear_turn_stop(conversation_id)
+            return False
         if spec.name == "steer":
             correction = " ".join(str(part) for part in parsed.argv).strip()
             if not correction:
