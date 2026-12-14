@@ -7,16 +7,24 @@ The copy is then opened and integrity-checked before it is accepted: an
 unreadable "backup" is worse than none, because it would be trusted during an
 incident.
 
-Retention is deliberately tiny (newest five). These files contain the whole
+Retention is deliberately tiny (newest five automatic copies). These files contain the whole
 personal agent database, and an unbounded pile of them is both a disk and a
 privacy problem.
 """
 
 from __future__ import annotations
 
+import errno
+import gzip
+import hashlib
 import logging
 import os
+import re
+import shutil
 import sqlite3
+import tempfile
+import zlib
+from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -52,6 +60,7 @@ def snapshot_database(
     from_commit: str,
     *,
     keep: int = KEEP_DEFAULT,
+    compress: bool = False,
     now: datetime | None = None,
 ) -> SnapshotResult:
     """Copy ``db_path`` into the snapshot dir and verify the copy.
@@ -71,66 +80,171 @@ def snapshot_database(
     directory = snapshot_dir(home)
     try:
         directory.mkdir(parents=True, exist_ok=True)
+        free = shutil.disk_usage(directory).free
+        raw_bytes = source_path.stat().st_size
+        if free < raw_bytes:
+            return SnapshotResult(False, reason=(
+                f"Insufficient snapshot space: {free} bytes free, raw database is "
+                f"{raw_bytes} bytes" + (" plus temporary gzip space" if compress else "")
+            ))
     except OSError as exc:
         return SnapshotResult(False, reason=f"cannot create {directory}: {exc}")
 
-    target = directory / f"{utc_stamp(now)}_{_short(from_commit)}.db"
-    if target.exists():
-        target = target.with_name(f"{target.stem}-{os.getpid()}.db")
-
-    source: sqlite3.Connection | None = None
-    destination: sqlite3.Connection | None = None
     try:
-        # Read-only URI: the live agent keeps writing, and the updater must not
-        # be the process that checkpoints or mutates the source.
-        source = sqlite3.connect(f"{source_path.resolve().as_uri()}?mode=ro", uri=True, timeout=30)
-        destination = sqlite3.connect(str(target), timeout=30)
-        source.backup(destination)
-        row = destination.execute("PRAGMA integrity_check").fetchone()
-        verdict = str(row[0]) if row else "no result"
-        if verdict.lower() != "ok":
-            raise sqlite3.DatabaseError(f"integrity_check said {verdict!r}")
-    except (sqlite3.Error, OSError, ValueError) as exc:
-        for handle in (source, destination):
-            if handle is not None:
-                try:
-                    handle.close()
-                except sqlite3.Error:
-                    pass
-        source = destination = None
-        try:
-            target.unlink(missing_ok=True)
-        except OSError:
-            pass
+        with tempfile.TemporaryDirectory(dir=directory) as staging:
+            raw = Path(staging) / "snapshot.db"
+            with closing(sqlite3.connect(f"{source_path.resolve().as_uri()}?mode=ro", uri=True,
+                                         timeout=30)) as source, closing(sqlite3.connect(raw)) as dest:
+                source.backup(dest)
+                dest.execute("PRAGMA journal_mode=DELETE")
+            _verify(raw)
+            artifact = raw
+            if compress:
+                artifact = raw.with_suffix(".db.gz")
+                with raw.open("rb") as inp, gzip.open(artifact, "xb", compresslevel=1) as out:
+                    shutil.copyfileobj(inp, out)
+                with gzip.open(artifact, "rb") as archive, raw.open("rb") as original:
+                    if _digest(archive) != _digest(original):
+                        raise ValueError("snapshot verification failed")
+
+            stem = f"{utc_stamp(now)}_{_short(from_commit)}"
+            suffix = ".db.gz" if compress else ".db"
+            for index in range(1000):
+                name = stem if not index else f"{stem}-{index}"
+                target = directory / (name + suffix)
+                if _marker(target).exists() or _sidecars(target):
+                    continue
+                if not any((directory / (name + ext)).exists() for ext in (".db", ".db.gz")):
+                    _publish(artifact, target)
+                    break
+            else:
+                raise ValueError("too many snapshots in the same second")
+            size = target.stat().st_size
+            marker = Path(staging) / "owner"
+            marker.write_text(_identity(target), encoding="ascii")
+            _publish(marker, _marker(target))
+    except (sqlite3.Error, OSError, EOFError, zlib.error, ValueError) as exc:
+        if (getattr(exc, "errno", None) == errno.ENOSPC or
+                getattr(exc, "sqlite_errorcode", None) == sqlite3.SQLITE_FULL):
+            need = "raw database and gzip archive simultaneously" if compress else "raw database"
+            return SnapshotResult(False, reason=f"Insufficient disk space for {need}. No pruning performed.")
         return SnapshotResult(False, reason=f"snapshot failed: {exc}")
-    finally:
-        for handle in (source, destination):
-            if handle is not None:
-                try:
-                    handle.close()
-                except sqlite3.Error:
-                    pass
 
-    try:
-        size = target.stat().st_size
-    except OSError as exc:
-        return SnapshotResult(False, reason=f"snapshot written but unreadable: {exc}")
-
-    pruned = _prune(directory, keep=max(1, int(keep)))
+    pruned = _prune(directory, max(1, int(keep)), target)
     return SnapshotResult(True, path=target, size=size, pruned=pruned)
 
 
-def _prune(directory: Path, keep: int) -> int:
-    """Keep the newest ``keep`` snapshots; never let pruning fail an update."""
+def _digest(stream) -> bytes:
+    return hashlib.file_digest(stream, "sha256").digest()
+
+
+def _verify(path: Path) -> None:
+    with closing(sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)) as conn:
+        if conn.execute("PRAGMA integrity_check").fetchone() != ("ok",):
+            raise ValueError("SQLite integrity check failed")
+
+
+def _publish(source: Path, target: Path) -> None:
+    source.chmod(0o600)
+    with source.open("rb") as stream:
+        os.fsync(stream.fileno())
+    os.link(source, target)  # Atomic publication, never overwrite another snapshot.
+    if os.name == "posix":
+        fd = os.open(target.parent, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+
+def restore_snapshot(source: Path, target: Path) -> None:
+    """Stage a verified standalone DB, never replace an existing database."""
+    if not source.name.endswith((".db", ".db.gz")) or _sidecars(source):
+        raise ValueError("expected a standalone .db or .db.gz snapshot")
+    if target.exists() or _sidecars(target):
+        raise ValueError("choose a new destination without SQLite sidecars")
+    with tempfile.TemporaryDirectory(dir=target.parent) as staging:
+        raw = Path(staging) / "restore.db"
+        opener = gzip.open if source.suffix == ".gz" else open
+        with opener(source, "rb") as inp, raw.open("xb") as out:
+            if inp.read(16) != b"SQLite format 3\x00":
+                raise ValueError("invalid SQLite header")
+            out.write(b"SQLite format 3\x00")
+            shutil.copyfileobj(inp, out)
+        _verify(raw)
+        _publish(raw, target)
+
+
+def _sidecars(path: Path) -> bool:
+    return any(Path(str(path) + ext).exists() for ext in ("-wal", "-shm", "-journal"))
+
+
+_AUTO = re.compile(r"(\d{8}T\d{6}Z)_[a-fA-F0-9]{7,12}(?:-\d+)?\.db(?:\.gz)?")
+
+
+def _marker(path: Path) -> Path:
+    return path.with_name(path.name + ".leo-owner")
+
+
+def _identity(path: Path) -> str:
+    stat = path.stat()
+    return f"{path.name}:{stat.st_dev}:{stat.st_ino}:{stat.st_size}:{stat.st_mtime_ns}"
+
+
+def _managed(path: Path) -> bool:
+    marker = _marker(path)
+    try:
+        return (not path.is_symlink() and path.is_file() and not marker.is_symlink()
+                and marker.is_file() and marker.stat().st_size < 512
+                and marker.read_bytes() == _identity(path).encode("ascii"))
+    except OSError:
+        return False
+
+
+def snapshot_status(home: Path, cfg) -> dict:
+    """List protected exceptions without opening any database."""
+    status = {"keep": cfg.snapshot_keep, "compress": cfg.snapshot_compress,
+              "managed": 0, "unmanaged": [], "sidecars": []}
+    directory = snapshot_dir(home)
+    try:
+        for path in sorted(directory.iterdir()):
+            if not _AUTO.fullmatch(path.name):
+                continue
+            if _sidecars(path):
+                status["sidecars"].append(path.name)
+            elif not _managed(path):
+                status["unmanaged"].append(path.name)
+            else:
+                status["managed"] += 1
+    except FileNotFoundError:
+        pass
+    except OSError:
+        status["unavailable"] = True
+    return status
+
+
+def _prune(directory: Path, keep: int, current: Path) -> int:
+    """Only rotate updater-owned names. Always protect this update's rollback."""
     removed = 0
     try:
-        snapshots = sorted(directory.glob("*.db"), key=lambda p: p.name, reverse=True)
+        candidates = []
+        for path in directory.iterdir():
+            match = _AUTO.fullmatch(path.name)
+            if match and path != current and not path.is_symlink() and path.is_file():
+                try:
+                    datetime.strptime(match[1], "%Y%m%dT%H%M%SZ")
+                except ValueError:
+                    continue
+                if not _sidecars(path) and _managed(path):
+                    candidates.append((match[1], path.stat().st_mtime_ns, path))
     except OSError:
         return 0
-    for stale in snapshots[keep:]:
+    for _, _, stale in sorted(candidates, reverse=True)[keep - 1:]:
         try:
-            stale.unlink()
-            removed += 1
+            if not _sidecars(stale) and _managed(stale):
+                stale.unlink()
+                removed += 1
+                _marker(stale).unlink(missing_ok=True)
         except OSError as exc:
-            _log.warning("could not prune old snapshot %s: %s", stale, exc)
+            _log.warning("Could not prune %s: %s", stale, exc)
     return removed

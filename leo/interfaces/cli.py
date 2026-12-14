@@ -656,6 +656,9 @@ def _service_slot(role: str) -> Iterator[None]:
     try:
         lock.acquire(timeout=0)
     except Timeout:
+        if os.getenv("INVOCATION_ID"):
+            typer.echo(f"Another LEO {role} process already owns this database.", err=True)
+            raise typer.Exit(code=78) from None
         raise typer.BadParameter(
             f"Another LEO {role} process already owns this database. "
             "Restart its service or use serve --no-inbound for a separate dashboard."
@@ -1504,6 +1507,22 @@ _MAINTENANCE_TABLES = (
 )
 
 
+@maintenance_app.command("restore-snapshot")
+def maintenance_restore_snapshot(source: str, destination: str) -> None:
+    """Verify a .db or .db.gz into a NEW file. Never switch the running database."""
+    import sqlite3
+    import zlib
+    from pathlib import Path
+    from ..update.snapshot import restore_snapshot
+
+    try:
+        restore_snapshot(Path(source), Path(destination))
+    except (ValueError, OSError, sqlite3.Error, EOFError, zlib.error) as exc:
+        fail(f"snapshot restore failed: {exc}")
+        return
+    show({"verified": True, "destination": destination})
+
+
 @maintenance_app.command("status")
 def maintenance_status() -> None:
     """Report retention windows, database size and table sizes (read-only)."""
@@ -1514,6 +1533,9 @@ def maintenance_status() -> None:
         settings = Settings.load()
         cfg = settings.storage
         sizes: dict[str, int] = {}
+        from pathlib import Path
+        from ..update.snapshot import snapshot_status
+        home = Path(os.getenv("LEO_HOME") or Path.home() / ".config" / "leo")
         for table in _MAINTENANCE_TABLES:
             try:
                 row = await db.fetchone(f"SELECT COUNT(*) AS n FROM {table}")  # noqa: S608 - fixed names
@@ -1541,6 +1563,7 @@ def maintenance_status() -> None:
                 "timezone": getattr(cfg, "retention_timezone", "Asia/Karachi"),
             },
             "rows": sizes,
+            "snapshots": snapshot_status(home, cfg),
             "total_rows": sum(sizes.values()),
             "storage": await storage_stats(max_age=0),
         }

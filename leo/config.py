@@ -596,6 +596,9 @@ class StorageConfig(BaseModel):
     removes already-delivered records; pending work and recent rows stay.
     """
 
+    snapshot_keep: int = Field(default=5, ge=1, le=100)
+    snapshot_compress: bool = False
+    disk_alerts: bool = False
     retention_enabled: bool = True
     # Daily at 03:30 local (Asia/Karachi by default), after the nightly review.
     # The cron is wall-clock text; ``retention_timezone`` decides which clock.

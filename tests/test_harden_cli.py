@@ -455,6 +455,8 @@ def test_skill_run_unknown_skill_is_json_error_with_nonzero_exit() -> None:
 
 
 def test_service_slot_excludes_competitors_and_releases_on_exit(monkeypatch, tmp_path):
+    # Exercise interactive CLI behavior even on a systemd-hosted runner.
+    monkeypatch.delenv("INVOCATION_ID", raising=False)
     import typer
     from leo.interfaces.cli import _service_slot
 

@@ -103,6 +103,6 @@ The dashboard listens on `127.0.0.1` by default. Keep it private. A network bind
 
 ## Explore the project
 
-- **Using LEO** · [Setup](docs/SETUP.md) · [Terminal shortcuts](docs/TUI.md) · [Reasoning](docs/REASONING.md) · [Integrations](LEO_INTEGRATIONS.md)
+- **Using LEO** · [Setup](docs/SETUP.md) · [Storage and recovery](docs/STORAGE.md) · [Terminal shortcuts](docs/TUI.md) · [Reasoning](docs/REASONING.md) · [Integrations](LEO_INTEGRATIONS.md)
 - **Development** · [Architecture](LEO_ARCHITECTURE.md) · [Engineering decisions](LEO_DECISIONS.md) · [Dashboard design](docs/SETUP.md#design-system) · [Running tests](docs/TESTING.md)
 - **Project** · [Status](STATUS.md) · [Report an issue](https://github.com/shoaibyazdani/leo-agent/issues/new) · [MIT license](LICENSE) · [Attribution](NOTICE)
