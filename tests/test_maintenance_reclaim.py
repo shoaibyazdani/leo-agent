@@ -466,13 +466,9 @@ async def test_failed_delivery_rows_keep_a_longer_window(settings: Settings) -> 
 
 
 async def test_prunes_inbound_updates_and_gateway_dedupe(settings: Settings) -> None:
-    # inbound_updates is owned by a sibling change; simulate it being present.
-    await db.execute(
-        "CREATE TABLE IF NOT EXISTS inbound_updates("
-        "id TEXT PRIMARY KEY, received_at TEXT NOT NULL, updated_at TEXT, "
-        "payload TEXT NOT NULL DEFAULT '{}')"
-    )
-    for row_id, received, updated in (
+    # inbound_updates is the real gateway dedupe table, keyed by the platform
+    # message identity (channel, chat, message id).
+    for message_id, created, updated in (
         ("in-old", _iso(40), _iso(40)),
         ("in-new", _iso(1), _iso(1)),
         # An old claim retried recently must survive: activity is the newest
@@ -480,8 +476,9 @@ async def test_prunes_inbound_updates_and_gateway_dedupe(settings: Settings) -> 
         ("in-retried", _iso(40), _iso(1)),
     ):
         await db.execute(
-            "INSERT INTO inbound_updates(id,received_at,updated_at) VALUES(?,?,?)",
-            (row_id, received, updated),
+            "INSERT INTO inbound_updates(channel,chat_id,message_id,status,created_at,updated_at) "
+            "VALUES('telegram','chat',?,'done',?,?)",
+            (message_id, created, updated),
         )
     for key, created in (
         ("gateway:message:telegram:old", _iso(40)),
@@ -496,7 +493,10 @@ async def test_prunes_inbound_updates_and_gateway_dedupe(settings: Settings) -> 
 
     assert report.counts["inbound_updates"] == 1
     assert report.counts["gateway_dedupe"] == 1
-    inbound = {row["id"] for row in await db.fetchall("SELECT id FROM inbound_updates")}
+    inbound = {
+        row["message_id"]
+        for row in await db.fetchall("SELECT message_id FROM inbound_updates")
+    }
     assert inbound == {"in-new", "in-retried"}
     keys = {
         row["key"]
