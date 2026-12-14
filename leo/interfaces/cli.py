@@ -656,6 +656,9 @@ def _service_slot(role: str) -> Iterator[None]:
     try:
         lock.acquire(timeout=0)
     except Timeout:
+        if os.getenv("INVOCATION_ID"):
+            typer.echo(f"Another LEO {role} process already owns this database.", err=True)
+            raise typer.Exit(code=78) from None
         raise typer.BadParameter(
             f"Another LEO {role} process already owns this database. "
             "Restart its service or use serve --no-inbound for a separate dashboard."
@@ -1502,6 +1505,22 @@ _MAINTENANCE_TABLES = (
     "events", "event_deliveries", "event_outbox", "tasks", "agent_runs",
     "messages", "model_usage",
 )
+
+
+@maintenance_app.command("restore-snapshot")
+def maintenance_restore_snapshot(source: str, destination: str) -> None:
+    """Verify a .db or .db.gz into a NEW file. Never switch the running database."""
+    import sqlite3
+    import zlib
+    from pathlib import Path
+    from ..update.snapshot import restore_snapshot
+
+    try:
+        restore_snapshot(Path(source), Path(destination))
+    except (ValueError, OSError, sqlite3.Error, EOFError, zlib.error) as exc:
+        fail(f"snapshot restore failed: {exc}")
+        return
+    show({"verified": True, "destination": destination})
 
 
 @maintenance_app.command("status")

@@ -1361,8 +1361,11 @@ async def _update_apply(
         if check.error or check.target != expected or check.ahead or not check.behind:
             return CommandResult.error("update", "Update target changed or unavailable. Check again.")
         target_ref = check.target
+    storage = getattr(_update_settings(ctx), "storage", None)
     report = await asyncio.to_thread(
         _update_manager().apply,
+        snapshot_keep=getattr(storage, "snapshot_keep", 2),
+        snapshot_compress=getattr(storage, "snapshot_compress", True),
         no_snapshot=no_snapshot, target_ref=target_ref,
         channel=resolved.channel, offline=offline,
         stash=stash, switch_main=switch_main,

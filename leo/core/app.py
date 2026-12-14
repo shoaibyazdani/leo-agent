@@ -393,6 +393,7 @@ class LeoApp:
         self._gateway_task: asyncio.Task[Any] | None = None
         self._outbox_sweep_task: asyncio.Task[Any] | None = None
         self._inbound_task: asyncio.Task[Any] | None = None
+        self._disk_task: asyncio.Task[Any] | None = None
         self._resource_guard_task: asyncio.Task[Any] | None = None
         self._heartbeat_tasks: set[asyncio.Task[Any]] = set()
         # Goal continuations are ordinary turns started in the background; they
@@ -1258,6 +1259,10 @@ class LeoApp:
             )
         if inbound and (self._inbound_task is None or self._inbound_task.done()):
             self._inbound_task = asyncio.create_task(self._inbound_loop(), name="leo-gateway-inbound")
+        if (inbound and getattr(getattr(self.settings, "storage", None), "disk_alerts", False)
+                and (self._disk_task is None or self._disk_task.done())):
+            from ..storage_monitor import monitor_disk
+            self._disk_task = asyncio.create_task(monitor_disk(self), name="leo-disk-monitor")
         guard_config = getattr(self.settings, "resource_guard", None)
         if (
             guard_config is not None
@@ -1268,8 +1273,9 @@ class LeoApp:
             # core app import cycle.
             from ..selfheal.watchdog import ResourceWatchdog
 
+            self._watchdog = ResourceWatchdog(guard_config, emit=self.events.emit)
             self._resource_guard_task = asyncio.create_task(
-                ResourceWatchdog(guard_config, emit=self.events.emit).run(),
+                self._watchdog.run(),
                 name="leo-resource-guard",
             )
 
@@ -1402,7 +1408,7 @@ class LeoApp:
     async def shutdown(self) -> None:
         background = (
             self._gateway_task, self._outbox_sweep_task, self._inbound_task,
-            self._scheduler_task, self._resource_guard_task,
+            self._scheduler_task, self._resource_guard_task, getattr(self, "_disk_task", None),
             *tuple(self._heartbeat_tasks), *tuple(self._goal_tasks),
         )
         for task in background:
@@ -1423,6 +1429,7 @@ class LeoApp:
         self._inbound_task = None
         self._scheduler_task = None
         self._resource_guard_task = None
+        self._disk_task = None
         # Release the scheduler lease only after its loop has stopped, and
         # only on a clean shutdown: a crash leaves it to expire by TTL.
         try:
@@ -8017,6 +8024,8 @@ class LeoApp:
         # dashboard claim 31 providers. ``provider``/``model`` name the real
         # upstream service and the default model, and ``catalog`` lists every
         # slot with its true provider.
+        from ..storage_monitor import disk_sample
+        latest = getattr(getattr(self, "_watchdog", None), "latest", None)
         slots = self.settings.models.providers
         default_slot = self.settings.models.default
         default_cfg = slots.get(default_slot)
@@ -8024,6 +8033,8 @@ class LeoApp:
             "status": "ok" if self.initialized else "not-initialized",
             "version": "0.1.0",
             "db": str(self.settings.db_path),
+            "disk": disk_sample(self.settings.db_path),
+            "process_sample": latest.as_dict() if latest else None,
             "providers": {name: p.model for name, p in slots.items()},
             "default_provider": default_slot,
             "provider": upstream_provider(default_cfg),

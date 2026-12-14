@@ -832,6 +832,9 @@ _UNIT = """[Unit]
 Description=LEO local service
 After=network-online.target
 
+StartLimitIntervalSec=120
+StartLimitBurst=5
+
 [Service]
 Type=simple
 WorkingDirectory={repo}
@@ -839,6 +842,7 @@ EnvironmentFile=-{env_file}
 Environment=LEO_CONFIG={config}
 ExecStart={python} -m leo.interfaces.cli serve --host 127.0.0.1 --port 8765
 Restart=on-failure
+RestartPreventExitStatus=78
 RestartSec=3
 
 [Install]

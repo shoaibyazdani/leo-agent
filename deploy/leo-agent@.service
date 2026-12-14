@@ -4,6 +4,9 @@ Documentation=https://github.com/shoaibyazdani/leo-agent
 After=network-online.target
 Wants=network-online.target
 
+StartLimitIntervalSec=120
+StartLimitBurst=5
+
 [Service]
 Type=simple
 # Run as the operator who owns the config, the database and the media store.
@@ -16,6 +19,7 @@ Environment=LEO_CONFIG=/home/%i/.config/leo/leo.yaml
 Environment=LEO_SERVICE_UNIT=leo-agent@%i.service
 ExecStart=/opt/leo-agent/.venv/bin/leo serve --host 127.0.0.1 --port 8765
 Restart=on-failure
+RestartPreventExitStatus=78
 RestartSec=3
 # The gateway drains its outbox on SIGTERM; give one turn time to finish.
 KillSignal=SIGTERM

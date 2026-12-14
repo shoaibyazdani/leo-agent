@@ -193,7 +193,7 @@ def test_snapshot_copies_integrity_checks_and_retains_five(tmp_path, home):
     kept: list[Path] = []
     for index in range(7):
         moment = datetime(2026, 1, 1, 0, 0, index, tzinfo=timezone.utc)
-        result = snapshot_database(source, home, f"commit{index}", now=moment)
+        result = snapshot_database(source, home, f"{index:012x}", now=moment, keep=5, compress=False)
         assert result.ok, result.reason
         assert result.size > 0
         kept.append(result.path)

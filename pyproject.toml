@@ -39,6 +39,8 @@ packages = ["leo"]
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 testpaths = ["tests"]
+tmp_path_retention_count = 1
+tmp_path_retention_policy = "failed"
 addopts = "-q"
 filterwarnings = ["ignore::DeprecationWarning"]
 # Temp files live in a sibling of the checkout (see tests/conftest.py), not

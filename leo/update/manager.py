@@ -39,7 +39,7 @@ from .guard import (
 )
 from .lock import LockHeld, UpdateLock, lock_path
 from .receipt import ReceiptStore, utcnow
-from .snapshot import snapshot_database
+from .snapshot import KEEP_DEFAULT, snapshot_database
 from . import verify
 
 # Receipt step names, kept stable so status/history and the standalone
@@ -216,6 +216,8 @@ class UpdateManager:
         self,
         *,
         no_snapshot: bool = False,
+        snapshot_keep: int = KEEP_DEFAULT,
+        snapshot_compress: bool = True,
         target_ref: str | None = None,
         channel: str | None = None,
         offline: bool = False,
@@ -244,6 +246,7 @@ class UpdateManager:
             )
         try:
             return self._apply_locked(
+                snapshot_keep=snapshot_keep, snapshot_compress=snapshot_compress,
                 no_snapshot=no_snapshot, target_ref=target_ref,
                 channel=channel, offline=offline, stash=stash,
                 switch_main=switch_main,
@@ -382,6 +385,8 @@ class UpdateManager:
     def _apply_locked(
         self,
         *,
+        snapshot_keep: int,
+        snapshot_compress: bool,
         no_snapshot: bool,
         target_ref: str | None = None,
         channel: str | None = None,
@@ -526,7 +531,10 @@ class UpdateManager:
         else:
             db_path = self.deps.db_path() if self.deps.db_path else None
             stage("snapshot")
-            result = snapshot_database(db_path, home, target.head, now=now)
+            result = snapshot_database(
+                db_path, home, target.head, now=now,
+                keep=snapshot_keep, compress=snapshot_compress,
+            )
             if not result.ok:
                 receipt.step("snapshot", "failed", result.reason, now=now)
                 receipt.finish("failed", now=now)

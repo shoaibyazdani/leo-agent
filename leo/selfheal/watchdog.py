@@ -139,7 +139,8 @@ class ResourceWatchdog:
         interval = max(1.0, float(getattr(self.config, "interval_seconds", 60.0)))
         while True:
             try:
-                alert = self.evaluate(self.sample())
+                self.latest = self.sample()
+                alert = self.evaluate(self.latest)
                 if alert is not None:
                     _LOG.warning(
                         "resource pressure detected",

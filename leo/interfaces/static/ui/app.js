@@ -193,6 +193,15 @@
     $('health-text').textContent = h.__error ? 'OFFLINE' : `${h.status === 'ok' ? 'HEALTHY' : String(h.status || 'unknown').toUpperCase()} · ${label}`;
     rail.className = `status ${ok ? 'status--live' : 'status--danger'}`;
     $('rail-status-text').textContent = ok ? 'Runtime healthy' : 'Runtime unavailable';
+    const disk = h.disk?.used_percent;
+    if (Number.isFinite(disk)) {
+      const free = (h.disk.available_bytes / 2 ** 30).toFixed(1);
+      const cpu = h.process_sample?.cpu_percent;
+      $('rail-status-text').textContent = `${free} GiB free · ${disk}% used`;
+      rail.classList.toggle('status--danger', disk >= 90 || !ok);
+      rail.classList.toggle('status--live', disk < 90 && ok);
+      rail.title = Number.isFinite(cpu) ? `LEO process CPU last interval: ${cpu}%` : '';
+    }
     $('rail-meta').textContent = `LOCAL · ${h.version ? 'v' + h.version : 'v0.1.0'}`;
     const snapshot = state.shellHealth ? { ...h, shell: state.shellHealth } : h;
     $('settings-snapshot').textContent = JSON.stringify(snapshot, null, 2);
