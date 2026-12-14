@@ -47,6 +47,9 @@ GATEWAY_SENT_TOPIC = "gateway.sent"
 GATEWAY_REACTED_TOPIC = "gateway.reacted"
 GATEWAY_OUTBOX_TOPIC = "gateway.outbox"
 GATEWAY_OUTBOX_TABLE = "gateway_outbox"
+# Durable inbound-dedupe key prefix. Maintenance prunes these kv keys, and the
+# steer-folding path records one for every message it folds into a turn.
+_MESSAGE_DEDUPE_PREFIX = "gateway:message:"
 # Delivery markers survive a failed bookkeeping transaction: if the adapter
 # accepted a send but the outbox row could not be marked processed, the next
 # drain sees the marker and suppresses the duplicate external side effect.
@@ -75,6 +78,7 @@ class _Prepared(NamedTuple):
     subject: str
     identity: inbound.InboundIdentity
     attachment_ids: tuple[str, ...] = ()
+    dedupe_key: str = ""
 
 # Webhook signatures cover only the request body (or body+timestamp for
 # Discord), so a captured delivery could otherwise be replayed forever. A
@@ -382,6 +386,16 @@ class Gateway:
         thread = str(message.thread or "").strip()
         return f"{base}:topic:{thread}" if thread and base else message.session_ref
 
+    @staticmethod
+    def _message_dedupe_key(message: NormalizedMessage) -> str:
+        """Durable (channel, message_id) key; maintenance prunes these."""
+        message_id = message.message_id
+        if not message_id:
+            basis = "|".join((message.channel, message.identity, message.text, message.timestamp))
+            message_id = "auto:" + hashlib.sha256(basis.encode("utf-8")).hexdigest()[:24]
+        digest = hashlib.sha256(str(message_id).encode("utf-8")).hexdigest()
+        return f"{_MESSAGE_DEDUPE_PREFIX}{message.channel}:{digest}"
+
     async def _prepare(
         self,
         messages: list[NormalizedMessage],
@@ -467,6 +481,7 @@ class Gateway:
                     subject=target_subject,
                     identity=update_identity,
                     attachment_ids=tuple(attachment_ids),
+                    dedupe_key=self._message_dedupe_key(message),
                 )
             )
         return prepared
