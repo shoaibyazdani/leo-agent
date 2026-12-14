@@ -477,18 +477,33 @@ async def test_split_gateway_concurrent_id_less_admissions_do_not_raise():
 
 
 async def test_telegram_edit_is_a_distinct_update():
-    """edited_message keeps the original message id but is new content."""
+    """edited_message keeps the original message id but is new content.
+
+    A second edit of the same message has the same message id again; edit_date
+    is the discriminator that keeps it distinct, and a redelivery of that
+    second edit is still a duplicate.
+    """
     adapter = telegram_adapter()
     gateway = make_gateway(adapters={"telegram": adapter})
     original = {"update_id": 100, "message": TELEGRAM_UPDATE["message"]}
     edited = {
         "update_id": 101,
-        "edited_message": {**TELEGRAM_UPDATE["message"], "text": "/usage now"},
+        "edited_message": {
+            **TELEGRAM_UPDATE["message"], "text": "/usage now", "edit_date": 1_700_000_100,
+        },
+    }
+    edited_again = {
+        "update_id": 102,
+        "edited_message": {
+            **TELEGRAM_UPDATE["message"], "text": "/usage again", "edit_date": 1_700_000_200,
+        },
     }
     await gateway.receive_webhook("telegram", original, {})
     await gateway.receive_webhook("telegram", edited, {})
-    assert await count_rows() == 2
-    # Redelivering the edit is still one edit.
+    await gateway.receive_webhook("telegram", edited_again, {})
+    assert await count_rows() == 3
+    # Redelivering either edit is still one update each.
+    await gateway.receive_webhook("telegram", edited_again, {})
     await gateway.receive_webhook("telegram", edited, {})
-    assert await count_rows() == 2
-    assert await run_outbox(gateway) == 2
+    assert await count_rows() == 3
+    assert await run_outbox(gateway) == 3

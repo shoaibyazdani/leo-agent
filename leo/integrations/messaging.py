@@ -262,9 +262,10 @@ class NormalizedMessage(BaseRecord):
     sender_id: str | None = None
     conversation_ref: str | None = None
     thread: str | None = None
-    # "edited" when the platform delivered an edit of an earlier message. The
-    # platform keeps the original message id for an edit, so the update kind is
-    # part of the ingress identity or the edit is mistaken for a redelivery.
+    # "edited:<edit_date>" when the platform delivered an edit of an earlier
+    # message. The platform keeps the original message id for an edit, so the
+    # update kind is part of the ingress identity or the edit is mistaken for a
+    # redelivery - and the edit date keeps two edits of one message distinct.
     update_kind: str | None = None
     # Provider-side descriptors only (a file id, never bytes). The gateway hands
     # them to its attachment sink, which downloads and stores them — a channel
@@ -1106,7 +1107,13 @@ class TelegramAdapter(MessagingAdapter):
             message = update.get("message") or update.get("edited_message")
             if not isinstance(message, dict):
                 continue
-            update_kind = "edited" if message is update.get("edited_message") else None
+            update_kind = (
+                # edit_date distinguishes a second edit of the same message:
+                # the platform keeps the original message id for every edit.
+                f"edited:{message.get('edit_date') or ''}"
+                if message is update.get("edited_message")
+                else None
+            )
             sender_data = message.get("from") if isinstance(message.get("from"), dict) else {}
             # A bot's own traffic is not a human turn. Telegram hands an agent back
             # its own messages in some topologies, and the approval notifier writes

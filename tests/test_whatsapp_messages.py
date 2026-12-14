@@ -536,18 +536,21 @@ async def test_whatsapp_web_adapter_send_returns_a_message_id():
     assert result["to"] == "259721185489091@lid"
 
 
-async def test_runner_releases_a_failed_claim_so_redelivery_replies_once(monkeypatch):
-    """A failed turn after the claim must be retryable, and only once.
+@pytest.mark.parametrize("failure", ["turn", "send"])
+async def test_runner_retries_a_failed_delivery_once(monkeypatch, failure):
+    """A failure after the claim must be retryable, and only once.
 
     The Web loop has no durable outbox: it claims the bridge message, runs the
     turn and settles the claim. If a failure left the claim ``processing`` the
     bridge's redelivery would be discarded and the message lost forever; if a
     successful redelivery stayed claimable the user would get two answers.
+    Both a failed turn and a failed final send settle as retryable.
     """
     from leo.integrations import whatsapp_msg
 
     asks = 0
     sent: list[str] = []
+    send_failed = False
     message = {
         "id": "ABC123",
         "chat": "15551234567@s.whatsapp.net",
@@ -585,6 +588,10 @@ async def test_runner_releases_a_failed_claim_so_redelivery_replies_once(monkeyp
             pass
 
         async def send(self, owner_id=None, *, to, text, auth=None):
+            nonlocal send_failed
+            if failure == "send" and text == "hi there" and not send_failed:
+                send_failed = True
+                raise RuntimeError("transport down")
             sent.append(text)
 
         async def stop(self, owner_id=None, auth=None):
@@ -602,7 +609,7 @@ async def test_runner_releases_a_failed_claim_so_redelivery_replies_once(monkeyp
         async def ask(self, text, **kwargs):
             nonlocal asks
             asks += 1
-            if asks == 1:
+            if failure == "turn" and asks == 1:
                 raise RuntimeError("model died")
             return {"content": "hi there"}
 
@@ -625,5 +632,5 @@ async def test_runner_releases_a_failed_claim_so_redelivery_replies_once(monkeyp
     with pytest.raises(asyncio.CancelledError):
         await run_message_agent("owner", allow=["15551234567"])
 
-    assert asks == 2, "the failed turn was retried once"
+    assert asks == 2, "the failed delivery was retried once"
     assert sent == ["hi there"], "the redelivery replied once, not twice"

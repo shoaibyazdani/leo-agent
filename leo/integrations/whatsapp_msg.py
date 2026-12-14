@@ -600,8 +600,16 @@ async def run_message_agent(
                         sender=sender, reply_to=reply_to,
                     )
                     if outcome is not None:
-                        for chunk in split_text(outcome):
-                            await manager.send(owner_id=owner, to=reply_to, text=chunk, auth=auth)
+                        try:
+                            for chunk in split_text(outcome):
+                                await manager.send(owner_id=owner, to=reply_to, text=chunk, auth=auth)
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception as exc:  # a failed send is retryable
+                            result.failed += 1
+                            emit("failed", {"sender": sender, "error": type(exc).__name__})
+                            await settle_claim(False)
+                            continue
                         result.replied += 1
                         emit("replied", {"sender": sender, "chars": len(outcome)})
                     else:
@@ -691,8 +699,16 @@ async def run_message_agent(
                     result.ignored += 1
                     await settle_claim(True)
                     continue
-                for chunk in split_text(reply):
-                    await manager.send(owner_id=owner, to=reply_to, text=chunk, auth=auth)
+                try:
+                    for chunk in split_text(reply):
+                        await manager.send(owner_id=owner, to=reply_to, text=chunk, auth=auth)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:  # a failed send is retryable
+                    result.failed += 1
+                    emit("failed", {"sender": sender, "error": type(exc).__name__})
+                    await settle_claim(False)
+                    continue
                 result.replied += 1
                 emit("replied", {"sender": sender, "chars": len(reply)})
                 await settle_claim(True)
