@@ -27,6 +27,7 @@ from ..contracts import IntegrationRecord, PermissionManager, RiskLevel, new_id,
 from ..events import Event, EventBus
 from ..logging import get_logger
 from ..security.permissions import PermissionManagerImpl, arguments_digest
+from . import inbound
 from .admission import ChannelAdmission
 from .messaging import (
     OUTBOUND_MEDIA_DIRNAME,
@@ -46,7 +47,6 @@ GATEWAY_SENT_TOPIC = "gateway.sent"
 GATEWAY_REACTED_TOPIC = "gateway.reacted"
 GATEWAY_OUTBOX_TOPIC = "gateway.outbox"
 GATEWAY_OUTBOX_TABLE = "gateway_outbox"
-_MESSAGE_DEDUPE_PREFIX = "gateway:message:"
 # Delivery markers survive a failed bookkeeping transaction: if the adapter
 # accepted a send but the outbox row could not be marked processed, the next
 # drain sees the marker and suppresses the duplicate external side effect.
@@ -73,8 +73,7 @@ class _Prepared(NamedTuple):
     message: NormalizedMessage
     original_channel: str | None
     subject: str
-    identity: str
-    dedupe_key: str
+    identity: inbound.InboundIdentity
     attachment_ids: tuple[str, ...] = ()
 
 # Webhook signatures cover only the request body (or body+timestamp for
@@ -383,16 +382,6 @@ class Gateway:
         thread = str(message.thread or "").strip()
         return f"{base}:topic:{thread}" if thread and base else message.session_ref
 
-    @staticmethod
-    def _message_dedupe_key(message: NormalizedMessage) -> str:
-        """Durable (channel, message_id) key; also used by the poll path."""
-        message_id = message.message_id
-        if not message_id:
-            basis = "|".join((message.channel, message.identity, message.text, message.timestamp))
-            message_id = "auto:" + hashlib.sha256(basis.encode("utf-8")).hexdigest()[:24]
-        digest = hashlib.sha256(str(message_id).encode("utf-8")).hexdigest()
-        return f"{_MESSAGE_DEDUPE_PREFIX}{message.channel}:{digest}"
-
     async def _prepare(
         self,
         messages: list[NormalizedMessage],
@@ -417,6 +406,18 @@ class Gateway:
                 message = message.model_copy(update={"channel": route_channel})
             identity = message.identity
             target_subject = self._subject_for(message, subject)
+            # The platform update's own identity, computed before transcription
+            # or attachment storage can change the normalized text: a redelivery
+            # must produce the same key as the first delivery.
+            update_identity = inbound.identity(
+                channel=message.channel,
+                message_id=message.message_id,
+                chat_id=message.conversation_ref or message.thread or message.sender_id,
+                sender_id=message.sender_id or message.sender,
+                text=message.text,
+                reply_ref=message.reply_ref,
+                attachments=message.attachments,
+            )
             decision = self.admission.decide(message.channel, identity)
             if not decision.allowed:
                 await self.admission.record_denial(
@@ -463,8 +464,7 @@ class Gateway:
                     message=message,
                     original_channel=original_channel,
                     subject=target_subject,
-                    identity=identity,
-                    dedupe_key=self._message_dedupe_key(message),
+                    identity=update_identity,
                     attachment_ids=tuple(attachment_ids),
                 )
             )
@@ -499,7 +499,7 @@ class Gateway:
         return "\n".join(chunks) or None
 
     async def _persist_prepared(self, prepared: list[_Prepared]) -> list[dict[str, Any]]:
-        """Atomically write a whole batch (messages + outbox + dedupe keys)."""
+        """Atomically write a whole batch (messages + outbox + inbound identity)."""
         if not prepared:
             return []
         await self._ensure_outbox()
@@ -509,16 +509,22 @@ class Gateway:
         async with db.transaction() as conn:
             for item in prepared:
                 message = item.message
-                cursor = await conn.execute("SELECT value FROM kv WHERE key=?", (item.dedupe_key,))
-                row = await cursor.fetchone()
-                if row is not None:
-                    try:
-                        prior = json.loads(str(row["value"]))
-                    except (TypeError, ValueError):
-                        prior = None
-                    if isinstance(prior, dict):
-                        results.append({**prior, "duplicate": True})
-                        continue
+                # The platform update's id is claimed before anything is
+                # written: a redelivery (webhook retry, second poller, restart)
+                # loses here and never creates a message row or a turn.
+                claimed = await inbound.claim(conn, item.identity)
+                if not claimed.created:
+                    results.append({
+                        "duplicate": True,
+                        "channel": message.channel,
+                        "subject": item.subject,
+                        "message_id": (
+                            str(claimed.message_row_id)
+                            if claimed.message_row_id is not None else None
+                        ),
+                        "outbox_id": claimed.outbox_id,
+                    })
+                    continue
                 conversation_id = await self._conversation_in(conn, message.channel, item.subject)
                 reply_target = message.reply_target
                 metadata = {
@@ -597,10 +603,8 @@ class Gateway:
                         0, now, now,
                     ),
                 )
-                await conn.execute(
-                    "INSERT INTO kv(key,value,updated_at) VALUES(?,?,?) "
-                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
-                    (item.dedupe_key, encoded, now),
+                await inbound.record(
+                    conn, item.identity, outbox_id=outbox_id, message_row_id=db_message_id
                 )
                 results.append(payload)
                 to_publish.append((payload, message))

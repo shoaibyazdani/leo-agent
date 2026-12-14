@@ -30,6 +30,7 @@ from typing import Any, Callable
 from ..config import Settings
 from ..core import LeoApp
 from ..security.approval_cards import is_schedule_kind, schedule_decider_refusal
+from . import inbound
 from .messaging import MessagingAdapter
 from .whatsapp_bridge import BridgeConfig, BridgeError, BridgeTimeout, WhatsAppBridgeManager
 from .whatsapp_link import CONNECTED, LinkUnavailable, bridge_status, ensure_ready
@@ -563,6 +564,21 @@ async def run_message_agent(
                 reply_to = reply_to or str(message.get("chat") or "")
                 if not reply_to:
                     result.ignored += 1
+                    continue
+                # One durable identity per bridge message. The sequence cursor
+                # is in memory, so a restart replays the bridge's queue and two
+                # serve loops see the same batch; the claim makes sure only one
+                # of them runs this message, once.
+                update_identity = inbound.identity(
+                    channel=CHANNEL,
+                    message_id=str(message.get("id") or "") or None,
+                    chat_id=reply_to,
+                    sender_id=sender,
+                    text=str(message.get("text") or ""),
+                )
+                if not await inbound.claim_once(update_identity):
+                    result.ignored += 1
+                    emit("duplicate", {"sender": sender})
                     continue
                 emit("message", {"sender": sender, "chars": len(str(message.get("text") or ""))})
                 # A poll vote is a decision, not a chat message: resolve it

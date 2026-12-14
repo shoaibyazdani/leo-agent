@@ -420,6 +420,17 @@ CREATE TABLE IF NOT EXISTS gateway_admissions (
   UNIQUE(channel, payload_digest)
 );
 
+-- One row per platform inbound update, whichever ingress path saw it first
+-- (single-process Gateway, split GatewayStore, WhatsApp Web loop). The primary
+-- key is the idempotency key: a redelivery, retry or restart inserts nothing.
+CREATE TABLE IF NOT EXISTS inbound_updates (
+  channel TEXT NOT NULL, chat_id TEXT NOT NULL DEFAULT '',
+  message_id TEXT NOT NULL, admission_id TEXT, outbox_id TEXT,
+  message_row_id INTEGER, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+  PRIMARY KEY(channel, chat_id, message_id)
+);
+CREATE INDEX IF NOT EXISTS idx_inbound_updates_created ON inbound_updates(created_at);
+
 CREATE TABLE IF NOT EXISTS gateway_queue (
   admission_id TEXT PRIMARY KEY, status TEXT NOT NULL DEFAULT 'queued',
   attempts INTEGER NOT NULL DEFAULT 0, claimed_by TEXT, claimed_at TEXT,
