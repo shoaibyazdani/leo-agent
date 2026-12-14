@@ -100,10 +100,16 @@ async def test_mid_turn_approve_is_dispatched_while_other_input_is_queued() -> N
     tui._lines.put_nowait(f"/approve {card.approval_id} once")
     asyncio.get_running_loop().call_later(0.05, app.gate.set)
     await asyncio.wait_for(tui._turn_with_interrupts("schedule it"), timeout=5)
-    assert tui._queued == ["an ordinary follow-up"]
+    # Issue #278: ordinary mid-turn input joins the running turn as a
+    # follow-up instead of queueing behind it.
+    assert tui._queued == []
+    followups = await db.fetchall(
+        "SELECT content,status FROM turn_steers WHERE conversation_id='conv-tui'"
+    )
+    assert [row["content"] for row in followups] == ["an ordinary follow-up"]
     row = await db.fetchone("SELECT status FROM approvals WHERE id=?", (card.approval_id,))
     assert row["status"] == "approved"
-    assert "queued for the next turn" in stream.getvalue()
+    assert "added to the running turn" in stream.getvalue()
 
 
 @pytest.mark.asyncio

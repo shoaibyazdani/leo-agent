@@ -27,6 +27,29 @@ from ..contracts import new_id, utcnow
 STEER_PENDING = "pending"
 STEER_APPLIED = "applied"
 STEER_CANCELLED = "cancelled"
+# A follow-up the turn never reached: its parked turn is back on the queue.
+STEER_RELEASED = "released"
+
+# A plain follow-up is the same durable row with a different intent: the user
+# wrote it mid-turn and it must join that turn instead of becoming a new one.
+KIND_STEER = "steer"
+KIND_FOLLOWUP = "followup"
+KIND_BACKGROUND = "background"
+# Kinds that belong to a message the user has no other copy of: they are never
+# cancelled when a turn ends, so the next turn still handles them.
+SURVIVES_TURN_END = (KIND_FOLLOWUP, KIND_BACKGROUND)
+
+
+def steer_kind(item: Any) -> str:
+    """The recorded kind of a steer row ('steer' unless marked follow-up)."""
+    metadata = item.get("metadata") if isinstance(item, dict) else None
+    if isinstance(metadata, str):
+        try:
+            metadata = json.loads(metadata or "{}")
+        except (TypeError, ValueError):
+            metadata = {}
+    kind = str((metadata or {}).get("kind") or "") if isinstance(metadata, dict) else ""
+    return kind or KIND_STEER
 
 # One model boundary consumes a bounded batch; a burst of corrections must not
 # grow a single request without limit.
@@ -119,13 +142,17 @@ async def cancel_pending_steers(conversation_id: str) -> int:
 
     Returns how many rows moved. Only ``pending`` rows are touched: a steer the
     turn already applied is a fact of that run's request and stays applied.
+    Follow-ups and background results are exempt: the user's message has no
+    other copy waiting in the queue, so the next turn claims them before its
+    first model call instead of losing them.
     """
     conversation = str(conversation_id or "").strip()
     if not conversation:
         return 0
     cursor = await db.execute(
-        "UPDATE turn_steers SET status=? WHERE conversation_id=? AND status=?",
-        (STEER_CANCELLED, conversation, STEER_PENDING),
+        "UPDATE turn_steers SET status=? WHERE conversation_id=? AND status=? "
+        "AND COALESCE(json_extract(metadata,'$.kind'),'') NOT IN (?,?)",
+        (STEER_CANCELLED, conversation, STEER_PENDING, *SURVIVES_TURN_END),
     )
     return int(getattr(cursor, "rowcount", 0) or 0)
 
@@ -142,3 +169,44 @@ async def list_steers(
         (str(conversation_id or ""), bounded),
     )
     return [_row(row) for row in rows]
+
+
+async def pending_followups(
+    conversation_id: str, *, limit: int = 20
+) -> list[dict[str, Any]]:
+    """Follow-ups a finished turn never reached, oldest first."""
+    return await _pending_of_kind(conversation_id, KIND_FOLLOWUP, limit=limit)
+
+
+async def pending_background(
+    conversation_id: str, *, limit: int = 20
+) -> list[dict[str, Any]]:
+    """Background results a finished turn never reached, oldest first."""
+    return await _pending_of_kind(conversation_id, KIND_BACKGROUND, limit=limit)
+
+
+async def _pending_of_kind(
+    conversation_id: str, kind: str, *, limit: int
+) -> list[dict[str, Any]]:
+    bounded = max(1, min(int(limit), 100))
+    rows = await db.fetchall(
+        "SELECT id,conversation_id,created_at,content,status,metadata "
+        "FROM turn_steers WHERE conversation_id=? AND status=? "
+        "AND json_extract(metadata,'$.kind')=? "
+        "ORDER BY created_at ASC, rowid ASC LIMIT ?",
+        (str(conversation_id or ""), STEER_PENDING, kind, bounded),
+    )
+    return [_row(row) for row in rows]
+
+
+async def release_steer(steer_id: str) -> bool:
+    """Atomically retire a steer whose turn fallback already handled it.
+
+    Returns False when another turn already claimed it (status is no longer
+    ``pending``), so only one path ever acts on the same row.
+    """
+    cursor = await db.execute(
+        "UPDATE turn_steers SET status=?, applied_at=? WHERE id=? AND status=?",
+        (STEER_RELEASED, utcnow(), str(steer_id), STEER_PENDING),
+    )
+    return int(getattr(cursor, "rowcount", 0) or 0) == 1

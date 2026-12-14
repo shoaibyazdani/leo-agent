@@ -1830,6 +1830,31 @@ class LeoApp:
         address = str(target).strip() if target is not None else ""
         info = context.get("delivery_target") if isinstance(context.get("delivery_target"), dict) else {}
         kind = str(info.get("kind") or "")
+        # A result that lands while a turn is running joins that turn instead
+        # of interrupting it with a second message (issue #278): the agent
+        # decides whether it is owed to the user or already heard.
+        if kind not in ("room",) and channel not in ("room",) and address not in ("", "None", "null"):
+            text = context.get("delivery_text_override") or self._delivery_text(task, status, context)
+            thread_id = str(info.get("thread_id") or "") or None
+            local_target = kind in ("local", "bot_chat") or channel in ("local", "bot-chat")
+            conversation_id = (
+                self._local_conversation_id(task, info)
+                if local_target
+                else await self._conversation_for_target(str(channel), address, thread_id)
+            )
+            if conversation_id and await self._conversation_turn_live(conversation_id):
+                deliver = (
+                    {"conversation_id": conversation_id}
+                    if local_target
+                    else {"channel": str(channel), "address": address,
+                          "thread_id": thread_id}
+                )
+                if await self._fold_background_result(
+                    conversation_id, text,
+                    source=str(channel), task_id=str(getattr(task, "id", "") or ""),
+                    name=self._delivery_label(task), deliver=deliver,
+                ):
+                    return f"in-turn:{conversation_id}"
         if kind in ("local", "bot_chat") or channel in ("local", "bot-chat"):
             # Local notes go through the same durable transcript path as
             # attach_to_session. The next turn in that conversation rehydrates
@@ -1894,6 +1919,105 @@ class LeoApp:
         if info.get("kind") == "bot_chat":
             return f"bot-chat:{chat or schedule_id or 'own'}"
         return chat or f"schedule-{schedule_id}"
+
+    @staticmethod
+    async def _conversation_for_target(
+        channel: str, address: str, thread_id: str | None = None
+    ) -> str | None:
+        """The conversation a channel address belongs to, if one exists.
+
+        Routing metadata keeps display names on the message, but a
+        conversation is keyed by its stable channel + subject. A forum topic
+        is its own conversation (``<base>:topic:<thread>``), so an exact
+        topic subject is preferred, a bare address matches the base
+        conversation, and a prefix match covers a topic when the caller has
+        no thread id. No match simply means "no running turn to join".
+        """
+        try:
+            if thread_id:
+                row = await db.fetchone(
+                    "SELECT id FROM conversations WHERE channel=? AND subject=? "
+                    "ORDER BY updated_at DESC LIMIT 1",
+                    (str(channel), f"{address}:topic:{thread_id}"),
+                )
+                if row is not None:
+                    return str(row["id"])
+            row = await db.fetchone(
+                "SELECT id FROM conversations WHERE channel=? "
+                "AND (subject=? OR subject LIKE ?) "
+                "ORDER BY (subject=?) DESC, updated_at DESC LIMIT 1",
+                (str(channel), str(address), f"{address}:topic:%", str(address)),
+            )
+        except Exception:  # noqa: BLE001 - folding is an optimisation, never a gate
+            return None
+        return str(row["id"]) if row is not None else None
+
+    async def _conversation_turn_live(self, conversation_id: str | None) -> bool:
+        """True while a turn for this conversation is running somewhere.
+
+        The in-process counter answers for this process; the durable outbox
+        row in ``processing`` answers across a split gateway/worker install.
+        """
+        if not conversation_id:
+            return False
+        active = getattr(self, "_active_turns", {})
+        if active.get(conversation_id, 0) > 0:
+            return True
+        try:
+            row = await db.fetchone(
+                "SELECT 1 AS live FROM gateway_outbox WHERE conversation_id=? "
+                "AND status='processing' LIMIT 1",
+                (conversation_id,),
+            )
+        except Exception:  # noqa: BLE001 - no evidence of a turn is the safe default
+            return False
+        return row is not None
+
+    async def _fold_background_result(
+        self, conversation_id: str, text: str, *, source: str, task_id: str,
+        name: str = "", deliver: dict[str, Any] | None = None,
+    ) -> bool:
+        """Hand a background result to the running turn, or say it was heard.
+
+        Returns True when the caller must not deliver it separately: either it
+        is already in the conversation (the user has heard it), it is already
+        queued, or it is now a pending steer the running turn will judge. The
+        identical-text checks against messages and pending steers are the
+        deterministic half of the dedupe; the turn's own prompt asks the model
+        to stay quiet when the note adds nothing new. ``deliver`` records where
+        the result would have gone, so a turn that ends first can still send it.
+        """
+        note = str(text or "").strip()
+        if not note:
+            return False
+        try:
+            heard = await db.fetchone(
+                "SELECT 1 FROM messages WHERE conversation_id=? AND content=? LIMIT 1",
+                (conversation_id, note),
+            )
+            queued = await db.fetchone(
+                "SELECT 1 FROM turn_steers WHERE conversation_id=? AND status=? "
+                "AND content=? LIMIT 1",
+                (conversation_id, "pending", note),
+            )
+        except Exception:  # noqa: BLE001 - unknown is not a reason to block delivery
+            heard, queued = None, None
+        if heard is not None or queued is not None:
+            return True
+        try:
+            from ..gateway.steer import enqueue_steer
+
+            await enqueue_steer(
+                conversation_id, note,
+                metadata={
+                    "kind": "background", "source": source, "task_id": task_id,
+                    "name": name, "deliver": dict(deliver or {}),
+                },
+            )
+        except Exception:  # noqa: BLE001 - fall back to ordinary delivery
+            _LOG.debug("could not fold background result", exc_info=True)
+            return False
+        return True
 
     @staticmethod
     def _delivery_text(task: Any, status: str, context: dict[str, Any]) -> str:
@@ -5466,18 +5590,62 @@ class LeoApp:
         Returns the exact contents appended so later optimization cannot
         silently evict them.
         """
-        from ..gateway.steer import claim_pending_steers
+        from ..gateway.steer import (
+            KIND_BACKGROUND,
+            KIND_FOLLOWUP,
+            claim_pending_steers,
+            steer_kind,
+        )
 
         claimed = await claim_pending_steers(conversation_id, run_id=run_id)
         applied: list[str] = []
         for item in claimed:
-            content = (
-                "[Operator correction sent while you were working] "
-                f"{item.get('content', '')}\n\n"
-                "Apply this correction to the remaining work. Keep the results "
-                "you already have; do not repeat completed tool calls unless the "
-                "correction requires it."
-            )
+            text = str(item.get("content", ""))
+            kind = steer_kind(item)
+            if kind == KIND_FOLLOWUP:
+                # A plain message, not a command: the model decides what it is
+                # and must account for it before the turn ends (issue #278).
+                content = (
+                    "[Follow-up message sent while you were working] "
+                    f"{text}\n\n"
+                    "Treat this as part of the current turn, not a new one. Decide "
+                    "what it is: a correction that redirects the work (steer), extra "
+                    "context for the task, or a separate new task. Then act: adjust "
+                    "the in-flight work, fold the context in, or handle the new task "
+                    "too and keep its answer separate from the original one. Address "
+                    "this before finishing the turn; do not drop it."
+                )
+                # The message is now handled inside this turn: its parked
+                # queue row must never run as a second turn.
+                outbox_id = str((item.get("metadata") or {}).get("outbox_id") or "")
+                gateway = getattr(self, "gateway", None)
+                retire = getattr(gateway, "retire_outbox", None)
+                if outbox_id and callable(retire):
+                    try:
+                        await retire(outbox_id)
+                    except Exception:  # noqa: BLE001 - bookkeeping, not the turn
+                        _LOG.debug("could not retire joined follow-up", exc_info=True)
+            elif kind == KIND_BACKGROUND:
+                # A scheduled job or subagent finished mid-turn. The user has
+                # not seen it yet, so the turn decides whether it is owed.
+                content = (
+                    "[Background result arrived while you were working] "
+                    f"{text}\n\n"
+                    "This came from a background job, not from the user. Check it "
+                    "against what you have already told the user in this "
+                    "conversation: if it adds something they have not heard, "
+                    "deliver it in your reply; if it is a duplicate or no longer "
+                    "relevant, stay quiet about it. Do not start unrelated work "
+                    "from it."
+                )
+            else:
+                content = (
+                    "[Operator correction sent while you were working] "
+                    f"{text}\n\n"
+                    "Apply this correction to the remaining work. Keep the results "
+                    "you already have; do not repeat completed tool calls unless the "
+                    "correction requires it."
+                )
             request.messages.append(
                 ChatMessage(role="user", content=content, name=self.STEER_MESSAGE_NAME)
             )
@@ -5508,7 +5676,10 @@ class LeoApp:
 
         Only the last live turn of a conversation may do this: an overlapping
         turn (for example a /stop dispatch finishing while the main turn runs)
-        would otherwise cancel a steer the main turn has not claimed yet.
+        would otherwise cancel a steer the main turn has not claimed yet. A
+        follow-up is never cancelled: its parked queue row is released back to
+        ``pending`` so the message still runs as an ordinary turn - the turn
+        ended before it could join, and the user must not be left unanswered.
         """
         if not conversation_id:
             return
@@ -5520,6 +5691,78 @@ class LeoApp:
             await cancel_pending_steers(conversation_id)
         except Exception:  # noqa: BLE001 - bookkeeping must never fail a turn
             _LOG.debug("pending steer cancellation failed", exc_info=True)
+        await self._release_pending_followups(conversation_id)
+
+    async def _release_pending_followups(self, conversation_id: str) -> None:
+        """Put follow-ups this turn never reached back on the durable queue."""
+        gateway = getattr(self, "gateway", None)
+        activate = getattr(gateway, "activate_outbox", None)
+        if not callable(activate):
+            return
+        try:
+            from ..gateway.steer import pending_followups, release_steer
+
+            for item in await pending_followups(conversation_id):
+                outbox_id = str((item.get("metadata") or {}).get("outbox_id") or "")
+                if not outbox_id:
+                    continue
+                # Mark first: a crash before the activate is recovered by the
+                # startup pass that requeues parked rows. The reverse order
+                # could let the re-admitted turn claim a still-pending
+                # follow-up and show the message twice.
+                if await release_steer(str(item["id"])):
+                    await activate(outbox_id)
+        except Exception:  # noqa: BLE001 - bookkeeping must never fail a turn
+            _LOG.debug("follow-up release failed", exc_info=True)
+        await self._deliver_pending_background(conversation_id)
+
+    async def _deliver_pending_background(self, conversation_id: str) -> None:
+        """Send background results this turn never reached.
+
+        A background steer has no queue row of its own, so unlike a follow-up
+        it cannot be re-admitted: the delivery it displaced is performed here,
+        with the destination recorded when it was folded in. The row is marked
+        released only after the send, so a failure retries on the next turn
+        rather than losing the result.
+        """
+        gateway = getattr(self, "gateway", None)
+        try:
+            from ..gateway.steer import pending_background, release_steer
+
+            for item in await pending_background(conversation_id):
+                meta = item.get("metadata") or {}
+                deliver = meta.get("deliver") if isinstance(meta.get("deliver"), dict) else {}
+                text = str(item.get("content") or "")
+                try:
+                    if deliver.get("conversation_id"):
+                        await record_session_note(
+                            schedule_id="",
+                            name=str(meta.get("name") or "Background result"),
+                            task_id=str(meta.get("task_id") or ""),
+                            status="completed",
+                            text=text,
+                            conversation_id=str(deliver["conversation_id"]),
+                            channel="local",
+                        )
+                    elif deliver.get("channel") and deliver.get("address"):
+                        response = await self.gateway.send(
+                            str(deliver["channel"]), str(deliver["address"]), text,
+                            subject=f"task:{meta.get('task_id', '')}",
+                            thread_id=deliver.get("thread_id") or None,
+                        )
+                        if isinstance(response, dict) and response.get("success") is False:
+                            raise RuntimeError(str(response.get("error") or "send failed"))
+                    else:
+                        continue
+                except Exception as exc:  # noqa: BLE001 - retried next turn
+                    _LOG.warning(
+                        "could not deliver pending background result",
+                        extra={"error": f"{type(exc).__name__}: {exc}"[:200]},
+                    )
+                    continue
+                await release_steer(str(item["id"]))
+        except Exception:  # noqa: BLE001 - bookkeeping must never fail a turn
+            _LOG.debug("background release failed", exc_info=True)
 
     @staticmethod
     def _slash_row_metadata(result: Any, status: str, *, role: str) -> dict[str, Any]:
