@@ -8,8 +8,9 @@ terminal.
 
 Invariants:
 
-* one admission per (channel, payload digest) — a replayed update is dropped, so
-  a restart can never double-answer;
+* one admission per platform update — the (channel, chat, message id) key is
+  claimed atomically, so a replayed update is dropped and a restart can never
+  double-answer;
 * a claim is a lease with an expiry — a dead worker's turn comes back;
 * attempts are counted, so a poison payload fails loudly instead of looping;
 * routing pins a (channel, subject) to one conversation, so the brain keeps the
@@ -25,6 +26,7 @@ from typing import Any
 
 from .. import db
 from ..contracts import new_id
+from ..integrations import inbound
 
 ADMISSION_QUEUED = "queued"
 ADMISSION_CLAIMED = "claimed"
@@ -40,9 +42,17 @@ def _iso(when: datetime) -> str:
     return when.isoformat()
 
 
-def payload_digest(payload: dict[str, Any]) -> str:
-    """Stable digest of an inbound payload, used for at-least-once dedupe."""
+def payload_digest(payload: dict[str, Any], request_id: str = "") -> str:
+    """Stable digest of an inbound payload, used for at-least-once dedupe.
+
+    ``request_id`` (the platform message id) is part of the digest when the
+    transport knows it: two different messages that happen to carry identical
+    text are different updates, not one replayed twice. Callers without a
+    platform id keep the historical payload-only digest.
+    """
     encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str)
+    if str(request_id or "").strip():
+        encoded = f"{encoded}\x00{request_id}"
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
 
@@ -60,38 +70,83 @@ class GatewayStore:
         request_id: str = "",
         thread_id: str | None = None,
         reply_target: str | None = None,
-    ) -> tuple[str, bool]:
+    ) -> tuple[str | None, bool]:
         """Record an inbound payload. Returns (admission_id, created).
+
+        ``admission_id`` is None when another ingress (the single-process
+        gateway) already owns this platform update: nothing was queued, so
+        there is no admission to name. Callers must treat ``created=False`` as
+        "already accepted" and never use the id as a lease.
 
         ``principal`` is the provider's immutable sender id, ``thread_id`` the
         finer-grained topic, and ``reply_target`` the transport target a reply
         must use. They are persisted with the admission so a worker never has
         to trust the model, a request body, or a channel name for identity.
-        """
-        digest = payload_digest(payload)
-        existing = await db.fetchone(
-            "SELECT admission_id FROM gateway_admissions WHERE channel=? AND payload_digest=?",
-            (channel, digest),
-        )
-        if existing is not None:
-            return str(existing[0]), False
 
+        ``request_id`` is the platform message id. It is the durable identity of
+        the update: the ``inbound_updates`` primary key is claimed first, so a
+        redelivery that differs in any derived field (attachment ids,
+        transcription, timestamps) still cannot become a second admission.
+        """
+        digest = payload_digest(payload, request_id)
+        identity = inbound.admission_identity(
+            channel=channel, request_id=request_id, subject=subject, payload=payload,
+        )
         admission_id = new_id("adm")
         now = _iso(_now())
         encoded = json.dumps(payload, sort_keys=True, default=str)
-        await db.execute(
-            "INSERT INTO gateway_admissions(admission_id,request_id,channel,subject,principal,"
-            "thread_id,reply_target,payload,payload_digest,status,created_at,updated_at) "
-            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
-            (admission_id, request_id, channel, subject, principal,
-             thread_id, reply_target, encoded, digest,
-             ADMISSION_QUEUED, now, now),
-        )
-        await db.execute(
-            "INSERT INTO gateway_queue(admission_id,status,attempts,created_at,updated_at) "
-            "VALUES(?,?,0,?,?)",
-            (admission_id, ADMISSION_QUEUED, now, now),
-        )
+        async with db.transaction() as conn:
+            if identity is not None:
+                claimed = await inbound.claim(conn, identity)
+                if not claimed.created:
+                    # The same platform update was already admitted (or is
+                    # already being handled by the single-process gateway).
+                    return claimed.admission_id, False
+            if identity is not None:
+                # Rows admitted before the identity table existed still carry
+                # the platform id in request_id: honour them instead of
+                # creating a second admission. Scoped by chat because message
+                # ids are only unique per chat.
+                cursor = await conn.execute(
+                    "SELECT admission_id FROM gateway_admissions "
+                    "WHERE channel=? AND request_id=? AND subject=? LIMIT 1",
+                    (channel, str(request_id), identity.chat_id),
+                )
+                row = await cursor.fetchone()
+                if row is not None:
+                    await inbound.record(conn, identity, admission_id=str(row[0]))
+                    return str(row[0]), False
+            cursor = await conn.execute(
+                "INSERT INTO gateway_admissions(admission_id,request_id,channel,subject,principal,"
+                "thread_id,reply_target,payload,payload_digest,status,created_at,updated_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?) "
+                "ON CONFLICT(channel, payload_digest) DO NOTHING",
+                (admission_id, request_id, channel, subject, principal,
+                 thread_id, reply_target, encoded, digest,
+                 ADMISSION_QUEUED, now, now),
+            )
+            if int(getattr(cursor, "rowcount", 0) or 0) == 0:
+                # Concurrent or earlier admission of the same payload: return
+                # its id instead of raising the UNIQUE violation.
+                existing = await (
+                    await conn.execute(
+                        "SELECT admission_id FROM gateway_admissions "
+                        "WHERE channel=? AND payload_digest=?",
+                        (channel, digest),
+                    )
+                ).fetchone()
+                if existing is None:  # pragma: no cover - a conflict implies a row
+                    raise RuntimeError("admission insert conflicted without an existing row")
+                if identity is not None:
+                    await inbound.record(conn, identity, admission_id=str(existing[0]))
+                return str(existing[0]), False
+            await conn.execute(
+                "INSERT INTO gateway_queue(admission_id,status,attempts,created_at,updated_at) "
+                "VALUES(?,?,0,?,?)",
+                (admission_id, ADMISSION_QUEUED, now, now),
+            )
+            if identity is not None:
+                await inbound.record(conn, identity, admission_id=admission_id)
         return admission_id, True
 
     async def admission(self, admission_id: str) -> dict[str, Any] | None:

@@ -534,3 +534,103 @@ async def test_whatsapp_web_adapter_send_returns_a_message_id():
     result = await adapter.send("259721185489091@lid", "hello")
     assert result["message_id"] == "wamid.123"
     assert result["to"] == "259721185489091@lid"
+
+
+@pytest.mark.parametrize("failure", ["turn", "send"])
+async def test_runner_retries_a_failed_delivery_once(monkeypatch, failure):
+    """A failure after the claim must be retryable, and only once.
+
+    The Web loop has no durable outbox: it claims the bridge message, runs the
+    turn and settles the claim. If a failure left the claim ``processing`` the
+    bridge's redelivery would be discarded and the message lost forever; if a
+    successful redelivery stayed claimable the user would get two answers.
+    Both a failed turn and a failed final send settle as retryable.
+    """
+    from leo.integrations import whatsapp_msg
+
+    asks = 0
+    sent: list[str] = []
+    send_failed = False
+    message = {
+        "id": "ABC123",
+        "chat": "15551234567@s.whatsapp.net",
+        "sender": "15551234567@s.whatsapp.net",
+        "text": "hello",
+        "timestamp": 1_700_000_000,
+        "is_group": False,
+    }
+    # The same bridge message is delivered three times (a retry after the
+    # failure, then one more copy after success).
+    batches = [
+        {"sequence": 1, "messages": [message]},
+        {"sequence": 2, "messages": [message]},
+        {"sequence": 3, "messages": [message]},
+    ]
+
+    class FakeManager:
+        session_auth = "auth"
+
+        def __init__(self, _config) -> None:
+            pass
+
+        async def start(self, owner_id=None, auth=None):
+            return {"state": "connected"}
+
+        async def wait_for_connection(self, owner_id=None, timeout=None, auth=None):
+            return {"state": "connected", "linked": True}
+
+        async def messages(self, owner_id=None, after=0, timeout=0, auth=None):
+            if not batches:
+                raise asyncio.CancelledError
+            return batches.pop(0)
+
+        async def typing(self, owner_id=None, *, to, state="composing", auth=None):
+            pass
+
+        async def send(self, owner_id=None, *, to, text, auth=None):
+            nonlocal send_failed
+            if failure == "send" and text == "hi there" and not send_failed:
+                send_failed = True
+                raise RuntimeError("transport down")
+            sent.append(text)
+
+        async def stop(self, owner_id=None, auth=None):
+            pass
+
+        def diagnostics(self):
+            return []
+
+    class FakeApp:
+        settings = None
+
+        async def initialize(self):
+            pass
+
+        async def ask(self, text, **kwargs):
+            nonlocal asks
+            asks += 1
+            if failure == "turn" and asks == 1:
+                raise RuntimeError("model died")
+            return {"content": "hi there"}
+
+        async def shutdown(self):
+            pass
+
+    class FakeSettings:
+        @classmethod
+        def load(cls):
+            return None
+
+    monkeypatch.setattr(whatsapp_msg, "ensure_ready", lambda: None)
+    monkeypatch.setattr(whatsapp_msg, "bridge_status", lambda _owner: {"linked": True})
+    monkeypatch.setattr(whatsapp_msg, "Settings", FakeSettings)
+    monkeypatch.setattr(whatsapp_msg, "LeoApp", lambda _settings: FakeApp())
+    monkeypatch.setattr(whatsapp_msg, "WhatsAppBridgeManager", FakeManager)
+    monkeypatch.setattr(whatsapp_msg, "missing_model_env", lambda _app: [])
+    monkeypatch.setattr(whatsapp_msg._TypingKeepalive, "INTERVAL_SECONDS", 3600.0)
+
+    with pytest.raises(asyncio.CancelledError):
+        await run_message_agent("owner", allow=["15551234567"])
+
+    assert asks == 2, "the failed delivery was retried once"
+    assert sent == ["hi there"], "the redelivery replied once, not twice"

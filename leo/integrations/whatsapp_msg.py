@@ -30,6 +30,7 @@ from typing import Any, Callable
 from ..config import Settings
 from ..core import LeoApp
 from ..security.approval_cards import is_schedule_kind, schedule_decider_refusal
+from . import inbound
 from .messaging import MessagingAdapter
 from .whatsapp_bridge import BridgeConfig, BridgeError, BridgeTimeout, WhatsAppBridgeManager
 from .whatsapp_link import CONNECTED, LinkUnavailable, bridge_status, ensure_ready
@@ -564,6 +565,29 @@ async def run_message_agent(
                 if not reply_to:
                     result.ignored += 1
                     continue
+                # One durable identity per bridge message. The sequence cursor
+                # is in memory, so a restart replays the bridge's queue and two
+                # serve loops see the same batch; the claim makes sure only one
+                # of them runs this message, once.
+                update_identity = inbound.identity(
+                    channel=CHANNEL,
+                    message_id=str(message.get("id") or "") or None,
+                    chat_id=reply_to,
+                    sender_id=sender,
+                    text=str(message.get("text") or ""),
+                )
+                if not await inbound.claim_for_processing(update_identity):
+                    result.ignored += 1
+                    emit("duplicate", {"sender": sender})
+                    continue
+
+                async def settle_claim(ok: bool) -> None:
+                    """Settle the claim; bookkeeping must never break the loop."""
+                    try:
+                        await inbound.settle_once(update_identity, ok=ok)
+                    except Exception:  # noqa: BLE001 - stale takeover is the backstop
+                        emit("settle_failed", {"sender": sender})
+
                 emit("message", {"sender": sender, "chars": len(str(message.get("text") or ""))})
                 # A poll vote is a decision, not a chat message: resolve it
                 # here and never hand it to the agent. Only allowlisted
@@ -576,12 +600,21 @@ async def run_message_agent(
                         sender=sender, reply_to=reply_to,
                     )
                     if outcome is not None:
-                        for chunk in split_text(outcome):
-                            await manager.send(owner_id=owner, to=reply_to, text=chunk, auth=auth)
+                        try:
+                            for chunk in split_text(outcome):
+                                await manager.send(owner_id=owner, to=reply_to, text=chunk, auth=auth)
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception as exc:  # a failed send is retryable
+                            result.failed += 1
+                            emit("failed", {"sender": sender, "error": type(exc).__name__})
+                            await settle_claim(False)
+                            continue
                         result.replied += 1
                         emit("replied", {"sender": sender, "chars": len(outcome)})
                     else:
                         result.ignored += 1
+                    await settle_claim(True)
                     continue
                 # A photo, voice note or document carries the payload, not the
                 # text. Fetch it once and store it as a real attachment so the
@@ -611,6 +644,7 @@ async def run_message_agent(
                         )
                     else:
                         result.ignored += 1
+                        await settle_claim(True)
                         continue
                 # WhatsApp expires a composing state after a few seconds, so a
                 # background task repeats it for as long as the turn is running.
@@ -631,6 +665,7 @@ async def run_message_agent(
                             await manager.send(owner_id=owner, to=reply_to, text=chunk, auth=auth)
                         result.replied += 1
                         emit("replied", {"sender": sender, "chars": len(outcome)})
+                        await settle_claim(True)
                         continue
                     # The subject is the full chat JID (not the bare sender key)
                     # so the turn's origin target is a sendable address: the
@@ -653,17 +688,30 @@ async def run_message_agent(
                 except Exception as exc:  # one bad turn must not stop the loop
                     result.failed += 1
                     emit("failed", {"sender": sender, "error": type(exc).__name__})
+                    # Retryable: a redelivery may run it again; a successful
+                    # run is what makes the next delivery a duplicate.
+                    await settle_claim(False)
                     continue
                 finally:
                     await presence.stop()
                 reply = str(answer.get("content") or "").strip()
                 if not reply:
                     result.ignored += 1
+                    await settle_claim(True)
                     continue
-                for chunk in split_text(reply):
-                    await manager.send(owner_id=owner, to=reply_to, text=chunk, auth=auth)
+                try:
+                    for chunk in split_text(reply):
+                        await manager.send(owner_id=owner, to=reply_to, text=chunk, auth=auth)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:  # a failed send is retryable
+                    result.failed += 1
+                    emit("failed", {"sender": sender, "error": type(exc).__name__})
+                    await settle_claim(False)
+                    continue
                 result.replied += 1
                 emit("replied", {"sender": sender, "chars": len(reply)})
+                await settle_claim(True)
         # Unreachable; the loop runs until cancelled.
     finally:
         try:
