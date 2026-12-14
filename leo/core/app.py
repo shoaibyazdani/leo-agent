@@ -136,6 +136,9 @@ MAX_CHAT_TOOL_ROUNDS = 250
 _RECOMMENDED_SKILL_CHARS = 6_000
 _NO_ANSWER_TEXT = "The model returned an empty answer; no response was produced."
 _NOT_EXECUTED_REASON = "run cancelled before this tool call was executed"
+# One slot of a concurrent tool batch that never produced a result: a stop
+# cancelled it in flight. Distinct from an exception and from a ToolResult.
+_NOT_EXECUTED = object()
 _MODEL_ERROR_TEXT = "The model could not produce an answer for this turn."
 _MODEL_ERROR_TEXT_BY_CODE = {
     "model_rate_limited": "The model is rate limited right now; try again shortly.",
@@ -4555,6 +4558,77 @@ class LeoApp:
         return ([raw for raw, wait in zip(calls, waits) if not wait]
                 + [raw for raw, wait in zip(calls, waits) if wait])
 
+    async def _execute_tool_calls(
+        self,
+        calls: list[ToolCall],
+        conversation_id: str,
+        since: str,
+    ) -> tuple[list[Any], bool]:
+        """Execute one model round's tool calls concurrently.
+
+        Calls in one assistant message cannot depend on each other's results
+        (the model has not seen them), so they are independent work and run in
+        parallel. Results are returned one slot per call, in call order, so the
+        caller can pair each result back to its own id exactly:
+
+        * a ``ToolResult`` for a call that returned,
+        * the exception a call raised (``ApprovalRequired``, ``ValueError``...),
+        * ``_NOT_EXECUTED`` when a stop cancelled the call before it settled.
+
+        Approval stays per call: every call goes through the same executor
+        gate it would alone. A call waiting for a human decision therefore does
+        not hold up its siblings; the batch still joins before the next model
+        round, so a waiting call only delays the round's completion.
+
+        A /stop cancels every in-flight call at once (``_await_with_stop``
+        cancels the gather). The second return value is True when that
+        happened; the caller records the partial results and raises. Calls
+        sharing one ``schedule_round`` scope are serialized among themselves
+        because they reserve and present one grouped approval card.
+        """
+        slots: list[Any] = [_NOT_EXECUTED] * len(calls)
+        if not calls:
+            return slots, False
+        # A stop requested before the round launched must not start any work.
+        if await self._turn_stop_requested(conversation_id, since):
+            return slots, True
+        lanes: dict[str, asyncio.Lock] = {}
+
+        async def run(index: int, call: ToolCall) -> None:
+            scope = getattr(call, "schedule_round", None)
+            lane = str(scope.get("id") or "") if isinstance(scope, Mapping) else ""
+            try:
+                if lane:
+                    async with lanes.setdefault(lane, asyncio.Lock()):
+                        slots[index] = await self.executor.execute(call)
+                else:
+                    slots[index] = await self.executor.execute(call)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - one failure must not lose siblings
+                slots[index] = exc
+
+        tasks = [asyncio.ensure_future(run(index, call)) for index, call in enumerate(calls)]
+        try:
+            await self._await_with_stop(
+                asyncio.gather(*tasks), conversation_id, since
+            )
+        except TurnStopped:
+            # _await_with_stop cancelled the gather (and with it every child)
+            # when it saw the stop. Wait for the children to unwind so no task
+            # outlives the turn; a handler that ignores cancellation cannot be
+            # killed, but it is no longer part of this turn's results.
+            pending = {task for task in tasks if not task.done()}
+            if pending:
+                _done, still = await asyncio.wait(pending, timeout=2.0)
+                if still:
+                    _LOG.warning(
+                        "tool calls ignored cancellation",
+                        extra={"count": len(still), "conversation_id": str(conversation_id)[:24]},
+                    )
+            return slots, True
+        return slots, False
+
     @staticmethod
     def _append_final_answer_instruction(request: Any) -> None:
         """Turn the reserved final call into an explicit no-tool synthesis turn."""
@@ -6612,7 +6686,8 @@ class LeoApp:
                 round_calls = await self._safe_calls_before_wait(calls)
                 round_ids = [new_id("call") for _ in round_calls]
                 schedule_rounds = schedule_round_tags(round_calls, round_ids)
-                for position, raw_call in enumerate(round_calls):
+                parsed: list[tuple[dict[str, Any], str, dict[str, Any], tuple[str, str]]] = []
+                for raw_call in round_calls:
                     name = str(raw_call.get("name") or raw_call.get("function", {}).get("name", ""))
                     arguments = raw_call.get("arguments") or raw_call.get("function", {}).get("arguments", {})
                     if isinstance(arguments, str):
@@ -6621,22 +6696,41 @@ class LeoApp:
                         except json.JSONDecodeError:
                             arguments = {}
                     arguments = arguments if isinstance(arguments, dict) else {}
-                    key = self._tool_call_key(raw_call, arguments)
+                    parsed.append((raw_call, name, arguments, self._tool_call_key(raw_call, arguments)))
+                # Resolve repeats before launching. A call is a repeat only when
+                # it asks for the operation that ran immediately before it:
+                # once another tool has run, the workspace may have changed, so
+                # the same command is a new observation (patch then test must
+                # re-run). This mirrors the sequential cache exactly; repeats
+                # reuse the earlier result so the provider still gets one
+                # answer per announced tool_use.
+                round_results: dict[int, str] = {}
+                duplicate_of: dict[int, int] = {}
+                last_key: tuple[str, str] | None = next(
+                    (cached_key for cached_key, entry in executed_results.items()
+                     if entry[1] == execution_epoch),
+                    None,
+                )
+                last_position: int | None = None
+                pending: list[tuple[int, ToolCall]] = []
+                for position, (_raw_call, name, arguments, key) in enumerate(parsed):
                     cached_entry = executed_results.get(key)
-                    duplicate = (
-                        cached_entry is not None
-                        and cached_entry[1] == execution_epoch
+                    duplicate = key == last_key and (
+                        last_position is not None
+                        or (cached_entry is not None and cached_entry[1] == execution_epoch)
                     )
                     # Any attempted call — including one that stops at an
                     # approval card — is evidence the requested action ran.
                     executed_tools.add(name)
                     if duplicate:
                         round_duplicates += 1
-                        # Same operation, no second execution: reuse its exact
-                        # result so the provider still receives one answer per
-                        # announced tool_use and the transcript stays pairable.
-                        result_content = cached_entry[0]
+                        if last_position is not None:
+                            duplicate_of[position] = last_position
+                        else:
+                            round_results[position] = cached_entry[0]
                     else:
+                        last_key = key
+                        last_position = position
                         executed_calls.append((name, dict(arguments)))
                         call = ToolCall(
                             id=round_ids[position],
@@ -6648,35 +6742,63 @@ class LeoApp:
                             schedule_round=schedule_rounds.get(round_ids[position]),
                             **turn.tool_fields(),
                         )
+                        pending.append((position, call))
                         self.progress.tool_started(name, arguments)
-                        try:
-                            try:
-                                if await self._turn_stop_requested(conversation_id, turn_started):
-                                    raise TurnStopped(conversation_id)
-                                result = await self._await_with_stop(
-                                    self.executor.execute(call), conversation_id, turn_started
+                outcomes, stopped = await self._execute_tool_calls(
+                    [call for _position, call in pending], conversation_id, turn_started
+                )
+                outcome_by_position = {
+                    position: outcome
+                    for (position, _call), outcome in zip(pending, outcomes)
+                }
+                persisted_ids: set[str] = set()
+                for position, (raw_call, name, arguments, key) in enumerate(parsed):
+                    # The normalized assistant id is the only pairing key: using
+                    # the executor's generated id here would orphan this result.
+                    call_id = self._call_id(raw_call) or new_id("call")
+                    if position in duplicate_of:
+                        result_content = round_results[duplicate_of[position]]
+                        duplicate = True
+                    elif position in round_results:
+                        result_content = round_results[position]
+                        duplicate = True
+                    else:
+                        duplicate = False
+                        outcome = outcome_by_position.get(position, _NOT_EXECUTED)
+                        # The call returned (or raised): either way it is no
+                        # longer the in-flight work the card shows.
+                        self.progress.tool_finished()
+                        if outcome is _NOT_EXECUTED:
+                            # A stop cancelled it in flight. It gets an
+                            # explicit not-executed row below, never a
+                            # fabricated result.
+                            continue
+                        if isinstance(outcome, ApprovalRequired):
+                            result_content = json.dumps({
+                                "approval_required": outcome.approval_id,
+                                "reason": outcome.reason,
+                            })
+                        elif isinstance(outcome, (KeyError, ValueError)):
+                            result_content = json.dumps({"error": self._redact(str(outcome))})
+                        elif isinstance(outcome, BaseException):
+                            result_content = json.dumps({
+                                "error": self._redact(
+                                    f"{type(outcome).__name__}: {outcome}"
                                 )
-                            finally:
-                                # The call returned (or raised): either way it is
-                                # no longer the in-flight work the card shows.
-                                self.progress.tool_finished()
+                            })
+                        else:
+                            result = outcome
                             if not call_cap:
                                 call_cap = self._tool_call_cap_error(result)
                             self.progress.note(name, arguments, getattr(result, "success", None))
                             result_content = json.dumps(result.model_dump(mode="json"), default=str)
-                        except ApprovalRequired as exc:
-                            result_content = json.dumps({"approval_required": exc.approval_id, "reason": exc.reason})
-                        except (KeyError, ValueError) as exc:
-                            result_content = json.dumps({"error": self._redact(str(exc))})
                         execution_epoch += 1
                         executed_results[key] = (result_content, execution_epoch)
                         new_executions += 1
                         # Only real executions are reported to the caller;
                         # repeats get a cached provider answer but no new result.
                         tool_results.append({"name": name, "result": result_content})
-                    # The normalized assistant id is the only pairing key: using
-                    # the executor's generated id here would orphan this result.
-                    call_id = self._call_id(raw_call) or new_id("call")
+                        round_results[position] = result_content
                     request.messages.append(
                         ChatMessage(role="tool", content=result_content, tool_call_id=call_id)
                     )
@@ -6698,6 +6820,15 @@ class LeoApp:
                         (conversation_id, "tool", result_content,
                          json.dumps(tool_meta, default=str), utcnow()),
                     )
+                    persisted_ids.add(call_id)
+                if stopped:
+                    # Partial results are already durable; close every call
+                    # that never ran so the assistant(tool_calls) row stays
+                    # pairable, then stop the turn.
+                    await self._record_unexecuted_tools(
+                        conversation_id, calls, persisted_ids
+                    )
+                    raise TurnStopped(conversation_id)
                 request.messages = self.context.optimize(request.messages, budget=budget, memories=memories, provider=self.router)
                 request.messages = self._keep_steers(request.messages, applied_steers)
                 if new_executions == 0 or round_duplicates:
@@ -7618,34 +7749,34 @@ class LeoApp:
                 round_calls = await self._safe_calls_before_wait(calls)
                 round_ids = [new_id("call") for _ in round_calls]
                 schedule_rounds = schedule_round_tags(round_calls, round_ids)
-                for position, raw_call in enumerate(round_calls):
-                    # A /stop from another worker is only a durable row, and a
-                    # fast tool round can finish before _await_with_stop's poll.
-                    # Check it at every tool boundary too.
-                    durable_stop = await self._turn_stop_requested(
-                        conversation_id, turn_started
+                # A /stop from another worker is only a durable row, and a
+                # fast tool round can finish before _await_with_stop's poll.
+                # Check it at every tool boundary too.
+                durable_stop = await self._turn_stop_requested(
+                    conversation_id, turn_started
+                )
+                if (
+                    run_id in self._cancelled_runs
+                    or run_id in self._stop_runs
+                    or durable_stop
+                ):
+                    # The assistant(tool_calls) row may already be durable;
+                    # if it was skipped (#279) the result rows carry the
+                    # call. Close every call that never ran with an
+                    # explicit not-executed tool row so the group stays
+                    # pairable either way.
+                    await self._record_unexecuted_tools(
+                        conversation_id, current_calls, executed_ids,
+                        opener_persisted=persist_opener,
+                        round_token=round_token,
                     )
-                    if (
-                        run_id in self._cancelled_runs
-                        or run_id in self._stop_runs
-                        or durable_stop
-                    ):
-                        # The assistant(tool_calls) row may already be durable;
-                        # if it was skipped (#279) the result rows carry the
-                        # call. Close every call that never ran with an
-                        # explicit not-executed tool row so the group stays
-                        # pairable either way.
-                        await self._record_unexecuted_tools(
-                            conversation_id, current_calls, executed_ids,
-                            opener_persisted=persist_opener,
-                            round_token=round_token,
-                        )
-                        cancellation_guard()  # raises for an in-process cancel
-                        if durable_stop:
-                            requested_by = await self._turn_stop_requested_by(conversation_id)
-                            await self._clear_turn_stop(conversation_id)
-                            raise TurnStopped(conversation_id, requested_by)
-                    call_id = self._call_id(raw_call) or new_id("call")
+                    cancellation_guard()  # raises for an in-process cancel
+                    if durable_stop:
+                        requested_by = await self._turn_stop_requested_by(conversation_id)
+                        await self._clear_turn_stop(conversation_id)
+                        raise TurnStopped(conversation_id, requested_by)
+                parsed: list[tuple[dict[str, Any], str, dict[str, Any], tuple[str, str]]] = []
+                for raw_call in round_calls:
                     name = str(raw_call.get("name") or raw_call.get("function", {}).get("name", ""))
                     arguments = raw_call.get("arguments") or raw_call.get("function", {}).get("arguments", {})
                     if isinstance(arguments, str):
@@ -7654,11 +7785,27 @@ class LeoApp:
                         except json.JSONDecodeError:
                             arguments = {}
                     arguments = arguments if isinstance(arguments, dict) else {}
-                    key = self._tool_call_key(raw_call, arguments)
+                    parsed.append((raw_call, name, arguments, self._tool_call_key(raw_call, arguments)))
+                # Resolve repeats before launching. A call is a repeat only when
+                # it asks for the operation that ran immediately before it:
+                # once another tool has run, the workspace may have changed, so
+                # the same command is a new observation. This mirrors the
+                # sequential cache exactly; repeats reuse the earlier result.
+                round_results: dict[int, str] = {}
+                duplicate_of: dict[int, int] = {}
+                last_key: tuple[str, str] | None = next(
+                    (cached_key for cached_key, entry in executed_results.items()
+                     if entry[1] == execution_epoch),
+                    None,
+                )
+                last_position: int | None = None
+                pending: list[tuple[int, ToolCall]] = []
+                for position, (raw_call, name, arguments, key) in enumerate(parsed):
+                    call_id = self._call_id(raw_call) or new_id("call")
                     cached_entry = executed_results.get(key)
-                    duplicate = (
-                        cached_entry is not None
-                        and cached_entry[1] == execution_epoch
+                    duplicate = key == last_key and (
+                        last_position is not None
+                        or (cached_entry is not None and cached_entry[1] == execution_epoch)
                     )
                     executed_tools.add(name)
                     registration = self.registry.get(name)
@@ -7671,10 +7818,13 @@ class LeoApp:
                     )
                     if duplicate:
                         round_duplicates += 1
-                        # Identical request within this turn: reuse the first
-                        # result instead of running the operation again.
-                        result_content = cached_entry[0]
+                        if last_position is not None:
+                            duplicate_of[position] = last_position
+                        else:
+                            round_results[position] = cached_entry[0]
                     else:
+                        last_key = key
+                        last_position = position
                         executed_calls.append((name, dict(arguments)))
                         call = ToolCall(
                             id=round_ids[position],
@@ -7683,35 +7833,60 @@ class LeoApp:
                             schedule_round=schedule_rounds.get(round_ids[position]),
                             **turn.tool_fields(),
                         )
+                        pending.append((position, call))
                         reporter.tool_started(name, arguments)
-                        try:
-                            try:
-                                if await self._turn_stop_requested(conversation_id, turn_started):
-                                    raise TurnStopped(conversation_id)
-                                result = await self._await_with_stop(
-                                    self.executor.execute(call), conversation_id, turn_started
+                outcomes, stopped = await self._execute_tool_calls(
+                    [call for _position, call in pending], conversation_id, turn_started
+                )
+                outcome_by_position = {
+                    position: outcome
+                    for (position, _call), outcome in zip(pending, outcomes)
+                }
+                for position, (raw_call, name, arguments, key) in enumerate(parsed):
+                    call_id = self._call_id(raw_call) or new_id("call")
+                    if position in duplicate_of:
+                        result_content = round_results[duplicate_of[position]]
+                        duplicate = True
+                    elif position in round_results:
+                        result_content = round_results[position]
+                        duplicate = True
+                    else:
+                        duplicate = False
+                        outcome = outcome_by_position.get(position, _NOT_EXECUTED)
+                        reporter.tool_finished()
+                        if outcome is _NOT_EXECUTED:
+                            # Cancelled in flight: no result is invented for
+                            # it; the explicit not-executed row is written
+                            # below when the turn stops.
+                            continue
+                        if isinstance(outcome, ApprovalRequired):
+                            result_content = json.dumps({"approval_required": outcome.approval_id, "reason": outcome.reason})
+                            yield ev(
+                                type="approval.required", tool_call_id=call_id, name=name,
+                                approval_id=outcome.approval_id, reason=self._redact(outcome.reason),
+                                choices=["approve", "deny"],
+                            )
+                        elif isinstance(outcome, (KeyError, ValueError)):
+                            result_content = json.dumps({"error": self._redact(str(outcome))})
+                        elif isinstance(outcome, BaseException):
+                            result_content = json.dumps({
+                                "error": self._redact(
+                                    f"{type(outcome).__name__}: {outcome}"
                                 )
-                            finally:
-                                reporter.tool_finished()
+                            })
+                        else:
+                            result = outcome
                             if not call_cap:
                                 call_cap = self._tool_call_cap_error(result)
                             reporter.note(name, arguments, getattr(result, "success", None))
                             result_content = json.dumps(result.model_dump(mode="json"), default=str)
-                        except ApprovalRequired as exc:
-                            result_content = json.dumps({"approval_required": exc.approval_id, "reason": exc.reason})
-                            yield ev(
-                                type="approval.required", tool_call_id=call_id, name=name,
-                                approval_id=exc.approval_id, reason=self._redact(exc.reason),
-                                choices=["approve", "deny"],
-                            )
-                        except (KeyError, ValueError) as exc:
-                            result_content = json.dumps({"error": self._redact(str(exc))})
                         execution_epoch += 1
                         executed_results[key] = (result_content, execution_epoch)
                         new_executions += 1
                         # A repeat is answered from cache, not executed again;
                         # report only the one real execution to the caller.
                         tool_results.append({"name": name, "result": result_content})
+                        round_results[position] = result_content
                     success = True
                     is_error = False
                     try:
@@ -7749,6 +7924,14 @@ class LeoApp:
                          json.dumps(tool_meta, default=str), utcnow()),
                     )
                     executed_ids.add(call_id)
+                if stopped:
+                    # Partial results are durable; close the calls a stop
+                    # cancelled, then run the normal cancellation checkpoint.
+                    await self._record_unexecuted_tools(
+                        conversation_id, current_calls, executed_ids
+                    )
+                    cancellation_guard()
+                    raise TurnStopped(conversation_id)
                 # Cancellation during the last tool still has to stop the
                 # turn instead of reporting a completed answer.
                 cancellation_guard()

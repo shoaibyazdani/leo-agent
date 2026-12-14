@@ -1329,30 +1329,36 @@ class AgentEngine:
                 # shell cwd; it is not an OS chroot and never widens roots.
                 "workdir": context.get("workdir"),
             }
+            prepared: list[tuple[dict[str, Any], ToolCall]] = []
             for raw in raw_calls:
                 data = self._tool_call_data(raw)
                 if scoped is None:
                     raise AgentError(
                         f"model requested tool {data['name']!r} but agent {spec.id} has no tools in scope"
                     )
-                call = ToolCall(
+                prepared.append((data, ToolCall(
                     id=data["id"], name=data["name"], arguments=data["arguments"],
                     actor=f"agent:{spec.id}", correlation_id=context.get("correlation_id"),
                     **nested_provenance,
-                )
+                )))
+
+            async def run_call(call: ToolCall) -> Any:
                 try:
-                    outcome = await scoped.execute(call)
-                    output = getattr(outcome, "output", outcome)
-                    success = bool(getattr(outcome, "success", True))
-                    if not success:
-                        raise AgentError(getattr(outcome, "error", None) or "tool execution failed")
-                    rendered = outcome.model_dump(mode="json") if hasattr(outcome, "model_dump") else {"output": output}
-                    tool_message = json.dumps(rendered, default=str)
-                except Exception as exc:
-                    output = {"error": str(exc)}
+                    return await scoped.execute(call)
+                except Exception as exc:  # noqa: BLE001 - one failure must not lose siblings
+                    return exc
+
+            # Calls in one model round cannot depend on each other's results,
+            # so they run concurrently. Outcomes are consumed below in call
+            # order: the provider requires one tool message per call, in the
+            # same order as the assistant message.
+            outcomes = await asyncio.gather(*(run_call(call) for _data, call in prepared))
+            for (data, _call), outcome in zip(prepared, outcomes):
+                if isinstance(outcome, BaseException):
+                    output = {"error": str(outcome)}
                     tool_message = json.dumps(output, default=str)
                     evidence.append({
-                        "source": "tool", "claim": str(exc), "digest": evidence_digest(output),
+                        "source": "tool", "claim": str(outcome), "digest": evidence_digest(output),
                         "tool_call": {
                             "id": data["id"], "tool": data["name"],
                             "arguments": data["arguments"], "output": output, "success": False,
@@ -1360,15 +1366,32 @@ class AgentEngine:
                         "verified": False,
                     })
                 else:
-                    evidence.append({
-                        "source": f"tool:{data['name']}",
-                        "claim": _json(output),
-                        "digest": evidence_digest(output),
-                        "tool_call": {
-                            "id": data["id"], "tool": data["name"],
-                            "arguments": data["arguments"], "output": output, "success": True,
-                        },
-                    })
+                    output = getattr(outcome, "output", outcome)
+                    success = bool(getattr(outcome, "success", True))
+                    if not success:
+                        error = getattr(outcome, "error", None) or "tool execution failed"
+                        output = {"error": error}
+                        tool_message = json.dumps(output, default=str)
+                        evidence.append({
+                            "source": "tool", "claim": str(error), "digest": evidence_digest(output),
+                            "tool_call": {
+                                "id": data["id"], "tool": data["name"],
+                                "arguments": data["arguments"], "output": output, "success": False,
+                            },
+                            "verified": False,
+                        })
+                    else:
+                        rendered = outcome.model_dump(mode="json") if hasattr(outcome, "model_dump") else {"output": output}
+                        tool_message = json.dumps(rendered, default=str)
+                        evidence.append({
+                            "source": f"tool:{data['name']}",
+                            "claim": _json(output),
+                            "digest": evidence_digest(output),
+                            "tool_call": {
+                                "id": data["id"], "tool": data["name"],
+                                "arguments": data["arguments"], "output": output, "success": True,
+                            },
+                        })
                 llm_request.messages.append(
                     ChatMessage(role="tool", content=tool_message, tool_call_id=data["id"])
                 )
