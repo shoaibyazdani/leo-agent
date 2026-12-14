@@ -165,6 +165,8 @@ def terminal_description() -> str:
 def shell_description() -> str:
     """Model-visible contract for the smart shell tool."""
     return (
+        "For independent reads, send one shell call per command, all in the same response. "
+        "Never join independent commands with ; or &&. Keep writes and sends separate for approval. "
         "Run a shell command through the platform shell as the LEO process user. "
         "smart mode (default) auto-runs read-only and test/lint commands, asks for "
         "risky or unknown commands, and always denies the hardline blocklist. "

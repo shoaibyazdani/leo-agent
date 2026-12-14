@@ -462,3 +462,52 @@ async def test_agent_model_worker_runs_one_rounds_calls_concurrently(monkeypatch
     assert len(raw["evidence"]) == 2
     assert raw["evidence"][0]["tool_call"]["success"] is True
     assert raw["evidence"][1]["tool_call"]["success"] is False
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_phase_timing_counts_dispatches_and_model_gaps(monkeypatch, stream):
+    from leo.core import tool_phases
+
+    app = LeoApp(_settings())
+    await app.initialize()
+    class TwoRounds(_RoundStreamRouter):
+        async def complete(self, request):
+            if len(self.requests) == 1:
+                self.rounds = 0
+                self.calls = [_call("c3", "3")]
+            return await super().complete(request)
+
+    # First two calls overlap (0..3s), then 7s of model latency and a 3s call.
+    times = iter([0., .1, 3., 3.1, 10.1, 13.1])
+    monkeypatch.setattr(tool_phases, "perf_counter", lambda: next(times))
+    router = TwoRounds([_call("c1", "1"), _call("c2", "2")])
+    app.router = router
+    feedback = []
+    async def execute(call):
+        await asyncio.sleep(0)
+        return _result(call, output="ok")
+    monkeypatch.setattr(app.executor, "execute", execute)
+    monkeypatch.setattr(tool_phases._LOG, "info", lambda msg, extra: feedback.append(extra))
+    try:
+        if stream:
+            events = [event async for event in app.ask_stream("read numbers", conversation_id="timed")]
+            result = next(event for event in events if event["type"] == "message.finished")
+        else:
+            result = await app.ask("read numbers", conversation_id="timed")
+        assert result["tool_timing"] == {
+            "batch_sizes": [2, 1], "wall_ms": 13100., "start_spread_ms": 10100.,
+        }
+        assert [f["batch_size"] for f in feedback] == [2, 1]
+        assert [f["phase_wall_ms"] for f in feedback] == [3100., 3000.]
+        system = next(m.content for m in router.requests[-1].messages
+                      if m.role == "system" and "BATCHING:" in m.content)
+        assert system.index("BATCHING:") < system.index("TOOLS:")
+        assert "13100.0 ms wall-clock" in system
+        assert "each with its own approval" in system
+        assert "independent reads" in next(t["description"] for t in router.requests[0].tools
+                                            if t["name"] == "shell")
+        from leo import db
+        row = await db.fetchone("SELECT metadata FROM messages WHERE role='assistant' ORDER BY id DESC")
+        assert json.loads(row["metadata"])["tool_timing"] == result["tool_timing"]
+    finally:
+        await app.shutdown()
