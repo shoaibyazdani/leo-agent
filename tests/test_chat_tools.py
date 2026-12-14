@@ -1216,7 +1216,47 @@ class _TwoToolStreamRouter:
         yield "working"
 
 
-async def test_cancel_mid_tool_persists_explicit_not_executed_result() -> None:
+async def _cancel_while_second_call_runs(
+    app: LeoApp,
+    monkeypatch,
+    *,
+    run_id_box: list[str],
+    first_expression: str = "1+1",
+    second_expression: str = "2+2",
+) -> list:
+    """Cancel the live run while the second call is still in flight.
+
+    Calls in one round now execute concurrently, so cancelling after a
+    ``tool.finished`` event would arrive after every fast call already ran.
+    The first call completes normally; the second blocks until the run is
+    cancelled, which is the real mid-batch window.
+    """
+    import asyncio
+
+    original = app.executor.execute
+    first_ran = asyncio.Event()
+    cancel_tasks: list = []
+
+    async def gated(call):
+        expression = str((call.arguments or {}).get("expression") or "")
+        if expression == first_expression:
+            result = await original(call)
+            # Set immediately before returning: the batch task records the
+            # slot before any other task can run, so the first result is
+            # deterministic.
+            first_ran.set()
+            return result
+        if expression == second_expression:
+            await first_ran.wait()
+            cancel_tasks.append(asyncio.create_task(app.cancel_run(run_id_box[0])))
+            await asyncio.Event().wait()
+        return await original(call)
+
+    monkeypatch.setattr(app.executor, "execute", gated)
+    return cancel_tasks
+
+
+async def test_cancel_mid_tool_persists_explicit_not_executed_result(monkeypatch) -> None:
     import json
 
     from leo import db
@@ -1225,19 +1265,19 @@ async def test_cancel_mid_tool_persists_explicit_not_executed_result() -> None:
     await app.initialize()
     app.router = _TwoToolStreamRouter()
     conversation_id = "conv-cancel-mid-tool"
-    stream = app.ask_stream("Do two calculations", conversation_id=conversation_id)
-    run_id = ""
+    run_id_box = [""]
+    cancel_tasks = await _cancel_while_second_call_runs(
+        app, monkeypatch, run_id_box=run_id_box
+    )
     events: list[dict] = []
-    async for event in stream:
+    async for event in app.ask_stream("Do two calculations", conversation_id=conversation_id):
         events.append(event)
         if event["type"] == "run.started":
-            run_id = event["run_id"]
-        if event["type"] == "tool.finished" and event["tool_call_id"] == "cancel-1":
-            assert await app.cancel_run(run_id) == "cancelled"
-            break
-    events.extend([event async for event in stream])
+            run_id_box[0] = event["run_id"]
+    for task in cancel_tasks:
+        await task
     assert events[-1]["type"] == "run.finished" and events[-1]["status"] == "cancelled"
-    assert run_id not in app._runs
+    assert run_id_box[0] not in app._runs
 
     rows = await db.fetchall(
         "SELECT role, content, metadata FROM messages WHERE conversation_id=? "
@@ -1782,7 +1822,7 @@ async def test_stream_rewrites_duplicate_tool_call_ids() -> None:
     await app.shutdown()
 
 
-async def test_cancel_mid_duplicate_group_records_distinct_not_executed_id() -> None:
+async def test_cancel_mid_duplicate_group_records_distinct_not_executed_id(monkeypatch) -> None:
     import json
 
     from leo import db
@@ -1791,17 +1831,17 @@ async def test_cancel_mid_duplicate_group_records_distinct_not_executed_id() -> 
     await app.initialize()
     app.router = _DuplicateIdStreamRouter()
     conversation_id = "conv-cancel-dup-group"
-    stream = app.ask_stream("Two calculations", conversation_id=conversation_id)
-    run_id = ""
+    run_id_box = [""]
+    cancel_tasks = await _cancel_while_second_call_runs(
+        app, monkeypatch, run_id_box=run_id_box
+    )
     events: list[dict] = []
-    async for event in stream:
+    async for event in app.ask_stream("Two calculations", conversation_id=conversation_id):
         events.append(event)
         if event["type"] == "run.started":
-            run_id = event["run_id"]
-        if event["type"] == "tool.finished":
-            assert await app.cancel_run(run_id) == "cancelled"
-            break
-    events.extend([event async for event in stream])
+            run_id_box[0] = event["run_id"]
+    for task in cancel_tasks:
+        await task
     assert events[-1]["type"] == "run.finished" and events[-1]["status"] == "cancelled"
 
     rows = await db.fetchall(
