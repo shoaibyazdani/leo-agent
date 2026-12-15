@@ -630,6 +630,20 @@ class PermissionManagerImpl:
                     **({"risk_reason": risk_reason} if risk_reason else {}),
                     **({"risk_trustable": risk_trustable is True}),
                     **({"command": command_preview} if command_preview else {}),
+                    # Background requesters (the learning engine) have no
+                    # origin chat; without the title/content preview the
+                    # operator card reads as a generic high-risk action and
+                    # expires unrecognized. Bounded, caller-supplied copy.
+                    **(
+                        {"title": str(context["title"])[:120]}
+                        if context.get("title")
+                        else {}
+                    ),
+                    **(
+                        {"content_preview": str(context["content_preview"])[:300]}
+                        if context.get("content_preview")
+                        else {}
+                    ),
                 )
 
         decision = Decision(

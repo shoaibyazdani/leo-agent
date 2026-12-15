@@ -1334,3 +1334,17 @@ async def test_hardline_shell_approval_offers_no_grant_buttons(monkeypatch) -> N
     assert not any("This command" in text for text in labels)
     assert not any("Trust workspace" in text for text in labels)
     assert any("Approve" in text for text in labels)
+
+
+def test_learning_note_card_names_the_note_it_wants_to_save() -> None:
+    """Regression (#313): background learning approvals rendered as a
+    generic high-risk action with no note content and expired unrecognized."""
+    notifier = ApprovalNotifier(FakeGateway(), _settings())
+    text = notifier._message({
+        "approval_id": "apr_learn", "action": "learning.note",
+        "resource": "learning/note/project/tool", "risk": "high",
+        "title": "learn a durable memory note",
+        "content_preview": "Shoaib prefers concise bullet replies.",
+    })
+    assert "LEO wants to save a durable memory note." in text
+    assert "Note: Shoaib prefers concise bullet replies." in text

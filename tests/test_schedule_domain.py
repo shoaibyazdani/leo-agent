@@ -307,3 +307,23 @@ def test_changes_between_gists_a_long_prompt_instead_of_dumping_it() -> None:
     assert "Give Shoaib a one-line nudge for tonight's walk" in line
     assert "\u2026" in line
     assert len(line) <= 260
+
+
+def test_changes_between_shows_where_long_prompts_first_differ() -> None:
+    """Regression (#313): identical truncations hid the actual edit."""
+    from leo.schedules.proposals import changes_between
+
+    shared = (
+        "Compile a summary of the last 24 hours of Pakistan news and "
+        "deliver it. Use the Asia/Karachi clock for the covered window. "
+    )
+    changes = changes_between(
+        _spec(prompt=shared + "Report only verified items."),
+        _spec(prompt=shared + "Fetch Dawn and Geo RSS feeds first."),
+    )
+    line = next(item for item in changes if item.startswith("prompt:"))
+    assert "details differ" not in line
+    assert "verified items" in line
+    assert "RSS feeds" in line
+    old_side, new_side = line.split(" -> ")
+    assert old_side != new_side

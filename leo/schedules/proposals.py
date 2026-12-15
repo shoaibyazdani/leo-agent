@@ -373,6 +373,30 @@ def _prompt_preview(prompt: str) -> str:
     return (cut[:space] if space > 40 else cut).rstrip(".,;:") + "\u2026"
 
 
+def _prompt_diff_excerpt(old: str, new: str) -> str:
+    """Show where two long prompts first differ, bounded.
+
+    Truncating both at the same length renders two identical previews
+    when the edit sits past the cut, so the owner cannot see what he is
+    approving. Excerpt around the first differing character instead.
+    """
+    old_text = " ".join(str(old or "").split())
+    new_text = " ".join(str(new or "").split())
+    prefix = 0
+    limit = min(len(old_text), len(new_text))
+    while prefix < limit and old_text[prefix] == new_text[prefix]:
+        prefix += 1
+    start = max(0, prefix - 30)
+
+    def excerpt(text: str) -> str:
+        chunk = text[start:start + 90].strip()
+        lead = "…" if start > 0 else ""
+        tail = "…" if start + 90 < len(text) else ""
+        return f"{lead}{chunk}{tail}"
+
+    return f"prompt: {excerpt(old_text)} -> {excerpt(new_text)}"
+
+
 def changes_between(base: ScheduleSpec, new: ScheduleSpec) -> list[str]:
     """Human-readable edit copy for an allow/deny card: every change lists
     old -> new, as Teknium's 'Change this job?' card does."""
@@ -389,7 +413,7 @@ def changes_between(base: ScheduleSpec, new: ScheduleSpec) -> list[str]:
         old_text = _prompt_preview(base.prompt)
         new_text = _prompt_preview(new.prompt)
         if old_text == new_text:
-            changes.append(f"prompt: {old_text} -> {new_text} (details differ)")
+            changes.append(_prompt_diff_excerpt(base.prompt, new.prompt))
         else:
             changes.append(f"prompt: {old_text} -> {new_text}")
     if base.repeat_limit != new.repeat_limit:
