@@ -179,6 +179,75 @@ def test_approval_outside_tool_span_is_separated_not_double_counted():
     assert _total(report) == pytest.approx(6_000)
 
 
+def test_approval_matches_exact_call_id_not_substring():
+    # c1 must match its own 1-2 s call, never c10's 0-5 s call by substring.
+    report = timing.analyze([
+        _span("turn", 0, 6_000),
+        _span("tool_call", 0, 5_000, call_id="c10", tool="shell", round=1),
+        _span("tool_call", 1_000, 2_000, call_id="c1", tool="shell", round=2),
+        {"type": "approval", "approval_id": "a1", "call_id": "c1",
+         "requested_at": BASE + 500, "resolved_at": BASE + 4_000},
+    ])
+
+    # 500 ms before c1 + 2000 ms after it. Substring matching against c10
+    # (0-5000) reported zero.
+    assert report["approval"]["containment_violation_ms"] == 2_500
+
+
+def test_approval_matches_exact_approval_id():
+    report = timing.analyze([
+        _span("turn", 0, 5_000),
+        _span("tool_call", 1_000, 2_000, call_id="c1", tool="shell", round=1,
+              approval_id="apr1"),
+        {"type": "approval", "approval_id": "apr1",
+         "requested_at": BASE + 800, "resolved_at": BASE + 2_500},
+    ])
+
+    # 200 ms before + 500 ms after the call it names by approval id.
+    assert report["approval"]["containment_violation_ms"] == 700
+    assert not any("containment only" in warning for warning in report["warnings"])
+
+
+def test_out_of_window_values_agree_with_categories():
+    report = timing.analyze([
+        _span("turn", 0, 2_000),
+        _span("tool_call", 0, 1_000, call_id="c1", tool="shell", round=1),
+        _span("provider_round", 3_000, 4_000, round=2),
+        _span("tool_call", 5_000, 6_000, call_id="c2", tool="shell", round=2),
+        {"type": "approval", "approval_id": "a1", "call_id": "c1",
+         "requested_at": BASE, "resolved_at": BASE + 10_000},
+    ])
+
+    # Every derived value comes from the clipped spans, not the raw records.
+    assert report["categories"]["human_wait"]["ms"] == 2_000
+    assert report["approval"]["wait_ms"] == 2_000
+    assert report["approval"]["share_of_tool_span"] == 2.0
+    assert report["counts"]["provider_calls"] == 0
+    assert report["counts"]["tool_calls"] == 1
+    assert report["counts"]["calls_per_round"] == [1]
+
+
+@pytest.mark.parametrize(
+    "record",
+    [
+        _span("provider_round", float("nan"), 1_000, round=1),
+        _span("provider_round", 0, float("inf"), round=1),
+        {"type": "config", "approval_poll_seconds": float("inf")},
+        {"type": "config", "approval_timeout_seconds": float("nan")},
+    ],
+)
+def test_non_finite_values_are_rejected(record):
+    with pytest.raises(timing.TraceError, match="finite"):
+        timing.analyze([record])
+
+
+def test_analyze_rejects_unsanitized_records_directly():
+    # analyze() is a public entry point too, not only load_trace().
+    with pytest.raises(timing.TraceError, match="unsanitized field"):
+        timing.analyze([{"type": "turn", "start": BASE, "end": BASE + 1,
+                         "access_token": "x"}])
+
+
 def test_pending_approval_is_reported_but_not_counted_as_wait():
     report = timing.analyze([
         _span("turn", 0, 1_000),

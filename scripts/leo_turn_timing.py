@@ -66,6 +66,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 from collections import Counter, defaultdict
 from dataclasses import dataclass
@@ -82,9 +83,9 @@ class TraceError(ValueError):
 # arguments/results and credentials. Matching is by exact key, at any depth, so
 # ordinary counters such as "token_count" are still allowed.
 UNSAFE_KEYS = frozenset({
-    "prompt", "content", "messages", "arguments", "output", "stdout", "stderr",
-    "authorization", "api_key", "apikey", "token", "secret", "password",
-    "credentials", "cookie",
+    "prompt", "system_prompt", "content", "messages", "arguments", "command",
+    "output", "stdout", "stderr", "authorization", "api_key", "apikey", "token",
+    "access_token", "refresh_token", "secret", "password", "credentials", "cookie",
 })
 
 CATEGORIES = ("provider_wait", "tool_exec", "permission_check", "human_wait", "other")
@@ -100,6 +101,8 @@ class Span:
     end: float
     category: str
     label: str
+    call_id: str | None = None
+    approval_id: str | None = None
 
     @property
     def duration(self) -> float:
@@ -111,6 +114,8 @@ def _timestamp(value: Any, where: str) -> float:
     if isinstance(value, bool) or value is None:
         raise TraceError(f"{where}: missing or invalid timestamp {value!r}")
     if isinstance(value, (int, float)):
+        if not math.isfinite(value):
+            raise TraceError(f"{where}: timestamp must be finite, got {value!r}")
         return float(value)
     if isinstance(value, str):
         text = value.strip()
@@ -220,6 +225,9 @@ def _round(value: float) -> float:
 
 def analyze(records: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
     """Build the timing report for one turn from sanitized trace records."""
+    records = list(records)
+    for index, record in enumerate(records, 1):
+        _check_sanitized(record, f"record {index}")
     turn: tuple[float, float] | None = None
     spans: list[Span] = []
     provider_records: list[dict[str, Any]] = []
@@ -252,8 +260,9 @@ def analyze(records: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
             ):
                 raise TraceError(f"{where}: round must be an integer")
             attempt = _optional_int(record.get("attempt"), where)
-            provider_records.append({"round": round_no, "attempt": attempt})
-            spans.append(Span(start, end, "provider_wait", f"provider round {round_no}"))
+            span = Span(start, end, "provider_wait", f"provider round {round_no}")
+            provider_records.append({"round": round_no, "attempt": attempt, "span": span})
+            spans.append(span)
         elif kind == "tool_call":
             call_id = str(_required(record, "call_id", where))
             tool = str(_required(record, "tool", where))
@@ -273,6 +282,13 @@ def analyze(records: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
             ):
                 raise TraceError(f"{where}: round must be an integer")
             attempt = _optional_int(record.get("attempt"), where)
+            approval_id = record.get("approval_id")
+            if approval_id is not None:
+                approval_id = str(approval_id)
+            span = Span(
+                start, end, "tool_exec", f"tool {tool} ({call_id})",
+                call_id=call_id, approval_id=approval_id,
+            )
             tool_records.append({
                 "call_id": call_id,
                 "tool": tool,
@@ -280,16 +296,20 @@ def analyze(records: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
                 "read_key": read_key,
                 "round": round_no,
                 "attempt": attempt,
-                "approval_id": record.get("approval_id"),
+                "approval_id": approval_id,
+                "span": span,
             })
-            spans.append(Span(start, end, "tool_exec", f"tool {tool} ({call_id})"))
+            spans.append(span)
         elif kind == "permission_check":
             call_id = str(_required(record, "call_id", where))
             start = _timestamp(_required(record, "start", where), where)
             end = _timestamp(_required(record, "end", where), where)
             if end < start:
                 raise TraceError(f"{where}: permission check ends before it starts")
-            span = Span(start, end, "permission_check", f"permission check ({call_id})")
+            span = Span(
+                start, end, "permission_check", f"permission check ({call_id})",
+                call_id=call_id,
+            )
             permission_spans.append(span)
             spans.append(span)
         elif kind == "approval":
@@ -299,9 +319,12 @@ def analyze(records: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
             resolved = None if resolved_raw is None else _timestamp(resolved_raw, where)
             if resolved is not None and resolved < requested:
                 raise TraceError(f"{where}: approval resolved before it was requested")
+            call_id = record.get("call_id")
+            if call_id is not None:
+                call_id = str(call_id)
             approval_records.append({
                 "approval_id": approval_id,
-                "call_id": record.get("call_id"),
+                "call_id": call_id,
                 "requested": requested,
                 "resolved": resolved,
                 "status": record.get("status"),
@@ -315,8 +338,13 @@ def analyze(records: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
                 value = record.get(key)
                 if value is None:
                     continue
-                if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0:
-                    raise TraceError(f"{where}: {key} must be a non-negative number")
+                if (
+                    isinstance(value, bool)
+                    or not isinstance(value, (int, float))
+                    or not math.isfinite(value)
+                    or value < 0
+                ):
+                    raise TraceError(f"{where}: {key} must be a finite non-negative number")
                 config[key] = float(value)
         else:
             raise TraceError(f"{where}: unknown record type {kind!r}")
@@ -330,17 +358,61 @@ def analyze(records: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
     else:
         window = turn
 
-    clipped: list[Span] = []
-    for span in spans:
+    def _clip(span: Span) -> Span | None:
         if span.end <= window[0] or span.start >= window[1]:
             warnings.append(f"{span.label} lies outside the turn window and was ignored")
-            continue
+            return None
         if span.start < window[0] or span.end > window[1]:
             warnings.append(f"{span.label} extends outside the turn window and was clipped")
-        clipped.append(
-            Span(max(span.start, window[0]), min(span.end, window[1]), span.category, span.label)
+            return Span(
+                max(span.start, window[0]), min(span.end, window[1]),
+                span.category, span.label, span.call_id, span.approval_id,
+            )
+        return span
+
+    # Clip every record's own span, then rebuild the report from the clipped
+    # set so counts, waits and shares agree with the category split.
+    kept_providers = []
+    for item in provider_records:
+        span = _clip(item["span"])
+        if span is not None:
+            kept_providers.append({**item, "span": span})
+    provider_records = kept_providers
+
+    kept_tools = []
+    for item in tool_records:
+        span = _clip(item["span"])
+        if span is not None:
+            kept_tools.append({**item, "span": span})
+    tool_records = kept_tools
+
+    permission_spans = [span for span in (_clip(s) for s in permission_spans) if span is not None]
+
+    kept_approvals = []
+    for item in approval_records:
+        if item["resolved"] is None:
+            kept_approvals.append(item)
+            continue
+        span = _clip(
+            Span(
+                item["requested"], item["resolved"], "human_wait",
+                f"approval {item['approval_id']}",
+            )
         )
-    spans = clipped
+        if span is not None:
+            kept_approvals.append({**item, "requested": span.start, "resolved": span.end})
+    approval_records = kept_approvals
+
+    spans = (
+        [item["span"] for item in provider_records]
+        + [item["span"] for item in tool_records]
+        + permission_spans
+        + [
+            Span(item["requested"], item["resolved"], "human_wait", f"approval {item['approval_id']}")
+            for item in approval_records
+            if item["resolved"] is not None
+        ]
+    )
 
     turn_ms = window[1] - window[0]
     totals = _attribute(spans, window)
@@ -388,40 +460,41 @@ def analyze(records: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
     containment_violation = 0.0
     unmatched = 0
     for item in resolved:
+        # Exact ids only: c1 must never match c10 by substring.
         match = next(
             (
-                (s.start, s.end)
-                for s in spans
-                if s.category == "tool_exec"
-                and (
-                    (item["call_id"] and item["call_id"] in s.label)
-                    or (item["approval_id"] and item["approval_id"] in s.label)
-                )
+                tool["span"]
+                for tool in tool_records
+                if (item["call_id"] and tool["call_id"] == item["call_id"])
+                or (item["approval_id"] and tool["approval_id"] == item["approval_id"])
             ),
             None,
         )
-        if match is None:
-            # Approval ids live in tool metadata, not in the span label; fall
-            # back to requiring full containment in any tool span.
-            candidates = [(s.start, s.end) for s in spans if s.category == "tool_exec"]
+        if match is None and not item["call_id"]:
+            # No id at all: containment is the only signal left, and it is
+            # reported as a heuristic rather than silently trusted.
             match = next(
                 (
-                    (start, end)
-                    for start, end in candidates
-                    if start <= item["requested"] and end >= item["resolved"]
+                    tool["span"]
+                    for tool in tool_records
+                    if tool["span"].start <= item["requested"]
+                    and tool["span"].end >= item["resolved"]
                 ),
                 None,
             )
-            if match is None:
-                unmatched += 1
-        outside = 0.0
-        if match is not None:
-            outside = max(0.0, match[0] - item["requested"]) + max(
-                0.0, item["resolved"] - match[1]
-            )
+            if match is not None:
+                warnings.append(
+                    f"approval {item['approval_id']} matched a tool call by containment only (no id)"
+                )
+        if match is None:
+            unmatched += 1
+            continue
+        outside = max(0.0, match.start - item["requested"]) + max(
+            0.0, item["resolved"] - match.end
+        )
         containment_violation = max(containment_violation, outside)
     if unmatched:
-        warnings.append(f"{unmatched} resolved approval(s) are not contained in any tool call span")
+        warnings.append(f"{unmatched} resolved approval(s) have no matching tool call span")
     if containment_violation > 0:
         warnings.append(
             f"approval wait extends {_round(containment_violation)} ms outside its tool call; "
