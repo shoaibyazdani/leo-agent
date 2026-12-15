@@ -7,7 +7,10 @@ resolved. These tests pin the measured shapes, not exact millisecond values.
 
 from __future__ import annotations
 
+import asyncio
 import json
+
+import pytest
 
 from scripts import bench_leo_tool_batches as bench
 from scripts import leo_turn_timing as timing
@@ -25,6 +28,7 @@ async def test_independent_reads_overlap_and_report_batches() -> None:
     assert record["span_source"] == "tool_timing"
     assert record["wall_span_ms"] < record["summed_tool_ms"]
     assert record["overlap_ms"] > 0
+    assert [call["outcome"] for call in record["calls"]] == ["ok"] * bench.READS_PER_ROUND
     assert record["timing_parser"]["consistent"]
     assert record["timing_parser"]["calls_per_round"] == [bench.READS_PER_ROUND]
 
@@ -39,6 +43,7 @@ async def test_dependency_waits_for_the_previous_round() -> None:
     assert record["batch_sizes"] == [1, 1]
     assert record["tool_rounds"] == 2
     assert record["overlap_ms"] <= 1.0
+    assert [call["outcome"] for call in record["calls"]] == ["ok", "ok"]
     assert record["timing_parser"]["calls_per_round"] == [1, 1]
 
 
@@ -53,6 +58,8 @@ async def test_cancellation_keeps_partial_results_and_unwinds() -> None:
     outcomes = {call["call_id"]: call["outcome"] for call in record["calls"]}
     assert outcomes == {"fast": "ok", "slow": "cancelled"}
     assert record["unexecuted_rows"] == 1
+    # No ghost task outlived the cancelled batch.
+    assert record["remaining_tasks"] == 0
     # A cancelled turn exposes no tool_timing; the benchmark falls back to the
     # measured call records and says so.
     assert record["span_source"] == "call_records"
@@ -63,9 +70,10 @@ async def test_permission_gated_mutations_keep_their_order() -> None:
     record = await bench.run_trial("permission_order", "ask", 10.0, 1)
 
     assert record["pass"]
-    # The real partition puts the safe read before both waiting mutations.
+    # The real partition puts the safe read before both waiting mutations,
+    # and that full order is what actually started.
     assert record["predicted_order"] == bench.GATED_ORDER
-    assert record["start_order"][0] == "read-safe"
+    assert record["start_order"] == bench.GATED_ORDER
     outcomes = {call["call_id"]: call["outcome"] for call in record["calls"]}
     assert outcomes == {
         "mutate-a": "approval_required",
@@ -74,6 +82,34 @@ async def test_permission_gated_mutations_keep_their_order() -> None:
     }
     # No approval was resolved or bypassed: the gated calls still waited.
     assert record["status"] == "completed"
+
+
+def test_parser_agreement_requires_observed_batches() -> None:
+    base = {
+        "parser_total": 100.0,
+        "turn_ms": 100.0,
+        "parser_tool_calls": 2,
+        "observed_calls": 2,
+        "batch_sizes": [2],
+    }
+
+    assert bench._parser_agrees(**base, parser_batches=[2])
+    # An absent batch list is missing evidence, never agreement.
+    assert not bench._parser_agrees(**base, parser_batches=None)
+    assert not bench._parser_agrees(**base, parser_batches=[1, 1])
+    assert not bench._parser_agrees(**{**base, "parser_total": 90.0}, parser_batches=[2])
+    assert not bench._parser_agrees(**{**base, "parser_tool_calls": 1}, parser_batches=[2])
+
+
+async def test_stream_mode_is_bounded_by_the_trial_timeout(monkeypatch) -> None:
+    async def hanging(app, conversation_id):
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(bench, "_stream_events", hanging)
+    monkeypatch.setattr(bench, "TRIAL_TIMEOUT", 0.2)
+
+    with pytest.raises(asyncio.TimeoutError):
+        await bench.run_trial("dependency", "stream", 5.0, 1)
 
 
 def test_trace_records_carry_timing_only() -> None:

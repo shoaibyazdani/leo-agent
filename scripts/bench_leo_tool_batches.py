@@ -112,6 +112,10 @@ def _isolated_runtime(root: Path) -> Iterator[None]:
     finally:
         if saved_db is not None:
             db.set_db_path(saved_db)
+        else:
+            # Match tests/conftest.py: there is no public "unset" call, and
+            # leaving the scratch path configured would outlive its directory.
+            db._db_path = None
         for key, value in previous.items():
             if value is None:
                 os.environ.pop(key, None)
@@ -401,10 +405,34 @@ def _row_not_executed(row: Any) -> bool:
     return metadata.get("not_executed") is True
 
 
+def _parser_agrees(
+    *,
+    parser_total: float,
+    turn_ms: float,
+    parser_tool_calls: int,
+    observed_calls: int,
+    parser_batches: list[int] | None,
+    batch_sizes: list[int],
+) -> bool:
+    """The #301 parser must agree on the total, the call count and the batches.
+
+    ``parser_batches`` being absent is not agreement: the parser reports it as
+    None when tool round numbers are missing, and that is exactly the case the
+    benchmark exists to rule out.
+    """
+    return (
+        abs(parser_total - turn_ms) <= 0.01
+        and parser_tool_calls == observed_calls
+        and parser_batches is not None
+        and parser_batches == batch_sizes
+    )
+
+
 def _verdict(record: dict[str, Any]) -> bool:
     if not record["timing_parser"]["consistent"]:
         return False
     outcomes = {call["call_id"]: call["outcome"] for call in record["calls"]}
+    all_ok = bool(outcomes) and all(outcome == "ok" for outcome in outcomes.values())
     scenario = record["scenario"]
     if scenario == "independent_reads":
         return (
@@ -412,6 +440,7 @@ def _verdict(record: dict[str, Any]) -> bool:
             and record["batch_sizes"] == [READS_PER_ROUND]
             and record["tool_rounds"] == 1
             and record["overlap_ms"] > 0
+            and all_ok
         )
     if scenario == "dependency":
         return (
@@ -419,6 +448,7 @@ def _verdict(record: dict[str, Any]) -> bool:
             and record["batch_sizes"] == [1, 1]
             and record["dependency_seen"] == [True]
             and record["overlap_ms"] <= 1.0
+            and all_ok
         )
     if scenario == "cancellation":
         return (
@@ -427,16 +457,26 @@ def _verdict(record: dict[str, Any]) -> bool:
             and "ok" in outcomes.values()
             and "cancelled" in outcomes.values()
             and record["unexecuted_rows"] == 1
+            and record["remaining_tasks"] == 0
         )
     if scenario == "permission_order":
         return (
             record["predicted_order"] == GATED_ORDER
-            and record["start_order"][:1] == GATED_ORDER[:1]
+            and record["start_order"] == GATED_ORDER
             and outcomes.get("read-safe") == "ok"
             and outcomes.get("mutate-a") == "approval_required"
             and outcomes.get("mutate-b") == "approval_required"
         )
     return False  # pragma: no cover - every scenario is covered above
+
+
+async def _stream_events(app: LeoApp, conversation_id: str) -> list[dict[str, Any]]:
+    """Drain ask_stream so the whole stream can be bounded by one timeout."""
+    return [
+        event async for event in app.ask_stream(
+            "benchmark turn", channel="bench", conversation_id=conversation_id
+        )
+    ]
 
 
 async def run_trial(scenario: str, mode: str, tool_ms: float, trial: int) -> dict[str, Any]:
@@ -453,7 +493,17 @@ async def run_trial(scenario: str, mode: str, tool_ms: float, trial: int) -> dic
                 _settings(wait_for_approval=scenario in _WAITS_FOR_APPROVAL),
                 announces_boot=False,
             )
-            await app.initialize()
+            try:
+                await app.initialize()
+            except BaseException:
+                # A failed initialize may still have opened SQLite workers.
+                try:
+                    await app.shutdown()
+                except Exception:  # noqa: BLE001 - keep the initialize error
+                    pass
+                finally:
+                    await db.close_pool()
+                raise
             state.app = app
             try:
                 script, behaviors = _PLANS[scenario](state)
@@ -510,13 +560,13 @@ async def run_trial(scenario: str, mode: str, tool_ms: float, trial: int) -> dic
                         status = response.get("status")
                         tool_timing = dict(response.get("tool_timing") or {})
                     else:
-                        events = [
-                            event async for event in app.ask_stream(
-                                "benchmark turn",
-                                channel="bench",
-                                conversation_id=state.conversation_id,
-                            )
-                        ]
+                        # Same bound as ask(): a hanging stream (a stuck
+                        # cancellation, an unyielding fake tool) must fail the
+                        # trial instead of hanging the benchmark.
+                        events = await asyncio.wait_for(
+                            _stream_events(app, state.conversation_id),
+                            timeout=TRIAL_TIMEOUT,
+                        )
                         finished = next(
                             (event for event in reversed(events)
                              if event.get("type") == "message.finished"),
@@ -533,6 +583,11 @@ async def run_trial(scenario: str, mode: str, tool_ms: float, trial: int) -> dic
                     turn_end = _epoch_ms()
                 if state.stop_task is not None:
                     await state.stop_task
+                # A stopped batch must leave no task running after the turn.
+                remaining_tasks = [
+                    task for task in asyncio.all_tasks()
+                    if task is not asyncio.current_task()
+                ]
                 rows = await db.fetchall(
                     "SELECT metadata FROM messages WHERE conversation_id=? AND role='tool'",
                     (state.conversation_id,),
@@ -578,6 +633,7 @@ async def run_trial(scenario: str, mode: str, tool_ms: float, trial: int) -> dic
                     "predicted_order": state.predicted_order,
                     "dependency_seen": list(state.dependency_seen),
                     "unwound": state.unwound.is_set(),
+                    "remaining_tasks": len(remaining_tasks),
                     "unexecuted_rows": sum(1 for row in rows if _row_not_executed(row)),
                     "timing_parser": {
                         "turn_ms": parser_report["turn_ms"],
@@ -588,13 +644,13 @@ async def run_trial(scenario: str, mode: str, tool_ms: float, trial: int) -> dic
                         "provider_rounds": parser_report["counts"]["provider_rounds"],
                         "tool_calls": parser_report["counts"]["tool_calls"],
                         "calls_per_round": parser_batches,
-                        "consistent": (
-                            abs(parser_total - parser_report["turn_ms"]) <= 0.01
-                            and parser_report["counts"]["tool_calls"] == len(calls)
-                            and (
-                                parser_batches is None
-                                or parser_batches == batch_sizes
-                            )
+                        "consistent": _parser_agrees(
+                            parser_total=parser_total,
+                            turn_ms=parser_report["turn_ms"],
+                            parser_tool_calls=parser_report["counts"]["tool_calls"],
+                            observed_calls=len(calls),
+                            parser_batches=parser_batches,
+                            batch_sizes=batch_sizes,
                         ),
                         "missing_evidence": parser_report["missing_evidence"],
                     },
