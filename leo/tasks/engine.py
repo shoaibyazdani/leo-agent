@@ -196,6 +196,23 @@ def _checkpoint_payload(entry: Mapping[str, Any]) -> Mapping[str, Any]:
     return state if isinstance(state, Mapping) else {}
 
 
+def _delivery_acknowledged(task: TaskRecord) -> bool:
+    """True only for a persisted delivery receipt, never a target declaration."""
+    for key in _REPLAY_MARKER_KEYS:
+        value = task.metadata.get(key)
+        if isinstance(value, Mapping):
+            if "status" in value or "at" in value:
+                return True
+            if any(
+                isinstance(item, Mapping) and ("status" in item or "at" in item)
+                for item in value.values()
+            ):
+                return True
+        elif key in ("notified", "delivery_status", "notify_status") and value not in _EMPTY_VALUES:
+            return True
+    return False
+
+
 def _interruption_outcome(task: TaskRecord) -> tuple[str, list[str]]:
     """Classify what a stranded task may already have done in the outside world.
 
@@ -212,10 +229,13 @@ def _interruption_outcome(task: TaskRecord) -> tuple[str, list[str]]:
     signals = _replay_signals(task)
     if task.evidence or task.result is not None:
         return "acknowledged", signals
-    if any(task.metadata.get(key) for key in _REPLAY_MARKER_KEYS):
+    if _delivery_acknowledged(task):
         return "acknowledged", signals
     if any(
-        any(key in _checkpoint_payload(entry) for key in _ACKNOWLEDGEMENT_KEYS)
+        any(
+            _checkpoint_payload(entry).get(key) not in _EMPTY_VALUES
+            for key in _ACKNOWLEDGEMENT_KEYS
+        )
         for entry in task.checkpoints
     ):
         return "acknowledged", signals
@@ -1235,13 +1255,23 @@ class DurableTaskEngine:
                 if not attempt_task.status.terminal:
                     await self.transition(task_id, TaskStatus.CANCELLED, note="cancellation requested before run")
                 break
-            try:
-                attempt_task = await self._record_dispatch_attempt(attempt_task)
-            except TaskConflictError:
-                # Another writer (cancellation, operator) changed the row between
-                # the read and the marker. Reload and re-check rather than invoke
-                # a worker on a stale decision.
-                continue
+            marked = False
+            for _ in range(3):
+                try:
+                    attempt_task = await self._record_dispatch_attempt(attempt_task)
+                    marked = True
+                    break
+                except TaskConflictError:
+                    # Another writer (cancellation, operator) changed the row.
+                    # Reload and re-check instead of invoking a worker on a stale
+                    # decision; the retries are bounded so contention cannot spin.
+                    attempt_task = await self._load(task_id)
+                    if attempt_task.status.terminal or attempt_task.cancellation_requested:
+                        break
+            if not marked:
+                # Never invoke a worker whose attempt could not be recorded
+                # durably: recovery would have no way to know it ran.
+                return await self.get(task_id)  # type: ignore[return-value]
             try:
                 call = _call_worker(worker, attempt_task, self, context)
                 returned = await asyncio.wait_for(call, timeout=timeout)

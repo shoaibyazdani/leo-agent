@@ -38,7 +38,7 @@ from leo import db
 from leo.config import Settings
 from leo.contracts import TaskStatus, utcnow
 from leo.events import EventBus
-from leo.tasks import DurableTaskEngine
+from leo.tasks import DurableTaskEngine, TaskConflictError
 
 
 class ProcessCrash(BaseException):
@@ -176,6 +176,7 @@ async def test_crash_before_dispatch_restarts_twice_run_the_action_once(env):
     # runs exactly once. Second restart: nothing left to recover or dispatch.
     assert [item.id for item in runs[0].recovered] == [task.id]
     assert runs[0].recovered[0].status is TaskStatus.READY
+    assert "pending" in runs[0].recovered[0].metadata["recovery_reason"]
     assert [item.id for item in runs[0].dispatched] == [task.id]
     assert runs[1].recovered == [] and runs[1].dispatched == []
 
@@ -216,6 +217,73 @@ async def test_crash_before_dispatch_with_idempotency_key_pauses_instead_of_repl
     assert stored.status is TaskStatus.BLOCKED
     assert stored.metadata["idempotency_key"] == "ext-invoice-1"
     assert stored.completed_at is None
+
+
+# ----------------------------------------------------------------------
+# The durable attempt marker is written under contention, never skipped
+# ----------------------------------------------------------------------
+async def test_marker_conflict_reloads_then_records_the_attempt(env, monkeypatch):
+    invocations: list[str] = []
+    task = await env.engine.create("retried marker", owner_agent="sender")
+    real = env.engine._record_dispatch_attempt
+    conflicts = [1]
+
+    async def once_conflicted(current):
+        if conflicts[0]:
+            conflicts[0] -= 1
+            raise TaskConflictError("simulated concurrent writer")
+        return await real(current)
+
+    async def worker(task_record, engine):
+        invocations.append(task_record.id)
+
+    monkeypatch.setattr(env.engine, "_record_dispatch_attempt", once_conflicted)
+    env.engine.register_worker("sender", worker)
+
+    await env.engine.dispatch_ready()
+
+    assert invocations == [task.id], "one conflict must be retried, not dropped"
+    stored = await env.engine.get(task.id)
+    assert stored.metadata["dispatch_attempts"] == 1
+
+
+async def test_persistent_marker_conflict_never_runs_an_unrecorded_worker(env, monkeypatch):
+    invocations: list[str] = []
+    task = await env.engine.create("contended send", owner_agent="sender")
+
+    async def conflicting(task_record):
+        raise TaskConflictError("simulated concurrent writer")
+
+    async def worker(task_record, engine):
+        invocations.append(task_record.id)
+
+    monkeypatch.setattr(env.engine, "_record_dispatch_attempt", conflicting)
+    env.engine.register_worker("sender", worker)
+
+    dispatched = await env.engine.dispatch_ready()
+
+    assert invocations == [], "a worker must not run without a durable attempt marker"
+    assert [item.id for item in dispatched] == [task.id]
+    stored = await env.engine.get(task.id)
+    assert stored.status is TaskStatus.RUNNING, "the claim stays for the watchdog, never faked"
+    assert "dispatch_attempt" not in stored.metadata
+
+
+async def test_declarations_and_empty_acks_are_uncertain_not_acknowledged(env):
+    declared = await env.engine.create(
+        "notify ops", owner_agent="sender", metadata={"delivery": "telegram"}
+    )
+    await env.engine._claim(declared.id, "dispatch", owner="dispatch")
+    empty_ack = await env.engine.create("empty ack", owner_agent="sender")
+    await env.engine.checkpoint(empty_ack.id, {"receipt": None})
+    await env.engine._claim(empty_ack.id, "dispatch", owner="dispatch")
+
+    restarted = DurableTaskEngine(env.settings, EventBus())
+    by_id = {item.id: item for item in await restarted.recover_interrupted()}
+
+    for task_id in (declared.id, empty_ack.id):
+        assert by_id[task_id].status is TaskStatus.BLOCKED
+        assert "uncertain" in by_id[task_id].metadata["recovery_reason"]
 
 
 # ----------------------------------------------------------------------
