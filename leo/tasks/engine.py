@@ -50,6 +50,17 @@ _REJECTED_STATUSES = frozenset({"rejected", "invalid", "failed", "contradictory"
 _REPLAY_MARKER_KEYS = ("delivery", "delivery_status", "notified", "notify_status", "task.delivery")
 _TARGET_KEYS = ("notify_targets", "notify", "delivery_targets", "delivery_target", "delivery")
 
+#: Metadata recording that a worker invocation started. It is written before
+#: the worker can cause an external effect, so a later crash leaves an outcome
+#: nobody can vouch for (neither completed nor known-not-to-have-happened).
+_ATTEMPT_COUNT_KEY = "dispatch_attempts"
+_ATTEMPT_STARTED_KEY = "dispatch_attempt_started_at"
+#: Checkpoint state keys that acknowledge an external outcome (a receipt).
+_ACKNOWLEDGEMENT_KEYS = (
+    "receipt", "ack", "acknowledged", "message_id", "external_id",
+    "response_id", "transaction_id",
+)
+
 # Legal state transitions. Terminal states are absorbing: a failed or cancelled
 # task must be re-created (with a new idempotency key) to run again.
 ALLOWED_TRANSITIONS: dict[TaskStatus, frozenset[TaskStatus]] = {
@@ -169,10 +180,48 @@ def _replay_signals(task: TaskRecord) -> list[str]:
         signals.append("evidence")
     if task.result is not None:
         signals.append("result")
+    if task.metadata.get(_ATTEMPT_STARTED_KEY):
+        signals.append("dispatch_attempt")
     for key in _REPLAY_MARKER_KEYS:
         if task.metadata.get(key) is not None:
             signals.append(key)
     return signals
+
+
+def _checkpoint_payload(entry: Mapping[str, Any]) -> Mapping[str, Any]:
+    """Checkpoint state as a mapping (table rows hold dicts, legacy rows JSON)."""
+    state = entry.get("state")
+    if isinstance(state, str):
+        state = _loads(state, {})
+    return state if isinstance(state, Mapping) else {}
+
+
+def _interruption_outcome(task: TaskRecord) -> tuple[str, list[str]]:
+    """Classify what a stranded task may already have done in the outside world.
+
+    ``pending``       no durable sign that the external action was attempted;
+    ``uncertain``     an attempt was started (or intent recorded) but no
+                      acknowledgement of its outcome exists;
+    ``acknowledged``  a durable receipt, evidence or result exists, so a replay
+                      would duplicate an action that may already have finished.
+
+    Only ``pending`` is safe to reschedule automatically. The classification
+    never declares an action successful -- it only refuses to repeat one that
+    might have been.
+    """
+    signals = _replay_signals(task)
+    if task.evidence or task.result is not None:
+        return "acknowledged", signals
+    if any(task.metadata.get(key) for key in _REPLAY_MARKER_KEYS):
+        return "acknowledged", signals
+    if any(
+        any(key in _checkpoint_payload(entry) for key in _ACKNOWLEDGEMENT_KEYS)
+        for entry in task.checkpoints
+    ):
+        return "acknowledged", signals
+    if signals:
+        return "uncertain", signals
+    return "pending", signals
 
 
 def _add_targets(value: Any, out: dict[str, Any]) -> None:
@@ -1148,6 +1197,25 @@ class DurableTaskEngine:
         finally:
             self._active_claims.pop(task_id, None)
 
+    async def _record_dispatch_attempt(self, task: TaskRecord) -> TaskRecord:
+        """Durably record dispatch intent before the worker can cause an effect.
+
+        This is the boundary between a ``pending`` action (only a claim exists,
+        so rescheduling is safe) and an ``uncertain`` one: once this marker is
+        written, a crash leaves an outcome nobody can vouch for, and recovery
+        pauses the task instead of repeating a possibly completed
+        non-idempotent action.
+        """
+        try:
+            attempt = int(task.metadata.get(_ATTEMPT_COUNT_KEY) or 0) + 1
+        except (TypeError, ValueError):
+            attempt = 1
+        task.metadata[_ATTEMPT_COUNT_KEY] = attempt
+        task.metadata[_ATTEMPT_STARTED_KEY] = utcnow()
+        _history(task, "dispatch_attempt", attempt=attempt, note="worker invocation started")
+        await self._save(task)
+        return task
+
     async def _execute_claimed(
         self,
         task_id: str,
@@ -1167,6 +1235,13 @@ class DurableTaskEngine:
                 if not attempt_task.status.terminal:
                     await self.transition(task_id, TaskStatus.CANCELLED, note="cancellation requested before run")
                 break
+            try:
+                attempt_task = await self._record_dispatch_attempt(attempt_task)
+            except TaskConflictError:
+                # Another writer (cancellation, operator) changed the row between
+                # the read and the marker. Reload and re-check rather than invoke
+                # a worker on a stale decision.
+                continue
             try:
                 call = _call_worker(worker, attempt_task, self, context)
                 returned = await asyncio.wait_for(call, timeout=timeout)
@@ -1692,22 +1767,25 @@ class DurableTaskEngine:
         for row in rows:
             task = await self._reconcile(_row_to_task(row))
             previous = task.status.value
-            signals = _replay_signals(task)
+            outcome, signals = _interruption_outcome(task)
             if task.cancellation_requested or task.status is TaskStatus.CANCELLED:
                 target = TaskStatus.CANCELLED
                 reason = (
                     "cancellation requested; replay signals: "
                     + (", ".join(signals) if signals else "none")
                 )
-            elif signals:
-                target = TaskStatus.BLOCKED
+            elif outcome == "pending":
+                target = TaskStatus.READY
                 reason = (
-                    f"recovered after interruption: {', '.join(signals)} present; "
-                    "verify side effects before replaying"
+                    "recovered after interruption: pending external action "
+                    "(no recorded side effects), safe to reschedule"
                 )
             else:
-                target = TaskStatus.READY
-                reason = "recovered after interruption: no recorded side effects, safe to reschedule"
+                target = TaskStatus.BLOCKED
+                reason = (
+                    f"recovered after interruption: {outcome} external action "
+                    f"({', '.join(signals)}); verify side effects before replaying"
+                )
             if target is TaskStatus.CANCELLED:
                 self._settle_cancelled(task, reason)
             else:
