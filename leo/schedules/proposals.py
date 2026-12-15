@@ -382,6 +382,9 @@ def _prompt_diff_excerpt(old: str, new: str) -> str:
     """
     old_text = " ".join(str(old or "").split())
     new_text = " ".join(str(new or "").split())
+    if old_text == new_text:
+        # Whitespace-only edit: excerpts would be identical; say so plainly.
+        return f"prompt: {_prompt_preview(old)} (whitespace-only change)"
     prefix = 0
     limit = min(len(old_text), len(new_text))
     while prefix < limit and old_text[prefix] == new_text[prefix]:

@@ -356,6 +356,9 @@ class ApprovalNotifier:
             "",
             _friendly_what(payload, include_reason=False),
         ]
+        preview = " ".join(str(payload.get("content_preview") or "").split())[:300]
+        if preview:
+            lines += ["", f"Note: {preview}"]
         if reason:
             lines += ["", f"Why: {reason}"]
         lines.append(command_risk_line(risk))

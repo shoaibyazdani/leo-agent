@@ -823,6 +823,7 @@ class PermissionManagerImpl:
                 resource=row["resource"],
                 risk=str(row["risk"]),
                 command=str(details.get("command_preview") or ""),
+                content_preview=str(details.get("content_preview") or "")[:300],
                 risk_reason=str(details.get("risk_reason") or ""),
                 origin_channel=str(details.get("origin_channel") or details.get("origin") or ""),
                 origin_target=str(details.get("origin_target") or ""),
