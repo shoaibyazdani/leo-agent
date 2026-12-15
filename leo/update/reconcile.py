@@ -25,7 +25,10 @@ Rules (all fail-closed):
 * Sidecars, hard links (``nlink > 1``), symlinks, staging leftovers, arbitrary
   names and files whose marker no longer matches are preserved, never proposed
   for removal. A changed identity invalidates the whole preview instead of
-  producing a plan from stale evidence.
+  producing a plan from stale evidence. Every name is judged on its own:
+  sharing an inode with an already-seen name never skips the identity check,
+  because a marker identity embeds the file name. The reported inventory is
+  what counts an inode once.
 * The current rollback is protected and counts once toward ``keep``, exactly
   like :func:`leo.update.snapshot._prune`'s ``current`` argument.
 * Ties on the proven timestamp are ordered by numeric collision suffix
@@ -93,7 +96,12 @@ class SnapshotCandidate:
 
 @dataclass(frozen=True)
 class PreservedFile:
-    """A file the preview never proposes to remove, and why."""
+    """A file the preview never proposes to remove, and why.
+
+    One entry per directory name: two hard links to one inode are still two
+    names with their own identities. ``size`` is per entry; the preview's
+    ``inventory`` is the authoritative one-inode-once byte accounting.
+    """
 
     path: Path
     reason: str  # staging | linked | sidecar | marker | changed | legacy | unknown
@@ -174,7 +182,6 @@ def preview_snapshot_reconciliation(
     invalid: list[str] = []
     changed: list[str] = []
     present: set[str] = set()
-    seen: set[tuple[int, int]] = set()
 
     def preserve(path: Path, reason: str, size: int) -> None:
         preserved.append(PreservedFile(path=path, reason=reason, size=size))
@@ -209,9 +216,10 @@ def preview_snapshot_reconciliation(
                 )
                 continue
             key = (int(info.st_dev), int(info.st_ino))
-            if key in seen:
-                continue
-            seen.add(key)
+            # No inode dedupe here: a marker identity includes the file name,
+            # so every name must be judged against its own marker even when a
+            # twin name shared the inode first. Byte accounting stays
+            # one-inode-once in the inventory, not in this per-name report.
             size = int(info.st_size)
             if staged:
                 preserve(path, "staging", size)

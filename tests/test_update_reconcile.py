@@ -12,6 +12,8 @@ import os
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+import pytest
+
 from leo.update import reconcile, snapshot
 
 MOMENT = datetime(2026, 12, 15, 12, 0, 0, tzinfo=timezone.utc)
@@ -207,6 +209,26 @@ def test_changed_identity_behind_hard_link_still_invalidates(tmp_path):
     assert [item.reason for item in preview.preserved if item.name == copy.name] == ["changed"]
 
 
+@pytest.mark.parametrize("twin", ["0-manual.db", "20261214T120000Z_abcdef0.db"])
+def test_changed_identity_behind_hard_link_invalidates_when_twin_sorts_first(
+    tmp_path, twin,
+):
+    directory = _directory(tmp_path)
+    copy = _copy(directory, 0, "abcdef0")
+    os.link(copy, directory / twin)  # both twins sort before the snapshot name
+    copy.write_bytes(b"replaced after the marker was written")
+
+    preview = reconcile.preview_snapshot_reconciliation(_home(tmp_path), keep=5)
+
+    assert not preview.ok
+    assert "changed snapshot identity" in preview.reason
+    assert copy.name in preview.reason
+    assert preview.survivors == () and preview.proposed_removals == ()
+    # The snapshot name is judged against its own marker, not skipped
+    # because its inode was already reported under the twin name.
+    assert [item.reason for item in preview.preserved if item.name == copy.name] == ["changed"]
+
+
 def test_manual_linked_unknown_and_sidecar_files_are_preserved(tmp_path):
     directory = _directory(tmp_path)
     manual = directory / "manual-backup.db"
@@ -236,10 +258,10 @@ def test_manual_linked_unknown_and_sidecar_files_are_preserved(tmp_path):
     assert reasons[with_sidecar.name] == "sidecar"
     assert reasons[symlink.name] == "linked"
     assert reasons[orphan_marker.name] == "marker"
-    # The hard-linked pair shares bytes: exactly one name is reported and
-    # neither is ever proposed for removal.
+    # The hard-linked names share bytes but are reported per name; neither
+    # is ever proposed for removal.
     linked_names = {item.name for item in preview.preserved if item.reason == "linked"}
-    assert linked_names & {linked.name, linked_twin.name}
+    assert {linked.name, linked_twin.name} <= linked_names
     assert not ({linked.name, linked_twin.name} & _proposed(preview))
     assert _proposed(preview) == {target.name}
 
