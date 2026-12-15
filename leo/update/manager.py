@@ -39,8 +39,8 @@ from .guard import (
 )
 from .lock import LockHeld, UpdateLock, lock_path
 from .receipt import ReceiptStore, utcnow
-from .snapshot import KEEP_DEFAULT, snapshot_database
-from . import verify
+from .snapshot import KEEP_DEFAULT, inventory_snapshot_dir, snapshot_database
+from . import space, verify
 
 # Receipt step names, kept stable so status/history and the standalone
 # supervisor describe the same pipeline.
@@ -104,18 +104,18 @@ def _install_deps_default(root: Path) -> tuple[bool, str]:
     return False, " | ".join(tail)[:500]
 
 
-def _rebuild_desktop(root: Path, changed: tuple[str, ...]) -> None:
-    """Refresh a previously built desktop renderer when its sources change."""
+def _desktop_commands(root: Path, changed: tuple[str, ...]) -> list[list[str]] | None:
+    """npm commands a changed renderer needs, or None when no rebuild runs.
+
+    One predicate for both the rebuild itself and the space budget: a plan
+    that guessed differently from the build would be worse than no plan.
+    """
     renderer = root / "leo/interfaces/desktop"
     if not (renderer / "assets/app/main.js").is_file():
-        return
+        return None
     if not any(path.startswith("leo/interfaces/desktop/") or
                path == "leo/interfaces/static/ui/updates.js" for path in changed):
-        return
-    stage("desktop")
-    npm = shutil.which("npm")
-    if not npm:
-        raise FileNotFoundError("npm is required to rebuild the desktop UI")
+        return None
     commands = [["run", "build"]]
     if not (renderer / "node_modules").is_dir() or any(
         path in changed for path in (
@@ -123,10 +123,56 @@ def _rebuild_desktop(root: Path, changed: tuple[str, ...]) -> None:
         )
     ):
         commands.insert(0, ["ci", "--no-audit", "--no-fund"])
+    return commands
+
+
+def _rebuild_desktop(root: Path, changed: tuple[str, ...]) -> None:
+    """Refresh a previously built desktop renderer when its sources change."""
+    commands = _desktop_commands(root, changed)
+    if commands is None:
+        return
+    renderer = root / "leo/interfaces/desktop"
+    stage("desktop")
+    npm = shutil.which("npm")
+    if not npm:
+        raise FileNotFoundError("npm is required to rebuild the desktop UI")
     for args in commands:
         subprocess.run(
             [npm, *args], cwd=renderer, capture_output=True, timeout=900, check=True,
         )
+
+
+def _uv_cache_dir() -> Path | None:
+    """Where uv downloads distributions: it may not be the install's volume."""
+    explicit = os.environ.get("UV_CACHE_DIR")
+    if explicit:
+        return Path(explicit)
+    xdg = os.environ.get("XDG_CACHE_HOME")
+    return (Path(xdg) if xdg else Path.home() / ".cache") / "uv"
+
+
+def _npm_cache_dir() -> Path | None:
+    """Where npm keeps its download cache (usually the operator's home)."""
+    explicit = os.environ.get("npm_config_cache")
+    return Path(explicit) if explicit else Path.home() / ".npm"
+
+
+def _cache_writes(
+    cache: Path | None, root: Path, purpose: str, amount: int,
+) -> list[tuple[Path, str, int]]:
+    """Charge a package-cache allowance to its own volume when it differs.
+
+    uv and npm download outside the checkout. When the cache shares the
+    checkout's filesystem the install allowance already covers the combined
+    writes (a documented approximation); on a different volume the cache
+    needs its own headroom or a download can fill that disk while the
+    checkout still looks free.
+    """
+    if cache is None or amount <= 0:
+        return []
+    if space.filesystem_id(cache) == space.filesystem_id(root):
+        return []
+    return [(Path(cache), purpose, int(amount))]
 
 
 def _terminate(pid: int | None) -> None:
@@ -475,6 +521,69 @@ class UpdateManager:
                  **({"switched_from": switched_from} if switched_from else {})},
             )
 
+        # -- space headroom --------------------------------------------------
+        # The earliest point where both the volume set and the work are known:
+        # the lock is held, the target is resolved, and nothing has been
+        # parked, staged or merged yet. A checkout/database/venv write that
+        # fills a disk mid-update is far worse than a refusal here.
+        db_path = self.deps.db_path() if self.deps.db_path else None
+        measurable = db_path is not None and space.database_footprint(db_path) is not None
+        extra_writes: list[tuple[Path, str, int]] = []
+        desktop = _desktop_commands(root, target.changed_files)
+        if desktop:
+            desktop_bytes = (
+                space.DESKTOP_CI_ALLOWANCE_BYTES if desktop[0][0] == "ci"
+                else space.DESKTOP_BUILD_ALLOWANCE_BYTES
+            )
+            extra_writes.append((root, "desktop rebuild (allowance)", desktop_bytes))
+            if desktop[0][0] == "ci":
+                extra_writes.extend(_cache_writes(
+                    _npm_cache_dir(), root, "desktop cache (allowance)", desktop_bytes,
+                ))
+        if target.deps_moved:
+            extra_writes.extend(_cache_writes(
+                _uv_cache_dir(), root, "dependency cache (allowance)",
+                space.DEPS_ALLOWANCE_BYTES,
+            ))
+        # A configured but missing/unreadable database is the snapshot layer's
+        # refusal to make (its own precise reason and receipt); this plan still
+        # covers the checkout/stash/park/deps writes that precede that refusal.
+        if measurable or no_snapshot:
+            plan = space.plan_update_space(
+                root=root, home=home, db_path=db_path,
+                snapshot=not no_snapshot, compress=snapshot_compress,
+                git=self.deps.git, target_ref=target.target,
+                tracked_changes=target.tracked_changes,
+                untracked_collisions=target.untracked_collisions,
+                deps_moved=target.deps_moved, extra_writes=extra_writes,
+            )
+        else:
+            plan = space.plan_update_space(
+                root=root, home=home, db_path=None,
+                snapshot=False, compress=snapshot_compress,
+                git=self.deps.git, target_ref=target.target,
+                tracked_changes=target.tracked_changes,
+                untracked_collisions=target.untracked_collisions,
+                deps_moved=target.deps_moved, extra_writes=extra_writes,
+            )
+        if not plan.ok:
+            if parked:
+                where = parked.get("stash") or parked.get("parked_dir") or "park directory"
+                remedy = (
+                    f"Your local work was parked first ({where}); restore it "
+                    "after freeing space."
+                )
+            else:
+                remedy = "Nothing was changed; free space and retry."
+            return UpdateReport(
+                False, False,
+                f"Update refused: not enough disk headroom. {plan.reason()}. {remedy}",
+                {**target.as_data(), "updated": False,
+                 **({"parked": parked} if parked else {}),
+                 "space": {**plan.as_dict(),
+                           "snapshots": inventory_snapshot_dir(home).as_dict()}},
+            )
+
         if stash and not parked and (target.tracked_changes or target.untracked_collisions):
             parked = self._park_local_changes(root, home, target, now)
             if parked.get("error"):
@@ -519,6 +628,12 @@ class UpdateManager:
             base["parked"] = parked
         if switched_from:
             base["switched_from"] = switched_from
+        space_data = {
+            **plan.as_dict(),
+            "snapshots": inventory_snapshot_dir(home).as_dict(),
+        }
+        base["space"] = space_data
+        receipt.update(space=space_data)
 
         # -- snapshot --------------------------------------------------------
         snapshot_path: Path | None = None
@@ -560,6 +675,19 @@ class UpdateManager:
             first = out.splitlines()[0] if out else "history diverged"
             receipt.step("merge", "failed", first, now=now)
             receipt.finish("failed", now=now)
+            lowered = out.lower()
+            if "no space left" in lowered or "disk quota exceeded" in lowered:
+                if snapshot_path:
+                    kept = f"The database snapshot {snapshot_path.name} is intact and "
+                else:
+                    kept = "No database snapshot was taken, and "
+                return UpdateReport(
+                    False, False,
+                    f"Update stopped: the disk filled while writing the new checkout "
+                    f"({first}). {kept}LEO was NOT restarted. Free space, inspect "
+                    f"'git status' in {root}, then retry or reset manually.",
+                    base,
+                )
             return UpdateReport(
                 False, False,
                 f"Update stopped: {target.label} cannot be fast-forwarded ({first}). "
@@ -623,10 +751,18 @@ class UpdateManager:
         except (OSError, subprocess.SubprocessError) as exc:
             receipt.step("deps", "failed", f"Desktop build failed: {exc}", now=now)
             receipt.finish("failed", now=now, deps_ok=False)
-            return UpdateReport(
-                False, True,
+            detail = f"{getattr(exc, 'stderr', '') or ''} {exc}".lower()
+            exhausted = space.is_disk_full(exc) or "no space left" in detail
+            message = (
+                "Code updated, but the desktop build ran out of disk space. Free space, "
+                "then run npm ci and npm run build in leo/interfaces/desktop before "
+                "restarting LEO."
+                if exhausted else
                 "Code updated, but the desktop build failed. Run npm ci and npm run build "
-                "in leo/interfaces/desktop before restarting LEO.",
+                "in leo/interfaces/desktop before restarting LEO."
+            )
+            return UpdateReport(
+                False, True, message,
                 {**base, "updated": True, "deps_ok": False, "restarted": False},
             )
         base["deps_ok"] = deps_ok

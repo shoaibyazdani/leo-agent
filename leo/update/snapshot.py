@@ -14,7 +14,6 @@ privacy problem.
 
 from __future__ import annotations
 
-import errno
 import gzip
 import hashlib
 import logging
@@ -22,13 +21,16 @@ import os
 import re
 import shutil
 import sqlite3
+import stat
 import tempfile
 import zlib
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
+from typing import Any
 
+from . import space
 from .receipt import utc_stamp
 
 _log = logging.getLogger("leo.update.snapshot")
@@ -43,6 +45,57 @@ class SnapshotResult:
     size: int = 0
     reason: str = ""
     pruned: int = 0
+    # The budget that was judged, when the space check ran: an operator should
+    # see needed/available/shortfall instead of only "not enough space".
+    space: dict[str, Any] | None = None
+
+
+@dataclass(frozen=True)
+class SnapshotInventory:
+    """Bytes in the snapshot directory, one inode counted once.
+
+    Categories are exclusive for each inode: a ``.leo-owner`` marker belongs
+    to its snapshot's category, a SQLite sidecar is its own sidecar category
+    while its base snapshot is classified separately, and anything under a
+    staging directory is staging. Hard links (the staging file and its
+    published name, a marker and its published name) share one inode and are
+    therefore counted once.
+    """
+
+    managed_bytes: int = 0
+    legacy_bytes: int = 0
+    unknown_bytes: int = 0
+    staging_bytes: int = 0
+    sidecar_bytes: int = 0
+    managed_files: int = 0
+    legacy_files: int = 0
+    unknown_files: int = 0
+    staging_files: int = 0
+    sidecar_files: int = 0
+    error: str | None = None
+
+    @property
+    def total_bytes(self) -> int:
+        return (
+            self.managed_bytes + self.legacy_bytes + self.unknown_bytes
+            + self.staging_bytes + self.sidecar_bytes
+        )
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "managed_bytes": self.managed_bytes,
+            "legacy_bytes": self.legacy_bytes,
+            "unknown_bytes": self.unknown_bytes,
+            "staging_bytes": self.staging_bytes,
+            "sidecar_bytes": self.sidecar_bytes,
+            "managed_files": self.managed_files,
+            "legacy_files": self.legacy_files,
+            "unknown_files": self.unknown_files,
+            "staging_files": self.staging_files,
+            "sidecar_files": self.sidecar_files,
+            "total_bytes": self.total_bytes,
+            "error": self.error,
+        }
 
 
 def snapshot_dir(home: Path) -> Path:
@@ -80,18 +133,24 @@ def snapshot_database(
     directory = snapshot_dir(home)
     try:
         directory.mkdir(parents=True, exist_ok=True)
-        free = shutil.disk_usage(directory).free
-        raw_bytes = source_path.stat().st_size
-        if free < raw_bytes:
-            return SnapshotResult(False, reason=(
-                f"Insufficient snapshot space: {free} bytes free, raw database is "
-                f"{raw_bytes} bytes" + (" plus temporary gzip space" if compress else "")
-            ))
     except OSError as exc:
         return SnapshotResult(False, reason=f"cannot create {directory}: {exc}")
 
+    # Budget before staging: a complete database copy, the worst-case archive
+    # when compression is on, the owner marker and the documented reserve.
+    # Existing snapshots are not credited - pruning happens after a success.
+    plan = space.plan_snapshot_space(db_path=source_path, home=Path(home), compress=compress)
+    if not plan.ok:
+        return SnapshotResult(
+            False,
+            reason=f"Insufficient snapshot space: {plan.reason()}. Nothing was copied.",
+            space=plan.as_dict(),
+        )
+
     try:
-        with tempfile.TemporaryDirectory(dir=directory) as staging:
+        with tempfile.TemporaryDirectory(
+            prefix=space.STAGING_PREFIX, dir=directory,
+        ) as staging:
             raw = Path(staging) / "snapshot.db"
             with closing(sqlite3.connect(f"{source_path.resolve().as_uri()}?mode=ro", uri=True,
                                          timeout=30)) as source, closing(sqlite3.connect(raw)) as dest:
@@ -124,10 +183,18 @@ def snapshot_database(
             marker.write_text(_identity(target), encoding="ascii")
             _publish(marker, _marker(target))
     except (sqlite3.Error, OSError, EOFError, zlib.error, ValueError) as exc:
-        if (getattr(exc, "errno", None) == errno.ENOSPC or
-                getattr(exc, "sqlite_errorcode", None) == sqlite3.SQLITE_FULL):
+        if _disk_full(exc):
             need = "raw database and gzip archive simultaneously" if compress else "raw database"
-            return SnapshotResult(False, reason=f"Insufficient disk space for {need}. No pruning performed.")
+            return SnapshotResult(
+                False,
+                reason=(
+                    f"Insufficient disk space for {need} while staging the copy: "
+                    "the pre-copy check passed but the filesystem filled up. "
+                    "No pruning was performed; previously published snapshots "
+                    "are intact."
+                ),
+                space=plan.as_dict(),
+            )
         return SnapshotResult(False, reason=f"snapshot failed: {exc}")
 
     pruned = _prune(directory, max(1, int(keep)), target)
@@ -179,6 +246,84 @@ def _sidecars(path: Path) -> bool:
     return any(Path(str(path) + ext).exists() for ext in ("-wal", "-shm", "-journal"))
 
 
+def _disk_full(exc: BaseException) -> bool:
+    """True when an error means the filesystem (or a quota) is exhausted."""
+    return space.is_disk_full(exc)
+
+
+def _inventory_kind(path: Path, *, staged: bool) -> str:
+    """Exclusive category for one regular file in the snapshot directory."""
+    if staged:
+        return "staging"
+    name = path.name
+    if name.endswith(("-wal", "-shm", "-journal")):
+        return "sidecar"
+    if name.endswith(".leo-owner"):
+        base = path.with_name(name[: -len(".leo-owner")])
+        if _AUTO.fullmatch(base.name):
+            return "managed" if _managed(base) else "legacy"
+        return "unknown"
+    if _AUTO.fullmatch(name):
+        return "managed" if _managed(path) else "legacy"
+    return "unknown"
+
+
+def inventory_snapshot_dir(home: Path) -> SnapshotInventory:
+    """Byte accounting of the snapshot directory without following links.
+
+    Durable names are classified before staging names, and every inode is
+    counted once: a staging file hard-linked to its published name (or a
+    marker linked to its snapshot's marker) must not be reported twice.
+    """
+    directory = snapshot_dir(home)
+    durable: list[Path] = []
+    staging: list[Path] = []
+    errors: list[str] = []
+
+    def on_error(exc: OSError) -> None:
+        errors.append(str(exc))
+
+    for dirpath, _dirnames, filenames in os.walk(directory, onerror=on_error):
+        base = Path(dirpath)
+        try:
+            relative = base.relative_to(directory)
+        except ValueError:
+            relative = Path()
+        staged = bool(relative.parts) and relative.parts[0].startswith(space.STAGING_PREFIX)
+        for filename in filenames:
+            (staging if staged else durable).append(base / filename)
+
+    sizes = {kind: 0 for kind in ("managed", "legacy", "unknown", "staging", "sidecar")}
+    counts = dict(sizes)
+    seen: set[tuple[int, int]] = set()
+    for path, staged in [(path, False) for path in durable] + [(path, True) for path in staging]:
+        try:
+            info = os.lstat(path)
+        except OSError:
+            continue
+        if not stat.S_ISREG(info.st_mode):
+            continue
+        key = (int(info.st_dev), int(info.st_ino))
+        if key in seen:
+            continue
+        seen.add(key)
+        kind = _inventory_kind(path, staged=staged)
+        # A marker is bookkeeping for its snapshot: its bytes belong to the
+        # category, but counting it as another snapshot file would mislead.
+        if not path.name.endswith(".leo-owner"):
+            counts[kind] += 1
+        sizes[kind] += int(info.st_size)
+
+    return SnapshotInventory(
+        managed_bytes=sizes["managed"], legacy_bytes=sizes["legacy"],
+        unknown_bytes=sizes["unknown"], staging_bytes=sizes["staging"],
+        sidecar_bytes=sizes["sidecar"], managed_files=counts["managed"],
+        legacy_files=counts["legacy"], unknown_files=counts["unknown"],
+        staging_files=counts["staging"], sidecar_files=counts["sidecar"],
+        error="; ".join(errors) or None,
+    )
+
+
 _AUTO = re.compile(r"(\d{8}T\d{6}Z)_[a-fA-F0-9]{7,12}(?:-\d+)?\.db(?:\.gz)?")
 
 
@@ -220,6 +365,9 @@ def snapshot_status(home: Path, cfg) -> dict:
         pass
     except OSError:
         status["unavailable"] = True
+    status["bytes"] = inventory_snapshot_dir(home).as_dict()
+    total, free = space.disk_usage(directory)
+    status["volume"] = {"path": str(directory), "total_bytes": total, "free_bytes": free}
     return status
 
 

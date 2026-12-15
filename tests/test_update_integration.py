@@ -30,6 +30,9 @@ def _git(overrides=None, calls=None):
         ("merge-base", "--is-ancestor", "HEAD", "origin/release"): (0, ""),
         ("log", "--oneline", "-n", "8", "HEAD..origin/release"): (0, "one\ntwo"),
         ("diff", "--name-only", "HEAD..origin/release"): (0, "leo/core/app.py"),
+        # Space budgeting reads both trees to bound the checkout write.
+        ("ls-tree", "-r", "-l", "HEAD"): (0, ""),
+        ("ls-tree", "-r", "-l", TARGET): (0, ""),
     }
     mapping.update(overrides or {})
 
