@@ -2254,3 +2254,23 @@ async def test_manual_mode_ignores_always_edit_grant(env):
         actor="chat:web", turn=_chat("tui"),
     )
     assert out["status"] == "approval_required"
+
+
+async def test_unattended_turn_never_uses_always_edit_grant(env):
+    """#315 review: a scheduled turn on a card-capable surface must not
+    silently save via the grant; the unattended check gates the branch."""
+    await _create_operator(env, name="job", schedule="1h", prompt="a")
+    await _grant_always_edit(env)
+
+    scheduled = TurnContext(
+        principal="chat:web", channel="tui", target="-10055",
+        conversation_id="conv-a", surface="tui", origin="tui",
+        source="scheduled",
+    )
+    out = await env.service.update(
+        name="job", arguments={"prompt": "c"},
+        actor="chat:web", turn=scheduled,
+    )
+    assert out["status"] == "approval_required"
+    row = await db.fetchone("SELECT * FROM schedules WHERE name='job'")
+    assert json.loads(row["payload"])["objective"] == "b"

@@ -1151,6 +1151,7 @@ class ScheduleService:
                 outcome = self._outcome(stored, "updated", result.spec.name, result)
             elif (
                 self._can_answer(turn)
+                and not self._unattended_turn(turn)
                 and not raises_tier
                 and await self._has_edit_grant(principal, view.id, actor=actor)
             ):
