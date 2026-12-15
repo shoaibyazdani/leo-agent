@@ -1362,6 +1362,32 @@ async def test_image_requests_require_vision_capability(model_db):
         await without_vision.select(_request(messages=[image]))
 
 
+@pytest.mark.asyncio
+async def test_no_route_error_names_build_failures_and_rejections(model_db):
+    """Regression (#309): a CLI process without the service environment had
+    its configured default fail to build and only subscription-plan
+    providers routable; the bare error read as a model outage. The error
+    must name the build failure and why routable providers were rejected."""
+    providers = {
+        "plan-only": ModelProviderConfig(
+            kind="chatgpt-device", model="p", capabilities=["text", "tools"]
+        ),
+    }
+    router = ModelRouter(
+        Settings(models=ModelConfig(default="missing-default", providers=providers))
+    )
+    router._build_errors.append(
+        {"provider": "missing-default", "error": "missing required environment value(s): api_key_env EXAMPLE_TOKEN is unset"}
+    )
+    with pytest.raises(ModelError) as excinfo:
+        await router.select(_request())
+    message = str(excinfo.value)
+    assert "no enabled provider satisfies" in message
+    assert "missing-default" in message
+    assert "EXAMPLE_TOKEN is unset" in message
+    assert "subscription-plan boundary" in message
+
+
 def test_agent_capability_tags_rank_providers_deterministically(model_db):
     providers = {
         "default": ModelProviderConfig(kind="mock", model="d"),
