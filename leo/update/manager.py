@@ -39,8 +39,8 @@ from .guard import (
 )
 from .lock import LockHeld, UpdateLock, lock_path
 from .receipt import ReceiptStore, utcnow
-from .snapshot import KEEP_DEFAULT, snapshot_database
-from . import verify
+from .snapshot import KEEP_DEFAULT, inventory_snapshot_dir, snapshot_database
+from . import space, verify
 
 # Receipt step names, kept stable so status/history and the standalone
 # supervisor describe the same pipeline.
@@ -475,6 +475,44 @@ class UpdateManager:
                  **({"switched_from": switched_from} if switched_from else {})},
             )
 
+        # -- space headroom --------------------------------------------------
+        # The earliest point where both the volume set and the work are known:
+        # the lock is held, the target is resolved, and nothing has been
+        # parked, staged or merged yet. A checkout/database/venv write that
+        # fills a disk mid-update is far worse than a refusal here.
+        db_path = self.deps.db_path() if self.deps.db_path else None
+        plan: space.SpacePlan | None = None
+        # A configured but unreadable/missing database is the snapshot layer's
+        # refusal to make (with its own precise reason and receipt), not a
+        # space failure here - so only a measurable database is budgeted.
+        measurable = db_path is not None and space.database_footprint(db_path) is not None
+        if measurable or no_snapshot:
+            plan = space.plan_update_space(
+                root=root, home=home, db_path=db_path,
+                snapshot=not no_snapshot, compress=snapshot_compress,
+                git=self.deps.git, target_ref=target.target,
+                tracked_changes=target.tracked_changes,
+                untracked_collisions=target.untracked_collisions,
+                deps_moved=target.deps_moved,
+            )
+            if not plan.ok:
+                if parked:
+                    where = parked.get("stash") or parked.get("parked_dir") or "park directory"
+                    remedy = (
+                        f"Your local work was parked first ({where}); restore it "
+                        "after freeing space."
+                    )
+                else:
+                    remedy = "Nothing was changed; free space and retry."
+                return UpdateReport(
+                    False, False,
+                    f"Update refused: not enough disk headroom. {plan.reason()}. {remedy}",
+                    {**target.as_data(), "updated": False,
+                     **({"parked": parked} if parked else {}),
+                     "space": {**plan.as_dict(),
+                               "snapshots": inventory_snapshot_dir(home).as_dict()}},
+                )
+
         if stash and not parked and (target.tracked_changes or target.untracked_collisions):
             parked = self._park_local_changes(root, home, target, now)
             if parked.get("error"):
@@ -519,6 +557,13 @@ class UpdateManager:
             base["parked"] = parked
         if switched_from:
             base["switched_from"] = switched_from
+        if plan is not None:
+            space_data = {
+                **plan.as_dict(),
+                "snapshots": inventory_snapshot_dir(home).as_dict(),
+            }
+            base["space"] = space_data
+            receipt.update(space=space_data)
 
         # -- snapshot --------------------------------------------------------
         snapshot_path: Path | None = None
@@ -560,6 +605,17 @@ class UpdateManager:
             first = out.splitlines()[0] if out else "history diverged"
             receipt.step("merge", "failed", first, now=now)
             receipt.finish("failed", now=now)
+            lowered = out.lower()
+            if "no space left" in lowered or "disk quota exceeded" in lowered:
+                kept = snapshot_path.name if snapshot_path else "(no snapshot was taken)"
+                return UpdateReport(
+                    False, False,
+                    f"Update stopped: the disk filled while writing the new checkout "
+                    f"({first}). The database snapshot {kept} is intact and LEO was "
+                    f"NOT restarted. Free space, inspect 'git status' in {root}, then "
+                    "retry or reset manually.",
+                    base,
+                )
             return UpdateReport(
                 False, False,
                 f"Update stopped: {target.label} cannot be fast-forwarded ({first}). "
