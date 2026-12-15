@@ -248,10 +248,39 @@ class ModelRouter:
         return ". ".join(parts)
 
     def _no_route_error(self) -> ModelError:
-        """Raise a clear, scrubbed error instead of silently using mock."""
+        """Raise a clear, scrubbed error instead of silently using mock.
+
+        When providers exist but none ranked, name why: a bare "no enabled
+        provider" sent operators hunting a model outage when the real cause
+        was missing credentials in the calling process's environment (the
+        configured default failed to build, and the only routable providers
+        sat across the subscription-plan boundary). Build errors and the
+        last ranking's rejection counts are scrubbed operator detail, safe
+        to surface.
+        """
         if self._is_blocked():
             return ModelError(self._blocked_reason())
-        return ModelError("no enabled provider satisfies the request requirements")
+        parts = ["no enabled provider satisfies the request requirements"]
+        if self._build_errors:
+            details = "; ".join(
+                f"{item['provider']}: {item['error']}"
+                for item in self._build_errors[:3]
+            )
+            if len(self._build_errors) > 3:
+                details += f"; and {len(self._build_errors) - 3} more"
+            parts.append(f"configured provider(s) failed to build: {details}")
+        rejections = getattr(self, "_last_rejections", None) or {}
+        if rejections:
+            summary = ", ".join(
+                f"{count} {reason}" for reason, count in sorted(rejections.items())
+            )
+            parts.append(f"routable providers rejected: {summary}")
+        if self._build_errors or rejections:
+            parts.append(
+                "check the model config and that this process has the "
+                "provider credentials/environment the service runs with"
+            )
+        return ModelError(". ".join(parts))
 
     @staticmethod
     def final_answer_only_request(request: ModelRequest) -> ModelRequest:
@@ -604,20 +633,31 @@ class ModelRouter:
         # across the billing boundary in either direction.
         selected = only or self.settings.models.default
         plan = getattr(self.settings.models.providers.get(selected), "kind", None) in {"chatgpt", "chatgpt-device"}
+        rejections: dict[str, int] = {}
+
+        def reject(reason: str) -> None:
+            rejections[reason] = rejections.get(reason, 0) + 1
+
         for name, provider in self.providers.items():
             if (plan or self._config(provider).kind in {"chatgpt", "chatgpt-device"}) and name != selected:
+                reject("across the subscription-plan boundary")
                 continue
             if only is not None and name != only:
+                reject("outside the requested slot")
                 continue
             config = self._config(provider)
             if not config.enabled:
+                reject("disabled")
                 continue
             declared = getattr(provider, "capabilities", None)
             capabilities = frozenset(declared) if declared is not None else required
             if not required.issubset(capabilities):
+                missing = ", ".join(sorted(required - capabilities))
+                reject(f"missing capability ({missing})")
                 continue
             context_window = getattr(provider, "context_window", None)
             if context_window is not None and needed_tokens > int(context_window):
+                reject("context window too small")
                 continue
             avg_latency, reliability = stats.get(name, (0.0, 1.0))
             cost = config.cost_per_million_input + config.cost_per_million_output
@@ -626,6 +666,7 @@ class ModelRouter:
             # Preference dominates; cost/latency/reliability break ties thereafter.
             candidates.append((preference, score, name, request.task_category or "", provider))
         candidates.sort(key=lambda item: (item[0], item[1], item[2]))
+        self._last_rejections = rejections if not candidates else {}
         return [(item[2], item[4]) for item in candidates]
 
     async def select(self, request: ModelRequest) -> tuple[str, ModelProvider]:
