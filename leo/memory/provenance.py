@@ -17,7 +17,10 @@ provenance must never widen what recall may see:
 
 * a ``conversation``-scope memory is visible only inside its own chat;
 * ``person`` is an advisory filter, applied only when the caller passes it;
-* user-scope memory is shared across chats by design.
+* user-scope memory is shared across chats by design;
+* an expired record and a secret-bearing record are excluded exactly as
+  recall excludes them, even when the row is still present (purge pending or
+  a pre-blocklist write). They answer without metadata.
 
 Two failure modes are deliberately split:
 
@@ -52,8 +55,8 @@ from typing import Any, Mapping, Sequence
 
 from ..contracts import MemoryRecord, MemoryScope
 from ..logging import get_logger
-from .secrets import redact_secrets
-from .store import MEMORY_CHANGED, MemoryStore
+from .secrets import contains_secret, redact_secrets
+from .store import MEMORY_CHANGED, MemoryStore, is_expired
 
 _LOG = get_logger("memory.provenance")
 
@@ -244,14 +247,24 @@ class ProvenanceResolver:
         record = await self.store.get(key) if key else None
         if record is None:
             self._misses += 1
-            if self._cache.pop(key, None) is not None:
-                self._invalidations += 1
+            self._drop(key)
             return MemoryProvenance(memory_id=key, status=STATUS_MISSING)
         if not self._authorized(record, conversation_id, person):
             self._misses += 1
             # A cached entry from an authorized context must not be served
             # here; drop it rather than leave it for the next caller.
-            self._cache.pop(key, None)
+            self._drop(key)
+            return MemoryProvenance(memory_id=key, status=STATUS_UNAVAILABLE)
+        # Recall also excludes expired rows and secret-bearing content before
+        # ranking; provenance must never widen that. Neither answer carries
+        # metadata, and a cached entry is dropped.
+        if is_expired(record):
+            self._misses += 1
+            self._drop(key)
+            return MemoryProvenance(memory_id=key, status=STATUS_MISSING)
+        if contains_secret(record.content):
+            self._misses += 1
+            self._drop(key)
             return MemoryProvenance(memory_id=key, status=STATUS_UNAVAILABLE)
 
         fingerprint = self._fingerprint(record)
@@ -347,8 +360,10 @@ class ProvenanceResolver:
                     version = 0
                 return CorrectionReference(
                     version=version,
-                    reason=reason or "corrected",
-                    changed_at=str(row.get("changed_at") or ""),
+                    # Version reasons are caller-supplied free text: bound and
+                    # redact them exactly like the source label.
+                    reason=_clean(reason) or "corrected",
+                    changed_at=_clean(row.get("changed_at"), limit=64) or "",
                 )
         return None
 
@@ -367,11 +382,15 @@ class ProvenanceResolver:
             oldest = next(iter(self._cache))
             del self._cache[oldest]
 
+    def _drop(self, memory_id: str) -> None:
+        if self._cache.pop(memory_id, None) is not None:
+            self._invalidations += 1
+
     def invalidate(self, memory_id: str) -> bool:
         """Drop one cached entry. Returns whether anything was removed."""
-        removed = self._cache.pop(str(memory_id or "").strip(), None) is not None
-        if removed:
-            self._invalidations += 1
+        key = str(memory_id or "").strip()
+        removed = key in self._cache
+        self._drop(key)
         return removed
 
     def clear(self) -> int:

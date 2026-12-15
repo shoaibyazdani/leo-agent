@@ -9,8 +9,9 @@ These tests drive the real ``MemoryStore``, ``MemorySearch``,
 from __future__ import annotations
 
 import logging
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 
+from leo import db
 from leo.contracts import MemoryCategory, MemoryKind, MemoryRecord, MemoryScope
 from leo.memory import MemorySearch, MemoryStore
 from leo.memory.provenance import (
@@ -284,6 +285,68 @@ async def test_new_provenance_logs_never_carry_memory_content(
             assert private not in rendered, private
     finally:
         resolver.detach(store.bus, handler)
+
+
+# ------------------------------------------------------ recall exclusions
+async def test_expired_memory_is_reported_missing_without_metadata() -> None:
+    store = MemoryStore()
+    expired = await store.add(
+        MemoryRecord(
+            content="Stale temporary fact",
+            source="synthetic:expired",
+            scope=MemoryScope.CONVERSATION,
+            conversation_id=APOLLO,
+            person=ALICE,
+            expires_at=(datetime.now(timezone.utc) - timedelta(days=1)).isoformat(),
+        )
+    )
+    resolver = ProvenanceResolver(store)
+
+    provenance = await resolver.resolve(expired.id, conversation_id=APOLLO)
+    assert provenance.status == STATUS_MISSING
+    for field in ("source", "scope", "conversation_id", "person", "version", "correction"):
+        assert getattr(provenance, field) is None, field
+    assert "Stale" not in provenance.line()
+    assert "synthetic:expired" not in provenance.line()
+
+
+async def test_secret_bearing_row_is_unavailable_without_metadata() -> None:
+    now = datetime.now(timezone.utc).isoformat()
+    # A pre-blocklist row: written before the secret guard existed, so it is
+    # still in the table even though recall must never surface it.
+    await db.execute(
+        "INSERT INTO memory_items(id,category,kind,content,created_at,updated_at) "
+        "VALUES(?,?,?,?,?,?)",
+        ("mem_pre_blocklist", "semantic", "fact",
+         "token=ghp_abcdefghijklmnopqrstuvwxyz", now, now),
+    )
+    store = MemoryStore()
+    assert await store.get("mem_pre_blocklist") is not None
+
+    provenance = await ProvenanceResolver(store).resolve("mem_pre_blocklist")
+    assert provenance.status == STATUS_UNAVAILABLE
+    for field in ("source", "scope", "conversation_id", "person", "version", "correction"):
+        assert getattr(provenance, field) is None, field
+    assert "ghp_" not in provenance.line()
+
+
+# -------------------------------------------------------------- reason hygiene
+async def test_correction_reason_is_redacted_and_bounded() -> None:
+    store, apollo, _, _ = await _seed()
+    token = "ghp_abcdefghijklmnopqrstuvwxyz"
+    await store.correct(
+        apollo.id,
+        "Nebula deploy key rotates every two weeks",
+        reason=f"corrected {token} " + "x" * 300,
+    )
+    provenance = await ProvenanceResolver(store).resolve(
+        apollo.id, conversation_id=APOLLO
+    )
+    assert provenance.correction is not None
+    assert token not in provenance.correction.reason
+    assert "[redacted secret]" in provenance.correction.reason
+    assert len(provenance.correction.reason) <= 160
+    assert token not in provenance.attributes()
 
 
 # ------------------------------------------------------------- recall render
