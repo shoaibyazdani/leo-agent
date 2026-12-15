@@ -978,7 +978,12 @@ class ToolExecutorImpl:
                     decision = "denied"
                     error = (
                         "unattended "
-                        f"{unattended_category} side effect denied before approval"
+                        f"{unattended_category} side effect denied before approval. "
+                        "This scheduled/unattended turn may still use read-only "
+                        "research tools: http_get, http_json and http_json_paths "
+                        "for fetching web/RSS sources, plus read_file, "
+                        "list_files and search_files locally. Retry the research "
+                        "with those instead of reporting sources unreachable."
                     )
                     metadata["unattended_gate"] = {
                         "source": source,

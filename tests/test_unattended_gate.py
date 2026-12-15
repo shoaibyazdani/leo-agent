@@ -335,3 +335,20 @@ async def test_declared_schedule_results_still_leave_by_the_delivery_lane():
         "channel": "telegram", "target": "chat:origin",
         "text": "the scheduled result", "subject": "task:task-1", "thread_id": None,
     }]
+
+
+async def test_unattended_denial_names_allowed_research_tools(env):
+    """#311: a denied browser/shell call must point at http_get & co."""
+    for name, arguments in (
+        ("browser_probe", {"url": "https://example.com"}),
+        ("shell", {"command": "curl https://example.com"}),
+    ):
+        result = await env["executor"].execute(
+            _call(name, arguments, source="scheduled",
+                  correlation_id=f"guidance-{name}")
+        )
+        assert result.success is False, name
+        error = result.error or ""
+        for tool in ("http_get", "http_json", "http_json_paths"):
+            assert tool in error, (name, error)
+        assert "retry" in error.lower(), (name, error)
