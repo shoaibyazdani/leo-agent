@@ -29,7 +29,8 @@ def test_copy_is_one_frozen_english_catalog_not_a_locale_subsystem() -> None:
     create = cards.kind_config(cards.KIND_SCHEDULE_CREATE)
     edit = cards.kind_config(cards.KIND_SCHEDULE_EDIT)
     assert create.choices == ("once", "session", "always", "deny")
-    assert edit.choices == ("once", "deny")
+    assert edit.choices == ("once", "always", "deny")
+    assert edit.labels == ("Allow", "Always allow edits to this job", "Deny")
     assert create.header == "LEO wants to schedule a job"
     assert create.labels == ("Allow", "Allow for this chat", "Always allow new jobs", "Deny")
     assert "{window}" in create.deadline_template

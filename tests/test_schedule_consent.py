@@ -1,4 +1,4 @@
-"""Scoped schedule create grants and the absence of edit grants.
+"""Scoped schedule create grants and per-job edit grants.
 
 A schedule create grant is its own authority: conversation-scoped for
 "session", profile-scoped for "always", expiring, revocable and audited. It
@@ -49,6 +49,7 @@ async def _card(
     conversation_id: str = "conv-a",
     digest: str = "digest-consent",
     body: str = 'Schedule "Water" (every day at 8am): Drink water.',
+    schedule_id: str | None = None,
 ):
     card = await permissions.create_schedule_card(
         kind=kind,
@@ -56,6 +57,7 @@ async def _card(
         proposal_digest=digest,
         requested_by=requested_by,
         conversation_id=conversation_id,
+        schedule_id=schedule_id,
     )
     await permissions.present_schedule_card(card.approval_id, surface="web")
     return card
@@ -142,13 +144,13 @@ async def test_always_grant_is_profile_scoped_and_cross_profile_isolated() -> No
     )
 
 
-async def test_edit_cards_never_create_a_grant() -> None:
+async def test_edit_card_once_never_creates_a_grant() -> None:
     permissions = _manager()
     card = await _card(
         permissions, kind=KIND_SCHEDULE_EDIT,
         body='Change "Water": prompt: water -> tea.', digest="edit-consent",
     )
-    assert card.choices == ["once", "deny"]
+    assert card.choices == ["once", "always", "deny"]
 
     with pytest.raises(ValueError, match="invalid choice"):
         await _resolve(permissions, card, choice="session")
@@ -268,3 +270,34 @@ async def test_fallback_deny_reason_is_audited_but_normalized_to_the_model() -> 
     assert projected["status"] == "denied"
     assert projected["deny_reason"] == "no reason given"
     assert "denied by operator" not in json.dumps(projected).lower()
+
+
+async def test_edit_always_grant_is_scoped_to_one_job() -> None:
+    """#315: Always on an edit card covers that job only, for 30 days."""
+    permissions = _manager()
+    card = await _card(
+        permissions, kind=KIND_SCHEDULE_EDIT, schedule_id="sch_water",
+        body='Change "Water": prompt: water -> tea.', digest="edit-always",
+    )
+    result = await _resolve(permissions, card, choice="always")
+    assert result.status == "approved" and result.grant_id
+    grant = await db.fetchone(
+        "SELECT principal, subject_type, subject_id, action "
+        "FROM approval_grants WHERE id=?",
+        (result.grant_id,),
+    )
+    assert dict(grant) == {
+        "principal": "chat:web-a",
+        "subject_type": "schedule",
+        "subject_id": "sch_water",
+        "action": "schedule:edit",
+    }
+    assert await permissions.has_live_schedule_edit_grant(
+        principal="chat:web-a", schedule_id="sch_water"
+    )
+    assert not await permissions.has_live_schedule_edit_grant(
+        principal="chat:web-a", schedule_id="sch_other"
+    )
+    assert not await permissions.has_live_schedule_create_grant(
+        principal="chat:web-a", conversation_id="conv-a"
+    )

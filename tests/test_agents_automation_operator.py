@@ -337,7 +337,7 @@ async def test_update_uses_one_canonical_card_and_no_double_gate(env) -> None:
     out = result.output
     assert out["status"] == "approval_required"
     assert out["card"]["kind"] == "schedule_edit"
-    assert out["card"]["choices"] == ["once", "deny"]
+    assert out["card"]["choices"] == ["once", "always", "deny"]
     assert "prompt: first -> second" in out["card"]["body"]
     assert await db.fetchall(
         "SELECT id FROM approvals WHERE action=?", (APPROVAL_ACTION,)
