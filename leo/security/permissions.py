@@ -56,6 +56,9 @@ def _grant_scope(action: str, arguments_digest: str) -> str:
 # A schedule create grant is its own authority. It never covers edits, remove,
 # run, cancel, a future tool, workspace trust or an ordinary tool call.
 SCHEDULE_CREATE_ACTION = "schedule:create"
+# An edit grant is scoped to one schedule id; it never covers other jobs,
+# creates, removes, runs, or ordinary tools.
+SCHEDULE_EDIT_ACTION = "schedule:edit"
 SCHEDULE_SESSION_GRANT_SECONDS = 8 * 60 * 60
 SCHEDULE_ALWAYS_GRANT_DAYS = 30
 _MAX_SCHEDULE_GRANT_DAYS = 365
@@ -1835,6 +1838,11 @@ class PermissionManagerImpl:
                     card, canonical=canonical, granted_by=str(resolver)
                 )
                 grant_id = grant.grant_id
+            elif card.kind == KIND_SCHEDULE_EDIT and canonical == "always":
+                grant = await self._insert_schedule_edit_grant(
+                    card, granted_by=str(resolver)
+                )
+                grant_id = grant.grant_id
             commit_result: Any = None
             if committer is not None:
                 # Must run inside this transaction; a failure rolls the
@@ -1948,7 +1956,11 @@ class PermissionManagerImpl:
             if grant is not None and self.events:
                 await self.events.emit(
                     "approval.granted", grant_id=grant.grant_id,
-                    action=SCHEDULE_CREATE_ACTION,
+                    action=(
+                        SCHEDULE_EDIT_ACTION
+                        if card.kind == KIND_SCHEDULE_EDIT
+                        else SCHEDULE_CREATE_ACTION
+                    ),
                     resource=f"{grant.subject_type}:{grant.subject_id}",
                     granted_by=str(resolver), scope=grant.subject_type,
                     principal=grant.principal, subject_id=grant.subject_id,
@@ -2190,6 +2202,97 @@ class PermissionManagerImpl:
                 ),
             )
         except Exception:  # noqa: BLE001 - a grant lookup must never crash a decision
+            return False
+        return row is not None
+
+    async def _insert_schedule_edit_grant(
+        self, card: Any, *, granted_by: str
+    ) -> ScheduleGrant:
+        """Insert/renew the 30-day edit grant for this one schedule.
+
+        Scoped by schedule id under ``schedule:edit`` so it can never
+        satisfy a create, another job's edit, or an ordinary tool.
+        """
+        principal = str(getattr(card, "requested_by", "") or "").strip()
+        schedule_id = str(getattr(card, "schedule_id", "") or "").strip()
+        if not principal or not schedule_id:
+            raise ValueError(
+                "a schedule edit grant needs a principal and a schedule"
+            )
+        days = int(
+            getattr(
+                self.settings.security,
+                "schedule_always_grant_days",
+                SCHEDULE_ALWAYS_GRANT_DAYS,
+            )
+            or SCHEDULE_ALWAYS_GRANT_DAYS
+        )
+        days = max(1, min(_MAX_SCHEDULE_GRANT_DAYS, days))
+        now = self._now()
+        expires = (now + timedelta(days=days)).isoformat()
+        existing = await db.fetchone(
+            "SELECT id,expires_at FROM approval_grants WHERE principal=? "
+            "AND subject_type='schedule' AND subject_id=? AND action=? "
+            "AND revoked_at IS NULL LIMIT 1",
+            (principal, schedule_id, SCHEDULE_EDIT_ACTION),
+        )
+        if existing is None:
+            grant_id = new_id("grn")
+            await db.execute(
+                "INSERT INTO approval_grants(id,created_at,expires_at,action,"
+                "resource,granted_by,scope,metadata,principal,subject_type,"
+                "subject_id,conversation_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    grant_id, now.isoformat(), expires, SCHEDULE_EDIT_ACTION,
+                    f"schedule:{schedule_id}", str(granted_by), "schedule",
+                    json.dumps(
+                        {"kind": KIND_SCHEDULE_EDIT, "choice": "always"},
+                        ensure_ascii=False,
+                    ),
+                    principal, "schedule", schedule_id,
+                    str(getattr(card, "conversation_id", "") or "") or None,
+                ),
+            )
+            return ScheduleGrant(
+                grant_id, True, None, expires, "schedule", schedule_id, principal
+            )
+        grant_id = str(existing["id"])
+        previous = str(existing["expires_at"] or "") or None
+        if previous is None or previous < expires:
+            await db.execute(
+                "UPDATE approval_grants SET expires_at=? WHERE id=?",
+                (expires, grant_id),
+            )
+        else:
+            expires = previous
+        return ScheduleGrant(
+            grant_id, False, previous, expires, "schedule", schedule_id, principal
+        )
+
+    async def has_live_schedule_edit_grant(
+        self, *, principal: str, schedule_id: str
+    ) -> bool:
+        """True when a live Always-edit grant covers this job.
+
+        Manual approval mode ignores grants, like create grants.
+        """
+        if str(getattr(self.settings.security, "approval_mode", "smart")) == "manual":
+            return False
+        principal_text = str(principal or "").strip()
+        schedule_text = str(schedule_id or "").strip()
+        if not principal_text or not schedule_text:
+            return False
+        try:
+            row = await db.fetchone(
+                "SELECT id FROM approval_grants WHERE action=? "
+                "AND principal=? AND subject_type='schedule' AND subject_id=? "
+                "AND revoked_at IS NULL AND expires_at > ? LIMIT 1",
+                (
+                    SCHEDULE_EDIT_ACTION, principal_text, schedule_text,
+                    self._now_iso(),
+                ),
+            )
+        except Exception:  # noqa: BLE001 - a grant lookup must fail closed
             return False
         return row is not None
 

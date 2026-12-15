@@ -1149,6 +1149,28 @@ class ScheduleService:
                     },
                 )
                 outcome = self._outcome(stored, "updated", result.spec.name, result)
+            elif (
+                self._can_answer(turn)
+                and not raises_tier
+                and await self._has_edit_grant(principal, view.id, actor=actor)
+            ):
+                # "Always allow edits to this job": a live per-schedule
+                # grant saves the edit without a card in a live owner turn.
+                # Tier-raising edits still card; unattended turns never
+                # reach this branch.
+                await self._commit_update(stored)
+                await self.store.update_proposal(stored.id, status="committed")
+                await self._audit(
+                    actor, "schedule.updated", stored.schedule_id,
+                    "always-edit grant update",
+                    {
+                        "schedule_id": stored.schedule_id,
+                        "name": result.spec.name,
+                        "changes": changes,
+                        **tier.as_metadata(),
+                    },
+                )
+                outcome = self._outcome(stored, "updated", result.spec.name, result)
             elif self._can_answer(turn):
                 card = await self._create_edit_card(
                     stored, result, actor, changes, schedule_id=view.id, tier=tier,
@@ -2473,6 +2495,25 @@ class ScheduleService:
                     conversation_id=conversation_id,
                     profile=candidate,
                 ):
+                    return True
+            except Exception:  # noqa: BLE001 - a grant lookup must fail closed
+                return False
+        return False
+
+    async def _has_edit_grant(
+        self, principal: str, schedule_id: str, *, actor: str | None = None
+    ) -> bool:
+        checker = getattr(self.permissions, "has_live_schedule_edit_grant", None)
+        if not callable(checker):
+            return False
+        candidates = [str(principal or "")]
+        if actor and str(actor) != str(principal):
+            candidates.append(str(actor))
+        for candidate in candidates:
+            if not candidate:
+                continue
+            try:
+                if await checker(principal=candidate, schedule_id=schedule_id):
                     return True
             except Exception:  # noqa: BLE001 - a grant lookup must fail closed
                 return False

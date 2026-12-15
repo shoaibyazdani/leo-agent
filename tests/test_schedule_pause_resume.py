@@ -125,7 +125,7 @@ async def create_operator_job(env):
 async def resolve_card(env, result) -> dict:
     card = result.output["card"]
     assert card["kind"] == "schedule_edit"
-    assert card["choices"] == ["once", "deny"]
+    assert card["choices"] == ["once", "always", "deny"]
     resolved = await env.permissions.resolve_schedule_card(
         card["approval_id"],
         choice="once",

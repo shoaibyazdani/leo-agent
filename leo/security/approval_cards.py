@@ -47,7 +47,7 @@ SCHEDULE_KINDS = frozenset({KIND_SCHEDULE_CREATE, KIND_SCHEDULE_EDIT})
 # Canonical choice tokens. These are the values a callback/API sends; labels
 # are presentation-only and never parsed as authority.
 SCHEDULE_CREATE_CHOICES: tuple[str, ...] = ("once", "session", "always", "deny")
-SCHEDULE_EDIT_CHOICES: tuple[str, ...] = ("once", "deny")
+SCHEDULE_EDIT_CHOICES: tuple[str, ...] = ("once", "always", "deny")
 COMMAND_CHOICES: tuple[str, ...] = ("once", "deny")
 
 CHOICE_LABELS: dict[str, str] = {
@@ -145,7 +145,7 @@ KIND_CONFIG: dict[str, CardKindConfig] = {
         kind=KIND_SCHEDULE_EDIT,
         header="LEO wants to change a scheduled job",
         choices=SCHEDULE_EDIT_CHOICES,
-        labels=tuple(CHOICE_LABELS[item] for item in SCHEDULE_EDIT_CHOICES),
+        labels=("Allow", "Always allow edits to this job", "Deny"),
         deadline_template=(
             "If you don't answer within {window} the job will NOT be changed."
         ),

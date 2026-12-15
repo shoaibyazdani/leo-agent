@@ -218,14 +218,14 @@ async def test_wrong_digest_wrong_choice_and_replay_never_change_state() -> None
         await _approve(permissions, card, choice="once")
 
 
-async def test_edit_cards_offer_only_allow_or_deny() -> None:
+async def test_edit_cards_offer_allow_always_or_deny() -> None:
     permissions = _permissions()
     card = await _create(
         permissions, kind=KIND_SCHEDULE_EDIT,
         body='Change "Water": prompt: water -> tea.', digest="edit-digest",
     )
-    assert card.choices == ["once", "deny"]
-    assert card.choice_labels == ["Allow", "Deny"]
+    assert card.choices == ["once", "always", "deny"]
+    assert card.choice_labels == ["Allow", "Always allow edits to this job", "Deny"]
     await permissions.present_schedule_card(card.approval_id, surface="web")
 
     with pytest.raises(ValueError, match="invalid choice"):

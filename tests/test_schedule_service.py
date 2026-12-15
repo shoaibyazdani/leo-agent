@@ -559,7 +559,7 @@ async def test_edit_card_commit_cas_and_revision_bump(env):
     assert out["status"] == "approval_required"
     card = out["card"]
     assert card["kind"] == KIND_SCHEDULE_EDIT
-    assert card["choices"] == ["once", "deny"]
+    assert card["choices"] == ["once", "always", "deny"]
     assert "prompt: a -> b" in card["body"]
 
     resolved = await _resolve(
