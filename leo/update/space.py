@@ -28,8 +28,10 @@ stats and disk usage, and never create, move or delete a file.
 
 from __future__ import annotations
 
+import errno
 import os
 import shutil
+import sqlite3
 import stat
 import subprocess
 from dataclasses import dataclass, field
@@ -45,6 +47,12 @@ RESERVE_BYTES = 256 * MIB
 # reinstall is not measurable in advance; the allowance is stated in the plan
 # so an operator sees it instead of it hiding inside a reserve.
 DEPS_ALLOWANCE_BYTES = 512 * MIB
+
+# Fixed allowances for a post-merge desktop rebuild when a built renderer
+# exists and its sources changed. ``npm ci`` downloads and installs, a plain
+# build only writes output; both are stated, never measured.
+DESKTOP_CI_ALLOWANCE_BYTES = 1024 * MIB
+DESKTOP_BUILD_ALLOWANCE_BYTES = 256 * MIB
 
 # A migration may rewrite every page. While the snapshot backup holds a read
 # transaction SQLite cannot checkpoint, so the WAL can grow by the whole
@@ -184,6 +192,19 @@ def archive_worst_case(raw: int) -> int:
     """gzip archive worst case: never less than the raw copy."""
     raw = max(0, int(raw))
     return raw + raw // GZIP_OVERHEAD_DIVISOR + GZIP_OVERHEAD_FIXED
+
+
+def is_disk_full(exc: BaseException) -> bool:
+    """True when an error means the filesystem (or a quota) is exhausted.
+
+    The pre-copy budget can be correct and the filesystem can still fill from
+    another writer between the check and the write, so failure paths must name
+    that honestly instead of reporting a generic error.
+    """
+    full_errnos = {errno.ENOSPC, getattr(errno, "EDQUOT", errno.ENOSPC)}
+    if getattr(exc, "errno", None) in full_errnos:
+        return True
+    return getattr(exc, "sqlite_errorcode", None) == sqlite3.SQLITE_FULL
 
 
 def wal_growth_estimate(footprint: DatabaseFootprint | None) -> int | None:
@@ -338,7 +359,6 @@ class SpacePlan:
     """One budget across every volume an update touches."""
 
     volumes: tuple[VolumeNeed, ...] = ()
-    warnings: tuple[str, ...] = ()
 
     @property
     def ok(self) -> bool:
@@ -347,7 +367,7 @@ class SpacePlan:
     @property
     def complete(self) -> bool:
         """True when nothing was left unestimated."""
-        return not self.warnings and all(not volume.unknown for volume in self.volumes)
+        return all(not volume.unknown for volume in self.volumes)
 
     @property
     def shortfall(self) -> int | None:
@@ -365,10 +385,14 @@ class SpacePlan:
             if volume.ok:
                 continue
             if volume.free is None:
-                parts.append(f"cannot determine free space for {volume.path}")
+                parts.append(
+                    f"cannot determine free space for {volume.path} "
+                    f"(known needs {volume.needed} bytes)"
+                )
             elif volume.unknown:
                 parts.append(
-                    f"cannot estimate {', '.join(volume.unknown)} on {volume.path}"
+                    f"{volume.path}: cannot estimate {', '.join(volume.unknown)}; "
+                    f"known needs {volume.needed} bytes, available {volume.free} bytes"
                 )
             else:
                 breakdown = ", ".join(
@@ -384,7 +408,6 @@ class SpacePlan:
         return {
             "ok": self.ok, "complete": self.complete, "shortfall": self.shortfall,
             "volumes": [volume.as_dict() for volume in self.volumes],
-            "warnings": list(self.warnings),
         }
 
 
@@ -393,7 +416,6 @@ class _PlanBuilder:
 
     def __init__(self) -> None:
         self._volumes: dict[Any, dict[str, Any]] = {}
-        self._warnings: list[str] = []
 
     def _entry(self, path: Path) -> dict[str, Any]:
         path = Path(path)
@@ -409,15 +431,10 @@ class _PlanBuilder:
             self._volumes[key] = entry
         return entry
 
-    def add(
-        self, path: Path, purpose: str, amount: int | None, *,
-        warn_only: bool = False,
-    ) -> None:
+    def add(self, path: Path, purpose: str, amount: int | None) -> None:
         entry = self._entry(path)
         if amount is None:
-            if warn_only:
-                self._warnings.append(f"{purpose} could not be estimated on {path}")
-            elif purpose not in entry["unknown"]:
+            if purpose not in entry["unknown"]:
                 entry["unknown"].append(purpose)
             return
         entry["needs"][purpose] = entry["needs"].get(purpose, 0) + max(0, int(amount))
@@ -435,7 +452,7 @@ class _PlanBuilder:
             )
             for entry in self._volumes.values()
         )
-        return SpacePlan(volumes=volumes, warnings=tuple(self._warnings))
+        return SpacePlan(volumes=volumes)
 
 
 def _add_snapshot_needs(
@@ -491,14 +508,17 @@ def plan_update_space(
     tracked_changes: Iterable[tuple[str, str]] = (),
     untracked_collisions: Iterable[str] = (),
     deps_moved: bool = False,
+    extra_writes: Iterable[tuple[Path, str, int]] = (),
 ) -> SpacePlan:
     """Budget a whole update before it stages, parks or merges anything.
 
     ``snapshot`` False is ``--no-snapshot``: no database copy or archive is
-    budgeted, but WAL growth still is - the update itself may migrate the
-    database. ``target_ref``/``git`` enable the checkout estimate; without
-    them the checkout is unknown and the plan fails closed rather than
-    assuming it is free.
+    budgeted, but WAL growth still is when a database path is known - the
+    update itself may migrate the database. ``target_ref``/``git`` enable the
+    checkout estimate; without them the checkout is unknown and the plan
+    fails closed rather than assuming it is free. ``extra_writes`` lets the
+    caller charge allowances it owns (desktop rebuild, package caches) to the
+    filesystem each path actually lives on.
     """
     builder = _PlanBuilder()
     builder.reserve(Path(root))
@@ -507,18 +527,14 @@ def plan_update_space(
     footprint = database_footprint(db_path)
     if snapshot:
         _add_snapshot_needs(builder, footprint, home=Path(home), compress=compress)
-    else:
-        if footprint is not None:
-            wal = wal_growth_estimate(footprint)
-            if wal is None:
-                builder.add(footprint.path, "SQLite WAL growth", None)
-            else:
-                builder.add(footprint.path, "SQLite WAL growth", wal)
+    elif db_path is not None:
+        if footprint is None:
+            builder.add(Path(db_path), "SQLite WAL growth", None)
         else:
-            # No database is known to this process; --no-snapshot is the
-            # documented way to proceed without one. Do not invent a volume,
-            # and do not record the missing estimate as a zero need.
-            builder.add(Path(root), "SQLite WAL growth", None, warn_only=True)
+            builder.add(footprint.path, "SQLite WAL growth", wal_growth_estimate(footprint))
+    # db_path None: this process knows no database, so there is no WAL to
+    # estimate. That is not applicable, not a zero and not an unknown - a
+    # required snapshot is refused by the snapshot layer with its own reason.
 
     tracked = tuple(tracked_changes)
     if git is not None and target_ref:
@@ -533,4 +549,6 @@ def plan_update_space(
         builder.add(Path(home), "parked untracked files", parked)
     if deps_moved:
         builder.add(Path(root), "dependency reinstall (allowance)", DEPS_ALLOWANCE_BYTES)
+    for path, purpose, amount in extra_writes:
+        builder.add(Path(path), str(purpose), int(amount))
     return builder.build()

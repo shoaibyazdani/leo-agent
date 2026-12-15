@@ -18,6 +18,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from leo.update import snapshot, space
+from leo.update import manager as manager_module
 from leo.update.manager import UpdateDeps, UpdateManager
 from leo.update.receipt import ReceiptStore
 
@@ -286,6 +287,30 @@ def test_ten_update_cycles_keep_five_and_protect_unknown_files(tmp_path):
     assert sidecar.read_bytes() == b"sidecar"
 
 
+def test_ten_normal_update_cycles_keep_the_latest_rollback(tmp_path):
+    root, home = _root(tmp_path), tmp_path / "home"
+    database = _make_db(tmp_path / "leo.db")
+    moments = iter(MOMENT + timedelta(minutes=index) for index in range(10))
+    manager = _manager(root, home, _git_map({
+        ("rev-list", "--count", "HEAD..origin/main"): (0, "1"),
+        ("log", "--oneline", "-n", "8", "HEAD..origin/main"): (0, "one"),
+        ("diff", "--name-only", "HEAD..origin/main"): (0, "leo/x.py"),
+    }), db_path=lambda: database, now=lambda: next(moments))
+
+    reports = []
+    for _ in range(10):
+        report = manager.apply()
+        assert report.data["updated"] is True, report.message
+        reports.append(report)
+
+    managed = sorted(
+        path for path in snapshot.snapshot_dir(home).glob("*.db") if snapshot._managed(path)
+    )
+    assert len(managed) == 5
+    assert Path(reports[-1].data["snapshot"]) in managed
+    assert ReceiptStore(home).latest().outcome == "success"
+
+
 def test_inventory_counts_hard_links_once(tmp_path):
     source = _make_db(tmp_path / "leo.db")
     home = tmp_path / "home"
@@ -404,6 +429,79 @@ def test_manager_merge_exhaustion_names_the_snapshot_and_no_restart(tmp_path):
     assert ReceiptStore(home).latest().outcome == "failed"
 
 
+def test_missing_database_still_budgets_stash_before_the_snapshot_refusal(tmp_path):
+    root, home = _root(tmp_path), tmp_path / "home"
+    missing = tmp_path / "not-there.db"
+    (root / "leo").mkdir()
+    (root / "leo" / "edited.py").write_bytes(b"z" * 777)
+    state = {"status": " M leo/edited.py", "stash": None}
+    base = _git_map({
+        ("rev-list", "--count", "HEAD..origin/main"): (0, "1"),
+        ("log", "--oneline", "-n", "8", "HEAD..origin/main"): (0, "one"),
+    })
+
+    def git(*args, cwd):
+        if args == ("status", "--porcelain"):
+            return (0, state["status"])
+        if args[:2] == ("stash", "push"):
+            state["status"] = ""
+            state["stash"] = args[3]
+            return (0, "Saved working directory and index state")
+        return base(*args, cwd=cwd)
+
+    report = _manager(root, home, git, db_path=lambda: missing).apply(stash=True)
+
+    # The precise snapshot refusal is kept...
+    assert "database not found" in report.message
+    # ...but the stash write before it was budgeted, not left invisible.
+    needs = report.data["space"]["volumes"][0]["needs"]
+    assert needs["stash of local changes"] == 777
+    assert report.data["parked"]["stash"].startswith("leo-update-autostash-")
+
+
+def test_desktop_rebuild_is_budgeted_and_its_disk_full_failure_is_named(
+    tmp_path, monkeypatch,
+):
+    root, home = _root(tmp_path), tmp_path / "home"
+    renderer = root / "leo/interfaces/desktop"
+    (renderer / "assets/app").mkdir(parents=True)
+    (renderer / "assets/app/main.js").touch()
+    monkeypatch.setattr(manager_module.shutil, "which", lambda name: "/bin/npm")
+
+    def build(argv, **kwargs):
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr(manager_module.subprocess, "run", build)
+    manager = _manager(root, home, _git_map({
+        ("rev-list", "--count", "HEAD..origin/main"): (0, "1"),
+        ("log", "--oneline", "-n", "8", "HEAD..origin/main"): (0, "one"),
+        ("diff", "--name-only", "HEAD..origin/main"):
+            (0, "leo/interfaces/desktop/src/main.tsx"),
+    }))
+
+    report = manager.apply(no_snapshot=True)
+
+    needs = report.data["space"]["volumes"][0]["needs"]
+    assert needs["desktop rebuild (allowance)"] == space.DESKTOP_CI_ALLOWANCE_BYTES
+    assert report.data["updated"] is True and report.ok is False
+    assert "ran out of disk space" in report.message
+
+
+def test_cache_allowance_is_charged_only_on_a_different_volume(tmp_path, monkeypatch):
+    root = tmp_path / "install"
+    cache = tmp_path / "cache"
+    monkeypatch.setattr(
+        space, "filesystem_id",
+        lambda path: 1 if str(path).startswith(str(root)) else 2,
+    )
+    assert manager_module._cache_writes(cache, root, "uv cache", 10) == [
+        (cache, "uv cache", 10),
+    ]
+    monkeypatch.setattr(space, "filesystem_id", lambda path: 1)
+    assert manager_module._cache_writes(cache, root, "uv cache", 10) == []
+    assert manager_module._cache_writes(None, root, "uv cache", 10) == []
+
+
 def test_missing_database_keeps_the_snapshot_refusal_with_a_receipt(tmp_path):
     root, home = _root(tmp_path), tmp_path / "home"
     missing = tmp_path / "not-there.db"
@@ -476,6 +574,44 @@ def test_no_snapshot_skips_copy_but_still_budgets_wal(tmp_path):
     assert "database copy" not in purposes
     assert "temporary gzip space" not in purposes
     assert "SQLite WAL growth" in purposes
+
+
+def test_no_snapshot_without_a_database_has_no_wal_need_or_unknown(tmp_path):
+    def git(*args, cwd):
+        return (0, "")
+
+    plan = space.plan_update_space(
+        root=tmp_path / "install", home=tmp_path / "home", db_path=None,
+        snapshot=False, git=git, target_ref="origin/main",
+    )
+
+    purposes = {name for volume in plan.volumes for name in volume.needs}
+    assert "SQLite WAL growth" not in purposes
+    assert plan.ok and plan.complete
+
+
+def test_plan_charges_stash_parked_and_dependency_allowance(tmp_path):
+    database = _make_db(tmp_path / "leo.db")
+    root = tmp_path / "install"
+    (root / "leo").mkdir(parents=True)
+    (root / "leo" / "edited.py").write_bytes(b"x" * 1234)
+    (root / "leo" / "incoming.py").write_bytes(b"y" * 4321)
+
+    plan = space.plan_update_space(
+        root=root, home=tmp_path / "home", db_path=database, snapshot=False,
+        git=lambda *args, cwd: (0, ""), target_ref="origin/main",
+        tracked_changes=(("M", "leo/edited.py"),),
+        untracked_collisions=("leo/incoming.py",),
+        deps_moved=True,
+    )
+
+    purposes: dict[str, int] = {}
+    for volume in plan.volumes:
+        for name, size in volume.needs.items():
+            purposes[name] = purposes.get(name, 0) + size
+    assert purposes["stash of local changes"] == 1234
+    assert purposes["parked untracked files"] == 4321
+    assert purposes["dependency reinstall (allowance)"] == space.DEPS_ALLOWANCE_BYTES
 
 
 def test_archive_is_budgeted_at_least_at_raw_size():

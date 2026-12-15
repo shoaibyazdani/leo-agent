@@ -14,7 +14,6 @@ privacy problem.
 
 from __future__ import annotations
 
-import errno
 import gzip
 import hashlib
 import logging
@@ -248,16 +247,8 @@ def _sidecars(path: Path) -> bool:
 
 
 def _disk_full(exc: BaseException) -> bool:
-    """True when an error means the filesystem (or a quota) is exhausted.
-
-    The pre-copy budget can be correct and the filesystem can still fill from
-    another writer between the check and the write, so the failure path must
-    name that honestly instead of reporting a generic snapshot error.
-    """
-    full_errnos = {errno.ENOSPC, getattr(errno, "EDQUOT", errno.ENOSPC)}
-    if getattr(exc, "errno", None) in full_errnos:
-        return True
-    return getattr(exc, "sqlite_errorcode", None) == sqlite3.SQLITE_FULL
+    """True when an error means the filesystem (or a quota) is exhausted."""
+    return space.is_disk_full(exc)
 
 
 def _inventory_kind(path: Path, *, staged: bool) -> str:
