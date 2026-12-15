@@ -2183,3 +2183,74 @@ async def test_the_undo_line_target_retires_the_schedule_and_its_pending_runs(en
         (out["schedule_id"],),
     )
     assert tombstone["reason"] == "removed by operator"
+
+
+async def _grant_always_edit(env, name: str = "job") -> None:
+    out = await env.service.update(
+        name=name, arguments={"prompt": "b"},
+        actor="chat:web", turn=_chat("tui"),
+    )
+    assert out["status"] == "approval_required"
+    resolved = await _resolve(
+        env, out["card"]["approval_id"], choice="always",
+        digest=out["card"]["proposal_digest"],
+    )
+    assert resolved.status == "approved" and resolved.grant_id
+
+
+async def test_always_edit_grant_saves_later_edit_without_card(env):
+    """#315: the grant branch commits, audits, and creates no approval."""
+    await _create_operator(env, name="job", schedule="1h", prompt="a")
+    await _grant_always_edit(env)
+    approvals_before = await db.fetchall("SELECT id FROM approvals")
+
+    out = await env.service.update(
+        name="job", arguments={"prompt": "c"},
+        actor="chat:web", turn=_chat("tui"),
+    )
+    assert out["status"] == "updated"
+    assert out["card"] is None
+    assert await db.fetchall("SELECT id FROM approvals") == approvals_before
+    row = await db.fetchone("SELECT * FROM schedules WHERE name='job'")
+    assert json.loads(row["payload"])["objective"] == "c"
+    audit = await db.fetchone(
+        "SELECT decision FROM audit_log WHERE action='schedule.updated' "
+        "ORDER BY id DESC LIMIT 1"
+    )
+    assert audit["decision"] == "allowed"
+
+
+async def test_always_edit_grant_never_covers_tier_raising_edit(env):
+    """#315: widening what the job can do still gets a card."""
+    await _create_operator(env, name="job", schedule="1h", prompt="a")
+    await _grant_always_edit(env)
+
+    out = await env.service.update(
+        name="job", arguments={"monitor": "https://example.com/feed"},
+        actor="chat:web", turn=_chat("tui"),
+    )
+    assert out["status"] == "approval_required"
+    assert out["card"] is not None
+    row = await db.fetchone("SELECT config FROM schedules WHERE name='job'")
+    stored = json.loads(row["config"])
+    assert not (stored.get("execution") or {}).get("monitor")
+
+
+async def test_manual_mode_ignores_always_edit_grant(env):
+    """#315: manual mode is the owner's kill switch for grants."""
+    await _create_operator(env, name="job", schedule="1h", prompt="a")
+    await _grant_always_edit(env)
+    row = await db.fetchone("SELECT id FROM schedules WHERE name='job'")
+    assert await env.permissions.has_live_schedule_edit_grant(
+        principal="chat:web", schedule_id=row["id"]
+    )
+
+    env.settings.security.approval_mode = "manual"
+    assert not await env.permissions.has_live_schedule_edit_grant(
+        principal="chat:web", schedule_id=row["id"]
+    )
+    out = await env.service.update(
+        name="job", arguments={"prompt": "c"},
+        actor="chat:web", turn=_chat("tui"),
+    )
+    assert out["status"] == "approval_required"
