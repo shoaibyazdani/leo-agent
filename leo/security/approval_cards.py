@@ -991,6 +991,7 @@ _FRIENDLY_ACTIONS = {
     "tool:gateway.send": "send a message",
     "tool:send_message": "send a message",
     "gateway.send": "send a message",
+    "learning.note": "save a durable memory note",
 }
 
 # Tools whose resource is the thing they act on (a path) rather than the

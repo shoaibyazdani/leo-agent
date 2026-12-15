@@ -301,6 +301,9 @@ class ApprovalNotifier:
         timeout = int(getattr(self.settings.security, "approval_timeout_seconds", 900))
         minutes = max(1, timeout // 60)
         lines = [APPROVAL_PREFIX, "", _friendly_what(payload, include_reason=False)]
+        preview = " ".join(str(payload.get("content_preview") or "").split())[:300]
+        if preview:
+            lines += ["", f"Note: {preview}"]
         shown = _command_shown(payload)
         if shown:
             lines += ["", f"Command: {shown}"]
@@ -353,6 +356,9 @@ class ApprovalNotifier:
             "",
             _friendly_what(payload, include_reason=False),
         ]
+        preview = " ".join(str(payload.get("content_preview") or "").split())[:300]
+        if preview:
+            lines += ["", f"Note: {preview}"]
         if reason:
             lines += ["", f"Why: {reason}"]
         lines.append(command_risk_line(risk))

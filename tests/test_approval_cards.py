@@ -706,3 +706,26 @@ def test_schedule_callback_payloads_keep_kind_and_checksummed_locators() -> None
     assert resolve_locator(
         "schedule_edit", parsed_long["approval_id"], [long_id]
     ) == long_id
+
+
+async def test_authorize_passes_title_and_preview_to_approval_event() -> None:
+    """#313 review: the passthrough itself, not just the notifier render."""
+    from leo.contracts import RiskLevel
+
+    bus = EventBus(persist=False)
+    seen: list[dict] = []
+
+    async def _capture(event) -> None:
+        seen.append(dict(event.payload))
+
+    bus.subscribe("approval.requested", _capture)
+    permissions = _permissions(events=bus)
+    decision = await permissions.authorize(
+        "learning:engine", "learning.note", "learning/note/project/tool",
+        RiskLevel.HIGH,
+        title="learn a durable memory note",
+        content_preview="Shoaib prefers concise bullet replies.",
+    )
+    assert decision.requires_approval and decision.approval_id
+    assert seen and seen[-1]["title"] == "learn a durable memory note"
+    assert seen[-1]["content_preview"] == "Shoaib prefers concise bullet replies."
