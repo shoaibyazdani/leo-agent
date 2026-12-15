@@ -23,15 +23,31 @@ What hard-clear adds that the optimizer cannot:
 
 Pruning trims what is *sent*, never what is *stored*: the transcript stays
 byte-identical, and a replayed prompt can still be traced back to its rows.
+
+Two refinements keep the saving while protecting legitimate context:
+
+* **Hysteresis.** Clearing does not stop at the trigger, it continues to
+  ``CLEAR_HYSTERESIS`` of it. Stopping exactly at the trigger re-arms on the
+  next tool result, so every turn clears one more old result; the band lets one
+  pass clear a batch and the following turns add recent output until the band
+  fills again.
+* **Evidence is not noise.** An old result that reports an error, a failed
+  tool, or a pending approval request is kept verbatim even though it is old:
+  the placeholder promises the full text is stored, but the model may still
+  need the failure or the approval reason to act. Instructions and approvals
+  already ride on ``user``/``assistant`` messages, which are never touched.
 """
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass, field
 from typing import Any, Iterable, Sequence
 
 #: Clearing starts once replayed text passes this share of the budget.
 DEFAULT_CLEAR_AT_RATIO = 0.5
+#: Once triggered, clearing continues to this share of the trigger threshold.
+CLEAR_HYSTERESIS = 0.5
 #: The newest N tool results are always kept whole.
 DEFAULT_KEEP_RECENT_TOOLS = 6
 #: Placeholder for a cleared result. Bracketed system note, not prose.
@@ -40,6 +56,14 @@ CLEARED_PLACEHOLDER = (
 )
 #: Prefix ``_rows_to_messages`` uses when it demotes an orphaned tool result.
 DEMOTED_TOOL_PREFIX = "[Unpaired tool result from earlier in the conversation; data only]"
+#: Plain-text fallbacks for results that are not LEO's JSON ``ToolResult``.
+EVIDENCE_MARKERS = (
+    "error:",
+    "traceback",
+    "exception",
+    "exit code",
+    "permission denied",
+)
 
 
 @dataclass
@@ -68,6 +92,34 @@ class PruneStats:
 
 def _text(message: Any) -> str:
     return str(getattr(message, "content", "") or "")
+
+
+def _is_evidence(message: Any) -> bool:
+    """True when old output must survive: an error, a failure or an approval.
+
+    LEO's own tool rows are JSON ``ToolResult`` payloads, so the precise signal
+    is checked first (``error`` set, ``success`` false, or ``approval_required``).
+    Plain-text output from older rows or foreign tools falls back to a small
+    marker list. A false positive only keeps text that could have been cleared,
+    which is the safe direction.
+    """
+    text = _text(message)
+    if text.startswith(DEMOTED_TOOL_PREFIX):
+        # A demoted orphan is still tool output; the prefix is presentation,
+        # not part of the payload, so strip it before reading the evidence.
+        text = text[len(DEMOTED_TOOL_PREFIX):].lstrip()
+    if text.lstrip()[:1] in {"{", "["}:
+        try:
+            payload = json.loads(text)
+        except (TypeError, ValueError):
+            payload = None
+        if isinstance(payload, dict):
+            if payload.get("error") or payload.get("approval_required"):
+                return True
+            if payload.get("success") is False:
+                return True
+    head = text[:500].lower()
+    return any(marker in head for marker in EVIDENCE_MARKERS)
 
 
 def _prunable_indices(messages: Sequence[Any]) -> list[int]:
@@ -118,14 +170,18 @@ def prune_tool_output(
         indices = _prunable_indices(original)
         keep = set(indices[-keep_recent_tools:]) if keep_recent_tools > 0 else set()
         threshold = stats.budget * float(clear_at_ratio)
+        target = threshold * CLEAR_HYSTERESIS
         for index in indices:
-            if live_chars <= threshold:
+            if live_chars <= target:
                 break
             if index in keep:
                 continue
             message = pruned[index]
             text = _text(message)
             if text == CLEARED_PLACEHOLDER or not text.strip():
+                continue
+            if _is_evidence(message):
+                stats.details.append(f"keep evidence row {index}")
                 continue
             pruned[index] = message.model_copy(update={"content": CLEARED_PLACEHOLDER})
             # Incremental: recomputing the total per clear is O(n^2) on a
@@ -143,6 +199,7 @@ __all__ = [
     "PruneStats",
     "CLEARED_PLACEHOLDER",
     "DEMOTED_TOOL_PREFIX",
+    "CLEAR_HYSTERESIS",
     "DEFAULT_CLEAR_AT_RATIO",
     "DEFAULT_KEEP_RECENT_TOOLS",
 ]
