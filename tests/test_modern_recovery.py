@@ -5,12 +5,19 @@ service stands outside the task database (it survives a "restart" the way a
 real provider does), so a duplicated call is visible as a second effect. The
 task database is the suite's isolated per-test SQLite file.
 
-Three interruption points are exercised, each followed by two restarts:
+Four interruption points are exercised, each followed by two restarts:
 
 * before dispatch      -- the task was claimed but no external call happened;
 * after success,
+  before any record    -- the external call succeeded and nothing durable says so;
+* after success,
   before receipt       -- the external call succeeded, no receipt was recorded;
 * after receipt        -- the external call succeeded and its receipt is durable.
+
+Recovery classifies the stranded work as pending (safe to reschedule),
+uncertain (attempted, outcome unknown) or acknowledged (a receipt exists).
+Only pending work is dispatched again; the other two are paused for an
+operator, so a possibly completed non-idempotent action is never repeated.
 
 Every restart runs the documented crash path (``recover_interrupted``) and then
 ``dispatch_ready`` with a worker registered that *would* duplicate the effect
@@ -201,6 +208,7 @@ async def test_crash_before_dispatch_with_idempotency_key_pauses_instead_of_repl
 
     assert [item.id for item in runs[0].recovered] == [task.id]
     assert runs[0].recovered[0].status is TaskStatus.BLOCKED
+    assert "uncertain" in runs[0].recovered[0].metadata["recovery_reason"]
     assert "idempotency_key" in runs[0].recovered[0].metadata["recovery_reason"]
     assert runs[0].dispatched == [] and runs[1].dispatched == []
     assert fake.effects == [], "a blocked task must not be dispatched automatically"
@@ -251,6 +259,7 @@ async def test_crash_after_success_before_receipt_restarts_twice_never_replay(en
 
     assert [item.id for item in runs[0].recovered] == [task.id]
     assert runs[0].recovered[0].status is TaskStatus.BLOCKED
+    assert "uncertain" in runs[0].recovered[0].metadata["recovery_reason"]
     assert "checkpoints" in runs[0].recovered[0].metadata["recovery_reason"]
     assert runs[0].dispatched == [] and runs[1].dispatched == []
     assert invocations == [task.id], "the uncertain operation must not be retried"
@@ -300,6 +309,7 @@ async def test_crash_after_receipt_restarts_twice_keep_receipt_and_pause(env):
 
     assert [item.id for item in runs[0].recovered] == [task.id]
     assert runs[0].recovered[0].status is TaskStatus.BLOCKED
+    assert "acknowledged" in runs[0].recovered[0].metadata["recovery_reason"]
     assert runs[0].dispatched == [] and runs[1].dispatched == []
     assert invocations == [task.id]
     assert len(fake.effects) == 1, "no duplicate external effect"
@@ -362,35 +372,47 @@ async def test_reviewed_reconciliation_with_the_idempotency_key_has_one_effect(e
 
 
 # ----------------------------------------------------------------------
-# Known gap (reported, runtime fix deferred to M03)
+# Crash after the external success with no durable record at all
 # ----------------------------------------------------------------------
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "DEV07 finding: a crash after the external success but before any durable "
-        "record leaves no replay signal, so recovery treats the task as clean, "
-        "returns it to READY and dispatch repeats the non-idempotent effect"
-    ),
-)
 async def test_crash_after_success_with_no_record_is_not_retried(env):
     fake = FakeService()
+    invocations: list[str] = []
 
     async def crashing(task_record, engine):
+        invocations.append(task_record.id)
         fake.send("non-idempotent send")
         raise ProcessCrash("died before recording intent, receipt or result")
 
-    task = await env.engine.create("send notice", owner_agent="sender")
+    task = await env.engine.create(
+        "send notice", owner_agent="sender", metadata={"approval_state": "pending"}
+    )
+    approval_id = await _pending_approval(task.id)
     env.engine.register_worker("sender", crashing)
     with pytest.raises(ProcessCrash):
         await env.engine.dispatch_ready()
     assert len(fake.effects) == 1
 
     async def would_duplicate(task_record, engine):
+        invocations.append("replayed")
         fake.send("non-idempotent send")
         await engine.complete(
             task_record.id, {"sent": True}, [{"source": "fake-service", "claim": "sent"}]
         )
 
-    await _restart_twice(env, would_duplicate)
+    runs = await _restart_twice(env, would_duplicate)
 
+    assert [item.id for item in runs[0].recovered] == [task.id]
+    assert runs[0].recovered[0].status is TaskStatus.BLOCKED
+    assert "uncertain" in runs[0].recovered[0].metadata["recovery_reason"]
+    assert "dispatch_attempt" in runs[0].recovered[0].metadata["recovery_reason"]
+    assert runs[0].dispatched == [] and runs[1].dispatched == []
+    assert invocations == [task.id], "the uncertain operation must not be retried"
     assert len(fake.effects) == 1, "an uncertain non-idempotent operation must not be retried"
+
+    stored = await env.engine.get(task.id)
+    assert stored.id == task.id and stored.objective == "send notice", "task identity preserved"
+    assert stored.status is TaskStatus.BLOCKED
+    assert stored.completed_at is None
+    assert stored.evidence == [] and stored.result is None, "no false completion"
+    assert stored.metadata["approval_state"] == "pending"
+    _assert_approval_untouched(await _approval_row(approval_id), task.id)
