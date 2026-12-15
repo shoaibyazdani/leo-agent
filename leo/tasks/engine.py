@@ -1217,7 +1217,26 @@ class DurableTaskEngine:
         finally:
             self._active_claims.pop(task_id, None)
 
-    async def _record_dispatch_attempt(self, task: TaskRecord) -> TaskRecord:
+    def _live_claim_owner(self, task: TaskRecord, owner: str | None = None) -> str | None:
+        """The lease token this runner holds for ``task`` if its claim is still live.
+
+        A live claim is RUNNING, not cancellation-requested, and still owned by
+        the token this engine instance recorded at claim time. A lost, blocked
+        or replaced claim returns ``None`` so callers can refuse to act on it.
+        """
+        expected = owner if owner is not None else self._active_claims.get(task.id)
+        if (
+            expected is None
+            or task.status is not TaskStatus.RUNNING
+            or task.cancellation_requested
+            or task.metadata.get("lease_owner") != expected
+        ):
+            return None
+        return expected
+
+    async def _record_dispatch_attempt(
+        self, task: TaskRecord, *, owner: str | None = None
+    ) -> TaskRecord:
         """Durably record dispatch intent before the worker can cause an effect.
 
         This is the boundary between a ``pending`` action (only a claim exists,
@@ -1225,16 +1244,34 @@ class DurableTaskEngine:
         written, a crash leaves an outcome nobody can vouch for, and recovery
         pauses the task instead of repeating a possibly completed
         non-idempotent action.
+
+        The marker is claim-conditional: it is only written while the task is
+        still RUNNING under this runner's lease, re-read inside the write
+        transaction. The write itself requires RUNNING, so a claim that was
+        lost, blocked or replaced can never acquire a marker (and the worker it
+        gates never runs). A caller that loses a write conflict must reload and
+        revalidate the claim before retrying.
         """
-        try:
-            attempt = int(task.metadata.get(_ATTEMPT_COUNT_KEY) or 0) + 1
-        except (TypeError, ValueError):
-            attempt = 1
-        task.metadata[_ATTEMPT_COUNT_KEY] = attempt
-        task.metadata[_ATTEMPT_STARTED_KEY] = utcnow()
-        _history(task, "dispatch_attempt", attempt=attempt, note="worker invocation started")
-        await self._save(task)
-        return task
+        expected = owner if owner is not None else self._active_claims.get(task.id)
+        async with db.transaction() as conn:
+            row = await (await conn.execute("SELECT * FROM tasks WHERE id=?", (task.id,))).fetchone()
+            if row is None:
+                raise KeyError(f"unknown task: {task.id}")
+            current = _row_to_task(row)
+            if self._live_claim_owner(current, expected) is None:
+                raise TaskConflictError(
+                    f"task {task.id} no longer holds a live RUNNING claim for "
+                    f"{expected or 'this runner'}; dispatch intent not recorded"
+                )
+            try:
+                attempt = int(current.metadata.get(_ATTEMPT_COUNT_KEY) or 0) + 1
+            except (TypeError, ValueError):
+                attempt = 1
+            current.metadata[_ATTEMPT_COUNT_KEY] = attempt
+            current.metadata[_ATTEMPT_STARTED_KEY] = utcnow()
+            _history(current, "dispatch_attempt", attempt=attempt, note="worker invocation started")
+            await self._write_task(conn, current, require_status=TaskStatus.RUNNING.value)
+            return current
 
     async def _execute_claimed(
         self,
@@ -1262,11 +1299,16 @@ class DurableTaskEngine:
                     marked = True
                     break
                 except TaskConflictError:
-                    # Another writer (cancellation, operator) changed the row.
-                    # Reload and re-check instead of invoking a worker on a stale
-                    # decision; the retries are bounded so contention cannot spin.
+                    # Another writer (cancellation, operator, takeover) changed
+                    # the row. Reload and revalidate the claim instead of
+                    # invoking a worker on a stale decision; the retries are
+                    # bounded so contention cannot spin.
                     attempt_task = await self._load(task_id)
-                    if attempt_task.status.terminal or attempt_task.cancellation_requested:
+                    if (
+                        attempt_task.status.terminal
+                        or attempt_task.cancellation_requested
+                        or self._live_claim_owner(attempt_task) is None
+                    ):
                         break
             if not marked:
                 # Never invoke a worker whose attempt could not be recorded

@@ -269,6 +269,105 @@ async def test_persistent_marker_conflict_never_runs_an_unrecorded_worker(env, m
     assert "dispatch_attempt" not in stored.metadata
 
 
+# ----------------------------------------------------------------------
+# The attempt marker is claim-conditional: only the live RUNNING claim writes it
+# ----------------------------------------------------------------------
+async def _claim_for_dispatch(env, objective: str = "guarded send"):
+    task = await env.engine.create(objective, owner_agent="sender")
+    claim = await env.engine._claim(task.id, "dispatch", owner="dispatch")
+    assert claim is not None
+    return task
+
+
+async def test_live_claim_records_one_attempt_and_runs_the_worker_once(env):
+    invocations: list[str] = []
+    task = await _claim_for_dispatch(env)
+
+    async def worker(task_record, engine):
+        invocations.append(task_record.id)
+        await engine.complete(
+            task_record.id, {"ok": True}, [{"source": "fake-service", "ok": True}]
+        )
+
+    finished = await env.engine._execute_claimed(task.id, worker, timeout=None, context={})
+
+    assert invocations == [task.id]
+    assert finished.status is TaskStatus.COMPLETED
+    stored = await env.engine.get(task.id)
+    assert stored.metadata["dispatch_attempts"] == 1
+
+
+@pytest.mark.parametrize("lost", ["lost", "blocked", "replaced"])
+async def test_marker_refused_when_the_claim_is_no_longer_live(env, lost):
+    invocations: list[str] = []
+    task = await _claim_for_dispatch(env)
+    if lost == "lost":
+        # This runner no longer holds the claim at all.
+        env.engine._active_claims.pop(task.id)
+    elif lost == "blocked":
+        # A recoverer paused the stranded row before the worker started.
+        recovered = await DurableTaskEngine(env.settings, EventBus()).recover_interrupted()
+        assert [item.id for item in recovered] == [task.id]
+        assert recovered[0].status is not TaskStatus.RUNNING
+    else:
+        # Another runner replaced the lease without this one noticing.
+        stored = await env.engine._load(task.id)
+        stored.metadata["lease_owner"] = "replacement-runner"
+        await env.engine._save(stored)
+
+    async def worker(task_record, engine):
+        invocations.append(task_record.id)
+
+    await env.engine._execute_claimed(task.id, worker, timeout=None, context={})
+
+    assert invocations == [], "a worker must not run without a live claim"
+    stored = await env.engine.get(task.id)
+    assert "dispatch_attempts" not in stored.metadata
+
+
+async def test_marker_conflict_revalidates_the_claim_before_retrying(env, monkeypatch):
+    invocations: list[str] = []
+    task = await _claim_for_dispatch(env)
+    real = env.engine._record_dispatch_attempt
+    calls = [0]
+
+    async def lose_claim_once(current):
+        calls[0] += 1
+        if calls[0] == 1:
+            stored = await env.engine._load(task.id)
+            stored.metadata["lease_owner"] = "replacement-runner"
+            await env.engine._save(stored)
+            raise TaskConflictError("simulated takeover during the marker write")
+        return await real(current)
+
+    monkeypatch.setattr(env.engine, "_record_dispatch_attempt", lose_claim_once)
+
+    async def worker(task_record, engine):
+        invocations.append(task_record.id)
+
+    await env.engine._execute_claimed(task.id, worker, timeout=None, context={})
+
+    assert calls[0] == 1, "the reload must revalidate the claim, not retry blindly"
+    assert invocations == [], "a replaced claim must never run the worker"
+    stored = await env.engine.get(task.id)
+    assert "dispatch_attempts" not in stored.metadata
+
+
+async def test_conditional_marker_write_cannot_land_after_a_state_change(env, monkeypatch):
+    task = await _claim_for_dispatch(env)
+    recovered = await DurableTaskEngine(env.settings, EventBus()).recover_interrupted()
+    assert recovered[0].status is TaskStatus.READY
+    # Even if the in-memory pre-check is fooled, the conditional UPDATE requires
+    # the row to still be RUNNING, so the marker can never land on a moved row.
+    monkeypatch.setattr(env.engine, "_live_claim_owner", lambda *args, **kwargs: "dispatch")
+
+    with pytest.raises(TaskConflictError):
+        await env.engine._record_dispatch_attempt(await env.engine._load(task.id))
+
+    stored = await env.engine.get(task.id)
+    assert "dispatch_attempts" not in stored.metadata
+
+
 async def test_declarations_and_empty_acks_are_uncertain_not_acknowledged(env):
     declared = await env.engine.create(
         "notify ops", owner_agent="sender", metadata={"delivery": "telegram"}
