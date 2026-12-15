@@ -1,0 +1,396 @@
+"""DEV07 / M07: recovery of interrupted external actions.
+
+Synthetic, offline evidence for the durable task engine. A fake external
+service stands outside the task database (it survives a "restart" the way a
+real provider does), so a duplicated call is visible as a second effect. The
+task database is the suite's isolated per-test SQLite file.
+
+Three interruption points are exercised, each followed by two restarts:
+
+* before dispatch      -- the task was claimed but no external call happened;
+* after success,
+  before receipt       -- the external call succeeded, no receipt was recorded;
+* after receipt        -- the external call succeeded and its receipt is durable.
+
+Every restart runs the documented crash path (``recover_interrupted``) and then
+``dispatch_ready`` with a worker registered that *would* duplicate the effect
+if it were dispatched. Assertions cover duplicate effects, approval state and
+false completion.
+
+Evidence note: no approved redacted production trace was provided for DEV07.
+These tests are synthetic fixtures only; production behaviour is unverified.
+"""
+
+from __future__ import annotations
+
+from types import SimpleNamespace
+
+import pytest
+
+from leo import db
+from leo.config import Settings
+from leo.contracts import TaskStatus, utcnow
+from leo.events import EventBus
+from leo.tasks import DurableTaskEngine
+
+
+class ProcessCrash(BaseException):
+    """An abrupt process death.
+
+    Deliberately a ``BaseException``: the engine handles ``Exception``,
+    ``CancelledError`` and timeouts in-process, but a real crash gets no
+    cleanup and no failure bookkeeping. The task row is left as it was.
+    """
+
+
+class FakeService:
+    """In-memory stand-in for an external provider.
+
+    ``send`` without a key is non-idempotent: every call is a new effect.
+    ``send`` with a key models a provider that deduplicates on that key, which
+    is how a reviewed uncertain outcome can be reconciled without a second
+    effect. The service object outlives engine instances on purpose: it is the
+    external world, not part of the restarted process.
+    """
+
+    def __init__(self) -> None:
+        self.calls: list[dict] = []
+        self.effects: list[str] = []
+        self._by_key: dict[str, str] = {}
+
+    def send(self, payload: str, *, key: str | None = None) -> str:
+        if key is not None and key in self._by_key:
+            self.calls.append({"payload": payload, "key": key, "deduplicated": True})
+            return self._by_key[key]
+        effect = f"effect-{len(self.effects) + 1}:{payload}"
+        self.calls.append({"payload": payload, "key": key, "deduplicated": False})
+        self.effects.append(effect)
+        if key is not None:
+            self._by_key[key] = effect
+        return effect
+
+
+@pytest.fixture
+async def env(tmp_path):
+    # The shared conftest autouse fixture also isolates the DB per test.
+    db.set_db_path(tmp_path / "test.db")
+    await db.initialize()
+    settings = Settings()
+    events = EventBus()
+    return SimpleNamespace(
+        settings=settings,
+        events=events,
+        engine=DurableTaskEngine(settings, events),
+    )
+
+
+async def _pending_approval(task_id: str, approval_id: str = "apr-dev07") -> str:
+    """A human approval row that is still waiting for an operator decision."""
+    await db.execute(
+        "INSERT INTO approvals(id,created_at,status,action,resource,risk,reason,"
+        "requested_by,metadata) VALUES(?,?,?,?,?,?,?,?,?)",
+        (
+            approval_id,
+            utcnow(),
+            "pending",
+            "task.external_action",
+            task_id,
+            "high",
+            "operator approval required before the external action",
+            "worker",
+            "{}",
+        ),
+    )
+    return approval_id
+
+
+async def _approval_row(approval_id: str) -> dict:
+    row = await db.fetchone(
+        "SELECT status,resolved_at,actor,action,resource FROM approvals WHERE id=?",
+        (approval_id,),
+    )
+    assert row is not None, "approval row disappeared"
+    return dict(row)
+
+
+def _assert_approval_untouched(row: dict, task_id: str) -> None:
+    assert row["status"] == "pending", "recovery must not approve or reject"
+    assert row["resolved_at"] is None
+    assert row["actor"] is None
+    assert row["action"] == "task.external_action"
+    assert row["resource"] == task_id
+
+
+async def _restart_twice(env, worker, name: str = "sender") -> list[SimpleNamespace]:
+    """Two cold starts over the same DB, each running recovery then dispatch.
+
+    Each restart registers ``worker`` so that a wrongly replayed task really
+    would perform the external call again; the fake service makes that visible.
+    """
+    runs: list[SimpleNamespace] = []
+    for _ in range(2):
+        restarted = DurableTaskEngine(env.settings, EventBus())
+        restarted.register_worker(name, worker)
+        recovered = await restarted.recover_interrupted()
+        dispatched = await restarted.dispatch_ready()
+        runs.append(
+            SimpleNamespace(engine=restarted, recovered=recovered, dispatched=dispatched)
+        )
+    return runs
+
+
+# ----------------------------------------------------------------------
+# Crash before dispatch: the claim exists, the external call never happened
+# ----------------------------------------------------------------------
+async def test_crash_before_dispatch_restarts_twice_run_the_action_once(env):
+    fake = FakeService()
+    task = await env.engine.create(
+        "send welcome email",
+        owner_agent="sender",
+        metadata={"approval_state": "pending", "external_operation": "welcome-email"},
+    )
+    approval_id = await _pending_approval(task.id)
+
+    # The runner claimed the task, then the process died before the worker ran.
+    assert await env.engine._claim(task.id, "dispatch", owner="dispatch") is not None
+    assert fake.effects == []
+
+    async def sender(task_record, engine):
+        receipt = fake.send("welcome email")
+        await engine.complete(
+            task_record.id,
+            {"receipt": receipt},
+            [{"source": "fake-service", "receipt": receipt}],
+        )
+
+    runs = await _restart_twice(env, sender)
+
+    # First restart: no side-effect signal, so the clean task is rescheduled and
+    # runs exactly once. Second restart: nothing left to recover or dispatch.
+    assert [item.id for item in runs[0].recovered] == [task.id]
+    assert runs[0].recovered[0].status is TaskStatus.READY
+    assert [item.id for item in runs[0].dispatched] == [task.id]
+    assert runs[1].recovered == [] and runs[1].dispatched == []
+
+    assert len(fake.effects) == 1, "the external action must run exactly once"
+    stored = await env.engine.get(task.id)
+    assert stored.status is TaskStatus.COMPLETED
+    assert stored.evidence == [{"source": "fake-service", "receipt": fake.effects[0]}]
+    assert stored.metadata["approval_state"] == "pending"
+    assert stored.metadata["external_operation"] == "welcome-email"
+    _assert_approval_untouched(await _approval_row(approval_id), task.id)
+
+
+async def test_crash_before_dispatch_with_idempotency_key_pauses_instead_of_replaying(env):
+    """A key is a possible side-effect signal: recovery blocks, never replays."""
+    fake = FakeService()
+    task = await env.engine.create(
+        "send invoice",
+        owner_agent="sender",
+        idempotency_key="ext-invoice-1",
+    )
+    assert await env.engine._claim(task.id, "dispatch", owner="dispatch") is not None
+
+    async def would_send(task_record, engine):
+        fake.send("send invoice")
+        await engine.complete(
+            task_record.id, {"sent": True}, [{"source": "fake-service", "claim": "sent"}]
+        )
+
+    runs = await _restart_twice(env, would_send)
+
+    assert [item.id for item in runs[0].recovered] == [task.id]
+    assert runs[0].recovered[0].status is TaskStatus.BLOCKED
+    assert "idempotency_key" in runs[0].recovered[0].metadata["recovery_reason"]
+    assert runs[0].dispatched == [] and runs[1].dispatched == []
+    assert fake.effects == [], "a blocked task must not be dispatched automatically"
+    stored = await env.engine.get(task.id)
+    assert stored.status is TaskStatus.BLOCKED
+    assert stored.metadata["idempotency_key"] == "ext-invoice-1"
+    assert stored.completed_at is None
+
+
+# ----------------------------------------------------------------------
+# Crash after external success, before the receipt was recorded
+# ----------------------------------------------------------------------
+async def test_crash_after_success_before_receipt_restarts_twice_never_replay(env):
+    fake = FakeService()
+    invocations: list[str] = []
+
+    async def crashing(task_record, engine):
+        invocations.append(task_record.id)
+        # Intent is durable before the effect: the supported recovery pattern.
+        await engine.checkpoint(
+            task_record.id,
+            {"stage": "dispatching", "idempotency_key": task_record.metadata.get("idempotency_key")},
+        )
+        fake.send("charge card")  # non-idempotent: a replay is a second charge
+        raise ProcessCrash("power loss before the receipt was recorded")
+
+    task = await env.engine.create(
+        "charge card",
+        owner_agent="sender",
+        idempotency_key="ext-charge-1",
+        metadata={"approval_state": "pending"},
+    )
+    approval_id = await _pending_approval(task.id)
+    env.engine.register_worker("sender", crashing)
+
+    with pytest.raises(ProcessCrash):
+        await env.engine.dispatch_ready()
+    assert len(fake.effects) == 1
+
+    async def would_duplicate(task_record, engine):
+        invocations.append("replayed")
+        fake.send("charge card")
+        await engine.complete(
+            task_record.id, {"charged": True}, [{"source": "fake-service", "claim": "charged"}]
+        )
+
+    runs = await _restart_twice(env, would_duplicate)
+
+    assert [item.id for item in runs[0].recovered] == [task.id]
+    assert runs[0].recovered[0].status is TaskStatus.BLOCKED
+    assert "checkpoints" in runs[0].recovered[0].metadata["recovery_reason"]
+    assert runs[0].dispatched == [] and runs[1].dispatched == []
+    assert invocations == [task.id], "the uncertain operation must not be retried"
+    assert len(fake.effects) == 1, "no duplicate external effect"
+
+    stored = await env.engine.get(task.id)
+    assert stored.status is TaskStatus.BLOCKED
+    assert stored.completed_at is None
+    assert stored.evidence == [] and stored.result is None, "no false completion"
+    assert stored.metadata["approval_state"] == "pending"
+    _assert_approval_untouched(await _approval_row(approval_id), task.id)
+
+
+# ----------------------------------------------------------------------
+# Crash after the receipt was recorded
+# ----------------------------------------------------------------------
+async def test_crash_after_receipt_restarts_twice_keep_receipt_and_pause(env):
+    fake = FakeService()
+    invocations: list[str] = []
+
+    async def crashing(task_record, engine):
+        invocations.append(task_record.id)
+        receipt = fake.send("ship order")
+        await engine.checkpoint(
+            task_record.id, {"stage": "receipt", "receipt": receipt}
+        )
+        raise ProcessCrash("power loss after the receipt")
+
+    task = await env.engine.create(
+        "ship order", owner_agent="sender", metadata={"approval_state": "pending"}
+    )
+    approval_id = await _pending_approval(task.id)
+    env.engine.register_worker("sender", crashing)
+
+    with pytest.raises(ProcessCrash):
+        await env.engine.dispatch_ready()
+    assert len(fake.effects) == 1
+
+    async def would_duplicate(task_record, engine):
+        invocations.append("replayed")
+        fake.send("ship order")
+        await engine.complete(
+            task_record.id, {"shipped": True}, [{"source": "fake-service", "claim": "shipped"}]
+        )
+
+    runs = await _restart_twice(env, would_duplicate)
+
+    assert [item.id for item in runs[0].recovered] == [task.id]
+    assert runs[0].recovered[0].status is TaskStatus.BLOCKED
+    assert runs[0].dispatched == [] and runs[1].dispatched == []
+    assert invocations == [task.id]
+    assert len(fake.effects) == 1, "no duplicate external effect"
+
+    stored = await env.engine.get(task.id)
+    assert stored.status is TaskStatus.BLOCKED
+    assert stored.completed_at is None
+    assert stored.evidence == [] and stored.result is None, "no false completion"
+    checkpoints = await env.engine.checkpoints(task.id)
+    assert checkpoints[-1]["state"]["receipt"] == fake.effects[0], "receipt must not be lost"
+    _assert_approval_untouched(await _approval_row(approval_id), task.id)
+
+
+# ----------------------------------------------------------------------
+# Explicit reconciliation after review (the only path back to work)
+# ----------------------------------------------------------------------
+async def test_reviewed_reconciliation_with_the_idempotency_key_has_one_effect(env):
+    fake = FakeService()
+
+    async def crashing(task_record, engine):
+        key = task_record.metadata["idempotency_key"]
+        await engine.checkpoint(task_record.id, {"stage": "dispatching"})
+        fake.send("transfer funds", key=key)  # provider dedupes on the key
+        raise ProcessCrash("power loss before the receipt was recorded")
+
+    task = await env.engine.create(
+        "transfer funds", owner_agent="sender", idempotency_key="ext-transfer-1"
+    )
+    env.engine.register_worker("sender", crashing)
+    with pytest.raises(ProcessCrash):
+        await env.engine.dispatch_ready()
+    assert len(fake.effects) == 1
+
+    restarted = DurableTaskEngine(env.settings, EventBus())
+    recovered = await restarted.recover_interrupted()
+    assert [item.id for item in recovered] == [task.id]
+    assert recovered[0].status is TaskStatus.BLOCKED
+
+    async def reconcile(task_record, engine):
+        key = task_record.metadata["idempotency_key"]
+        receipt = fake.send("transfer funds", key=key)
+        await engine.complete(
+            task_record.id,
+            {"receipt": receipt},
+            [{"source": "fake-service", "idempotency_key": key, "receipt": receipt}],
+        )
+
+    continued = await restarted.continue_task(
+        task.id,
+        actor="zoe",
+        reason="provider dashboard shows the transfer; reconcile with the same key",
+        worker=reconcile,
+        wait=True,
+    )
+
+    assert continued.status is TaskStatus.COMPLETED
+    assert len(fake.effects) == 1, "the provider key must absorb the reconciliation call"
+    assert fake.calls[-1]["deduplicated"] is True
+    assert continued.metadata["continued_by"] == "zoe"
+
+
+# ----------------------------------------------------------------------
+# Known gap (reported, runtime fix deferred to M03)
+# ----------------------------------------------------------------------
+@pytest.mark.xfail(
+    strict=True,
+    reason=(
+        "DEV07 finding: a crash after the external success but before any durable "
+        "record leaves no replay signal, so recovery treats the task as clean, "
+        "returns it to READY and dispatch repeats the non-idempotent effect"
+    ),
+)
+async def test_crash_after_success_with_no_record_is_not_retried(env):
+    fake = FakeService()
+
+    async def crashing(task_record, engine):
+        fake.send("non-idempotent send")
+        raise ProcessCrash("died before recording intent, receipt or result")
+
+    task = await env.engine.create("send notice", owner_agent="sender")
+    env.engine.register_worker("sender", crashing)
+    with pytest.raises(ProcessCrash):
+        await env.engine.dispatch_ready()
+    assert len(fake.effects) == 1
+
+    async def would_duplicate(task_record, engine):
+        fake.send("non-idempotent send")
+        await engine.complete(
+            task_record.id, {"sent": True}, [{"source": "fake-service", "claim": "sent"}]
+        )
+
+    await _restart_twice(env, would_duplicate)
+
+    assert len(fake.effects) == 1, "an uncertain non-idempotent operation must not be retried"
