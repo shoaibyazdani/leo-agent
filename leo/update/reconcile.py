@@ -28,15 +28,16 @@ Rules (all fail-closed):
   producing a plan from stale evidence.
 * The current rollback is protected and counts once toward ``keep``, exactly
   like :func:`leo.update.snapshot._prune`'s ``current`` argument.
-* Ties on the proven timestamp are ordered by name ascending. The publisher
-  appends ``-1``, ``-2`` ... to a colliding stem in creation order, so the
-  suffixed name sorts first and is considered newer; any other tie is at
-  least deterministic.
+* Ties on the proven timestamp are ordered by numeric collision suffix
+  descending - the publisher appends ``-1``, ``-2`` ... in creation order, so
+  ``-10`` is newer than ``-2`` - then by name ascending. Every tie is
+  deterministic.
 """
 
 from __future__ import annotations
 
 import os
+import re
 import stat
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -51,6 +52,13 @@ _AUTO = snapshot._AUTO
 _STAGING_PREFIX = space.STAGING_PREFIX
 _SIDECAR_SUFFIXES = ("-wal", "-shm", "-journal")
 _TIME_FORMAT = "%Y%m%dT%H%M%SZ"
+_COLLISION = re.compile(r"-(\d+)\.db(?:\.gz)?$")
+
+
+def _collision_index(name: str) -> int:
+    """Numeric ``-N`` collision suffix of a snapshot name (0 for the base)."""
+    match = _COLLISION.search(name)
+    return int(match[1]) if match else 0
 
 
 @dataclass(frozen=True)
@@ -75,6 +83,8 @@ class SnapshotCandidate:
             "path": str(self.path),
             "created": self.created.isoformat(),
             "size": self.size,
+            "device": self.inode[0],
+            "inode": self.inode[1],
             "kind": self.kind,
             "confirmed_legacy": self.confirmed_legacy,
             "current": self.current,
@@ -227,6 +237,14 @@ def preview_snapshot_reconciliation(
             except ValueError:
                 preserve(path, "unknown", size)  # unproven time, not a candidate
                 continue
+            marker_present = os.path.lexists(snapshot._marker(path))
+            if marker_present and not snapshot._managed(path):
+                # Identity is judged before sidecars or links: a changed file
+                # must invalidate the preview even when it is also preserved
+                # for another reason (sidecar, hard link).
+                preserve(path, "changed", size)
+                changed.append(name)
+                continue
             if snapshot._sidecars(path):
                 # A snapshot with live sidecars is not a standalone rollback
                 # and restoring it is refused; keep it for a human.
@@ -237,13 +255,7 @@ def preview_snapshot_reconciliation(
                 # nothing and the other name may be in active use.
                 preserve(path, "linked", size)
                 continue
-            if os.path.lexists(snapshot._marker(path)):
-                # Any marker entry - even a dangling or symlinked one - means
-                # this file claims an identity; only an exact match is managed.
-                if not snapshot._managed(path):
-                    preserve(path, "changed", size)
-                    changed.append(name)
-                    continue
+            if marker_present:
                 kind, confirmed_legacy = "managed", False
             elif name in confirmed:
                 kind, confirmed_legacy = "legacy", True
@@ -260,9 +272,11 @@ def preview_snapshot_reconciliation(
         # broken premise, not something to silently drop from the window.
         invalid.append(f"current rollback {current_name!r} is not an eligible snapshot")
 
-    # Newest first by proven creation time; the stable second pass keeps name
-    # ascending inside one timestamp (see the module docstring on ties).
+    # Newest first by proven creation time. Within one timestamp the numeric
+    # collision suffix decides (-10 is newer than -2), then name ascending;
+    # three stable passes keep every tie deterministic.
     ordered = sorted(eligible, key=lambda item: item.name)
+    ordered.sort(key=lambda item: _collision_index(item.name), reverse=True)
     ordered.sort(key=lambda item: item.created, reverse=True)
 
     if any(item.current for item in ordered):
@@ -279,7 +293,10 @@ def preview_snapshot_reconciliation(
     reasons: list[str] = []
     if inventory.error:
         reasons.append(f"snapshot inventory failed: {inventory.error}")
-    reasons.extend(errors)
+    for error in errors:
+        if error == inventory.error:
+            continue  # the inventory already named this failed scan
+        reasons.append(error)
     reasons.extend(invalid)
     if changed:
         reasons.append("changed snapshot identity: " + ", ".join(sorted(changed)))

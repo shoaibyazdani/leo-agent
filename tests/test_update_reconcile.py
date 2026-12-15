@@ -7,6 +7,7 @@ proposal and that the directory is byte-for-byte unchanged afterwards.
 
 from __future__ import annotations
 
+import errno
 import os
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -136,20 +137,27 @@ def test_proven_creation_time_not_mtime_and_ties_are_deterministic(tmp_path):
     )
     assert [item.name for item in preview.survivors] == [new.name]
 
-    # Same proven second: the publisher's -1 suffix was created after the
-    # base name, so name ascending puts it first (newer).
+    # Same proven second: the publisher's -N suffix grows in creation order,
+    # so the numeric suffix - not the name text - decides (-10 beats -2).
     base = _copy(directory, 9, "fffffff", marker=False)
-    suffix = _copy(directory, 9, "fffffff-1", marker=False)
+    suffix_one = _copy(directory, 9, "fffffff-1", marker=False)
+    suffix_two = _copy(directory, 9, "fffffff-2", marker=False)
+    suffix_ten = _copy(directory, 9, "fffffff-10", marker=False)
 
+    confirmed = [old, new, base, suffix_one, suffix_two, suffix_ten]
     first = reconcile.preview_snapshot_reconciliation(
-        _home(tmp_path), keep=1, confirmed_legacy=[old, new, base, suffix],
+        _home(tmp_path), keep=1, confirmed_legacy=confirmed,
     )
     second = reconcile.preview_snapshot_reconciliation(
-        _home(tmp_path), keep=1, confirmed_legacy=[old, new, base, suffix],
+        _home(tmp_path), keep=1, confirmed_legacy=confirmed,
     )
-    assert [item.name for item in first.survivors] == [suffix.name]
+    assert [item.name for item in first.survivors] == [suffix_ten.name]
     assert base.name not in {item.name for item in first.survivors}
     assert first.as_dict() == second.as_dict()
+    survivor = first.as_dict()["survivors"][0]
+    assert (survivor["device"], survivor["inode"]) == (
+        suffix_ten.stat().st_dev, suffix_ten.stat().st_ino,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -169,6 +177,34 @@ def test_changed_identity_invalidates_and_is_preserved(tmp_path):
     changed = [item for item in preview.preserved if item.reason == "changed"]
     assert [item.name for item in changed] == [copy.name]
     assert copy.read_bytes() == b"replaced after the marker was written"
+
+
+def test_changed_identity_behind_sidecar_still_invalidates(tmp_path):
+    directory = _directory(tmp_path)
+    copy = _copy(directory, 0, "abcdef0")
+    Path(str(copy) + "-wal").write_bytes(b"wal")
+    copy.write_bytes(b"replaced after the marker was written")
+
+    preview = reconcile.preview_snapshot_reconciliation(_home(tmp_path), keep=5)
+
+    assert not preview.ok
+    assert "changed snapshot identity" in preview.reason
+    assert preview.survivors == () and preview.proposed_removals == ()
+    assert [item.reason for item in preview.preserved if item.name == copy.name] == ["changed"]
+
+
+def test_changed_identity_behind_hard_link_still_invalidates(tmp_path):
+    directory = _directory(tmp_path)
+    copy = _copy(directory, 0, "abcdef0")
+    os.link(copy, directory / "operator-hard-link.db")
+    copy.write_bytes(b"replaced after the marker was written")
+
+    preview = reconcile.preview_snapshot_reconciliation(_home(tmp_path), keep=5)
+
+    assert not preview.ok
+    assert "changed snapshot identity" in preview.reason
+    assert preview.survivors == () and preview.proposed_removals == ()
+    assert [item.reason for item in preview.preserved if item.name == copy.name] == ["changed"]
 
 
 def test_manual_linked_unknown_and_sidecar_files_are_preserved(tmp_path):
@@ -283,6 +319,14 @@ def test_keep_is_at_least_one_and_bad_stamps_are_preserved(tmp_path):
     assert [item.name for item in preview.survivors] == [second.name]
     assert [item.name for item in preview.proposed_removals] == [first.name]
     assert {item.name: item.reason for item in preview.preserved}[bogus.name] == "unknown"
+
+
+def test_missing_snapshot_directory_reports_one_scan_error(tmp_path):
+    preview = reconcile.preview_snapshot_reconciliation(_home(tmp_path))
+
+    assert not preview.ok
+    assert preview.reason.count(os.strerror(errno.ENOENT)) == 1
+    assert preview.survivors == () and preview.proposed_removals == ()
 
 
 def test_unmatched_confirmation_is_reported_without_invalidating(tmp_path):
