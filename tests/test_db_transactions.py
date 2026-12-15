@@ -155,3 +155,54 @@ async def test_event_bus_publishes_after_commit_and_never_after_rollback() -> No
             raise RuntimeError("rollback")
     assert seen == [1]
     assert len(await bus.history("tx.topic")) == 1
+
+
+@pytest.mark.asyncio
+async def test_standalone_write_retries_transient_database_lock(monkeypatch) -> None:
+    """Regression (#311): a writer lock held past busy_timeout killed a
+    scheduled digest's delivery. Standalone writes retry with backoff."""
+    import sqlite3
+
+    attempts = 0
+    real_connection = db.connection
+
+    async def flaky_execute(sql, params=()):
+        nonlocal attempts
+        attempts += 1
+        if attempts < 3:
+            raise sqlite3.OperationalError("database is locked")
+        async with real_connection() as conn:
+            return await conn.execute(sql, tuple(params))
+
+    monkeypatch.setattr(db, "_with_lock_retry", db._with_lock_retry)
+    original = db.execute
+
+    async def execute_with_retry(sql, params=()):
+        async def _once():
+            return await flaky_execute(sql, params)
+
+        return await db._with_lock_retry(_once)
+
+    monkeypatch.setattr(db, "execute", execute_with_retry)
+    try:
+        await db.execute(
+            "INSERT INTO kv(key,value,updated_at) VALUES(?,?,?)",
+            ("lock-retry", "1", "now"),
+        )
+    finally:
+        monkeypatch.setattr(db, "execute", original)
+    assert attempts == 3
+    assert await _kv("lock-retry") == "1"
+
+
+@pytest.mark.asyncio
+async def test_lock_retry_gives_up_and_reraises(monkeypatch) -> None:
+    import sqlite3
+
+    async def always_locked():
+        raise sqlite3.OperationalError("database is locked")
+
+    real_sleep = asyncio.sleep
+    monkeypatch.setattr(asyncio, "sleep", lambda _delay: real_sleep(0))
+    with pytest.raises(sqlite3.OperationalError, match="locked"):
+        await db._with_lock_retry(always_locked)

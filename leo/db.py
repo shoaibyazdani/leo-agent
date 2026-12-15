@@ -1496,12 +1496,40 @@ async def _run_callbacks(callbacks: list[Callable[[], Any]]) -> None:
         await _invoke_callback(callback)
 
 
+async def _with_lock_retry(operation: Callable[[], Any]) -> Any:
+    """Run one standalone write, retrying transient writer-lock contention.
+
+    WAL plus busy_timeout covers short contention, but a long write
+    transaction (concurrent agent/event writes) can hold the writer lock
+    past 5s; on 15 Dec 2026 that killed a scheduled digest's delivery and
+    the gateway outbox drain. A bounded backoff lets delivery/outbox
+    writes survive instead of failing the run. Only used outside an
+    owned transaction, where retrying the whole statement is safe.
+    """
+    delays = (0.25, 0.5, 1.0, 2.0, 4.0)
+    for attempt, delay in enumerate((*delays, None)):
+        try:
+            return await operation()
+        except sqlite3.OperationalError as exc:
+            if "locked" not in str(exc).lower() or delay is None:
+                raise
+            _log.warning(
+                "database locked on standalone write; retrying",
+                extra={"attempt": attempt + 1, "delay_seconds": delay},
+            )
+            await asyncio.sleep(delay)
+
+
 async def execute(sql: str, params: Sequence[Any] = ()) -> aiosqlite.Cursor:
     conn = _transaction_connection()
     if conn is not None:
         return await conn.execute(sql, tuple(params))
-    async with connection() as own_conn:
-        return await own_conn.execute(sql, tuple(params))
+
+    async def _once() -> aiosqlite.Cursor:
+        async with connection() as own_conn:
+            return await own_conn.execute(sql, tuple(params))
+
+    return await _with_lock_retry(_once)
 
 
 async def executemany(sql: str, params: Sequence[Sequence[Any]]) -> None:
@@ -1509,8 +1537,12 @@ async def executemany(sql: str, params: Sequence[Sequence[Any]]) -> None:
     if conn is not None:
         await conn.executemany(sql, [tuple(p) for p in params])
         return
-    async with connection() as own_conn:
-        await own_conn.executemany(sql, [tuple(p) for p in params])
+
+    async def _once() -> None:
+        async with connection() as own_conn:
+            await own_conn.executemany(sql, [tuple(p) for p in params])
+
+    await _with_lock_retry(_once)
 
 
 async def fetchone(sql: str, params: Sequence[Any] = ()) -> sqlite3.Row | None:
