@@ -159,39 +159,44 @@ async def test_event_bus_publishes_after_commit_and_never_after_rollback() -> No
 
 @pytest.mark.asyncio
 async def test_standalone_write_retries_transient_database_lock(monkeypatch) -> None:
-    """Regression (#311): a writer lock held past busy_timeout killed a
-    scheduled digest's delivery. Standalone writes retry with backoff."""
+    """Regression (#311): a real writer lock held past busy_timeout killed
+    a scheduled digest's delivery. Standalone writes retry with backoff
+    through the real execute path."""
     import sqlite3
+    import threading
+    import time
+    from contextlib import asynccontextmanager
 
-    attempts = 0
     real_connection = db.connection
 
-    async def flaky_execute(sql, params=()):
-        nonlocal attempts
-        attempts += 1
-        if attempts < 3:
-            raise sqlite3.OperationalError("database is locked")
+    @asynccontextmanager
+    async def fast_timeout_connection():
         async with real_connection() as conn:
-            return await conn.execute(sql, tuple(params))
+            await conn.execute("PRAGMA busy_timeout=100")
+            yield conn
 
-    monkeypatch.setattr(db, "_with_lock_retry", db._with_lock_retry)
-    original = db.execute
+    monkeypatch.setattr(db, "connection", fast_timeout_connection)
 
-    async def execute_with_retry(sql, params=()):
-        async def _once():
-            return await flaky_execute(sql, params)
+    holder = sqlite3.connect(str(db.get_db_path()), timeout=5.0, check_same_thread=False)
+    holder.execute("BEGIN IMMEDIATE")
+    holder.execute(
+        "INSERT INTO kv(key,value,updated_at) VALUES('lock-holder','1','now')"
+    )
 
-        return await db._with_lock_retry(_once)
+    def release() -> None:
+        time.sleep(1.2)
+        holder.commit()
+        holder.close()
 
-    monkeypatch.setattr(db, "execute", execute_with_retry)
+    thread = threading.Thread(target=release)
+    thread.start()
     try:
         await db.execute(
             "INSERT INTO kv(key,value,updated_at) VALUES(?,?,?)",
             ("lock-retry", "1", "now"),
         )
     finally:
-        monkeypatch.setattr(db, "execute", original)
-    assert attempts == 3
+        thread.join()
     assert await _kv("lock-retry") == "1"
 
 
