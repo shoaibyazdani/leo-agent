@@ -1919,7 +1919,7 @@ async def check_updates(request: Request, manual: bool = False) -> dict[str, Any
             if cached and cached[0] == settings.channel and time.monotonic() < cached[1]:
                 return cached[2]
             if not settings.auto_check:
-                return {"available": False, "message": "Automatic checks are off."}
+                return {"available": False, "message": "Automatic checks are off.", "install_kind": "git"}
         result = await asyncio.to_thread(
             builtins.check_for_update, settings=app.settings, git=builtins._update_git(root),
         )
@@ -1927,6 +1927,7 @@ async def check_updates(request: Request, manual: bool = False) -> dict[str, Any
         response = {
             "available": bool(result.behind and not result.ahead and not result.error),
             "target": result.target,
+            "install_kind": "git",
             "message": "Could not check for updates. Check the configured channel and connection."
             if result.error else app._redact(message),
         }
