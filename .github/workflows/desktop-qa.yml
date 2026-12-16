@@ -1,0 +1,167 @@
+name: Desktop QA
+
+# Clean-machine QA for the LEO desktop installer: installs the real package on
+# a fresh runner, launches it with a sanitized environment and verifies the
+# managed backend, auth, pid file, clean quit and data reuse, plus functional
+# QA against the bundled backend executable.
+#
+# Artifact source: when a successful "Desktop release" run exists for the same
+# commit (or workflow_dispatch passes release_run_id), its private artifacts
+# are downloaded and QA runs on separate VMs from the build jobs. Otherwise -
+# notably on PRs where the sibling run is still in flight - the installer is
+# built natively on this fresh runner. Same code, same artifact layout.
+on:
+  pull_request:
+    paths: &paths
+      - "scripts/desktop-release/**"
+      - "docs/desktop-release/**"
+      - "desktop/**"
+      - "packaging/backend/**"
+      - ".github/workflows/desktop-qa.yml"
+  workflow_dispatch:
+    inputs:
+      release_run_id:
+        description: "Desktop release run id to download artifacts from (empty = build natively)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+  actions: read  # read another workflow run's private artifacts in the same repo
+
+concurrency:
+  group: desktop-qa-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  installed-qa:
+    name: ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: windows-x64
+            platform: win
+            arch: x64
+            artifact: leo-desktop-windows-x64
+            builder_args: --win nsis --x64
+          - os: macos-15
+            target: macos-arm64
+            platform: mac
+            arch: arm64
+            artifact: leo-desktop-macos-arm64
+            builder_args: --mac dmg --arm64
+          - os: macos-15-intel
+            target: macos-x64
+            platform: mac
+            arch: x64
+            artifact: leo-desktop-macos-x64
+            builder_args: --mac dmg --x64
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: |
+            desktop/package-lock.json
+            leo/interfaces/desktop/package-lock.json
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - uses: astral-sh/setup-uv@v10.4.2
+
+      - name: Locate an installer artifact (download or build)
+        id: source
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_RUN_ID: ${{ inputs.release_run_id }}
+          ARTIFACT_NAME: ${{ matrix.artifact }}
+        run: |
+          set -euo pipefail
+          run_id="${RELEASE_RUN_ID:-}"
+          if [ -z "$run_id" ]; then
+            run_id=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow "Desktop release" \
+              --commit "$GITHUB_SHA" --status success --limit 1 --json databaseId -q '.[0].databaseId' 2>/dev/null || true)
+          fi
+          if [ -n "${run_id:-}" ] && gh run download "$run_id" --repo "$GITHUB_REPOSITORY" \
+              --name "$ARTIFACT_NAME" --dir qa-artifact; then
+            echo "Found $ARTIFACT_NAME in Desktop release run $run_id"
+            echo "mode=download" >> "$GITHUB_OUTPUT"
+          else
+            echo "No completed Desktop release artifact for this commit; building natively."
+            echo "mode=build" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build renderer
+        if: steps.source.outputs.mode == 'build'
+        working-directory: leo/interfaces/desktop
+        run: npm ci && npm run build
+
+      - name: Create Python environment
+        if: steps.source.outputs.mode == 'build'
+        shell: bash
+        run: |
+          uv sync --frozen --python 3.12
+          uv pip install --python .venv -r packaging/backend/requirements-build.txt
+
+      - name: Build backend bundle
+        if: steps.source.outputs.mode == 'build'
+        shell: bash
+        run: |
+          PY=.venv/bin/python
+          [ -x "$PY" ] || PY=.venv/Scripts/python.exe
+          "$PY" packaging/backend/build.py
+
+      - name: Install Electron shell dependencies
+        if: steps.source.outputs.mode == 'build'
+        working-directory: desktop
+        run: npm ci
+
+      - name: Build installer
+        if: steps.source.outputs.mode == 'build'
+        working-directory: desktop
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: "false"
+        run: npx electron-builder ${{ matrix.builder_args }} --publish never
+
+      - name: Installed-app + functional QA
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p desktop/dist/qa-reports
+          if [ "${{ steps.source.outputs.mode }}" = "download" ]; then
+            search_root=qa-artifact
+          else
+            search_root=desktop/dist
+          fi
+          artifact=$(find "$search_root" -maxdepth 2 -type f \( -name '*.dmg' -o -name '*-setup.exe' \) | head -1)
+          if [ -z "$artifact" ]; then
+            echo "::error::no installer artifact found under $search_root"
+            exit 1
+          fi
+          echo "QA artifact: $artifact"
+          python scripts/desktop-release/qa_installed.py \
+            --artifact "$artifact" \
+            --platform ${{ matrix.platform }} \
+            --arch ${{ matrix.arch }} \
+            --with-functional-qa \
+            --work-dir "$RUNNER_TEMP/qa-work" \
+            --json-out "desktop/dist/qa-reports/installed-${{ matrix.target }}.json" \
+            --md-out "desktop/dist/qa-reports/installed-${{ matrix.target }}.md"
+
+      - name: Upload QA evidence
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: desktop-qa-${{ matrix.target }}
+          path: desktop/dist/qa-reports
+          if-no-files-found: warn
+          retention-days: 14
