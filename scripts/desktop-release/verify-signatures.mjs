@@ -133,6 +133,39 @@ export function checkWindowsSignatures(entries, { publisher = '' } = {}) {
   return checks;
 }
 
+/**
+ * Files required for Windows signature verification. The NSIS uninstaller is
+ * generated at install time, so it only exists under installedDir (never in
+ * electron-builder's win-unpacked output).
+ */
+export function windowsVerifyTargets({
+  artifact,
+  unpackedDir,
+  installedDir,
+  uninstallerName = 'Uninstall LEO Agent.exe',
+} = {}) {
+  const targets = [];
+  if (artifact) targets.push({ path: path.resolve(artifact), label: path.basename(artifact) });
+  if (unpackedDir) {
+    const base = path.resolve(unpackedDir);
+    targets.push({ path: path.join(base, 'LEO Agent.exe'), label: 'win-unpacked/LEO Agent.exe' });
+    targets.push({
+      path: path.join(base, 'resources', 'backend', 'leo-backend', 'leo-backend.exe'),
+      label: 'win-unpacked/resources/backend/leo-backend/leo-backend.exe',
+    });
+  }
+  if (installedDir) {
+    const base = path.resolve(installedDir);
+    targets.push({ path: path.join(base, 'LEO Agent.exe'), label: 'installed/LEO Agent.exe' });
+    targets.push({
+      path: path.join(base, 'resources', 'backend', 'leo-backend', 'leo-backend.exe'),
+      label: 'installed/resources/backend/leo-backend/leo-backend.exe',
+    });
+    targets.push({ path: path.join(base, uninstallerName), label: `installed/${uninstallerName}` });
+  }
+  return targets;
+}
+
 function run(command, args, options = {}) {
   const result = spawnSync(command, args, { encoding: 'utf8', ...options });
   return {
@@ -227,16 +260,21 @@ function verifyWindows(args) {
   const runPs = (script, file) => run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], {
     env: { ...process.env, LEO_VERIFY_FILE: path.resolve(file) },
   });
-  const targets = [{ path: path.resolve(artifact), label: path.basename(artifact) }];
-  for (const dir of [args['unpacked-dir'], args['installed-dir']].filter(Boolean)) {
-    const base = path.resolve(dir);
-    const labelPrefix = dir === args['unpacked-dir'] ? 'win-unpacked' : 'installed';
-    targets.push({ path: path.join(base, 'LEO Agent.exe'), label: `${labelPrefix}/LEO Agent.exe` });
-    targets.push({ path: path.join(base, 'resources', 'backend', 'leo-backend', 'leo-backend.exe'), label: `${labelPrefix}/resources/backend/leo-backend/leo-backend.exe` });
-    const uninstaller = fs.existsSync(base)
-      ? fs.readdirSync(base).find((n) => /^Uninstall.*\.exe$/i.test(n))
+  const targets = [];
+  if (args.artifact) targets.push({ path: path.resolve(args.artifact), label: path.basename(args.artifact) });
+  const unpackedBase = args['unpacked-dir'] ? path.resolve(args['unpacked-dir']) : null;
+  const installedBase = args['installed-dir'] ? path.resolve(args['installed-dir']) : null;
+  if (unpackedBase) {
+    for (const target of windowsVerifyTargets({ unpackedDir: unpackedBase })) targets.push(target);
+  }
+  if (installedBase) {
+    const uninstaller = fs.existsSync(installedBase)
+      ? fs.readdirSync(installedBase).find((n) => /^Uninstall.*\.exe$/i.test(n))
       : null;
-    targets.push({ path: path.join(base, uninstaller || 'Uninstall LEO Agent.exe'), label: `${labelPrefix}/${uninstaller || 'Uninstall LEO Agent.exe'}` });
+    for (const target of windowsVerifyTargets({
+      installedDir: installedBase,
+      uninstallerName: uninstaller || 'Uninstall LEO Agent.exe',
+    })) targets.push(target);
   }
   const entries = targets.map((t) => authenticateWindowsFile(t.path, t.label, runPs));
   const checks = checkWindowsSignatures(entries, { publisher: args.publisher || '' });

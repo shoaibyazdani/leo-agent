@@ -62,9 +62,43 @@ jobs:
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "tag=v$VERSION" >> "$GITHUB_OUTPUT"
 
+  signing-gate:
+    name: Signing credentials gate
+    runs-on: ubuntu-latest
+    environment: release-signing
+    outputs:
+      configured: ${{ steps.check.outputs.configured }}
+    steps:
+      - name: Check signing credentials
+        id: check
+        env:
+          MAC_CSC_LINK: ${{ secrets.MAC_CSC_LINK }}
+          MAC_CSC_KEY_PASSWORD: ${{ secrets.MAC_CSC_KEY_PASSWORD }}
+          MAC_SIGNING_IDENTITY: ${{ secrets.MAC_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          WINDOWS_CSC_LINK: ${{ secrets.WINDOWS_CSC_LINK }}
+          WINDOWS_CSC_KEY_PASSWORD: ${{ secrets.WINDOWS_CSC_KEY_PASSWORD }}
+          WINDOWS_PUBLISHER_NAME: ${{ secrets.WINDOWS_PUBLISHER_NAME }}
+        run: |
+          set -euo pipefail
+          missing=""
+          for name in MAC_CSC_LINK MAC_CSC_KEY_PASSWORD MAC_SIGNING_IDENTITY APPLE_ID APPLE_APP_SPECIFIC_PASSWORD APPLE_TEAM_ID WINDOWS_CSC_LINK WINDOWS_CSC_KEY_PASSWORD WINDOWS_PUBLISHER_NAME; do
+            if [ -z "${!name:-}" ]; then missing="$missing $name"; fi
+          done
+          if [ -n "$missing" ]; then
+            echo "::notice::Signing credentials are not configured (missing:${missing}). Signed builds and draft release will be skipped cleanly; no unsigned artifacts are produced or published."
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "All required signing credentials are present."
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          fi
+
   build:
     name: ${{ matrix.name }}
-    needs: preflight
+    needs: [preflight, signing-gate]
+    if: needs.signing-gate.outputs.configured == 'true'
     runs-on: ${{ matrix.os }}
     environment: release-signing
     timeout-minutes: 90
@@ -178,7 +212,7 @@ jobs:
           MAC_CSC_LINK: ${{ secrets.MAC_CSC_LINK }}
         run: |
           CERT="${{ runner.temp }}/leo-mac-cert.p12"
-          python3 -c 'import base64, pathlib, sys; pathlib.Path(sys.argv[2]).write_bytes(base64.b64decode(sys.argv[1]))' "$MAC_CSC_LINK" "$CERT"
+          printf '%s' "$MAC_CSC_LINK" | python3 -c 'import base64, pathlib, sys; pathlib.Path(sys.argv[1]).write_bytes(base64.b64decode(sys.stdin.read()))' "$CERT"
           chmod 600 "$CERT"
           echo "Prepared signing certificate at $CERT"
 
@@ -273,7 +307,8 @@ jobs:
 
   draft-release:
     name: Open draft GitHub release
-    needs: [preflight, build]
+    needs: [preflight, signing-gate, build]
+    if: needs.signing-gate.outputs.configured == 'true'
     runs-on: ubuntu-latest
     environment: release-draft
     permissions:

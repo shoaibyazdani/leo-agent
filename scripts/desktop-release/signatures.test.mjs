@@ -11,6 +11,7 @@ import {
   checkMacSigning,
   parseAuthenticode,
   checkWindowsSignatures,
+  windowsVerifyTargets,
   writeReport,
 } from './verify-signatures.mjs';
 import { assemble, sha256File, TARGETS } from './assemble-release.mjs';
@@ -119,6 +120,23 @@ test('parseAuthenticode and Windows checks', () => {
     assert.ok(checkWindowsSignatures(entries, { publisher: 'LEO Contributors' }).some((c) => !c.ok));
   }
   assert.ok(checkWindowsSignatures([], { publisher: 'LEO Contributors' }).some((c) => !c.ok));
+});
+
+test('Windows verify targets only require the uninstaller under the installed directory', () => {
+  const unpacked = windowsVerifyTargets({ unpackedDir: '/tmp/win-unpacked' });
+  assert.ok(unpacked.some((t) => t.label === 'win-unpacked/LEO Agent.exe'));
+  assert.ok(unpacked.some((t) => t.label === 'win-unpacked/resources/backend/leo-backend/leo-backend.exe'));
+  assert.ok(!unpacked.some((t) => /uninstall/i.test(t.label)), 'win-unpacked has no NSIS uninstaller');
+
+  const full = windowsVerifyTargets({
+    artifact: '/tmp/setup.exe',
+    unpackedDir: '/tmp/win-unpacked',
+    installedDir: '/tmp/installed',
+    uninstallerName: 'Uninstall LEO Agent.exe',
+  });
+  assert.ok(full.some((t) => t.label === 'setup.exe'));
+  assert.ok(full.some((t) => t.label === 'installed/Uninstall LEO Agent.exe'));
+  assert.equal(full.filter((t) => /uninstall/i.test(t.label)).length, 1);
 });
 
 function makeReleaseFixture(root, version = '9.9.9') {

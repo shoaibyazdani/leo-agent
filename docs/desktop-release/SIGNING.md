@@ -15,10 +15,12 @@ Create two protected GitHub environments (Settings → Environments):
 
 | Environment | Used by | Suggested protection |
 |---|---|---|
-| `release-signing` | All three build jobs that access signing/notarization secrets | Required reviewers (repository owner), deployment branches limited to tags `v*` |
-| `release-draft` | Draft release assembly job (no signing secrets; needs `contents: write` only via workflow permissions) | Required reviewers (repository owner) |
+| `release-signing` | Credential gate and all three build jobs that access signing/notarization secrets | Required reviewers (repository owner), deployment branches/tags allowed: `main` **and** tags `v*` (so both the manual `workflow_dispatch` path from `main` and tag pushes work) |
+| `release-draft` | Draft release assembly job (no signing secrets; needs `contents: write` only via workflow permissions) | Required reviewers (repository owner), deployment branches/tags allowed: `main` and tags `v*` |
 
-Add these repository **secrets** (never commit them, never put them in PRs):
+Add these **environment secrets** under Settings → Environments →
+`release-signing` (not repository secrets, so only the protected signing jobs
+can read them; never commit them and never put them in PRs):
 
 ### Apple (macOS Developer ID + notarization)
 
@@ -87,9 +89,37 @@ uninstaller.
    clean-machine evidence) and publishes manually. The workflow never
    publishes a release and refuses to overwrite an existing one.
 
-If any signing secret is missing, the signing job fails with an explicit
-`Missing required signing secret ...` error before building; it never reports
-a green job for unsigned output.
+If any signing secret is missing, the `signing-gate` job (in the protected
+`release-signing` environment) logs a clear notice listing the missing secret
+names and sets `configured=false`; all signed build jobs and the draft release
+job are then skipped cleanly, no artifacts are produced, and nothing is
+published. It never builds or publishes unsigned output in this workflow.
+
+## Rollback and recovery
+
+- **Bad or incomplete draft release:** the workflow only creates a GitHub
+  *draft*, so nothing is public. Delete the draft on GitHub, fix the code or
+  bump the version consistently in `desktop/package.json` and
+  `pyproject.toml`, merge, and re-run the signed workflow. Delete the draft
+  rather than editing assets by hand so `SHA256SUMS`, `inventory.json`, the
+  verification reports and the artifacts stay from one commit.
+- **Wrong, expired or compromised signing certificate:** immediately revoke it
+  at the issuer (Apple Developer account / Windows certificate authority or
+  HSM provider), replace the affected environment secret(s) in
+  `release-signing` (`MAC_CSC_LINK`/`MAC_CSC_KEY_PASSWORD` or
+  `WINDOWS_CSC_LINK`/`WINDOWS_CSC_KEY_PASSWORD`), delete any draft built with
+  the bad identity, and rebuild from the same commit. Never reuse a compromised
+  `.p12`/`.pfx`; notify the owner so previously published artifacts can be
+  withdrawn. Verification fails on any signer mismatch before a draft is
+  opened.
+- **Defective published release:** edit the GitHub release to mark it
+  pre-release or delete its assets, preserve the previous signed installers,
+  and publish a fixed version; do not reuse or move an existing version tag.
+  Users recover by installing the previous signed installer (upgrade keeps
+  `leo-home` data untouched) and, for database problems, restoring the
+  pre-import or pre-upgrade backup into `leo-home/data/leo.db` with the app
+  closed as documented in `docs/desktop-release/MIGRATION.md` and
+  `docs/desktop-release/README.md`.
 
 ## Verification behavior without credentials
 
@@ -104,7 +134,8 @@ a green job for unsigned output.
 - Unit tests in `tests/test_desktop_signing.py` exercise the pure verification
   logic with fixtures (ad-hoc signature, missing runtime, wrong team, wrong
   publisher, invalid Authenticode status, missing timestamp, mismatched report
-  hashes) and the release assembly failure paths, without needing certificates.
+  hashes, Windows target list without an uninstaller in `win-unpacked`) and the
+  release assembly failure paths, without needing certificates.
 - The unsigned PR workflow remains the way to produce private test artifacts
   before credentials exist.
 

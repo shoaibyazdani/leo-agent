@@ -32,9 +32,22 @@ def test_signed_workflow_targets_three_native_platforms_from_one_commit() -> Non
     assert entries["macos-x64"]["arch"] == "x64"
     assert data["on"]["push"]["tags"] == ["v*"]
     assert "workflow_dispatch" in data["on"]
-    # The draft release job depends on all three native builds and the preflight.
+    # The draft release job depends on all three native builds, the preflight
+    # and the credential gate.
     draft = data["jobs"]["draft-release"]
-    assert set(draft["needs"]) == {"preflight", "build"}
+    assert set(draft["needs"]) == {"preflight", "signing-gate", "build"}
+
+
+def test_signed_workflow_skips_cleanly_when_credentials_are_absent() -> None:
+    data = _workflow()
+    gate = data["jobs"]["signing-gate"]
+    assert gate["environment"] == "release-signing"
+    assert gate["outputs"]["configured"]
+    text = json.dumps(gate)
+    assert "skipped cleanly" in text
+    assert data["jobs"]["build"]["if"] == "needs.signing-gate.outputs.configured == 'true'"
+    assert data["jobs"]["draft-release"]["if"] == "needs.signing-gate.outputs.configured == 'true'"
+    assert "signing-gate" in data["jobs"]["build"]["needs"]
 
 
 def test_signed_workflow_uses_protected_environments_and_least_privilege() -> None:
@@ -89,6 +102,8 @@ def test_signing_documentation_covers_required_credentials_and_owner_gate() -> N
     for expected in (
         "release-signing",
         "release-draft",
+        "environment secrets",
+        "Rollback and recovery",
         "Developer ID Application",
         "notarytool submit --wait",
         "WIN_CSC_LINK",
