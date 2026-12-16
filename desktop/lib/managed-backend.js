@@ -18,12 +18,41 @@
 //   there. The only file the shell writes under LEO_HOME is the pid file,
 //   which is removed on stop; interrupted jobs are recovered by the backend
 //   from its WAL-mode database on the next launch.
+// - Persistent data: the child is given LEO_HOME plus absolute LEO_PATHS_*
+//   overrides for data, logs, workspaces, exports and outbound media, all
+//   under LEO_HOME. The backend applies those after loading any LEO_CONFIG,
+//   so managed data never resolves against the install tree and survives
+//   upgrades. The shell writes no config file and never clobbers a user one.
 'use strict';
+
+const path = require('node:path');
 
 const { redactSecrets } = require('./token');
 const { isTreeAlive, terminateTree } = require('./process-tree');
 const { pidFilePath, writePidFile, removePidFile, reclaimStaleChild } = require('./pidfile');
 const { verifyProcessIdentity } = require('./process-identity');
+
+// Backend settings that decide where persistent data lives (PathConfig in
+// leo/config.py). Values are the subdirectory of LEO_HOME for each variable.
+const MANAGED_PATH_ENV = Object.freeze({
+  LEO_PATHS_DATA: 'data',
+  LEO_PATHS_LOGS: 'logs',
+  LEO_PATHS_WORKSPACES: 'workspaces',
+  LEO_PATHS_EXPORTS: 'exports',
+  LEO_PATHS_OUTBOUND_MEDIA: path.join('media', 'outbound'),
+});
+
+/**
+ * Absolute data-directory overrides for the managed backend.
+ * @param {string} leoHome
+ * @returns {Record<string, string>}
+ */
+function managedDataEnv(leoHome) {
+  const home = path.resolve(String(leoHome));
+  return Object.fromEntries(
+    Object.entries(MANAGED_PATH_ENV).map(([name, subdir]) => [name, path.join(home, subdir)]),
+  );
+}
 
 const STATES = Object.freeze({
   idle: 'idle',
@@ -155,9 +184,16 @@ function createManagedBackend(options) {
     try {
       thisChild = spawn(spec.command, spec.args, {
         cwd: spec.cwd,
-        // The child reads LEO_API_TOKEN and LEO_HOME from its environment,
-        // exactly like `python -m leo.interfaces.cli serve`.
-        env: { ...env, ...(spec.env || {}), LEO_API_TOKEN: token, LEO_HOME: leoHome },
+        // The child reads LEO_API_TOKEN, LEO_HOME and the data-path overrides
+        // from its environment, exactly like `python -m leo.interfaces.cli serve`.
+        // Managed paths come last: an inherited shell value cannot move them.
+        env: {
+          ...env,
+          ...(spec.env || {}),
+          ...managedDataEnv(leoHome),
+          LEO_API_TOKEN: token,
+          LEO_HOME: leoHome,
+        },
         stdio: ['ignore', 'pipe', 'pipe'],
         windowsHide: true,
         // POSIX: own process group so shutdown can signal the whole tree.
@@ -307,4 +343,4 @@ function createManagedBackend(options) {
   return { start, stop, restart, getState, STATES };
 }
 
-module.exports = { STATES, createManagedBackend };
+module.exports = { STATES, MANAGED_PATH_ENV, managedDataEnv, createManagedBackend };
