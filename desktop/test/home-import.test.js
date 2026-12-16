@@ -135,7 +135,8 @@ test('imports a source database with a verified backup of the current one', asyn
   assert.equal(countRows(targetDb, 'messages'), 5);
   assert.equal(fs.existsSync(`${targetDb}-wal`), false, 'stale WAL removed');
   assert.equal(fs.existsSync(`${targetDb}-shm`), false, 'stale SHM removed');
-  assert.equal(fs.statSync(targetDb).mode & 0o777, 0o600);
+  // Windows has no POSIX mode bits to assert.
+  if (process.platform !== 'win32') assert.equal(fs.statSync(targetDb).mode & 0o777, 0o600);
 
   assert.ok(result.backupDir, 'backup directory reported');
   assert.match(path.basename(result.backupDir), /^2026-01-02T03-04-05-678Z/);
@@ -148,7 +149,9 @@ test('imports a source database with a verified backup of the current one', asyn
   assert.deepEqual(manifest.integrityCheck, ['ok']);
   assert.equal(manifest.foreignKeyViolations, 0);
   assert.equal(manifest.tables.messages, 3);
-  assert.equal(fs.statSync(path.join(result.backupDir, 'manifest.json')).mode & 0o777, 0o600);
+  if (process.platform !== 'win32') {
+    assert.equal(fs.statSync(path.join(result.backupDir, 'manifest.json')).mode & 0o777, 0o600);
+  }
 });
 
 test('rejects a corrupt source and leaves the current database untouched', async () => {
