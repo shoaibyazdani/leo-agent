@@ -5,12 +5,19 @@ service stands outside the task database (it survives a "restart" the way a
 real provider does), so a duplicated call is visible as a second effect. The
 task database is the suite's isolated per-test SQLite file.
 
-Three interruption points are exercised, each followed by two restarts:
+Four interruption points are exercised, each followed by two restarts:
 
 * before dispatch      -- the task was claimed but no external call happened;
 * after success,
+  before any record    -- the external call succeeded and nothing durable says so;
+* after success,
   before receipt       -- the external call succeeded, no receipt was recorded;
 * after receipt        -- the external call succeeded and its receipt is durable.
+
+Recovery classifies the stranded work as pending (safe to reschedule),
+uncertain (attempted, outcome unknown) or acknowledged (a receipt exists).
+Only pending work is dispatched again; the other two are paused for an
+operator, so a possibly completed non-idempotent action is never repeated.
 
 Every restart runs the documented crash path (``recover_interrupted``) and then
 ``dispatch_ready`` with a worker registered that *would* duplicate the effect
@@ -31,7 +38,7 @@ from leo import db
 from leo.config import Settings
 from leo.contracts import TaskStatus, utcnow
 from leo.events import EventBus
-from leo.tasks import DurableTaskEngine
+from leo.tasks import DurableTaskEngine, TaskConflictError
 
 
 class ProcessCrash(BaseException):
@@ -169,6 +176,7 @@ async def test_crash_before_dispatch_restarts_twice_run_the_action_once(env):
     # runs exactly once. Second restart: nothing left to recover or dispatch.
     assert [item.id for item in runs[0].recovered] == [task.id]
     assert runs[0].recovered[0].status is TaskStatus.READY
+    assert "pending" in runs[0].recovered[0].metadata["recovery_reason"]
     assert [item.id for item in runs[0].dispatched] == [task.id]
     assert runs[1].recovered == [] and runs[1].dispatched == []
 
@@ -201,6 +209,7 @@ async def test_crash_before_dispatch_with_idempotency_key_pauses_instead_of_repl
 
     assert [item.id for item in runs[0].recovered] == [task.id]
     assert runs[0].recovered[0].status is TaskStatus.BLOCKED
+    assert "uncertain" in runs[0].recovered[0].metadata["recovery_reason"]
     assert "idempotency_key" in runs[0].recovered[0].metadata["recovery_reason"]
     assert runs[0].dispatched == [] and runs[1].dispatched == []
     assert fake.effects == [], "a blocked task must not be dispatched automatically"
@@ -208,6 +217,172 @@ async def test_crash_before_dispatch_with_idempotency_key_pauses_instead_of_repl
     assert stored.status is TaskStatus.BLOCKED
     assert stored.metadata["idempotency_key"] == "ext-invoice-1"
     assert stored.completed_at is None
+
+
+# ----------------------------------------------------------------------
+# The durable attempt marker is written under contention, never skipped
+# ----------------------------------------------------------------------
+async def test_marker_conflict_reloads_then_records_the_attempt(env, monkeypatch):
+    invocations: list[str] = []
+    task = await env.engine.create("retried marker", owner_agent="sender")
+    real = env.engine._record_dispatch_attempt
+    conflicts = [1]
+
+    async def once_conflicted(current):
+        if conflicts[0]:
+            conflicts[0] -= 1
+            raise TaskConflictError("simulated concurrent writer")
+        return await real(current)
+
+    async def worker(task_record, engine):
+        invocations.append(task_record.id)
+
+    monkeypatch.setattr(env.engine, "_record_dispatch_attempt", once_conflicted)
+    env.engine.register_worker("sender", worker)
+
+    await env.engine.dispatch_ready()
+
+    assert invocations == [task.id], "one conflict must be retried, not dropped"
+    stored = await env.engine.get(task.id)
+    assert stored.metadata["dispatch_attempts"] == 1
+
+
+async def test_persistent_marker_conflict_never_runs_an_unrecorded_worker(env, monkeypatch):
+    invocations: list[str] = []
+    task = await env.engine.create("contended send", owner_agent="sender")
+
+    async def conflicting(task_record):
+        raise TaskConflictError("simulated concurrent writer")
+
+    async def worker(task_record, engine):
+        invocations.append(task_record.id)
+
+    monkeypatch.setattr(env.engine, "_record_dispatch_attempt", conflicting)
+    env.engine.register_worker("sender", worker)
+
+    dispatched = await env.engine.dispatch_ready()
+
+    assert invocations == [], "a worker must not run without a durable attempt marker"
+    assert [item.id for item in dispatched] == [task.id]
+    stored = await env.engine.get(task.id)
+    assert stored.status is TaskStatus.RUNNING, "the claim stays for the watchdog, never faked"
+    assert "dispatch_attempt" not in stored.metadata
+
+
+# ----------------------------------------------------------------------
+# The attempt marker is claim-conditional: only the live RUNNING claim writes it
+# ----------------------------------------------------------------------
+async def _claim_for_dispatch(env, objective: str = "guarded send"):
+    task = await env.engine.create(objective, owner_agent="sender")
+    claim = await env.engine._claim(task.id, "dispatch", owner="dispatch")
+    assert claim is not None
+    return task
+
+
+async def test_live_claim_records_one_attempt_and_runs_the_worker_once(env):
+    invocations: list[str] = []
+    task = await _claim_for_dispatch(env)
+
+    async def worker(task_record, engine):
+        invocations.append(task_record.id)
+        await engine.complete(
+            task_record.id, {"ok": True}, [{"source": "fake-service", "ok": True}]
+        )
+
+    finished = await env.engine._execute_claimed(task.id, worker, timeout=None, context={})
+
+    assert invocations == [task.id]
+    assert finished.status is TaskStatus.COMPLETED
+    stored = await env.engine.get(task.id)
+    assert stored.metadata["dispatch_attempts"] == 1
+
+
+@pytest.mark.parametrize("lost", ["lost", "blocked", "replaced"])
+async def test_marker_refused_when_the_claim_is_no_longer_live(env, lost):
+    invocations: list[str] = []
+    task = await _claim_for_dispatch(env)
+    if lost == "lost":
+        # This runner no longer holds the claim at all.
+        env.engine._active_claims.pop(task.id)
+    elif lost == "blocked":
+        # A recoverer paused the stranded row before the worker started.
+        recovered = await DurableTaskEngine(env.settings, EventBus()).recover_interrupted()
+        assert [item.id for item in recovered] == [task.id]
+        assert recovered[0].status is not TaskStatus.RUNNING
+    else:
+        # Another runner replaced the lease without this one noticing.
+        stored = await env.engine._load(task.id)
+        stored.metadata["lease_owner"] = "replacement-runner"
+        await env.engine._save(stored)
+
+    async def worker(task_record, engine):
+        invocations.append(task_record.id)
+
+    await env.engine._execute_claimed(task.id, worker, timeout=None, context={})
+
+    assert invocations == [], "a worker must not run without a live claim"
+    stored = await env.engine.get(task.id)
+    assert "dispatch_attempts" not in stored.metadata
+
+
+async def test_marker_conflict_revalidates_the_claim_before_retrying(env, monkeypatch):
+    invocations: list[str] = []
+    task = await _claim_for_dispatch(env)
+    real = env.engine._record_dispatch_attempt
+    calls = [0]
+
+    async def lose_claim_once(current):
+        calls[0] += 1
+        if calls[0] == 1:
+            stored = await env.engine._load(task.id)
+            stored.metadata["lease_owner"] = "replacement-runner"
+            await env.engine._save(stored)
+            raise TaskConflictError("simulated takeover during the marker write")
+        return await real(current)
+
+    monkeypatch.setattr(env.engine, "_record_dispatch_attempt", lose_claim_once)
+
+    async def worker(task_record, engine):
+        invocations.append(task_record.id)
+
+    await env.engine._execute_claimed(task.id, worker, timeout=None, context={})
+
+    assert calls[0] == 1, "the reload must revalidate the claim, not retry blindly"
+    assert invocations == [], "a replaced claim must never run the worker"
+    stored = await env.engine.get(task.id)
+    assert "dispatch_attempts" not in stored.metadata
+
+
+async def test_conditional_marker_write_cannot_land_after_a_state_change(env, monkeypatch):
+    task = await _claim_for_dispatch(env)
+    recovered = await DurableTaskEngine(env.settings, EventBus()).recover_interrupted()
+    assert recovered[0].status is TaskStatus.READY
+    # Even if the in-memory pre-check is fooled, the conditional UPDATE requires
+    # the row to still be RUNNING, so the marker can never land on a moved row.
+    monkeypatch.setattr(env.engine, "_live_claim_owner", lambda *args, **kwargs: "dispatch")
+
+    with pytest.raises(TaskConflictError):
+        await env.engine._record_dispatch_attempt(await env.engine._load(task.id))
+
+    stored = await env.engine.get(task.id)
+    assert "dispatch_attempts" not in stored.metadata
+
+
+async def test_declarations_and_empty_acks_are_uncertain_not_acknowledged(env):
+    declared = await env.engine.create(
+        "notify ops", owner_agent="sender", metadata={"delivery": "telegram"}
+    )
+    await env.engine._claim(declared.id, "dispatch", owner="dispatch")
+    empty_ack = await env.engine.create("empty ack", owner_agent="sender")
+    await env.engine.checkpoint(empty_ack.id, {"receipt": None})
+    await env.engine._claim(empty_ack.id, "dispatch", owner="dispatch")
+
+    restarted = DurableTaskEngine(env.settings, EventBus())
+    by_id = {item.id: item for item in await restarted.recover_interrupted()}
+
+    for task_id in (declared.id, empty_ack.id):
+        assert by_id[task_id].status is TaskStatus.BLOCKED
+        assert "uncertain" in by_id[task_id].metadata["recovery_reason"]
 
 
 # ----------------------------------------------------------------------
@@ -251,6 +426,7 @@ async def test_crash_after_success_before_receipt_restarts_twice_never_replay(en
 
     assert [item.id for item in runs[0].recovered] == [task.id]
     assert runs[0].recovered[0].status is TaskStatus.BLOCKED
+    assert "uncertain" in runs[0].recovered[0].metadata["recovery_reason"]
     assert "checkpoints" in runs[0].recovered[0].metadata["recovery_reason"]
     assert runs[0].dispatched == [] and runs[1].dispatched == []
     assert invocations == [task.id], "the uncertain operation must not be retried"
@@ -300,6 +476,7 @@ async def test_crash_after_receipt_restarts_twice_keep_receipt_and_pause(env):
 
     assert [item.id for item in runs[0].recovered] == [task.id]
     assert runs[0].recovered[0].status is TaskStatus.BLOCKED
+    assert "acknowledged" in runs[0].recovered[0].metadata["recovery_reason"]
     assert runs[0].dispatched == [] and runs[1].dispatched == []
     assert invocations == [task.id]
     assert len(fake.effects) == 1, "no duplicate external effect"
@@ -362,35 +539,47 @@ async def test_reviewed_reconciliation_with_the_idempotency_key_has_one_effect(e
 
 
 # ----------------------------------------------------------------------
-# Known gap (reported, runtime fix deferred to M03)
+# Crash after the external success with no durable record at all
 # ----------------------------------------------------------------------
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "DEV07 finding: a crash after the external success but before any durable "
-        "record leaves no replay signal, so recovery treats the task as clean, "
-        "returns it to READY and dispatch repeats the non-idempotent effect"
-    ),
-)
 async def test_crash_after_success_with_no_record_is_not_retried(env):
     fake = FakeService()
+    invocations: list[str] = []
 
     async def crashing(task_record, engine):
+        invocations.append(task_record.id)
         fake.send("non-idempotent send")
         raise ProcessCrash("died before recording intent, receipt or result")
 
-    task = await env.engine.create("send notice", owner_agent="sender")
+    task = await env.engine.create(
+        "send notice", owner_agent="sender", metadata={"approval_state": "pending"}
+    )
+    approval_id = await _pending_approval(task.id)
     env.engine.register_worker("sender", crashing)
     with pytest.raises(ProcessCrash):
         await env.engine.dispatch_ready()
     assert len(fake.effects) == 1
 
     async def would_duplicate(task_record, engine):
+        invocations.append("replayed")
         fake.send("non-idempotent send")
         await engine.complete(
             task_record.id, {"sent": True}, [{"source": "fake-service", "claim": "sent"}]
         )
 
-    await _restart_twice(env, would_duplicate)
+    runs = await _restart_twice(env, would_duplicate)
 
+    assert [item.id for item in runs[0].recovered] == [task.id]
+    assert runs[0].recovered[0].status is TaskStatus.BLOCKED
+    assert "uncertain" in runs[0].recovered[0].metadata["recovery_reason"]
+    assert "dispatch_attempt" in runs[0].recovered[0].metadata["recovery_reason"]
+    assert runs[0].dispatched == [] and runs[1].dispatched == []
+    assert invocations == [task.id], "the uncertain operation must not be retried"
     assert len(fake.effects) == 1, "an uncertain non-idempotent operation must not be retried"
+
+    stored = await env.engine.get(task.id)
+    assert stored.id == task.id and stored.objective == "send notice", "task identity preserved"
+    assert stored.status is TaskStatus.BLOCKED
+    assert stored.completed_at is None
+    assert stored.evidence == [] and stored.result is None, "no false completion"
+    assert stored.metadata["approval_state"] == "pending"
+    _assert_approval_untouched(await _approval_row(approval_id), task.id)

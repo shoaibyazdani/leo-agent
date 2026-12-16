@@ -50,6 +50,17 @@ _REJECTED_STATUSES = frozenset({"rejected", "invalid", "failed", "contradictory"
 _REPLAY_MARKER_KEYS = ("delivery", "delivery_status", "notified", "notify_status", "task.delivery")
 _TARGET_KEYS = ("notify_targets", "notify", "delivery_targets", "delivery_target", "delivery")
 
+#: Metadata recording that a worker invocation started. It is written before
+#: the worker can cause an external effect, so a later crash leaves an outcome
+#: nobody can vouch for (neither completed nor known-not-to-have-happened).
+_ATTEMPT_COUNT_KEY = "dispatch_attempts"
+_ATTEMPT_STARTED_KEY = "dispatch_attempt_started_at"
+#: Checkpoint state keys that acknowledge an external outcome (a receipt).
+_ACKNOWLEDGEMENT_KEYS = (
+    "receipt", "ack", "acknowledged", "message_id", "external_id",
+    "response_id", "transaction_id",
+)
+
 # Legal state transitions. Terminal states are absorbing: a failed or cancelled
 # task must be re-created (with a new idempotency key) to run again.
 ALLOWED_TRANSITIONS: dict[TaskStatus, frozenset[TaskStatus]] = {
@@ -169,10 +180,68 @@ def _replay_signals(task: TaskRecord) -> list[str]:
         signals.append("evidence")
     if task.result is not None:
         signals.append("result")
+    if task.metadata.get(_ATTEMPT_STARTED_KEY):
+        signals.append("dispatch_attempt")
     for key in _REPLAY_MARKER_KEYS:
         if task.metadata.get(key) is not None:
             signals.append(key)
     return signals
+
+
+def _checkpoint_payload(entry: Mapping[str, Any]) -> Mapping[str, Any]:
+    """Checkpoint state as a mapping (table rows hold dicts, legacy rows JSON)."""
+    state = entry.get("state")
+    if isinstance(state, str):
+        state = _loads(state, {})
+    return state if isinstance(state, Mapping) else {}
+
+
+def _delivery_acknowledged(task: TaskRecord) -> bool:
+    """True only for a persisted delivery receipt, never a target declaration."""
+    for key in _REPLAY_MARKER_KEYS:
+        value = task.metadata.get(key)
+        if isinstance(value, Mapping):
+            if "status" in value or "at" in value:
+                return True
+            if any(
+                isinstance(item, Mapping) and ("status" in item or "at" in item)
+                for item in value.values()
+            ):
+                return True
+        elif key in ("notified", "delivery_status", "notify_status") and value not in _EMPTY_VALUES:
+            return True
+    return False
+
+
+def _interruption_outcome(task: TaskRecord) -> tuple[str, list[str]]:
+    """Classify what a stranded task may already have done in the outside world.
+
+    ``pending``       no durable sign that the external action was attempted;
+    ``uncertain``     an attempt was started (or intent recorded) but no
+                      acknowledgement of its outcome exists;
+    ``acknowledged``  a durable receipt, evidence or result exists, so a replay
+                      would duplicate an action that may already have finished.
+
+    Only ``pending`` is safe to reschedule automatically. The classification
+    never declares an action successful -- it only refuses to repeat one that
+    might have been.
+    """
+    signals = _replay_signals(task)
+    if task.evidence or task.result is not None:
+        return "acknowledged", signals
+    if _delivery_acknowledged(task):
+        return "acknowledged", signals
+    if any(
+        any(
+            _checkpoint_payload(entry).get(key) not in _EMPTY_VALUES
+            for key in _ACKNOWLEDGEMENT_KEYS
+        )
+        for entry in task.checkpoints
+    ):
+        return "acknowledged", signals
+    if signals:
+        return "uncertain", signals
+    return "pending", signals
 
 
 def _add_targets(value: Any, out: dict[str, Any]) -> None:
@@ -1148,6 +1217,62 @@ class DurableTaskEngine:
         finally:
             self._active_claims.pop(task_id, None)
 
+    def _live_claim_owner(self, task: TaskRecord, owner: str | None = None) -> str | None:
+        """The lease token this runner holds for ``task`` if its claim is still live.
+
+        A live claim is RUNNING, not cancellation-requested, and still owned by
+        the token this engine instance recorded at claim time. A lost, blocked
+        or replaced claim returns ``None`` so callers can refuse to act on it.
+        """
+        expected = owner if owner is not None else self._active_claims.get(task.id)
+        if (
+            expected is None
+            or task.status is not TaskStatus.RUNNING
+            or task.cancellation_requested
+            or task.metadata.get("lease_owner") != expected
+        ):
+            return None
+        return expected
+
+    async def _record_dispatch_attempt(
+        self, task: TaskRecord, *, owner: str | None = None
+    ) -> TaskRecord:
+        """Durably record dispatch intent before the worker can cause an effect.
+
+        This is the boundary between a ``pending`` action (only a claim exists,
+        so rescheduling is safe) and an ``uncertain`` one: once this marker is
+        written, a crash leaves an outcome nobody can vouch for, and recovery
+        pauses the task instead of repeating a possibly completed
+        non-idempotent action.
+
+        The marker is claim-conditional: it is only written while the task is
+        still RUNNING under this runner's lease, re-read inside the write
+        transaction. The write itself requires RUNNING, so a claim that was
+        lost, blocked or replaced can never acquire a marker (and the worker it
+        gates never runs). A caller that loses a write conflict must reload and
+        revalidate the claim before retrying.
+        """
+        expected = owner if owner is not None else self._active_claims.get(task.id)
+        async with db.transaction() as conn:
+            row = await (await conn.execute("SELECT * FROM tasks WHERE id=?", (task.id,))).fetchone()
+            if row is None:
+                raise KeyError(f"unknown task: {task.id}")
+            current = _row_to_task(row)
+            if self._live_claim_owner(current, expected) is None:
+                raise TaskConflictError(
+                    f"task {task.id} no longer holds a live RUNNING claim for "
+                    f"{expected or 'this runner'}; dispatch intent not recorded"
+                )
+            try:
+                attempt = int(current.metadata.get(_ATTEMPT_COUNT_KEY) or 0) + 1
+            except (TypeError, ValueError):
+                attempt = 1
+            current.metadata[_ATTEMPT_COUNT_KEY] = attempt
+            current.metadata[_ATTEMPT_STARTED_KEY] = utcnow()
+            _history(current, "dispatch_attempt", attempt=attempt, note="worker invocation started")
+            await self._write_task(conn, current, require_status=TaskStatus.RUNNING.value)
+            return current
+
     async def _execute_claimed(
         self,
         task_id: str,
@@ -1167,6 +1292,28 @@ class DurableTaskEngine:
                 if not attempt_task.status.terminal:
                     await self.transition(task_id, TaskStatus.CANCELLED, note="cancellation requested before run")
                 break
+            marked = False
+            for _ in range(3):
+                try:
+                    attempt_task = await self._record_dispatch_attempt(attempt_task)
+                    marked = True
+                    break
+                except TaskConflictError:
+                    # Another writer (cancellation, operator, takeover) changed
+                    # the row. Reload and revalidate the claim instead of
+                    # invoking a worker on a stale decision; the retries are
+                    # bounded so contention cannot spin.
+                    attempt_task = await self._load(task_id)
+                    if (
+                        attempt_task.status.terminal
+                        or attempt_task.cancellation_requested
+                        or self._live_claim_owner(attempt_task) is None
+                    ):
+                        break
+            if not marked:
+                # Never invoke a worker whose attempt could not be recorded
+                # durably: recovery would have no way to know it ran.
+                return await self.get(task_id)  # type: ignore[return-value]
             try:
                 call = _call_worker(worker, attempt_task, self, context)
                 returned = await asyncio.wait_for(call, timeout=timeout)
@@ -1692,22 +1839,25 @@ class DurableTaskEngine:
         for row in rows:
             task = await self._reconcile(_row_to_task(row))
             previous = task.status.value
-            signals = _replay_signals(task)
+            outcome, signals = _interruption_outcome(task)
             if task.cancellation_requested or task.status is TaskStatus.CANCELLED:
                 target = TaskStatus.CANCELLED
                 reason = (
                     "cancellation requested; replay signals: "
                     + (", ".join(signals) if signals else "none")
                 )
-            elif signals:
-                target = TaskStatus.BLOCKED
+            elif outcome == "pending":
+                target = TaskStatus.READY
                 reason = (
-                    f"recovered after interruption: {', '.join(signals)} present; "
-                    "verify side effects before replaying"
+                    "recovered after interruption: pending external action "
+                    "(no recorded side effects), safe to reschedule"
                 )
             else:
-                target = TaskStatus.READY
-                reason = "recovered after interruption: no recorded side effects, safe to reschedule"
+                target = TaskStatus.BLOCKED
+                reason = (
+                    f"recovered after interruption: {outcome} external action "
+                    f"({', '.join(signals)}); verify side effects before replaying"
+                )
             if target is TaskStatus.CANCELLED:
                 self._settle_cancelled(task, reason)
             else:
