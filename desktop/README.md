@@ -27,8 +27,8 @@ Persistent backend data lives under Electron's `userData` directory as
 `LEO_HOME`, outside the app bundle, so upgrades, reinstalls and the default
 uninstall leave it intact:
 
-- macOS: `~/Library/Application Support/LEO Agent/leo-home`
-- Windows: `%APPDATA%\LEO Agent\leo-home`
+- macOS: `~/Library/Application Support/leo-desktop/leo-home`
+- Windows: `%APPDATA%\leo-desktop\leo-home`
 
 The managed launch passes `LEO_HOME` plus absolute `LEO_PATHS_*` overrides
 (the backend's `PathConfig` in `leo/config.py`) so every persistent directory
