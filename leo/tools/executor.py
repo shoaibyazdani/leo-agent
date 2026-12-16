@@ -9,7 +9,7 @@ import re
 import sqlite3
 import threading
 import time
-from collections.abc import Iterator, Mapping, MutableMapping
+from collections.abc import Collection, Iterator, Mapping, MutableMapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -46,6 +46,20 @@ _CONFIGURED_TIMEOUTS: dict[str, str] = {
     "terminal": "shell_timeout_seconds",
 }
 _RESOURCE_KEYS = ("path", "cwd", "resource", "file", "directory", "root", "target")
+
+# Bounded read batching (M09). A model round may name dozens of independent
+# reads; dispatching every one at once makes handler concurrency unbounded
+# (the round quota ceiling allows 200). ``execute_batch`` overlaps only calls
+# the caller explicitly marks independent AND the executor can prove
+# read-only, at most MAX_PARALLEL_READS at a time. Everything else -- a
+# mutation, an approval, a dependency, an unmarked read -- is a barrier.
+MAX_PARALLEL_READS = 4
+# A caller-supplied bound is clamped: the parameter can lower the fan-out,
+# never turn the bound off.
+MAX_PARALLEL_READS_CEILING = 32
+# How long a cancelled batch waits for its in-flight handlers to unwind before
+# it stops waiting (a handler that ignores cancellation cannot be killed).
+_BATCH_UNWIND_SECONDS = 2.0
 
 # A turn that no human is watching cannot obtain a fresh approval, and schedule
 # consent never authorizes a future side effect. These sources are refused for
@@ -763,6 +777,31 @@ class ToolExecutorImpl:
             return "shell"
         return None
 
+    def _batch_read_eligible(
+        self, call: ToolCall, registration: ToolRegistration, risk: RiskLevel
+    ) -> bool:
+        """Whether this call may overlap another call in a bounded batch.
+
+        Conservative by construction: a false negative only loses overlap,
+        while a false positive would let two side effects race. A call is
+        eligible only when it is read-only by every signal the executor has:
+        LOW assessed risk, no side-effect class (outbound/browser/computer/
+        plugin/shell), no approval consumption or approval binding, no schedule
+        round, and only read-scoped declared permissions.
+        """
+        if registration is None or risk is not RiskLevel.LOW:
+            return False
+        if self._side_effect_category(registration) is not None:
+            return False
+        if getattr(registration.spec, "consume_approval", False):
+            return False
+        if getattr(call, "schedule_round", None):
+            return False
+        if getattr(call, "approval_id", None) or getattr(call, "authorization", None):
+            return False
+        permissions = [str(item) for item in (registration.spec.permissions or [])]
+        return all(item.endswith(":read") for item in permissions)
+
     def _unattended_denial(
         self,
         registration: ToolRegistration,
@@ -1224,6 +1263,120 @@ class ToolExecutorImpl:
             decision=decision,
             metadata=metadata,
         )
+
+    async def execute_batch(
+        self,
+        calls: Sequence[ToolCall],
+        *,
+        independent: Collection[str] = (),
+        max_parallel_reads: int = MAX_PARALLEL_READS,
+        approval_id: str | None = None,
+        scope: frozenset[str] | None = None,
+        grants: Any = None,
+        granted_permissions: Any = None,
+    ) -> list[Any]:
+        """Execute one round's calls with bounded overlap for independent reads.
+
+        Results are one slot per call, in call order: a ``ToolResult`` for a
+        call that returned, or the exception it raised (``ApprovalRequired``,
+        ``PermissionError``...). ``None`` means the call was never executed,
+        which can only happen after an externally cancelled sibling.
+
+        Only calls whose ids are in ``independent`` may overlap, and even then
+        only when the executor can prove they are read-only (see
+        ``_batch_read_eligible``). Every other call is a barrier: it waits for
+        all earlier calls, runs alone, and later calls wait for it. That keeps
+        write-after-read and read-after-write ordering, dependencies and
+        approval-bound calls serialized, and it never dispatches a call that
+        ``execute`` would refuse: each slot goes through the same
+        permission/quota/audit path as a lone call.
+
+        Overlap inside a run of eligible reads is bounded by
+        ``max_parallel_reads`` (clamped to [1, MAX_PARALLEL_READS_CEILING]).
+        Cancelling the batch cancels its children and waits for them to unwind
+        before the CancelledError propagates.
+        """
+        batch = list(calls)
+        slots: list[Any] = [None] * len(batch)
+        if not batch:
+            return slots
+        marked = {str(item) for item in independent}
+        limit = max(1, min(int(max_parallel_reads), MAX_PARALLEL_READS_CEILING))
+        semaphore = asyncio.Semaphore(limit)
+        eligible: list[bool] = []
+        for call in batch:
+            registration = self.registry.get(call.name)
+            risk = registration.spec.risk if registration is not None else RiskLevel.LOW
+            if registration is not None:
+                try:
+                    risk, _reason = assess_call(
+                        call.name, call.arguments, risk, self.settings
+                    )
+                except Exception:  # noqa: BLE001 - an unknown call stays serialized
+                    eligible.append(False)
+                    continue
+            eligible.append(
+                str(call.id) in marked
+                and self._batch_read_eligible(call, registration, risk)
+            )
+
+        async def run(index: int) -> None:
+            async with semaphore:
+                try:
+                    slots[index] = await self.execute(
+                        batch[index],
+                        approval_id,
+                        scope=scope,
+                        grants=grants,
+                        granted_permissions=granted_permissions,
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:  # noqa: BLE001 - one failure keeps its siblings
+                    slots[index] = exc
+
+        index = 0
+        while index < len(batch):
+            if not eligible[index]:
+                await run(index)
+                index += 1
+                continue
+            group: list[int] = []
+            while index < len(batch) and eligible[index]:
+                group.append(index)
+                index += 1
+            tasks = [asyncio.ensure_future(run(item)) for item in group]
+            try:
+                results = await asyncio.gather(*tasks, return_exceptions=True)
+            except asyncio.CancelledError:
+                # The batch was cancelled: its children were cancelled with it.
+                # Wait for them to unwind so no handler outlives the round; a
+                # handler that ignores cancellation is reported, not waited on.
+                pending = {task for task in tasks if not task.done()}
+                if pending:
+                    _done, still = await asyncio.wait(
+                        pending, timeout=_BATCH_UNWIND_SECONDS
+                    )
+                    if still:
+                        _LOG.warning(
+                            "tool calls ignored cancellation",
+                            extra={"count": len(still)},
+                        )
+                raise
+            for item in results:
+                if isinstance(item, asyncio.CancelledError):
+                    continue
+                if isinstance(item, BaseException) and not isinstance(item, Exception):
+                    raise item
+            if any(task.cancelled() for task in tasks):
+                # A sibling was cancelled from outside this batch. Do not start
+                # later barriers against a round that is already unwinding.
+                _LOG.info(
+                    "tool batch stopped after an externally cancelled call",
+                    extra={"call_id": str(batch[group[0]].id)[:24]},
+                )
+                break
+        return slots
 
     async def _record(
         self,
