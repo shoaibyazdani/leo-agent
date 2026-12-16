@@ -16,12 +16,18 @@
  *
  * Anything packaging the renderer must include index.html plus every file in
  * assets/app/ (currently main.js, main.js.map, styles.css). The build fails if
- * any of those three is missing or empty.
+ * any of those three is missing or empty, and prints size + sha256 manifest.
+ *
+ * Determinism: rebuilding on the same platform is byte-identical (checked by
+ * `npm test`), and main.js is byte-identical across the Windows/macOS matrix.
+ * main.js.map embeds source text and paths, and styles.css may vary by a few
+ * bytes, so those are only guaranteed stable per platform/toolchain.
  */
 
 import { build, context } from 'esbuild';
 import { execFileSync } from 'node:child_process';
-import { existsSync, statSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
@@ -80,7 +86,8 @@ function tailwindCliPath() {
   const require = createRequire(import.meta.url);
   const pkgPath = require.resolve('@tailwindcss/cli/package.json');
   const pkg = require('@tailwindcss/cli/package.json');
-  const bin = typeof pkg.bin === 'string' ? pkg.bin : pkg.bin.tailwindcss;
+  const bin = typeof pkg.bin === 'string' ? pkg.bin : pkg.bin?.tailwindcss;
+  if (!bin) throw new Error(`@tailwindcss/cli (${pkgPath}) does not declare a "tailwindcss" bin entry`);
   return path.resolve(path.dirname(pkgPath), bin);
 }
 
@@ -94,29 +101,50 @@ function buildCss() {
 }
 
 /**
- * Fail loudly unless every required output exists and is non-empty, then
- * print a small manifest. Returns the manifest rows.
+ * Fail loudly unless every required output exists as a non-empty regular file,
+ * then print a manifest with each artifact's size and sha256. Returns the
+ * manifest rows.
  */
 function verifyOutputs(dir = outdir) {
   const manifest = [];
   const missing = [];
   for (const name of requiredOutputs) {
     const file = path.join(dir, name);
-    const bytes = existsSync(file) ? statSync(file).size : 0;
-    if (bytes === 0) missing.push(name);
-    else manifest.push({ name, bytes });
+    const stat = existsSync(file) ? statSync(file) : undefined;
+    if (!stat || !stat.isFile() || stat.size === 0) {
+      missing.push(name);
+      continue;
+    }
+    const sha256 = createHash('sha256').update(readFileSync(file)).digest('hex');
+    manifest.push({ name, bytes: stat.size, sha256 });
   }
   if (missing.length > 0) {
     throw new Error(`renderer build incomplete - missing or empty in ${dir}: ${missing.join(', ')}`);
   }
   console.log('renderer manifest:');
-  for (const { name, bytes } of manifest) console.log(`  assets/app/${name}  ${bytes} bytes`);
+  for (const { name, bytes, sha256 } of manifest) console.log(`  assets/app/${name}  ${bytes} bytes  sha256 ${sha256}`);
   return manifest;
 }
 
-const isMain = process.argv[1] !== undefined && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+/**
+ * True when this module is the process entry point. Both sides are resolved
+ * through realpathSync (and lowercased on Windows) so invocation through a
+ * symlink or junction still runs the build instead of silently exiting 0.
+ */
+function isMainModule(argv1 = process.argv[1], modulePath = fileURLToPath(import.meta.url)) {
+  if (!argv1) return false;
+  const canonical = (p) => {
+    const real = realpathSync.native(p);
+    return process.platform === 'win32' ? real.toLowerCase() : real;
+  };
+  try {
+    return canonical(argv1) === canonical(modulePath);
+  } catch {
+    return false;
+  }
+}
 
-if (isMain) {
+if (isMainModule()) {
   if (watch) {
     buildCss();
     const ctx = await context(options);
@@ -128,4 +156,4 @@ if (isMain) {
   }
 }
 
-export { requiredOutputs, tailwindCliPath, verifyOutputs };
+export { isMainModule, requiredOutputs, tailwindCliPath, verifyOutputs };
