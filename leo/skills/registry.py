@@ -843,6 +843,7 @@ class SkillRegistry:
         available_tools: Any = None,
         available_toolsets: Any = None,
         gate_context: Callable[[], dict[str, Any]] | None = None,
+        workspace_root: str | Path | None = None,
     ) -> None:
         self.events = events or EventBus(persist=True)
         self.permissions = permissions
@@ -855,6 +856,16 @@ class SkillRegistry:
         # Usage/lifecycle telemetry, loaded once with the durable skills and
         # kept in memory so the synchronous prompt index can read it.
         self._usage: dict[str, dict[str, Any]] = {}
+        # Names a workspace conflict has excluded from the prompt index until
+        # the operator resolves it. Populated by workspace reconciliation.
+        self._workspace_blocked: set[str] = set()
+        # Opt-in pilot: one SKILL.md folder. None keeps the old DB-only
+        # behavior exactly; the workspace never adopts a folder by itself.
+        self.workspace = None
+        if workspace_root is not None:
+            from .workspace import WorkspaceIndex
+
+            self.workspace = WorkspaceIndex(self, workspace_root)
         self._seeded = False
         if auto_seed:
             for manifest, handler in native_skills():
@@ -908,6 +919,15 @@ class SkillRegistry:
                 manifest.name, manifest.version, "native.seeded",
                 {"source": manifest.source, "health": record.health},
             )
+        # Reconcile the opt-in workspace after the DB is loaded: a restart
+        # rebuilds the index from the marker and the files. A workspace error
+        # must never take the whole registry down, so it is logged and the
+        # last-known-good DB content stays in place.
+        if self.workspace is not None:
+            try:
+                await self.workspace.reconcile()
+            except Exception as exc:  # noqa: BLE001 - startup must survive
+                _LOG.warning("skill workspace reconciliation failed: %s", exc)
 
     async def _write_row(self, record: SkillRecord) -> None:
         now = utcnow()
@@ -1609,7 +1629,12 @@ class SkillRegistry:
         if _RESTORING.get():
             return
         record = self._skills.get(name)
-        if record is None or record.created_by != "agent":
+        if record is None:
+            return
+        origin = record.origin if isinstance(record.origin, dict) else {}
+        # Workspace-indexed content is operator-owned, not agent-authored, but
+        # its before-states are still the only rollback the pilot has.
+        if record.created_by != "agent" and not origin.get("workspace"):
             return
         try:
             files = []
@@ -1704,6 +1729,10 @@ class SkillRegistry:
         entries: list[dict[str, Any]] = []
         for name in sorted(self._skills):
             record = self._skills[name]
+            if name in self._workspace_blocked:
+                # A workspace conflict is fail-closed: the skill is withheld
+                # from the always-loaded index until the operator resolves it.
+                continue
             if not record.enabled or record.status in {"disabled", "archived"}:
                 continue
             usage = self._usage.get(name) or {}

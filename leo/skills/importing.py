@@ -197,6 +197,12 @@ def _content_hash(files: list[tuple[str, Path]]) -> str:
     return digest.hexdigest()
 
 
+# The workspace pilot reuses the exact import parser and full-package hash, so
+# a workspace package and an imported package are comparable by construction.
+parse_skill_md = _parse_frontmatter
+content_hash = _content_hash
+
+
 def _secrets(files: list[tuple[str, Path]]) -> tuple[list[str], list[str]]:
     """Credential-shaped findings anywhere in the package (SKILL.md included).
 
@@ -470,6 +476,8 @@ async def import_directory(
 __all__ = [
     "ImportSummary",
     "PackageResult",
+    "content_hash",
     "import_directory",
     "import_package",
+    "parse_skill_md",
 ]
