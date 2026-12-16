@@ -9,35 +9,44 @@
   "files": [
     "main.js",
     "preload.js",
+    "lib/**/*.js",
     "package.json"
   ],
-  "extraResources": [],
+  "extraResources": [
+    {
+      "from": "resources/backend",
+      "to": "backend",
+      "filter": ["**/*"]
+    }
+  ],
+  "asar": true,
+  "afterPack": "build/after-pack.cjs",
   "mac": {
     "category": "public.app-category.productivity",
     "target": [
-      { "target": "dmg", "arch": ["arm64", "x64"] },
-      { "target": "zip", "arch": ["arm64", "x64"] }
+      { "target": "dmg", "arch": ["arm64", "x64"] }
     ],
     "darkModeSupport": true,
     "hardenedRuntime": true,
-    "gatekeeperAssess": false
+    "gatekeeperAssess": false,
+    "entitlements": "build/entitlements.mac.plist",
+    "entitlementsInherit": "build/entitlements.mac.plist",
+    "artifactName": "LEO-Agent-${version}-mac-${arch}.${ext}"
   },
   "win": {
     "target": [
-      { "target": "nsis", "arch": ["x64", "arm64"] },
-      { "target": "portable", "arch": ["x64"] }
-    ]
+      { "target": "nsis", "arch": ["x64"] }
+    ],
+    "artifactName": "LEO-Agent-${version}-win-${arch}-setup.${ext}"
   },
   "nsis": {
     "oneClick": false,
     "perMachine": false,
     "allowToChangeInstallationDirectory": true,
-    "shortcutName": "LEO Agent"
+    "shortcutName": "LEO Agent",
+    "deleteAppDataOnUninstall": false
   },
-  "linux": {
-    "category": "Utility",
-    "target": ["AppImage", "deb"],
-    "maintainer": "LEO contributors",
-    "synopsis": "LEO Agent desktop"
+  "dmg": {
+    "title": "LEO Agent ${version}"
   }
 }

@@ -1,0 +1,127 @@
+name: Desktop release
+
+# Native installer builds for the first release matrix. Every job builds from
+# the same commit: Windows x64 NSIS Setup.exe, macOS arm64 DMG, macOS x64 DMG.
+# PR builds are unsigned and clearly private. Signing is gated on the protected
+# `release-signing` environment and is not configured yet.
+
+"on":
+  pull_request:
+    paths:
+      - "desktop/**"
+      - "leo/interfaces/desktop/**"
+      - "packaging/backend/**"
+      - "scripts/desktop-release/**"
+      - ".github/workflows/desktop-release.yml"
+  workflow_dispatch:
+    inputs:
+      sign:
+        description: "Run the signing lane (requires protected credentials)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: desktop-release-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: windows-x64
+            os: windows-latest
+            platform: win
+            arch: x64
+            backend_exe: leo-backend.exe
+            builder_args: --win nsis --x64
+          - name: macos-arm64
+            os: macos-15
+            platform: mac
+            arch: arm64
+            backend_exe: leo-backend
+            builder_args: --mac dmg --arm64
+          - name: macos-x64
+            os: macos-15-intel
+            platform: mac
+            arch: x64
+            backend_exe: leo-backend
+            builder_args: --mac dmg --x64
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: |
+            desktop/package-lock.json
+            leo/interfaces/desktop/package-lock.json
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v4
+
+      - name: Build renderer
+        working-directory: leo/interfaces/desktop
+        run: |
+          npm ci
+          npm run build
+
+      - name: Create Python environment
+        run: |
+          uv venv --python 3.12
+          uv pip install -e . -r packaging/backend/requirements-build.txt
+
+      - name: Build backend bundle
+        run: uv run python packaging/backend/build.py --output desktop/resources/backend
+
+      - name: Smoke the frozen backend (serves /health and /desktop, SQLite, mock chat)
+        run: uv run python packaging/backend/smoke.py --backend desktop/resources/backend/leo-backend/${{ matrix.backend_exe }}
+
+      - name: Install Electron shell dependencies
+        working-directory: desktop
+        run: npm ci
+
+      - name: Build installer
+        working-directory: desktop
+        env:
+          # Unsigned PR artifacts. The signing lane overrides this with a
+          # protected certificate when it runs.
+          CSC_IDENTITY_AUTO_DISCOVERY: "false"
+        run: npx electron-builder ${{ matrix.builder_args }} --publish never
+
+      - name: Verify artifacts and write report
+        run: node scripts/desktop-release/verify.mjs --platform ${{ matrix.platform }} --arch ${{ matrix.arch }}
+
+      - name: Upload private test artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: leo-desktop-${{ matrix.name }}
+          if-no-files-found: error
+          retention-days: 14
+          path: |
+            desktop/dist/*.dmg
+            desktop/dist/*.exe
+            desktop/dist/report-*.md
+            desktop/dist/report-*.json
+
+  signing:
+    name: Signing lane (gated)
+    if: github.event_name == 'workflow_dispatch' && inputs.sign
+    runs-on: macos-15
+    environment: release-signing
+    steps:
+      - name: Signing lane placeholder
+        run: |
+          echo "::warning::Signing lane is not configured yet."
+          echo "Required credentials: Apple Developer ID Application certificate + notarization credentials, and a Windows Authenticode certificate."
+          echo "Required native verification: Intel Mac (owner MacBook Pro) for the x64 DMG, Apple Silicon Mac for the arm64 DMG, Windows x64 machine for the NSIS installer."

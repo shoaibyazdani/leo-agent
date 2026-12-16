@@ -35,6 +35,7 @@ secrets/
 *.sqlite3
 leo.yaml.bak
 desktop/dist/
+desktop/resources/
 desktop/.vite/
 
 # Personal agent persona — keep it in ~/.config/leo, never in the repo.
