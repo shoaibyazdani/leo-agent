@@ -42,21 +42,23 @@ Prerequisites: Python 3.12, Node 24, and a built renderer.
 # Renderer first: index.html references assets/app/main.js and styles.css.
 cd leo/interfaces/desktop && npm ci && npm run build && cd -
 
-# Backend build environment (any 3.12 venv works).
-uv venv packaging/backend/.venv --python 3.12
-uv pip install --python packaging/backend/.venv/bin/python -e . \
-    -r packaging/backend/requirements-build.txt
+# Backend build environment: runtime versions from the lockfile, plus the
+# pinned PyInstaller build tool.
+uv sync --frozen
+uv pip install --python .venv -r packaging/backend/requirements-build.txt
 
 python packaging/backend/build.py            # writes desktop/resources/backend/
 python packaging/backend/smoke.py            # end-to-end proof of the bundle
 ```
 
-`build.py --build-renderer` runs the npm build itself; `--clean` clears the
-PyInstaller cache. On Windows the venv interpreter is
-`packaging/backend/.venv/Scripts/python.exe`.
+`build.py --build-renderer` runs the npm build itself (Windows-safe: it runs
+npm's JS entry point with Node rather than the `.cmd` shim); `--clean` clears
+the PyInstaller cache. On Windows the venv interpreter is
+`.venv/Scripts/python.exe`.
 
 Pinned versions: `pyinstaller==6.22.3` (see `requirements-build.txt`), Python
-3.12, Node 24. Runtime dependency versions come from the project's `uv.lock`.
+3.12, Node 24. Runtime dependency versions come from `uv.lock` (`uv sync
+--frozen`), so CI and local builds bundle the same set.
 
 ## Payload inventory
 
@@ -71,6 +73,10 @@ Pinned versions: `pyinstaller==6.22.3` (see `requirements-build.txt`), Python
   uvicorn, pydantic, cryptography, ...) as resolved by PyInstaller.
 - `uvicorn` protocol/lifespan modules that are imported dynamically, plus
   `leo.interfaces.api` for uvicorn's `leo.interfaces.api:api` import string.
+- Licence material at `_internal/`: `LICENSE`, `NOTICE`,
+  `THIRD_PARTY_NOTICES.md` (repo notices) and `THIRD_PARTY_NOTICES.generated.txt`
+  (name/version/license/URL for every bundled distribution, generated at build
+  time from the build environment by `leo_backend_notices.py`).
 
 ## Smoke test
 
@@ -90,5 +96,12 @@ Pinned versions: `pyinstaller==6.22.3` (see `requirements-build.txt`), Python
 
 `.github/workflows/desktop-backend.yml` builds the renderer, builds the backend
 and runs the smoke test on `windows-latest` (x64) and `macos-15` (arm64), and
-uploads the backend/smoke logs as an artifact. macOS x64 is proven locally on the
-owner's Intel Mac.
+uploads the backend/smoke logs as an artifact. It is path-filtered (packaging,
+renderer, `pyproject.toml`, `uv.lock`, the workflow) and runs on PRs to main
+plus pushes to main, so a head is built once, not twice. macOS x64 is proven
+locally on the owner's Intel Mac.
+
+Known dependency: the renderer build on Windows currently needs the `.cmd`-shim
+fix from #328 (renderer lane) - until it merges, the `windows-x64` job fails in
+"Build renderer" before reaching the backend build. Everything after that step
+is unchanged.
