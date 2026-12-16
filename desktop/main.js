@@ -2,9 +2,10 @@
 // no Node integration and no direct filesystem/credential access. The main
 // process owns the API token (if any) and never sends it to the renderer.
 //
-// Installed app data paths (app.getPath('userData'), stable across upgrades):
-//   macOS:   ~/Library/Application Support/LEO Agent/leo-home
-//   Windows: %APPDATA%\LEO Agent\leo-home
+// Installed app data paths (app.getPath('userData'), stable across upgrades).
+// userData is derived from the package name (leo-desktop), not productName:
+//   macOS:   ~/Library/Application Support/leo-desktop/leo-home
+//   Windows: %APPDATA%\leo-desktop\leo-home
 // The backend receives that directory as LEO_HOME and keeps its database,
 // configuration and receipts there. The shell's backend pid file lives in the
 // same directory (desktop-backend.json). LEO_HOME may be overridden by an

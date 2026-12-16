@@ -53,7 +53,7 @@ test('checkExecutable reports missing, non-executable and valid files', () => {
 });
 
 test('leoHomePath is userData/leo-home', () => {
-  assert.equal(leoHomePath('/Users/x/Library/Application Support/LEO Agent'), path.join('/Users/x/Library/Application Support/LEO Agent', 'leo-home'));
+  assert.equal(leoHomePath('/Users/x/Library/Application Support/leo-desktop'), path.join('/Users/x/Library/Application Support/leo-desktop', 'leo-home'));
 });
 
 test('ensureDirectory creates missing directories once', () => {
