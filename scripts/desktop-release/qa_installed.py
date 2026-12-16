@@ -243,11 +243,11 @@ class InstalledApp:
         directory if packaging ever renames the app.
         """
         for command in process_commands(self.proc.pid).values():
-            # The path may contain spaces ("Application Support"), so stop at
-            # the next command-line switch rather than the first space.
+            # The path may contain spaces ("Application Support") and Windows
+            # quotes the argument, so stop at the next switch and unquote.
             match = re.search(r"--user-data-dir=(.+?)(?=\s--|$)", command or "")
             if match:
-                return Path(match.group(1))
+                return Path(match.group(1).strip().strip('"').strip("'"))
         return None
 
     def wait_ready(self, started: float, timeout: float = 240.0) -> dict:
