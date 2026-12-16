@@ -2704,7 +2704,11 @@ async def memory_command(ctx: CommandContext) -> CommandResult:
         items = [_dump(record) for record in results]
         return _summary(ctx, "memory", f"{len(items)} memories match {query!r}", {"results": items})
     if sub == "recall":
-        from ..memory.provenance import ProvenanceResolver
+        from ..memory.provenance import (
+            STATUS_MISSING,
+            MemoryProvenance,
+            ProvenanceResolver,
+        )
         from ..memory.recall import format_recall
 
         # Attribution is opt-in: the default answer and payload stay exactly
@@ -2719,6 +2723,8 @@ async def memory_command(ctx: CommandContext) -> CommandResult:
         )
         details = None
         resolved = []
+        renderable = results
+        payload_results = results
         if with_provenance:
             # One resolver per app keeps the bounded cache useful without
             # ever widening what this caller may see: every id is re-read and
@@ -2735,8 +2741,40 @@ async def memory_command(ctx: CommandContext) -> CommandResult:
                 results, conversation_id=ctx.conversation_id
             )
             details = {item.memory_id: item for item in resolved}
-        answer = format_recall(query, results, details=details)
-        data = {"query": query, "results": [_dump(record) for record in results],
+            # The provenance pass is authoritative for what this caller may
+            # see now. Re-read available rows so a correction between search
+            # and attribution is never rendered as stale content under fresh
+            # attribution, and keep unavailable rows out of the payload
+            # entirely -- their rendered line is content-free.
+            renderable = []
+            current_details = []
+            for record, detail in zip(results, resolved):
+                if not detail.available:
+                    renderable.append(record)
+                    current_details.append(detail)
+                    continue
+                current = await memory.get(record.id)
+                if current is None:
+                    # Deleted between the two reads: report it as missing
+                    # instead of pairing stale content with a live label.
+                    detail = MemoryProvenance(
+                        memory_id=record.id, status=STATUS_MISSING
+                    )
+                    details[record.id] = detail
+                    renderable.append(record)
+                else:
+                    current.score = record.score
+                    renderable.append(current)
+                current_details.append(detail)
+            resolved = current_details
+            payload_results = [
+                record
+                for record, detail in zip(renderable, resolved)
+                if detail.available
+            ]
+        answer = format_recall(query, renderable, details=details)
+        data = {"query": query,
+                "results": [_dump(record) for record in payload_results],
                 "answer": answer}
         if details is not None:
             data["provenance"] = [item.to_dict() for item in resolved]

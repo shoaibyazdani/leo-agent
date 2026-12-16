@@ -8,6 +8,7 @@ real ``MemoryStore``/``MemorySearch``/``ProvenanceResolver`` do the work.
 
 from __future__ import annotations
 
+import json
 import logging
 from datetime import datetime, timedelta, timezone
 
@@ -90,6 +91,13 @@ def _ids(result) -> set[str]:
     return {item["id"] for item in result.data["results"]}
 
 
+def _assert_payload_clean(result, *private: str) -> None:
+    """The command payload must not repeat what the answer refused to show."""
+    payload = json.dumps(result.data, default=str)
+    for item in private:
+        assert item not in payload, item
+
+
 async def _return_stale(monkeypatch, app, records) -> None:
     """Make recall see records the store has since hidden or dropped."""
 
@@ -165,6 +173,26 @@ async def test_corrected_memory_is_never_served_from_a_stale_provenance_cache(re
     assert resolver.stats()["cached"] == 1
 
 
+async def test_corrected_record_is_rendered_from_the_re_read_row(
+    registry, app, monkeypatch
+):
+    record = await app.memory.add(fact())
+    stale = record.model_copy(deep=True)
+    await app.memory.correct(record.id, "Nebula deploy key rotates every two weeks")
+    # A stale result list: search saw v1, provenance re-reads v2.
+    await _return_stale(monkeypatch, app, [stale])
+
+    result = await call(registry, app, "/memory recall Nebula deploy key --provenance")
+
+    # Fresh attribution must never be attached to the old content.
+    assert "rotates every two weeks" in result.message
+    assert "rotates monthly" not in result.message
+    assert "corrected v2" in result.message
+    [payload_record] = result.data["results"]
+    assert payload_record["version"] == 2
+    assert "every two weeks" in payload_record["content"]
+
+
 # ------------------------------------------------------------- missing source
 async def test_deleted_source_is_missing_and_carries_no_private_metadata(
     registry, app, monkeypatch
@@ -189,6 +217,10 @@ async def test_deleted_source_is_missing_and_carries_no_private_metadata(
         "created_at", "updated_at", "version", "correction",
     ):
         assert detail[field] is None, field
+    assert result.data["results"] == []
+    _assert_payload_clean(
+        result, "rotates monthly", "synthetic:project-fact", APOLLO
+    )
 
 
 # ------------------------------------------------------------- expired source
@@ -213,6 +245,10 @@ async def test_expired_source_is_missing_and_carries_no_private_metadata(
     [detail] = result.data["provenance"]
     assert detail["status"] == STATUS_MISSING
     assert detail["source"] is None and detail["scope"] is None
+    assert result.data["results"] == []
+    _assert_payload_clean(
+        result, "rotates monthly", "synthetic:project-fact", APOLLO
+    )
 
 
 # --------------------------------------------------------- unavailable source
@@ -243,6 +279,8 @@ async def test_secret_bearing_source_is_unavailable_without_metadata(
         "created_at", "updated_at", "version", "correction",
     ):
         assert detail[field] is None, field
+    assert result.data["results"] == []
+    _assert_payload_clean(result, "ghp_abcdefghijklmnopqrstuvwxyz")
 
 
 # ------------------------------------------------------------ authorization
@@ -296,6 +334,10 @@ async def test_stale_result_from_another_chat_is_not_attributed(
     [detail] = result.data["provenance"]
     assert detail["status"] == STATUS_UNAVAILABLE
     assert detail["source"] is None and detail["conversation_id"] is None
+    assert result.data["results"] == []
+    _assert_payload_clean(
+        result, "rotates monthly", "synthetic:project-fact", APOLLO
+    )
 
 
 # ------------------------------------------------------- scoped recall matrix
