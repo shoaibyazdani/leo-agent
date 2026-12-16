@@ -144,6 +144,44 @@ async def test_unmarked_or_not_read_only_calls_do_not_overlap(env):
     assert [slot.success for slot in slots] == [True] * len(calls)
 
 
+async def test_mcp_and_permissionless_tools_never_overlap(env):
+    """Empty permissions are not read-only proof; opaque MCP tools stay barriers."""
+    active = {"mcp": 0, "utility": 0, "read": 0}
+    peak = {"mcp": 0, "utility": 0, "read": 0}
+
+    def make(kind: str):
+        async def handler(args, ctx):
+            active[kind] += 1
+            peak[kind] = max(peak[kind], active[kind])
+            try:
+                await asyncio.sleep(0.02)
+                return kind
+            finally:
+                active[kind] -= 1
+        return handler
+
+    # MCP tools are registered with category "mcp", no permissions and a risk
+    # taken from the server config (which may be LOW).
+    _register(env, "mcp_remote", RiskLevel.LOW, make("mcp"), category="mcp")
+    _register(env, "utility", RiskLevel.LOW, make("utility"))  # no permissions
+    _register(env, "read_tool", RiskLevel.LOW, make("read"),
+              permissions=["file:read"])
+    calls = [
+        _call("mcp-a", "mcp_remote"), _call("mcp-b", "mcp_remote"),
+        _call("util-a", "utility"), _call("util-b", "utility"),
+        _call("read-a", "read_tool"), _call("read-b", "read_tool"),
+    ]
+
+    slots = await env.executor.execute_batch(
+        calls, independent=_ids(calls), max_parallel_reads=4
+    )
+
+    # Only the two declared-read calls overlap; MCP and permissionless tools
+    # are serialized (a false negative, never a false positive).
+    assert peak == {"mcp": 1, "utility": 1, "read": 2}
+    assert [slot.success for slot in slots] == [True] * len(calls)
+
+
 # ---------------------------------------------------------------------------
 # Ordering: a write waits for earlier reads; a later read waits for the write
 # ---------------------------------------------------------------------------

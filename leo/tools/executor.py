@@ -786,12 +786,18 @@ class ToolExecutorImpl:
         while a false positive would let two side effects race. A call is
         eligible only when it is read-only by every signal the executor has:
         LOW assessed risk, no side-effect class (outbound/browser/computer/
-        plugin/shell), no approval consumption or approval binding, no schedule
-        round, and only read-scoped declared permissions.
+        plugin/shell), not an opaque MCP tool, no approval consumption or
+        approval binding, no schedule round, and a non-empty permission list
+        that is entirely read-scoped.
         """
         if registration is None or risk is not RiskLevel.LOW:
             return False
         if self._side_effect_category(registration) is not None:
+            return False
+        # MCP tools are opaque remote capabilities: their descriptor carries no
+        # read-only proof, so they never overlap even when the server marks
+        # them LOW risk.
+        if str(getattr(registration.spec, "category", "") or "").strip().lower() == "mcp":
             return False
         if getattr(registration.spec, "consume_approval", False):
             return False
@@ -800,7 +806,9 @@ class ToolExecutorImpl:
         if getattr(call, "approval_id", None) or getattr(call, "authorization", None):
             return False
         permissions = [str(item) for item in (registration.spec.permissions or [])]
-        return all(item.endswith(":read") for item in permissions)
+        # An empty permission list is not proof of read-only (a pure utility is
+        # a false negative here, which only costs overlap).
+        return bool(permissions) and all(item.endswith(":read") for item in permissions)
 
     def _unattended_denial(
         self,
