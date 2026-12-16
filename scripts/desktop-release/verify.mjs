@@ -114,6 +114,9 @@ if (platform === 'mac' && process.platform === 'darwin') {
         const innerFiles = walk(path.join(contents, 'Resources', 'backend'));
         check('DMG backend ships renderer JS', innerFiles.some((f) => f.endsWith(path.join('app', 'main.js'))),
           `${innerFiles.length} backend files`);
+        const notices = ['LICENSE', 'NOTICE', 'THIRD_PARTY_NOTICES.md'];
+        const missing = notices.filter((n) => !fs.existsSync(path.join(contents, 'Resources', n)));
+        check('DMG ships licenses and notices', missing.length === 0, missing.length ? `missing ${missing.join(', ')}` : notices.join(', '));
         const plist = path.join(contents, 'Info.plist');
         if (fs.existsSync(plist)) {
           const version = execFileSync('/usr/libexec/PlistBuddy', ['-c', 'Print :CFBundleShortVersionString', plist], { encoding: 'utf8' }).trim();
@@ -129,7 +132,46 @@ if (platform === 'mac' && process.platform === 'darwin') {
   }
 }
 
-// 5. Credential-shaped files in the payload are reported, never shipped
+// 5. Inspect what the Windows installer actually packs. The staged tree and
+// the NSIS archive are both checked so a packaging regression cannot pass.
+if (platform === 'win') {
+  const unpacked = path.join(dist, 'win-unpacked');
+  const winBackend = path.join(unpacked, 'resources', 'backend', 'leo-backend', 'leo-backend.exe');
+  check('win-unpacked ships backend executable', fs.existsSync(winBackend), winBackend);
+  const notices = ['LICENSE', 'NOTICE', 'THIRD_PARTY_NOTICES.md'];
+  const missing = notices.filter((n) => !fs.existsSync(path.join(unpacked, 'resources', n)));
+  check('win-unpacked ships licenses and notices', missing.length === 0, missing.length ? `missing ${missing.join(', ')}` : notices.join(', '));
+  const setup = artifactRows.find((a) => a.name.endsWith('.exe'));
+  const sevenZip = [
+    path.join(desktop, 'node_modules', '7zip-bin', 'win', 'x64', '7za.exe'),
+    'C:\\Program Files\\7-Zip\\7z.exe',
+    '7z',
+  ].find((candidate) => candidate === '7z' || fs.existsSync(candidate));
+  if (!setup) {
+    check('NSIS installer present for inspection', false, 'no .exe artifact');
+  } else if (!sevenZip) {
+    check('NSIS installer inspectable', false, '7za/7z not found');
+  } else {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'leo-nsis-'));
+    try {
+      execFileSync(sevenZip, ['x', path.join(dist, setup.name), `-o${tmp}`, '-y'], { stdio: 'pipe' });
+      const archives = walk(tmp).filter((f) => f.endsWith('.7z'));
+      check('NSIS embeds app archive', archives.length > 0, archives.map((f) => path.basename(f)).join(', '));
+      if (archives[0]) {
+        const listing = execFileSync(sevenZip, ['l', archives[0]], { encoding: 'utf8' });
+        check('NSIS payload ships backend exe', /backend[\\/]leo-backend[\\/]leo-backend\.exe/.test(listing), 'resources/backend/leo-backend/leo-backend.exe');
+        check('NSIS payload ships app.asar', /app\.asar/.test(listing), 'resources/app.asar');
+        check('NSIS payload ships notices', notices.every((n) => listing.includes(n)), notices.join(', '));
+      }
+    } catch (err) {
+      check('NSIS contents inspectable', false, String(err && err.message ? err.message : err));
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  }
+}
+
+// 6. Credential-shaped files in the payload are reported, never shipped
 // silently. PyInstaller legitimately bundles CA certs, so this is advisory.
 const suspicious = backendFiles.filter((f) => /(^|[\\/])(\.env(\..*)?|[^\\/]*\.(pem|key|p12|pfx)|id_rsa)$/i.test(f));
 const warnings = suspicious.map((f) => path.relative(backendRoot, f));

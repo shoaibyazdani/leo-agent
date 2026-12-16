@@ -126,6 +126,7 @@ jobs:
     steps:
       - name: Signing lane placeholder
         run: |
-          echo "::warning::Signing lane is not configured yet."
+          echo "::error::Signing lane requested but not configured - no artifact was signed."
           echo "Required credentials: Apple Developer ID Application certificate + notarization credentials, and a Windows Authenticode certificate."
           echo "Required native verification: Intel Mac (owner MacBook Pro) for the x64 DMG, Apple Silicon Mac for the arm64 DMG, Windows x64 machine for the NSIS installer."
+          exit 1
