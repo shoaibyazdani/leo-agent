@@ -24,6 +24,7 @@
     "schema": "leo.task-receipt.v1",
     "task_id": "task_cancelled",
     "unresolved": [],
+    "unresolved_count": 0,
     "usage": {
       "cost": 0,
       "input_tokens": 0,
@@ -34,7 +35,8 @@
       "output_tokens": 0,
       "providers": [],
       "text": "unknown (no model usage recorded)",
-      "total_tokens": 0
+      "total_tokens": 0,
+      "truncated": false
     }
   },
   "text": "Task receipt \u00b7 task_cancelled\nObjective: Audit memory retention\nOutcome: \u23f9 Cancellation \u00b7 cancelled\nElapsed: 42s (2026-12-16T10:00:00+00:00 \u2192 2026-12-16T10:00:42+00:00)\nUsage: unknown (no model usage recorded)\n\nEvidence (0):\n  none recorded\n\nUnresolved (0):\n  none"

@@ -59,10 +59,12 @@ _SUMMARY_KEYS = (
 )
 _RESULT_KEYS = ("summary", "content", "answer", "output", "result", "message", "reminder")
 _ERROR_KEYS = ("error", "message", "detail", "reason")
-_APPROVAL_ID_KEYS = (
-    "task_id", "conversation_id", "origin_conversation_id", "root_task_id",
-    "parent_task_id", "run_id", "schedule_id",
-)
+# Approval metadata is written by different call sites. Task-scoping ids win
+# whenever they exist; conversation ids are only a fallback for approvals that
+# carry no task scope at all (otherwise a sibling task's approval would leak
+# into this receipt and flip its outcome to "awaiting approval").
+_APPROVAL_TASK_KEYS = ("task_id", "root_task_id", "parent_task_id", "run_id", "schedule_id")
+_APPROVAL_CHAT_KEYS = ("conversation_id", "origin_conversation_id")
 
 
 # ---------------------------------------------------------------------------
@@ -213,14 +215,14 @@ def _result_text(result: Any) -> str:
 def _outcome(
     task: Any,
     approvals: Sequence[Mapping[str, Any]],
-    evidence: Sequence[Mapping[str, Any]],
+    verified_evidence: bool,
 ) -> dict[str, Any]:
     status = _status_value(task)
     try:
         terminal = TaskStatus(status).terminal
     except ValueError:
         terminal = status in _TERMINAL
-    verified = status == "completed" and bool(evidence)
+    verified = status == "completed" and verified_evidence
     if status == "completed":
         kind = "success" if verified else "unverified"
         label = "Success" if verified else "Completed without evidence"
@@ -314,8 +316,11 @@ def _elapsed(task: Any, now: datetime) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
-def _usage(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+def _usage(
+    rows: Sequence[Mapping[str, Any]], *, truncated: bool = False
+) -> dict[str, Any]:
     calls = len(rows)
+    shown_calls = f"{calls}+" if truncated else str(calls)
     input_tokens = sum(_int(row.get("input_tokens")) for row in rows)
     output_tokens = sum(_int(row.get("output_tokens")) for row in rows)
     cost = sum(_float(row.get("cost")) for row in rows)
@@ -330,7 +335,7 @@ def _usage(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
         reason = (
             "no model usage recorded"
             if calls == 0
-            else f"{calls} call(s) recorded without token counts"
+            else f"{shown_calls} call(s) recorded without token counts"
         )
         text = f"unknown ({reason})"
     else:
@@ -339,10 +344,11 @@ def _usage(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
             parts.append(f"${cost:.4f}")
         if latency_ms > 0:
             parts.append(f"{_duration_text(latency_ms / 1000)} model time")
-        parts.append(f"{calls} call(s)")
+        parts.append(f"{shown_calls} call(s)")
         text = " · ".join(parts)
     return {
         "known": bool(known),
+        "truncated": bool(truncated),
         "model_calls": calls,
         "input_tokens": input_tokens,
         "output_tokens": output_tokens,
@@ -377,23 +383,67 @@ def _evidence_item(item: Any) -> dict[str, str]:
     return {"source": source, "kind": kind, "summary": summary}
 
 
+def _evidence_substantive(item: Any) -> bool:
+    """A completion claim needs evidence that names something, not a stub."""
+    if not isinstance(item, Mapping):
+        return bool(_clean_text(item))
+    if _first_text(item, _SUMMARY_KEYS):
+        return True
+    return any(
+        item.get(key) not in (None, "", [], {}, (), False, 0)
+        for key in ("source", "kind", "type", "path", "artifact", "id", "name", "test", "check")
+    )
+
+
 # ---------------------------------------------------------------------------
 # unresolved actions
 # ---------------------------------------------------------------------------
 
 
-def _approval_matches(approval: Any, wanted: set[str]) -> bool:
-    if not wanted:
+def _approval_scope(metadata: Mapping[str, Any]) -> tuple[set[str], set[str]]:
+    """Split approval ids into (task-scoped, conversation-scoped).
+
+    Tool calls from a durable task record ``task:<id>``; chat turns record
+    ``correlation:<conversation>``. A bare id stays in the task set because a
+    task id is the stronger claim; it can still match when it names this task.
+    """
+    task_values: set[str] = set()
+    chat_values: set[str] = set()
+    for key in _APPROVAL_TASK_KEYS:
+        raw = str(metadata.get(key) or "").strip()
+        if not raw:
+            continue
+        if raw.startswith("correlation:"):
+            chat_values.add(raw.split(":", 1)[1])
+        elif raw.startswith("task:"):
+            task_values.add(raw.split(":", 1)[1])
+        else:
+            task_values.add(raw)
+    for key in _APPROVAL_CHAT_KEYS:
+        raw = str(metadata.get(key) or "").strip()
+        if raw:
+            chat_values.add(raw)
+    return task_values, chat_values
+
+
+def _approval_matches(
+    approval: Any,
+    task_ids: set[str],
+    conversation_id: str | None,
+) -> bool:
+    if not task_ids and not conversation_id:
         return False
     metadata = _json_object(_value(approval, "metadata"))
-    values = {
-        str(metadata.get(key))
-        for key in _APPROVAL_ID_KEYS
-        if metadata.get(key)
-    }
-    if str(_value(approval, "resource") or "") in wanted:
+    resource = str(_value(approval, "resource") or "")
+    if resource and resource in task_ids:
         return True
-    return bool(values & wanted)
+    task_values, chat_values = _approval_scope(metadata)
+    if task_values:
+        # A task-scoping id is authoritative: matching the chat is not enough.
+        return bool(task_values & task_ids)
+    if chat_values:
+        return bool(conversation_id) and conversation_id in chat_values
+    return False
 
 
 def _approval_entry(approval: Any) -> dict[str, str]:
@@ -415,7 +465,7 @@ def _approval_entry(approval: Any) -> dict[str, str]:
 def _unresolved(
     task: Any,
     approvals: Sequence[Any],
-) -> list[dict[str, str]]:
+) -> tuple[list[dict[str, str]], int]:
     metadata = _json_object(_value(task, "metadata"))
     status = _status_value(task)
     entries: list[dict[str, str]] = []
@@ -460,7 +510,7 @@ def _unresolved(
             text = _clean_text(metadata.get(key), 160)
             if text:
                 entries.append({"kind": kind, "ref": key, "summary": text})
-    return entries[:MAX_UNRESOLVED]
+    return entries[:MAX_UNRESOLVED], len(entries)
 
 
 # ---------------------------------------------------------------------------
@@ -571,18 +621,14 @@ def _conversation(task: Any, explicit: str | None) -> str | None:
     return None
 
 
-def _wanted_ids(task: Any, conversation_id: str | None) -> set[str]:
+def _task_ids(task: Any) -> set[str]:
+    """Ids that identify this task's own work, never its whole chat."""
     metadata = _json_object(_value(task, "metadata"))
     wanted = {str(_value(task, "id") or "")}
-    if conversation_id:
-        wanted.add(str(conversation_id))
     for key in ("schedule_id", "run_id", "root_task_id", "parent_task_id"):
         value = metadata.get(key)
         if value:
             wanted.add(str(value))
-    origin = metadata.get("origin")
-    if isinstance(origin, Mapping) and origin.get("conversation_id"):
-        wanted.add(str(origin["conversation_id"]))
     wanted.discard("")
     return wanted
 
@@ -591,6 +637,7 @@ async def build_task_receipt(
     task: Any,
     *,
     usage_rows: Sequence[Mapping[str, Any]] = (),
+    usage_truncated: bool = False,
     pending_approvals: Sequence[Mapping[str, Any]] = (),
     provenance: Any = None,
     conversation_id: str | None = None,
@@ -599,25 +646,32 @@ async def build_task_receipt(
 ) -> dict[str, Any]:
     """Project one TaskRecord (plus its usage/approval/memory rows) to a receipt."""
     moment = now or datetime.now(timezone.utc)
-    evidence = [_evidence_item(item) for item in _as_list(_value(task, "evidence"))[:MAX_EVIDENCE]]
-    evidence_count = len(_as_list(_value(task, "evidence")))
+    raw_evidence = _as_list(_value(task, "evidence"))
+    evidence = [_evidence_item(item) for item in raw_evidence[:MAX_EVIDENCE]]
     chat = _conversation(task, conversation_id)
-    wanted = _wanted_ids(task, chat)
+    task_ids = _task_ids(task)
     approvals = [
-        dict(row) for row in pending_approvals if _approval_matches(row, wanted)
+        dict(row)
+        for row in pending_approvals
+        if _approval_matches(row, task_ids, chat)
     ]
     ids = list(dict.fromkeys(memory_ids or _memory_sources(task)))
     refs, refs_status = await _memory_refs(ids, provenance, chat)
+    unresolved, unresolved_count = _unresolved(task, approvals)
     return {
         "schema": SCHEMA,
         "task_id": str(_value(task, "id") or ""),
         "objective": _clean_text(_value(task, "objective")),
-        "outcome": _outcome(task, approvals, evidence),
+        "outcome": _outcome(
+            task, approvals,
+            any(_evidence_substantive(item) for item in raw_evidence),
+        ),
         "elapsed": _elapsed(task, moment),
-        "usage": _usage(usage_rows),
+        "usage": _usage(usage_rows, truncated=usage_truncated),
         "evidence": evidence,
-        "evidence_count": evidence_count,
-        "unresolved": _unresolved(task, approvals),
+        "evidence_count": len(raw_evidence),
+        "unresolved": unresolved,
+        "unresolved_count": unresolved_count,
         "memory_refs": refs,
         "memory_refs_status": refs_status,
     }
@@ -674,14 +728,17 @@ def render_task_receipt(receipt: Mapping[str, Any]) -> str:
         lines.append(f"  … {count - len(evidence)} more not shown")
 
     unresolved = list(receipt.get("unresolved") or [])
+    unresolved_count = int(receipt.get("unresolved_count", len(unresolved)) or 0)
     lines.append("")
-    lines.append(f"Unresolved ({len(unresolved)}):")
+    lines.append(f"Unresolved ({unresolved_count}):")
     if not unresolved:
         lines.append("  none")
     for item in unresolved:
         ref = item.get("ref") or item.get("kind") or "item"
         line = f"  - {item.get('kind') or 'action'} {ref}: {item.get('summary') or ''}"
         lines.append(line.rstrip())
+    if unresolved_count > len(unresolved):
+        lines.append(f"  … {unresolved_count - len(unresolved)} more not shown")
 
     refs = list(receipt.get("memory_refs") or [])
     status = str(receipt.get("memory_refs_status") or "none")
@@ -729,9 +786,10 @@ async def collect_task_receipt(
         rows = await db.fetchall(
             "SELECT provider, model, input_tokens, output_tokens, latency_ms, cost, success "
             "FROM model_usage WHERE task_id=? ORDER BY id LIMIT ?",
-            (task_id, MAX_USAGE_ROWS),
+            (task_id, MAX_USAGE_ROWS + 1),
         )
-        usage_rows = [dict(row) for row in rows]
+        usage_truncated = len(rows) > MAX_USAGE_ROWS
+        usage_rows = [dict(row) for row in rows[:MAX_USAGE_ROWS]]
     except Exception:  # noqa: BLE001 - usage is optional, the task is not
         _LOG.debug("model usage read failed", extra={"task_id": task_id})
         usage_rows = []
@@ -745,6 +803,7 @@ async def collect_task_receipt(
     return await build_task_receipt(
         task,
         usage_rows=usage_rows,
+        usage_truncated=usage_truncated,
         pending_approvals=approvals,
         provenance=provenance,
         conversation_id=conversation_id,

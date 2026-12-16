@@ -55,6 +55,7 @@
     "schema": "leo.task-receipt.v1",
     "task_id": "task_success",
     "unresolved": [],
+    "unresolved_count": 0,
     "usage": {
       "cost": 0.0052,
       "input_tokens": 1500,
@@ -69,7 +70,8 @@
         "opencode-go"
       ],
       "text": "1,900 tokens (1,500 in \u00b7 400 out) \u00b7 $0.0052 \u00b7 2s model time \u00b7 2 call(s)",
-      "total_tokens": 1900
+      "total_tokens": 1900,
+      "truncated": false
     }
   },
   "text": "Task receipt \u00b7 task_success\nObjective: Audit memory retention\nOutcome: \u2705 Success \u00b7 completed\n  Retention audit finished; no duplicate groups found.\nElapsed: 1m 5s (2026-12-16T10:00:00+00:00 \u2192 2026-12-16T10:01:05+00:00)\nUsage: 1,900 tokens (1,500 in \u00b7 400 out) \u00b7 $0.0052 \u00b7 2s model time \u00b7 2 call(s)\n\nEvidence (2):\n  - MemoryStore.list: audited 12 live memories\n  - tests: pytest tests/test_memory.py passed\n\nUnresolved (0):\n  none\n\nMemory references:\n  - memory mem_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa v1 [source memory_add; scope user from shared across your chats]"

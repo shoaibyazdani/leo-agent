@@ -249,6 +249,36 @@ async def test_completed_without_evidence_is_not_claimed_as_success() -> None:
     assert "Completed without evidence" in text
 
 
+async def test_usage_truncation_is_reported_not_hidden() -> None:
+    from leo.tasks.receipt import _usage
+
+    rows = [
+        {
+            "provider": "mock",
+            "model": "mock-1",
+            "input_tokens": 10,
+            "output_tokens": 1,
+            "latency_ms": 1.0,
+            "cost": 0.0,
+        }
+    ]
+    usage = _usage(rows, truncated=True)
+    assert usage["truncated"] is True
+    assert "1+ call(s)" in usage["text"]
+
+
+async def test_placeholder_evidence_does_not_verify_success() -> None:
+    task = _task(
+        id="task_placeholder",
+        status=TaskStatus.COMPLETED,
+        completed_at="2026-12-16T10:01:05+00:00",
+        evidence=[{"unrelated": True}],
+    )
+    receipt = await build_task_receipt(task, now=NOW)
+    assert receipt["outcome"]["kind"] == "unverified"
+    assert receipt["outcome"]["verified"] is False
+
+
 async def test_unknown_usage_is_explicit_never_zero() -> None:
     receipt = await build_task_receipt(_failed_task(), now=NOW)
     assert receipt["usage"]["known"] is False
@@ -353,7 +383,10 @@ async def test_receipt_bounds_every_section() -> None:
     assert receipt["evidence_count"] == 20
     assert len(receipt["memory_refs"]) == MAX_MEMORY_REFS
     assert len(receipt["unresolved"]) == MAX_UNRESOLVED
-    assert "14 more not shown" in render_task_receipt(receipt)
+    assert receipt["unresolved_count"] == 20
+    text = render_task_receipt(receipt)
+    assert "14 more not shown" in text
+    assert "12 more not shown" in text
 
 
 async def test_collect_reads_existing_task_usage_approval_and_memory_rows() -> None:
@@ -469,3 +502,62 @@ def test_cli_task_receipt_renders_text_and_stable_json(monkeypatch) -> None:
     assert payload["task_id"] == record.id
     missing = runner.invoke(cli_mod.cli, ["task", "receipt", "task_missing"])
     assert missing.exit_code != 0
+
+
+async def test_same_chat_approval_for_another_task_is_excluded() -> None:
+    task = _awaiting_task()
+    approvals = [
+        {
+            "id": "appr_this_task",
+            "action": "shell.execute",
+            "risk": "high",
+            "metadata": json.dumps(
+                {"task_id": "task:task_awaiting", "conversation_id": "conv-awaiting"}
+            ),
+        },
+        {
+            "id": "appr_other_task",
+            "action": "memory.forget",
+            "risk": "high",
+            "metadata": json.dumps(
+                {"task_id": "task:task_other", "conversation_id": "conv-awaiting"}
+            ),
+        },
+    ]
+    receipt = await build_task_receipt(task, pending_approvals=approvals, now=NOW)
+    refs = [item["ref"] for item in receipt["unresolved"] if item["kind"] == "approval"]
+    assert refs == ["appr_this_task"]
+    assert receipt["outcome"]["kind"] == "awaiting_approval"
+
+
+async def test_same_chat_foreign_approval_does_not_flip_the_outcome() -> None:
+    task = _awaiting_task()
+    foreign = [
+        {
+            "id": "appr_other_task",
+            "action": "memory.forget",
+            "risk": "high",
+            "metadata": json.dumps(
+                {"task_id": "task:task_other", "conversation_id": "conv-awaiting"}
+            ),
+        }
+    ]
+    receipt = await build_task_receipt(task, pending_approvals=foreign, now=NOW)
+    assert [item for item in receipt["unresolved"] if item["kind"] == "approval"] == []
+    assert receipt["outcome"]["kind"] == "waiting"
+
+
+async def test_conversation_only_approval_still_matches_as_fallback() -> None:
+    task = _awaiting_task()
+    approval = [
+        {
+            "id": "appr_chat_only",
+            "action": "shell.execute",
+            "risk": "high",
+            "metadata": json.dumps({"conversation_id": "conv-awaiting"}),
+        }
+    ]
+    receipt = await build_task_receipt(task, pending_approvals=approval, now=NOW)
+    approvals = [item["ref"] for item in receipt["unresolved"] if item["kind"] == "approval"]
+    assert approvals == ["appr_chat_only"]
+    assert receipt["outcome"]["kind"] == "awaiting_approval"

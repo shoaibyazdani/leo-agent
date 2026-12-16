@@ -24,6 +24,7 @@
     "schema": "leo.task-receipt.v1",
     "task_id": "task_failed",
     "unresolved": [],
+    "unresolved_count": 0,
     "usage": {
       "cost": 0.0,
       "input_tokens": 0,
@@ -38,7 +39,8 @@
         "mock"
       ],
       "text": "unknown (1 call(s) recorded without token counts)",
-      "total_tokens": 0
+      "total_tokens": 0,
+      "truncated": false
     }
   },
   "text": "Task receipt \u00b7 task_failed\nObjective: Audit memory retention\nOutcome: \u274c Failure \u00b7 failed\n  provider timeout after 30s\nElapsed: 31s (2026-12-16T10:00:00+00:00 \u2192 2026-12-16T10:00:31+00:00)\nUsage: unknown (1 call(s) recorded without token counts)\n\nEvidence (0):\n  none recorded\n\nUnresolved (0):\n  none"
