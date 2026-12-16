@@ -224,6 +224,7 @@ async function createVerifiedBackup({
   fsModule = fs,
   appVersion = '',
   sourceDatabase = null,
+  importSource = null,
   reason = 'pre-import',
 } = {}) {
   if (!isFile(dbPath, fsModule)) {
@@ -249,7 +250,10 @@ async function createVerifiedBackup({
       reason,
       createdAt: now().toISOString(),
       appVersion: appVersion || null,
+      // Provenance of the backed-up file itself, plus the import that
+      // triggered it (they are different databases).
       sourceDatabase: sourceDatabase || dbPath,
+      importSource: importSource || null,
       backupDatabase: backupDb,
       sha256: info.sha256,
       sizeBytes: info.sizeBytes,
@@ -309,9 +313,12 @@ async function migrateDatabase({
     const staged = stageSource(sourceDb, stagingDir, { fsModule });
     const sourceInfo = await inspectDatabase(staged.dbPath, { sqlite, fsModule, readOnly: staged.readOnly });
     if (!sourceInfo.ok) {
+      const walHint = staged.staged
+        ? ' The source has WAL files; if the old LEO is still running, quit it first and try again.'
+        : '';
       return failure(
         sourceInfo.code === 'foreign-key' ? 'source-foreign-key' : 'source-corrupt',
-        `The source database was rejected: ${sourceInfo.reason}. Nothing was changed.`,
+        `The source database was rejected: ${sourceInfo.reason}.${walHint} Nothing was changed.`,
       );
     }
 
@@ -324,7 +331,8 @@ async function migrateDatabase({
         sqlite,
         fsModule,
         appVersion,
-        sourceDatabase: sourceDb,
+        sourceDatabase: targetDb,
+        importSource: sourceDb,
         reason: 'pre-import',
       });
       if (!backup.ok) {

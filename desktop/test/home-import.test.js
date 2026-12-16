@@ -145,6 +145,8 @@ test('imports a source database with a verified backup of the current one', asyn
   const manifest = JSON.parse(fs.readFileSync(path.join(result.backupDir, 'manifest.json'), 'utf8'));
   assert.equal(manifest.format, 1);
   assert.equal(manifest.reason, 'pre-import');
+  assert.equal(manifest.sourceDatabase, targetDb, 'manifest names the database that was backed up');
+  assert.equal(manifest.importSource, sourceDb, 'import source kept as separate provenance');
   assert.equal(manifest.sha256, await sha256File(backupDb));
   assert.deepEqual(manifest.integrityCheck, ['ok']);
   assert.equal(manifest.foreignKeyViolations, 0);

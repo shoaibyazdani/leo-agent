@@ -394,92 +394,100 @@ function showMessageBox(options) {
 
 // Explicit, menu-driven import of an old LEO install. Never runs silently:
 // the source and destination are shown and confirmed, the managed backend is
-// stopped before the database is touched, and it is restarted afterwards.
+// stopped before the database is touched, and it is restarted afterwards -
+// unless it could not be stopped cleanly, in which case nothing is restarted
+// (a second backend against the same LEO_HOME is exactly what we refuse).
 async function importExistingHome() {
   if (importingHome) return;
-  if (process.env.LEO_EXTERNAL_API === '1' || !managedBackend) {
-    dialog.showErrorBox(
-      'Import unavailable',
-      'Importing existing LEO data requires the bundled managed backend. Start LEO from the installed app (not an external API) and try again.',
-    );
-    return;
-  }
-  const owner = dialogOwner();
-  const pickOptions = {
-    title: 'Import existing LEO data',
-    message: 'Choose the old LEO home or checkout folder',
-    buttonLabel: 'Choose Folder',
-    properties: ['openDirectory'],
-  };
-  const picked = owner ? await dialog.showOpenDialog(owner, pickOptions) : await dialog.showOpenDialog(pickOptions);
-  if (picked.canceled || !picked.filePaths.length) return;
-
-  const source = detectSourceDatabase(picked.filePaths[0]);
-  if (!source.ok) {
-    dialog.showErrorBox('No LEO database found', source.reason);
-    return;
-  }
-  const leoHome = resolveLeoHome();
-  const targetDb = path.join(leoHome, 'data', 'leo.db');
-  const confirmation = await showMessageBox({
-    type: 'question',
-    title: 'Import existing LEO data',
-    message: 'Replace the current LEO database with data from an existing installation?',
-    detail: [
-      `Source (${source.layout}): ${source.dbPath}`,
-      `Destination: ${targetDb}`,
-      '',
-      `A verified backup of the current database is written under ${path.join(leoHome, 'backups')} before anything is replaced.`,
-      'The LEO backend is stopped during the import and restarted afterwards.',
-      'Provider sign-in and credentials are not imported.',
-    ].join('\n'),
-    buttons: ['Cancel', 'Import and Restart LEO'],
-    defaultId: 0,
-    cancelId: 0,
-    noLink: true,
-  });
-  if (confirmation.response !== 1) return;
-
-  importingHome = true;
-  let result = null;
-  let refused = false;
+  importingHome = true; // held for the whole flow, including the restart
   try {
+    if (process.env.LEO_EXTERNAL_API === '1' || !managedBackend) {
+      dialog.showErrorBox(
+        'Import unavailable',
+        'Importing existing LEO data requires the bundled managed backend. Start LEO from the installed app (not an external API) and try again.',
+      );
+      return;
+    }
+    const owner = dialogOwner();
+    const pickOptions = {
+      title: 'Import existing LEO data',
+      message: 'Choose the old LEO home or checkout folder',
+      buttonLabel: 'Choose Folder',
+      properties: ['openDirectory'],
+    };
+    const picked = owner ? await dialog.showOpenDialog(owner, pickOptions) : await dialog.showOpenDialog(pickOptions);
+    if (picked.canceled || !picked.filePaths.length) return;
+
+    const source = detectSourceDatabase(picked.filePaths[0]);
+    if (!source.ok) {
+      dialog.showErrorBox('No LEO database found', source.reason);
+      return;
+    }
+    const leoHome = resolveLeoHome();
+    const targetDb = path.join(leoHome, 'data', 'leo.db');
+    const confirmation = await showMessageBox({
+      type: 'question',
+      title: 'Import existing LEO data',
+      message: 'Replace the current LEO database with data from an existing installation?',
+      detail: [
+        `Source (${source.layout}): ${source.dbPath}`,
+        `Destination: ${targetDb}`,
+        '',
+        `A verified backup of the current database is written under ${path.join(leoHome, 'backups')} before anything is replaced.`,
+        'The LEO backend is stopped during the import and restarted afterwards.',
+        'Provider sign-in and credentials are not imported.',
+      ].join('\n'),
+      buttons: ['Cancel', 'Import and Restart LEO'],
+      defaultId: 0,
+      cancelId: 0,
+      noLink: true,
+    });
+    if (confirmation.response !== 1) return;
+
     if (mainWindow && !mainWindow.isDestroyed()) {
       await mainWindow.loadURL(offlinePage(healthResult('starting', null, 'Importing data; LEO will restart…'))).catch(() => {});
     }
     const stopped = await managedBackend.stop();
     if (!stopped.stopped || stopped.orphan) {
-      refused = true;
-    } else {
-      result = await migrateDatabase({ sourceDb: source.dbPath, leoHome, appVersion: app.getVersion() });
+      const health = healthResult('offline', null, 'Import refused: the backend could not be stopped safely.');
+      startupState = health;
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        await mainWindow.loadURL(offlinePage(health)).catch(() => {});
+      }
+      setStartupState(health);
+      dialog.showErrorBox(
+        'Import refused',
+        'The LEO backend could not be stopped safely, so the database was not touched and no new backend was started. Quit LEO fully and try again.',
+      );
+      return;
     }
-  } catch (err) {
-    result = { ok: false, reason: err && err.message ? err.message : String(err) };
+
+    let result;
+    try {
+      result = await migrateDatabase({ sourceDb: source.dbPath, leoHome, appVersion: app.getVersion() });
+    } catch (err) {
+      result = { ok: false, reason: err && err.message ? err.message : String(err) };
+    }
+    await reloadShell();
+    if (!result || !result.ok) {
+      dialog.showErrorBox('Import failed', `${(result && result.reason) || 'Unknown error.'}`);
+      return;
+    }
+    const tableCount = Object.values(result.tables || {}).reduce((sum, value) => sum + Number(value || 0), 0);
+    await showMessageBox({
+      type: 'info',
+      title: 'Import complete',
+      message: 'Existing LEO data was imported.',
+      detail: [
+        `Imported ${tableCount} row(s) into ${result.target}`,
+        result.backupDir ? `Previous database backup: ${result.backupDir}` : 'There was no previous database to back up.',
+        'Provider sign-in is not imported; sign in again from Settings if needed.',
+      ].join('\n'),
+      buttons: ['OK'],
+    });
   } finally {
     importingHome = false;
-    await reloadShell();
   }
-
-  if (refused) {
-    dialog.showErrorBox('Import refused', 'The LEO backend could not be stopped safely, so the database was not touched.');
-    return;
-  }
-  if (!result || !result.ok) {
-    dialog.showErrorBox('Import failed', `${(result && result.reason) || 'Unknown error.'}`);
-    return;
-  }
-  const tableCount = Object.values(result.tables || {}).reduce((sum, value) => sum + Number(value || 0), 0);
-  await showMessageBox({
-    type: 'info',
-    title: 'Import complete',
-    message: 'Existing LEO data was imported.',
-    detail: [
-      `Imported ${tableCount} row(s) into ${result.target}`,
-      result.backupDir ? `Previous database backup: ${result.backupDir}` : 'There was no previous database to back up.',
-      'Provider sign-in is not imported; sign in again from Settings if needed.',
-    ].join('\n'),
-    buttons: ['OK'],
-  });
 }
 
 // ---- Renderer bridge and window ---------------------------------------------
