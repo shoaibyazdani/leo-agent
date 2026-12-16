@@ -332,44 +332,61 @@ def run_mock_scenarios(checks: Checks, backend: Backend, state: dict) -> None:
     def interrupt_stream(label: str, interrupt) -> str:
         conversation_id = f"conv-qa-{label}"
         seed_backlog(conversation_id)
-        status, details = 0, ""
+        last = "no attempt"
         for attempt in range(3):
             events: list[dict] = []
+            reader_error: list[BaseException] = []
             started = threading.Event()
 
             def reader() -> None:
-                with SseStream(
-                    backend.base, "/chat/stream", token=None,
-                    body={"message": f"interrupt {label}", "conversation_id": conversation_id},
-                ) as stream:
-                    for event in stream.events():
-                        events.append(event)
-                        if event.get("type") == "run.started":
-                            started.set()
+                try:
+                    with SseStream(
+                        backend.base, "/chat/stream", token=None,
+                        body={"message": f"interrupt {label}", "conversation_id": conversation_id},
+                    ) as stream:
+                        for event in stream.events():
+                            events.append(event)
+                            if event.get("type") == "run.started":
+                                started.set()
+                except BaseException as exc:  # noqa: BLE001 - reported below, never lost
+                    reader_error.append(exc)
+                    started.set()
 
             thread = threading.Thread(target=reader, daemon=True)
             thread.start()
             expect(started.wait(180), "stream never produced run.started")
-            first = next(event for event in events if event["type"] == "run.started")
-            status, details = interrupt(first)
+            if reader_error:
+                raise AssertionError(f"stream reader failed before run.started: {reader_error[0]!r}")
+            first = next((event for event in events if event["type"] == "run.started"), None)
+            expect(first is not None, f"no run.started event: {[e.get('type') for e in events]}")
+            outcome = interrupt(first)
             thread.join(300)
+            if reader_error:
+                raise AssertionError(f"stream reader failed: {reader_error[0]!r}")
             terminal = [event for event in events if event.get("type") == "run.finished"]
             expect(terminal, f"stream ended without run.finished: {[e.get('type') for e in events]}")
             final_status = terminal[-1].get("status")
-            if status == 200:
+            if outcome["status"] == 200:
+                expect(outcome["accepted"], f"interrupt answered 200 but was not accepted: {outcome['details']}")
                 expect(final_status == "cancelled", f"interrupt accepted but run finished {final_status}")
-                return f"{details}; run finished cancelled (attempt {attempt + 1})"
-            seed_backlog(conversation_id)  # the turn won the race: make the next one longer
-        raise AssertionError(f"could not interrupt an active run: last HTTP {status} ({details})")
+                return f"{outcome['details']}; run finished cancelled (attempt {attempt + 1})"
+            # The turn won the race: make the next one longer and retry.
+            last = f"HTTP {outcome['status']}: {outcome['details']} (run finished {final_status})"
+            seed_backlog(conversation_id)
+        raise AssertionError(f"could not interrupt an active run after 3 attempts; last {last}")
 
     def stop_mid_flight():
         def interrupt(first):
             status, _headers, payload = backend.post(
                 f"/conversations/{first['conversation_id']}/stop", timeout=30
             )
-            expect(status == 200, f"/stop -> {status}: {payload[:200]!r}")
-            expect(json_body(payload).get("stopping") is True, f"/stop did not accept: {payload[:200]!r}")
-            return status, "/conversations/{id}/stop accepted mid-flight"
+            body = json_body(payload) if payload else {}
+            accepted = status == 200 and body.get("stopping") is True
+            return {
+                "status": status,
+                "accepted": accepted,
+                "details": f"/conversations/{{id}}/stop -> {status} {body}",
+            }
 
         return interrupt_stream("stop", interrupt)
 
@@ -378,9 +395,13 @@ def run_mock_scenarios(checks: Checks, backend: Backend, state: dict) -> None:
     def cancel_mid_flight():
         def interrupt(first):
             status, _headers, payload = backend.post(f"/runs/{first['run_id']}/cancel", timeout=30)
-            expect(status == 200, f"/runs/{{id}}/cancel -> {status}: {payload[:200]!r}")
-            expect(json_body(payload).get("cancelled") is True, f"cancel body={payload[:200]!r}")
-            return status, "/runs/{id}/cancel accepted mid-flight"
+            body = json_body(payload) if payload else {}
+            accepted = status == 200 and body.get("cancelled") is True
+            return {
+                "status": status,
+                "accepted": accepted,
+                "details": f"/runs/{{id}}/cancel -> {status} {body}",
+            }
 
         return interrupt_stream("cancel", interrupt)
 
