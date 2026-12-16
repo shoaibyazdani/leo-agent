@@ -1,0 +1,66 @@
+name: Desktop backend bundle
+
+# Builds the frozen Python backend natively per target and smoke-tests the
+# actual bundle. macOS x64 is covered locally on the Intel Mac; this matrix
+# covers Windows x64 and macOS arm64, which cannot run locally.
+on:
+  push:
+    branches: [desktop/backend-bundle]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: desktop-backend-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-smoke:
+    name: ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: windows-x64
+          - os: macos-15
+            target: macos-arm64
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: leo/interfaces/desktop/package-lock.json
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - uses: astral-sh/setup-uv@v10
+
+      - name: Build renderer
+        working-directory: leo/interfaces/desktop
+        run: npm ci && npm run build
+
+      - name: Install backend build dependencies
+        run: uv pip install --system -e . -r packaging/backend/requirements-build.txt
+
+      - name: Build frozen backend
+        run: python packaging/backend/build.py
+
+      - name: Smoke-test frozen backend
+        run: python packaging/backend/smoke.py --work-dir "${{ runner.temp }}/leo-smoke"
+
+      - name: Upload backend and smoke logs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: backend-logs-${{ matrix.target }}
+          path: ${{ runner.temp }}/leo-smoke
+          if-no-files-found: ignore
