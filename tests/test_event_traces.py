@@ -249,6 +249,73 @@ def test_trace_query_stays_under_the_legacy_sqlite_variable_limit() -> None:
     assert len(params) < 999
 
 
+async def test_entry_id_cap_keeps_identity_fields_first() -> None:
+    bus = EventBus()
+    await _publish(
+        bus, "tool.called", 0, correlation_id="corr-p", task_id="task-p",
+        parent_task_id="task-root-p", run_id="run-p", call_id="call-p",
+        approval_id="apr-p", agent_id="agent-p", schedule_id="sched-p",
+        conversation_id="conv-p", admission_id="adm-p", incident_id="inc-p",
+    )
+    report = await bus.trace("task-p")
+    ids = report.entries[0].ids
+
+    assert len(ids) <= EventBus._MAX_TRACE_IDS_PER_ENTRY
+    for field in ("task_id", "run_id", "call_id", "approval_id", "correlation_id"):
+        assert field in ids
+
+
+async def test_non_unique_context_ids_are_recorded_but_not_followed() -> None:
+    bus = EventBus()
+    shared = "conv-shared"
+    await _publish(
+        bus, "tool.called", 0, correlation_id="turn-a", task_id="task-a",
+        conversation_id=shared, call_id="call-a",
+    )
+    await _publish(
+        bus, "task.completed", 1, correlation_id="turn-a", task_id="task-a",
+        conversation_id=shared,
+    )
+    # A second task in the same conversation must stay out of this trace.
+    await _publish(
+        bus, "task.completed", 2, correlation_id="turn-b", task_id="task-b",
+        conversation_id=shared,
+    )
+    await _publish(
+        bus, "gateway.sent", 3, correlation_id="turn-b", task_id="task-b",
+        idempotency_key="key-b", channel="telegram",
+    )
+    report = await bus.trace("task-a")
+    payload = json.dumps(report.model_dump())
+
+    assert [outcome.id for outcome in report.outcomes] == ["task-a"]
+    assert report.deliveries == []
+    assert report.ids["task"] == ["task-a"]
+    assert "task-b" not in payload and "key-b" not in payload
+    # The conversation is still recorded, as a digest, without expanding it.
+    assert len(report.ids["conversation"]) == 1
+    assert report.ids["conversation"][0].startswith("sha256:")
+    assert shared not in payload
+
+
+async def test_target_bearing_ids_are_hashed_in_the_report() -> None:
+    bus = EventBus()
+    target_key = "telegram:987654321:77"
+    sender = "wa-web:923001234567"
+    await _publish(
+        bus, "task.delivered", 0, correlation_id="turn-x", task_id="task-x",
+        delivery_key=target_key, conversation_id=sender, channel="telegram",
+    )
+    report = await bus.trace("task-x")
+    payload = json.dumps(report.model_dump())
+
+    for raw in (target_key, "987654321", sender, "923001234567"):
+        assert raw not in payload
+    assert len(report.deliveries) == 1
+    assert report.deliveries[0].key.startswith("sha256:")
+    assert report.ids["conversation"][0].startswith("sha256:")
+
+
 async def test_trace_tolerates_malformed_rows_and_unknown_seeds() -> None:
     bus = EventBus()
     await db.execute(

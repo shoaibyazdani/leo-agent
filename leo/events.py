@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import binascii
+import hashlib
 import inspect
 import json
 import math
@@ -155,6 +156,32 @@ _TRACE_ID_FIELDS: dict[str, str] = {
     "incident_id": "incident",
 }
 
+# Only per-task/per-attempt dimensions expand the walk. A conversation, an
+# agent role or a recurring schedule can span many tasks, so they are recorded
+# in the report but never followed from a task seed (unless one is the seed
+# itself). Correlation stays expandable: it is the routing identity that ties
+# gateway, run, tool and delegation events together.
+_TRACE_EXPAND_DIMENSIONS = frozenset({
+    "task", "run", "tool", "approval", "delivery", "trace", "gateway", "incident",
+})
+
+# Values that can embed a channel target or a person. They stay usable for
+# linking internally but are shown as a stable digest in the report.
+_TRACE_PRIVATE_ID_FIELDS = frozenset({"delivery_key", "conversation_id"})
+
+# When one event carries more ids than an entry can keep, the useful identity
+# fields win over context fields.
+_TRACE_ID_PRIORITY: dict[str, int] = {
+    "task_id": 0, "parent_task_id": 1, "root_task_id": 2,
+    "run_id": 3, "agent_run_id": 4,
+    "call_id": 5, "tool_call_id": 6,
+    "approval_id": 7, "grant_id": 8,
+    "correlation_id": 9,
+    "delivery_key": 10, "outbox_id": 11, "idempotency_key": 12, "delivery_id": 13,
+    "admission_id": 14, "conversation_id": 15, "agent_id": 16,
+    "schedule_id": 17, "proposal_id": 18, "incident_id": 19,
+}
+
 # Terminal topics: the last one per identity wins, earlier ones are marked
 # superseded. A retry/restart therefore produces one outcome, not two.
 _TRACE_TERMINAL_TOPICS: dict[str, str] = {
@@ -290,6 +317,17 @@ def _trace_channel(inner: dict[str, Any]) -> str | None:
     return value if isinstance(value, str) and _SAFE_CHANNEL.match(value) else None
 
 
+def _trace_dimension(field: str) -> str:
+    return "trace" if field == "correlation_id" else _TRACE_ID_FIELDS.get(field, "other")
+
+
+def _trace_display_id(field: str, value: str) -> str:
+    """Keep target/person-bearing ids linkable but not readable in the report."""
+    if field not in _TRACE_PRIVATE_ID_FIELDS:
+        return value
+    return "sha256:" + hashlib.sha256(value.encode("utf-8")).hexdigest()[:16]
+
+
 def _trace_duration(inner: dict[str, Any]) -> float | None:
     """Elapsed milliseconds are timing evidence, never content; bound them."""
     raw = inner.get("duration_ms")
@@ -314,6 +352,13 @@ def _trace_delivery_key(ids: dict[str, str], inner: dict[str, Any], event_id: st
     if task_id is not None:
         return f"task:{task_id}:{_trace_channel(inner) or '-'}"
     return f"event:{event_id}"
+
+
+def _trace_display_delivery_key(ids: dict[str, str], raw_key: str) -> str:
+    delivery_key = ids.get("delivery_key")
+    if delivery_key is not None and raw_key == delivery_key:
+        return _trace_display_id("delivery_key", raw_key)
+    return raw_key
 
 
 def _trace_match_sql(values: list[str]) -> tuple[str, list[Any]]:
@@ -707,7 +752,7 @@ class EventBus:
         # the frontier is capped so one noisy id cannot explode the query.
         rows_by_id: dict[str, Any] = {}
         frontier: set[str] = {seed_text}
-        seen: set[str] = {seed_text}
+        expanded: set[tuple[str, str]] = set()
         scanned = 0
         truncated = False
         for _ in range(depth_cap):
@@ -736,9 +781,12 @@ class EventBus:
                         truncated = True
                         continue
                     rows_by_id[event_id] = row
-                for value in _trace_ids(row).values():
-                    if value not in seen:
-                        seen.add(value)
+                for field, value in _trace_ids(row).items():
+                    marker = (_trace_dimension(field), value)
+                    if marker in expanded:
+                        continue
+                    expanded.add(marker)
+                    if marker[0] in _TRACE_EXPAND_DIMENSIONS:
                         next_frontier.add(value)
             frontier = next_frontier
         else:
@@ -810,7 +858,9 @@ class EventBus:
                 continue
             ids = _trace_ids(row)
             inner = _trace_payload(row)
-            key = _trace_delivery_key(ids, inner, str(row["id"]))
+            key = _trace_display_delivery_key(
+                ids, _trace_delivery_key(ids, inner, str(row["id"]))
+            )
             record = delivery_state.get(key)
             if record is None:
                 record = TraceDelivery(key=key, channel=_trace_channel(inner))
@@ -838,14 +888,22 @@ class EventBus:
             inner = _trace_payload(row)
             duplicate = False
             if topic in _DELIVERY_TOPICS:
-                key = _trace_delivery_key(ids, inner, str(row["id"]))
+                key = _trace_display_delivery_key(
+                    ids, _trace_delivery_key(ids, inner, str(row["id"]))
+                )
                 if topic.endswith("duplicate_suppressed"):
                     duplicate = True
                 elif not (topic.endswith("failed") or topic.endswith("nowhere")):
                     receipts_seen[key] += 1
                     duplicate = receipts_seen[key] > 1
+            display_ids = {
+                field: _trace_display_id(field, value) for field, value in ids.items()
+            }
             entry_ids = dict(
-                sorted(ids.items(), key=lambda item: item[0])[: self._MAX_TRACE_IDS_PER_ENTRY]
+                sorted(
+                    display_ids.items(),
+                    key=lambda item: (_TRACE_ID_PRIORITY.get(item[0], 99), item[0]),
+                )[: self._MAX_TRACE_IDS_PER_ENTRY]
             )
             source = str(row["source"])
             entries.append(TraceEntry(
@@ -866,11 +924,7 @@ class EventBus:
         redacted = 0
         for row in ordered:
             for field, value in _trace_ids(row).items():
-                dimension = (
-                    "trace" if field == "correlation_id"
-                    else _TRACE_ID_FIELDS.get(field, "other")
-                )
-                summary[dimension].add(value)
+                summary[_trace_dimension(field)].add(_trace_display_id(field, value))
             inner = _trace_payload(row)
             for field in _TRACE_ID_FIELDS:
                 raw = inner.get(field)
