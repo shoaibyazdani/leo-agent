@@ -13,7 +13,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { spawn } = require('node:child_process');
 
-const { createManagedBackend } = require('../lib/managed-backend');
+const { createManagedBackend, managedDataEnv } = require('../lib/managed-backend');
 const { probeReadiness } = require('../lib/probe');
 const { choosePort } = require('../lib/ports');
 const { pidFilePath, readPidFile, isProcessAlive } = require('../lib/pidfile');
@@ -42,7 +42,7 @@ function makeBackend(overrides = {}) {
         ...(overrides.mode ? ['--mode', overrides.mode] : []),
         ...(overrides.expectedToken ? ['--expected-token', overrides.expectedToken] : []),
       ],
-      cwd: __dirname,
+      cwd: overrides.cwd || __dirname,
     }),
     probeReadiness: ({ origin, token, timeoutMs }) => probeReadiness({ origin, token, timeoutMs }),
     choosePort: overrides.choosePort || (({ preferredPort }) => choosePort({ preferred: preferredPort })),
@@ -50,6 +50,7 @@ function makeBackend(overrides = {}) {
     leoHome: home,
     token: TOKEN,
     pidFile: pidFilePath(home),
+    env: overrides.env ? { ...process.env, ...overrides.env } : process.env,
     preferredPort: overrides.preferredPort ?? null,
     readinessTimeoutMs: overrides.readinessTimeoutMs ?? 5000,
     pollIntervalMs: 50,
@@ -62,6 +63,33 @@ function makeBackend(overrides = {}) {
   });
   return { backend, home, logs, states };
 }
+
+// Row count of the fake backend's real SQLite database (falls back to marker
+// lines when node:sqlite is unavailable on older Node).
+function launchCount(dbPath) {
+  try {
+    const { DatabaseSync } = require('node:sqlite');
+    const db = new DatabaseSync(dbPath);
+    try {
+      return db.prepare('SELECT count(*) AS c FROM launches').get().c;
+    } finally {
+      db.close();
+    }
+  } catch {
+    return fs.readFileSync(dbPath, 'utf8').split('\n').filter((line) => line.startsWith('launch ')).length;
+  }
+}
+
+test('managedDataEnv pins every persistent backend path under LEO_HOME', () => {
+  const home = path.resolve('/tmp/leo-home');
+  assert.deepEqual(managedDataEnv(home), {
+    LEO_PATHS_DATA: path.join(home, 'data'),
+    LEO_PATHS_LOGS: path.join(home, 'logs'),
+    LEO_PATHS_WORKSPACES: path.join(home, 'workspaces'),
+    LEO_PATHS_EXPORTS: path.join(home, 'exports'),
+    LEO_PATHS_OUTBOUND_MEDIA: path.join(home, 'media', 'outbound'),
+  });
+});
 
 test('starts the backend, passes LEO_HOME and a redacted token, and shuts down cleanly', async (t) => {
   const { backend, home, logs } = makeBackend();
@@ -94,6 +122,53 @@ test('starts the backend, passes LEO_HOME and a redacted token, and shuts down c
   assert.equal(fs.existsSync(pidFilePath(home)), false, 'pid file removed');
   assert.equal(isProcessAlive(record.pid), false, 'no orphan process');
   assert.equal(backend.getState().state, 'stopped');
+});
+
+test('managed launch keeps the database under LEO_HOME across an app replacement', async (t) => {
+  const home = tempHome();
+  const installA = fs.mkdtempSync(path.join(os.tmpdir(), 'leo-install-a-'));
+  const installB = fs.mkdtempSync(path.join(os.tmpdir(), 'leo-install-b-'));
+  const dbPath = path.join(home, 'data', 'leo.db');
+
+  const first = makeBackend({ home, cwd: installA });
+  const started = await first.backend.start();
+  assert.equal(started.ok, true);
+  assert.equal(fs.existsSync(dbPath), true, 'database written under LEO_HOME');
+  assert.equal(fs.existsSync(path.join(installA, '.leo')), false, 'nothing written into the install tree');
+  assert.equal(launchCount(dbPath), 1);
+  await first.backend.stop();
+
+  // "App replacement" (upgrade): a new install directory and a fresh
+  // supervisor, but the same LEO_HOME. The existing database is reused.
+  const second = makeBackend({ home, cwd: installB });
+  t.after(async () => { await second.backend.stop(); });
+  const restarted = await second.backend.start();
+  assert.equal(restarted.ok, true);
+  assert.equal(launchCount(dbPath), 2, 'existing database preserved and reused');
+  assert.equal(fs.existsSync(path.join(installB, '.leo')), false, 'new install tree stays clean');
+  await second.backend.stop();
+});
+
+test('managed launch overrides inherited backend path variables', async (t) => {
+  const home = tempHome();
+  const poison = fs.mkdtempSync(path.join(os.tmpdir(), 'leo-poison-'));
+  const { backend } = makeBackend({
+    home,
+    env: {
+      LEO_PATHS_DATA: poison,
+      LEO_PATHS_LOGS: poison,
+      LEO_PATHS_WORKSPACES: poison,
+      LEO_PATHS_EXPORTS: poison,
+      LEO_PATHS_OUTBOUND_MEDIA: poison,
+    },
+  });
+  t.after(async () => { await backend.stop(); });
+
+  const result = await backend.start();
+  assert.equal(result.ok, true);
+  assert.equal(fs.existsSync(path.join(poison, 'leo.db')), false, 'inherited paths do not win');
+  assert.equal(fs.existsSync(path.join(home, 'data', 'leo.db')), true);
+  await backend.stop();
 });
 
 test('falls back to a free port when the preferred port is busy', async (t) => {

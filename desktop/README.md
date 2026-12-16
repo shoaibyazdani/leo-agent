@@ -23,15 +23,32 @@ port is taken, another free loopback port is used. A pid file lets the next
 launch reclaim a backend left behind by a crash; quitting signals the process
 tree and verifies it is gone.
 
-Persistent data lives under Electron's `userData` directory as `LEO_HOME`
-(stable across upgrades and restarts):
+Persistent backend data lives under Electron's `userData` directory as
+`LEO_HOME`, outside the app bundle, so upgrades, reinstalls and the default
+uninstall leave it intact:
 
 - macOS: `~/Library/Application Support/LEO Agent/leo-home`
 - Windows: `%APPDATA%\LEO Agent\leo-home`
 
+The managed launch passes `LEO_HOME` plus absolute `LEO_PATHS_*` overrides
+(the backend's `PathConfig` in `leo/config.py`) so every persistent directory
+resolves under it and never relative to the install tree:
+
+| Path | Contents |
+| --- | --- |
+| `leo-home/data/leo.db` | SQLite database (WAL mode) |
+| `leo-home/data/` | other backend data files |
+| `leo-home/logs/` | backend logs |
+| `leo-home/workspaces/` | agent workspaces |
+| `leo-home/exports/` | exported files |
+| `leo-home/media/outbound/` | outbound attachments |
+| `leo-home/desktop-backend.json` | shell pid file (removed on shutdown) |
+
+The overrides are applied after any `LEO_CONFIG` is loaded: a user config is
+still read, but it cannot move these managed directories back into the install
+tree. The shell writes no config file and never overwrites a user one.
 `LEO_HOME` can be overridden by an environment variable for development. The
-shell's backend pid file is `leo-home/desktop-backend.json`; the bearer token is
-never written to disk or exposed to the renderer.
+bearer token is never written to disk or exposed to the renderer.
 
 ## Shutdown and in-progress jobs
 

@@ -18,7 +18,9 @@
 // It prints the token it received so tests can prove log redaction.
 'use strict';
 
+const fs = require('node:fs');
 const http = require('node:http');
+const path = require('node:path');
 
 const args = process.argv.slice(2);
 function arg(name, fallback) {
@@ -32,12 +34,38 @@ const token = process.env.LEO_API_TOKEN || '';
 const expectedToken = arg('--expected-token', token);
 const home = process.env.LEO_HOME || '';
 
+// Mirror the real backend (leo/config.py PathConfig): paths.data comes from
+// LEO_PATHS_DATA when set, otherwise it is cwd-relative - the install tree for
+// a packaged app. The shell is supposed to pin it under LEO_HOME.
+const dataDir = process.env.LEO_PATHS_DATA
+  ? path.resolve(process.env.LEO_PATHS_DATA)
+  : path.join(process.cwd(), '.leo', 'data');
+let dbPath = null;
+
+function recordLaunch() {
+  fs.mkdirSync(dataDir, { recursive: true });
+  dbPath = path.join(dataDir, 'leo.db');
+  try {
+    // A real SQLite database, like the backend's.
+    const { DatabaseSync } = require('node:sqlite');
+    const db = new DatabaseSync(dbPath);
+    db.exec('CREATE TABLE IF NOT EXISTS launches (id INTEGER PRIMARY KEY, at TEXT NOT NULL)');
+    db.prepare('INSERT INTO launches (at) VALUES (?)').run(new Date().toISOString());
+    db.close();
+  } catch {
+    // Older Node without node:sqlite: location and persistence still testable.
+    fs.appendFileSync(dbPath, `launch ${new Date().toISOString()}\n`);
+  }
+  console.log(`fake-backend data=${dataDir} db=${dbPath}`);
+}
+
 console.log(`fake-backend starting pid=${process.pid} port=${port} token=${token} home=${home}`);
 
 if (mode === 'crash') {
   console.error('fake-backend crashing on purpose');
   process.exit(3);
 }
+recordLaunch();
 if (mode === 'hang') {
   setInterval(() => {}, 1000);
 } else {
@@ -57,7 +85,7 @@ if (mode === 'hang') {
       res.end(JSON.stringify({
         status: mode === 'not-init' ? 'not-initialized' : 'ok',
         version: '0.1.0',
-        db: `${home || '.'}/leo.db`,
+        db: dbPath || path.join(dataDir, 'leo.db'),
         providers: {},
         pid: process.pid,
       }));
