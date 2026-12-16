@@ -11,6 +11,13 @@
 // - Unexpected exit after readiness moves to "failed"; the shell shows an
 //   error page and only the explicit "Reload Backend" action retries.
 // - stop() signals the tree, waits, escalates, then verifies no orphan.
+//   POSIX: SIGTERM to the process group is a real graceful request.
+//   Windows: console children have no graceful signal (process.kill is
+//   TerminateProcess), so one polite `taskkill /T` attempt is followed by
+//   `taskkill /T /F` after stopTimeoutMs; `forced: true` is the honest result
+//   there. The shell never writes backend data: LEO_HOME holds only the pid
+//   file, which is removed on stop, and interrupted jobs are recovered by the
+//   backend from its WAL-mode database on the next launch.
 'use strict';
 
 const { redactSecrets } = require('./token');

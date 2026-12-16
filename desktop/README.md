@@ -33,6 +33,26 @@ Persistent data lives under Electron's `userData` directory as `LEO_HOME`
 shell's backend pid file is `leo-home/desktop-backend.json`; the bearer token is
 never written to disk or exposed to the renderer.
 
+## Shutdown and in-progress jobs
+
+Quitting stops the managed backend and waits for the result. On macOS/POSIX the
+backend's process group receives `SIGTERM`, so it can shut down gracefully; if
+it hangs, the shell escalates to `SIGKILL`. Windows has no graceful signal for
+console children (`process.kill` is `TerminateProcess`), so the shell makes one
+polite `taskkill /T` attempt and then forces `taskkill /T /F` after a timeout:
+on Windows a forced kill (`forced: true`) is the expected, honest outcome. In
+both cases the pid file is removed and the process tree is re-checked; a
+survivor is reported as an orphan, never assumed dead.
+
+In-progress work is not awaited by the shell. The LEO database runs SQLite in
+WAL mode, so committed transactions are durable and an abrupt stop at worst
+leaves a WAL that SQLite recovers on the next open. On the next launch the
+backend recovers interrupted tasks (`task.recovered`): stranded running rows
+are requeued as ready/blocked and ready work is dispatched, while tasks waiting
+on an approval stay blocked until an operator decides. A turn that was running
+when the app quit can therefore be retried or need an explicit decision - check
+the tasks and approvals views after restart.
+
 Run the shell's Node tests (fake backend, no Electron needed) with:
 
 ```bash

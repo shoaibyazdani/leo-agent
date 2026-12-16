@@ -85,7 +85,12 @@ test('starts the backend, passes LEO_HOME and a redacted token, and shuts down c
   assert.equal(joined.includes(TOKEN), false, 'raw token never logged');
 
   const stopped = await backend.stop();
-  assert.deepEqual(stopped, { stopped: true, forced: false, orphan: false });
+  // Windows has no graceful signal for console children: the polite taskkill
+  // is refused and the verified outcome is a forced tree kill. POSIX gets a
+  // real SIGTERM, which the fake backend handles gracefully.
+  assert.equal(stopped.stopped, true);
+  assert.equal(stopped.forced, process.platform === 'win32');
+  assert.equal(stopped.orphan, false);
   assert.equal(fs.existsSync(pidFilePath(home)), false, 'pid file removed');
   assert.equal(isProcessAlive(record.pid), false, 'no orphan process');
   assert.equal(backend.getState().state, 'stopped');
