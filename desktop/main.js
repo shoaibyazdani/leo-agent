@@ -1,19 +1,42 @@
 // LEO Electron shell. The backend is always localhost-only; the renderer gets
 // no Node integration and no direct filesystem/credential access. The main
 // process owns the API token (if any) and never sends it to the renderer.
+//
+// Installed app data paths (app.getPath('userData'), stable across upgrades):
+//   macOS:   ~/Library/Application Support/LEO Agent/leo-home
+//   Windows: %APPDATA%\LEO Agent\leo-home
+// The backend receives that directory as LEO_HOME and keeps its database,
+// configuration and receipts there. The shell's backend pid file lives in the
+// same directory (desktop-backend.json). LEO_HOME may be overridden by an
+// environment variable for development.
 'use strict';
 
 const { app, BrowserWindow, dialog, Menu, ipcMain, Notification, shell, session } = require('electron');
 const { spawn } = require('node:child_process');
-const http = require('node:http');
-const https = require('node:https');
 const path = require('node:path');
 
-const API_URL = process.env.LEO_API_URL || 'http://127.0.0.1:8765';
-const API_ORIGIN = originOf(API_URL) || 'http://127.0.0.1:8765';
+const { generateToken, redactSecrets } = require('./lib/token');
+const { choosePort, portFromUrl } = require('./lib/ports');
+const {
+  backendExecutablePath,
+  checkExecutable,
+  leoHomePath,
+  ensureDirectory,
+  sourceBackendCommand,
+} = require('./lib/backend-paths');
+const { healthResult } = require('./lib/health');
+const { probeHealth, probeReadiness, probeRoute } = require('./lib/probe');
+const { pidFilePath } = require('./lib/pidfile');
+const { createManagedBackend } = require('./lib/managed-backend');
+
+const DEFAULT_API_URL = 'http://127.0.0.1:8765';
+// Mutable: the managed backend may land on a different loopback port when the
+// preferred one is busy. Everything reads these at request time.
+let API_URL = process.env.LEO_API_URL || DEFAULT_API_URL;
+let API_ORIGIN = originOf(API_URL) || DEFAULT_API_URL;
+let API_TOKEN = process.env.LEO_API_TOKEN || ''; // main process only; never bridged
+let API_TOKEN_SOURCE = API_TOKEN ? 'environment' : 'none';
 const ROOT = path.resolve(__dirname, '..');
-const PYTHON = process.env.LEO_PYTHON || path.join(ROOT, '.venv', 'bin', 'python');
-const API_TOKEN = process.env.LEO_API_TOKEN || ''; // main process only; never bridged
 
 const EVENT_CHANNEL = 'leo:shell-event';
 const CHANNELS = Object.freeze({
@@ -49,24 +72,10 @@ const CSP = [
   "frame-ancestors 'none'",
 ].join('; ') + ';';
 
-/** @typedef {'starting'|'online'|'offline'|'degraded'} ShellMode */
-/**
- * @typedef {Object} HealthResult
- * @property {boolean} ok
- * @property {ShellMode} mode
- * @property {boolean} healthy
- * @property {number|null} httpStatus
- * @property {string|null} version
- * @property {string|null} status
- * @property {string|null} reason
- * @property {string|null} checkedAt
- */
-
-let backend = null;
-let backendFailure = null;
-let stoppingBackend = false;
 let mainWindow = null;
-/** @type {HealthResult} */
+let managedBackend = null;
+let quitting = false;
+/** @type {import('./lib/health').HealthResult} */
 let startupState = healthResult('offline', null, 'startup not completed');
 const backendLog = [];
 
@@ -105,124 +114,29 @@ function delay(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-/** @returns {HealthResult} */
-function healthResult(mode, httpStatus = null, reason = null, extra = {}) {
-  return {
-    ok: mode === 'online',
-    mode,
-    healthy: mode === 'online',
-    httpStatus,
-    version: typeof extra.version === 'string' ? extra.version : null,
-    status: typeof extra.status === 'string' ? extra.status : null,
-    reason: reason ? safeText(reason) : null,
-    checkedAt: new Date().toISOString(),
-  };
-}
-
-function classifyHealth(statusCode, body) {
-  if (statusCode !== 200) {
-    return healthResult('degraded', statusCode, `health endpoint returned HTTP ${statusCode}`);
-  }
-  let payload;
-  try { payload = JSON.parse(body); } catch {
-    return healthResult('degraded', statusCode, 'health endpoint returned invalid JSON');
-  }
-  if (!payload || typeof payload !== 'object') {
-    return healthResult('degraded', statusCode, 'health endpoint returned an empty response');
-  }
-  const status = typeof payload.status === 'string' ? payload.status : '';
-  const version = typeof payload.version === 'string' ? payload.version : null;
-  if (status === 'ok') return healthResult('online', statusCode, null, { status, version });
-  return healthResult('degraded', statusCode, `backend reported status ${status || 'unknown'}`, { status, version });
-}
-
-// Raw response bodies and error messages stay here: only whitelisted fields
-// are returned to callers and forwarded to the renderer.
-function probeHealth(timeoutMs = 1500) {
-  return new Promise((resolve) => {
-    let target;
-    try { target = new URL('/health', API_ORIGIN); } catch {
-      resolve(healthResult('offline', null, 'invalid API URL'));
-      return;
-    }
-    const transport = target.protocol === 'https:' ? https : http;
-    const headers = {};
-    if (API_TOKEN) headers.Authorization = `Bearer ${API_TOKEN}`;
-    const request = transport.get(target, { headers }, (response) => {
-      let body = '';
-      response.setEncoding('utf8');
-      response.on('data', (chunk) => { if (body.length < 4096) body += chunk; });
-      response.on('error', () => resolve(healthResult('offline', null, 'health response failed')));
-      response.on('end', () => resolve(classifyHealth(response.statusCode, body)));
-    });
-    request.setTimeout(timeoutMs, () => request.destroy(new Error('health check timed out')));
-    request.on('error', (err) => resolve(healthResult('offline', null, err && err.message ? err.message : err)));
-  });
+// Backend output is untrusted, memory-only and capped. The launch token is
+// redacted before anything is stored; it is never written to disk.
+function appendBackendLog(stream, chunk) {
+  const text = safeText(redactSecrets(String(chunk), [API_TOKEN]), 1000);
+  if (!text) return;
+  backendLog.push(`${stream} ${new Date().toISOString()} ${text}`);
+  if (backendLog.length > 100) backendLog.shift();
 }
 
 async function waitForHealth(attempts = 60, intervalMs = 250) {
   let last = healthResult('offline', null, 'health check did not run');
   for (let attempt = 0; attempt < attempts; attempt += 1) {
-    if (backendFailure) return healthResult('offline', null, backendFailure);
-    last = await probeHealth();
-    if (last.mode !== 'offline') return last; // online or degraded: an explicit answer
+    last = await probeHealth({ origin: API_ORIGIN, token: API_TOKEN });
+    if (last.mode !== 'offline') return last; // online, starting or degraded: an explicit answer
     await delay(intervalMs);
   }
   return last;
 }
 
 async function refreshHealth() {
-  const health = await probeHealth();
+  const health = await probeHealth({ origin: API_ORIGIN, token: API_TOKEN });
   setStartupState(health);
   return health;
-}
-
-function appendBackendLog(stream, chunk) {
-  // Untrusted backend output is memory-only and capped; never sent as-is.
-  backendLog.push(`${stream} ${new Date().toISOString()} ${safeText(chunk, 1000)}`);
-  if (backendLog.length > 100) backendLog.shift();
-}
-
-function startBackend() {
-  if (process.env.LEO_EXTERNAL_API === '1') return;
-  backendFailure = null;
-  stoppingBackend = false;
-  backend = spawn(PYTHON, ['-m', 'leo.interfaces.cli', 'serve', '--host', '127.0.0.1', '--port', String(apiPort())], {
-    cwd: ROOT,
-    env: process.env,
-    stdio: ['ignore', 'pipe', 'pipe'],
-  });
-  if (backend.stdout) backend.stdout.on('data', (chunk) => appendBackendLog('stdout', chunk));
-  if (backend.stderr) backend.stderr.on('data', (chunk) => appendBackendLog('stderr', chunk));
-  backend.on('error', (err) => {
-    backendFailure = safeText(err && err.message ? err.message : err);
-    backend = null;
-    notifyRenderer('backend-error', { message: 'Backend failed to start' });
-  });
-  backend.on('exit', (code, signal) => {
-    backend = null;
-    if (stoppingBackend) return;
-    const reason = `Backend exited (code ${code === null ? 'none' : code}, signal ${signal || 'none'})`;
-    backendFailure = reason;
-    notifyRenderer('backend-exit', { message: reason });
-    setStartupState(healthResult('offline', null, reason));
-    dialog.showErrorBox('LEO backend stopped', reason);
-  });
-}
-
-function stopBackend() {
-  if (!backend) return Promise.resolve();
-  stoppingBackend = true;
-  const child = backend;
-  backend = null;
-  return new Promise((resolve) => {
-    const timer = setTimeout(() => {
-      if (!child.killed) child.kill('SIGKILL');
-      resolve();
-    }, 2000);
-    child.once('exit', () => { clearTimeout(timer); resolve(); });
-    child.kill('SIGTERM');
-  });
 }
 
 function notifyRenderer(type, payload = {}) {
@@ -248,7 +162,8 @@ function setStartupState(next) {
 
 function offlinePage(state) {
   const degraded = state.mode === 'degraded';
-  const title = degraded ? 'LEO is degraded' : 'LEO is offline';
+  const starting = state.mode === 'starting';
+  const title = degraded ? 'LEO is degraded' : starting ? 'LEO is starting' : 'LEO is offline';
   const detail = state.reason || 'The local API did not pass its health check.';
   const html = '<!doctype html><html lang="en"><head><meta charset="utf-8"><title>' +
     title + '</title><style>body{margin:0;min-height:100vh;display:grid;place-items:center;' +
@@ -269,42 +184,157 @@ function shellUrl(base) {
   try { return new URL(DESKTOP_PATH, base).href; } catch { return base; }
 }
 
-/** True when `url` answers with a non-error status (HEAD, short timeout). */
-function probeRoute(url, timeoutMs = 1500) {
-  return new Promise((resolve) => {
-    let target;
-    try { target = new URL(url); } catch { resolve(false); return; }
-    const transport = target.protocol === 'https:' ? https : http;
-    const headers = {};
-    if (API_TOKEN) headers.Authorization = `Bearer ${API_TOKEN}`;
-    const request = transport.request(target, { method: 'HEAD', headers }, (response) => {
-      response.resume();
-      resolve(response.statusCode >= 200 && response.statusCode < 400);
-    });
-    request.setTimeout(timeoutMs, () => request.destroy(new Error('probe timed out')));
-    request.on('error', () => resolve(false));
-    request.end();
-  });
-}
-
 async function loadShellPage(health) {
   if (!mainWindow || mainWindow.isDestroyed()) return;
   if (health.mode !== 'online') {
-    mainWindow.loadURL(offlinePage(health));
+    await mainWindow.loadURL(offlinePage(health)).catch(() => {});
     return;
   }
   const desktop = shellUrl(API_URL);
-  const target = (await probeRoute(desktop)) ? desktop : API_URL;
-  if (mainWindow && !mainWindow.isDestroyed()) mainWindow.loadURL(target);
+  const target = (await probeRoute(desktop, { token: API_TOKEN })) ? desktop : API_URL;
+  if (mainWindow && !mainWindow.isDestroyed()) await mainWindow.loadURL(target).catch(() => {});
 }
 
-async function reloadShell() {
-  await stopBackend();
-  startBackend();
+// ---- Managed backend -------------------------------------------------------
+
+/**
+ * Per-launch credential. A managed child always gets a random bearer token
+ * (or the operator's explicit LEO_API_TOKEN); an external backend can only be
+ * authenticated when the operator supplied one. The value never leaves main.
+ */
+function resolveApiToken() {
+  const fromEnv = String(process.env.LEO_API_TOKEN || '');
+  if (fromEnv) return { value: fromEnv, source: 'environment' };
+  if (process.env.LEO_EXTERNAL_API === '1') return { value: '', source: 'none' };
+  return { value: generateToken(), source: 'launch' };
+}
+
+function resolveLeoHome() {
+  const override = String(process.env.LEO_HOME || '').trim();
+  if (override) return override;
+  return leoHomePath(app.getPath('userData'));
+}
+
+/**
+ * Resolve how to launch the backend. Packaged installs run the bundled
+ * executable; development runs the checkout's .venv exactly as before.
+ * @returns {{ok: true, factory: Function}|{ok: false, reason: string}}
+ */
+function resolveBackendCommand() {
+  if (app.isPackaged) {
+    const executable = backendExecutablePath({ resourcesPath: process.resourcesPath, platform: process.platform });
+    const check = checkExecutable(executable);
+    if (!check.ok) return { ok: false, reason: check.reason };
+    return {
+      ok: true,
+      factory: ({ port }) => ({
+        command: executable,
+        args: ['serve', '--host', '127.0.0.1', '--port', String(port)],
+        cwd: path.dirname(executable),
+      }),
+    };
+  }
+  const spec = sourceBackendCommand({ rootDir: ROOT, env: process.env, platform: process.platform });
+  if (path.isAbsolute(spec.command)) {
+    const check = checkExecutable(spec.command);
+    if (!check.ok) return { ok: false, reason: `development backend runtime unavailable: ${check.reason}` };
+  }
+  return {
+    ok: true,
+    factory: ({ port }) => ({ ...spec, args: [...spec.args, '--host', '127.0.0.1', '--port', String(port)] }),
+  };
+}
+
+function handleUnexpectedExit({ reason }) {
+  const health = healthResult('offline', null, reason);
+  startupState = health;
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    void mainWindow.loadURL(offlinePage(health)).catch(() => {});
+  }
+  setStartupState(health);
+  dialog.showErrorBox('LEO backend stopped', `${reason}\n\nUse the LEO menu (Reload Backend) to restart it.`);
+}
+
+function presentStartupFailure(reason) {
+  const health = healthResult('offline', null, reason);
+  startupState = health;
+  if (!mainWindow || mainWindow.isDestroyed()) createWindow();
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    void mainWindow.loadURL(offlinePage(health)).catch(() => {});
+  }
+  setStartupState(health);
+  dialog.showErrorBox('LEO backend unavailable', `${reason}\n\nUse the LEO menu (Reload Backend) to retry.`);
+}
+
+async function startManagedBackend() {
+  const home = resolveLeoHome();
+  const homeResult = ensureDirectory(home);
+  if (!homeResult.ok) {
+    presentStartupFailure(homeResult.reason);
+    return false;
+  }
+  const resolved = resolveBackendCommand();
+  if (!resolved.ok) {
+    presentStartupFailure(resolved.reason);
+    return false;
+  }
+  const token = resolveApiToken();
+  API_TOKEN = token.value;
+  API_TOKEN_SOURCE = token.source;
+
+  managedBackend = createManagedBackend({
+    commandFactory: resolved.factory,
+    probeReadiness: ({ origin, token: launchToken, timeoutMs }) => probeReadiness({ origin, token: launchToken, timeoutMs }),
+    choosePort: ({ preferredPort }) => choosePort({ preferred: preferredPort }),
+    spawn,
+    leoHome: home,
+    token: API_TOKEN,
+    pidFile: pidFilePath(home),
+    preferredPort: portFromUrl(process.env.LEO_API_URL) || 8765,
+    log: (line) => appendBackendLog('backend', line),
+    onUnexpectedExit: handleUnexpectedExit,
+  });
+  installAuthHeaders();
+  createWindow();
+  if (mainWindow) await mainWindow.loadURL(offlinePage(healthResult('starting', null, 'Starting the local LEO backend…'))).catch(() => {});
+
+  const result = await managedBackend.start();
+  if (!result.ok) {
+    presentStartupFailure(result.reason || 'The local backend did not start.');
+    return false;
+  }
+  API_URL = result.origin;
+  API_ORIGIN = originOf(result.origin) || result.origin;
+  const health = healthResult('online', 200, null, { status: 'ok', version: result.version });
+  startupState = health;
+  await loadShellPage(health);
+  setStartupState(health);
+  return true;
+}
+
+async function startExternalBackend() {
+  API_URL = process.env.LEO_API_URL || DEFAULT_API_URL;
+  API_ORIGIN = originOf(API_URL) || DEFAULT_API_URL;
+  const token = resolveApiToken();
+  API_TOKEN = token.value;
+  API_TOKEN_SOURCE = token.source;
+  installAuthHeaders();
+  createWindow();
   const health = await waitForHealth();
   startupState = health;
   void loadShellPage(health);
   setStartupState(health);
+  if (health.mode !== 'online') {
+    dialog.showMessageBox({
+      type: 'warning',
+      title: health.mode === 'degraded' ? 'LEO is degraded' : 'LEO is offline',
+      message: health.reason || 'The local backend did not pass its health check.',
+      buttons: ['OK'],
+    }).catch(() => {});
+  }
+}
+
+function healthSummary(health) {
   return {
     ok: health.mode === 'online',
     mode: health.mode,
@@ -313,6 +343,42 @@ async function reloadShell() {
     checkedAt: health.checkedAt,
   };
 }
+
+async function reloadShell() {
+  if (!managedBackend) {
+    if (process.env.LEO_EXTERNAL_API === '1') {
+      const health = await waitForHealth();
+      startupState = health;
+      void loadShellPage(health);
+      setStartupState(health);
+      return healthSummary(health);
+    }
+    // A failure before the supervisor existed (missing bundle, unwritable
+    // LEO_HOME) can still be retried after the user fixes the cause.
+    await startManagedBackend();
+    return healthSummary(startupState);
+  }
+  const result = await managedBackend.restart();
+  if (!result.ok) {
+    const health = healthResult('offline', null, result.reason || 'The local backend did not restart.');
+    startupState = health;
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      void mainWindow.loadURL(offlinePage(health)).catch(() => {});
+    }
+    setStartupState(health);
+    notifyRenderer('backend-error', { message: 'Backend restart failed' });
+    return healthSummary(health);
+  }
+  API_URL = result.origin;
+  API_ORIGIN = originOf(result.origin) || result.origin;
+  const health = healthResult('online', 200, null, { status: 'ok', version: result.version });
+  startupState = health;
+  await loadShellPage(health);
+  setStartupState(health);
+  return healthSummary(health);
+}
+
+// ---- Renderer bridge and window ---------------------------------------------
 
 // The view allowlist is validated before interpolation into the renderer script.
 async function showView(view) {
@@ -346,7 +412,8 @@ function apiStatus() {
     apiOrigin: API_ORIGIN,
     external: process.env.LEO_EXTERNAL_API === '1',
     tokenConfigured: Boolean(API_TOKEN),
-    tokenSource: API_TOKEN ? 'environment' : 'none',
+    tokenSource: API_TOKEN_SOURCE,
+    backendState: managedBackend ? managedBackend.getState().state : 'external',
     shellVersion: app.getVersion(),
   };
 }
@@ -399,6 +466,7 @@ function installAuthHeaders() {
 }
 
 function createWindow() {
+  if (mainWindow && !mainWindow.isDestroyed()) return mainWindow;
   mainWindow = new BrowserWindow({
     width: 1280,
     height: 860,
@@ -430,6 +498,7 @@ function createWindow() {
     dialog.showErrorBox('LEO Agent renderer crashed', 'Reload LEO Agent from the menu to continue.');
   });
   mainWindow.on('closed', () => { mainWindow = null; });
+  return mainWindow;
 }
 
 function menuNavigate(view) {
@@ -498,38 +567,47 @@ ipcMain.handle(CHANNELS.NOTIFY, async (_event, payload = {}) => {
   return { shown: true };
 });
 
-app.whenReady().then(async () => {
-  installContentSecurityPolicy();
-  installAuthHeaders();
-  buildApplicationMenu();
-  startBackend();
-  const health = await waitForHealth();
-  startupState = health;
-  createWindow();
-  void loadShellPage(health);
-  setStartupState(health);
-  if (health.mode !== 'online') {
-    dialog.showMessageBox({
-      type: 'warning',
-      title: health.mode === 'degraded' ? 'LEO is degraded' : 'LEO is offline',
-      message: health.reason || 'The local backend did not pass its health check.',
-      buttons: ['OK'],
-    }).catch(() => {});
-  }
-}).catch((err) => {
-  dialog.showErrorBox('LEO failed to start', safeText(err && err.message ? err.message : err));
+// One shell per userData directory. LEO_HOME lives under userData in packaged
+// mode, so this is also the per-data-dir lock for the managed backend.
+const hasSingleInstanceLock = app.requestSingleInstanceLock();
+
+if (!hasSingleInstanceLock) {
   app.quit();
-});
+} else {
+  app.on('second-instance', () => {
+    if (!mainWindow || mainWindow.isDestroyed()) return;
+    if (mainWindow.isMinimized()) mainWindow.restore();
+    mainWindow.show();
+    mainWindow.focus();
+  });
 
-app.on('render-process-gone', () => {
-  dialog.showErrorBox('LEO Agent renderer stopped', 'Reload LEO Agent from the menu to continue.');
-});
+  app.whenReady().then(async () => {
+    installContentSecurityPolicy();
+    buildApplicationMenu();
+    if (process.env.LEO_EXTERNAL_API === '1') await startExternalBackend();
+    else await startManagedBackend();
+  }).catch((err) => {
+    dialog.showErrorBox('LEO failed to start', safeText(err && err.message ? err.message : err));
+    app.quit();
+  });
 
-app.on('window-all-closed', () => {
-  void stopBackend().then(() => app.quit());
-});
+  app.on('render-process-gone', () => {
+    dialog.showErrorBox('LEO Agent renderer stopped', 'Reload LEO Agent from the menu to continue.');
+  });
 
-app.on('before-quit', () => {
-  stoppingBackend = true; // suppress crash dialog for an intentional shutdown
-  if (backend && !backend.killed) backend.kill('SIGTERM');
-});
+  app.on('window-all-closed', () => {
+    app.quit();
+  });
+
+  // Quit waits for the backend to be stopped and verified. A process that
+  // survives the forced kill is reported in the backend log (orphan: true),
+  // never silently assumed dead.
+  app.on('before-quit', (event) => {
+    if (quitting || !managedBackend) return;
+    event.preventDefault();
+    quitting = true;
+    managedBackend.stop().then((result) => {
+      if (result && result.orphan) appendBackendLog('lifecycle', 'backend process survived forced termination');
+    }).catch(() => {}).finally(() => app.quit());
+  });
+}
