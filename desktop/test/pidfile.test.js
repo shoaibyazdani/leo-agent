@@ -1,0 +1,121 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+
+const {
+  PID_FILE_NAME,
+  pidFilePath,
+  serializePidFile,
+  parsePidFile,
+  isProcessAlive,
+  readPidFile,
+  writePidFile,
+  removePidFile,
+  staleChildPlan,
+  reclaimStaleChild,
+} = require('../lib/pidfile');
+
+function tempHome() {
+  return fs.mkdtempSync(path.join(os.tmpdir(), 'leo-pid-'));
+}
+
+test('pidFilePath lives under LEO_HOME', () => {
+  assert.equal(pidFilePath('/data/leo-home'), path.join('/data/leo-home', PID_FILE_NAME));
+});
+
+test('serialize/parse roundtrip keeps only safe fields (never a token)', () => {
+  const text = serializePidFile({
+    pid: 1234, port: 8765, origin: 'http://127.0.0.1:8765',
+    executable: '/App/backend/leo-backend', startedAt: '2026-01-01T00:00:00.000Z',
+    token: 'super-secret',
+  });
+  assert.equal(text.includes('super-secret'), false);
+  const parsed = parsePidFile(text);
+  assert.deepEqual(parsed, {
+    pid: 1234,
+    port: 8765,
+    origin: 'http://127.0.0.1:8765',
+    executable: '/App/backend/leo-backend',
+    startedAt: '2026-01-01T00:00:00.000Z',
+  });
+});
+
+test('parsePidFile tolerates garbage and invalid pids', () => {
+  assert.equal(parsePidFile('not json'), null);
+  assert.equal(parsePidFile('{}'), null);
+  assert.equal(parsePidFile('{"pid": -1}'), null);
+  assert.equal(parsePidFile('{"pid": "abc"}'), null);
+  assert.equal(parsePidFile('[1,2]'), null);
+  assert.equal(parsePidFile('{"pid": 42}').pid, 42);
+});
+
+test('isProcessAlive distinguishes missing, alive and EPERM', () => {
+  assert.equal(isProcessAlive(process.pid), true);
+  assert.equal(isProcessAlive(0), false);
+  assert.equal(isProcessAlive(-1), false);
+  assert.equal(isProcessAlive(42, () => { throw Object.assign(new Error('gone'), { code: 'ESRCH' }); }), false);
+  assert.equal(isProcessAlive(42, () => { throw Object.assign(new Error('denied'), { code: 'EPERM' }); }), true);
+  assert.equal(isProcessAlive(42, () => {}), true);
+});
+
+test('staleChildPlan: none, remove, kill, never self', () => {
+  assert.equal(staleChildPlan(null).action, 'none');
+  assert.equal(staleChildPlan({ pid: 42 }, { isAlive: () => false }).action, 'remove');
+  assert.equal(staleChildPlan({ pid: 42 }, { isAlive: () => true }).action, 'kill');
+  assert.equal(staleChildPlan({ pid: 42 }, { isAlive: () => true, selfPid: 42 }).action, 'remove');
+});
+
+test('write/read/remove pid file', () => {
+  const home = tempHome();
+  const file = pidFilePath(home);
+  assert.equal(readPidFile(file), null);
+  writePidFile(file, { pid: process.pid, port: 1234, origin: 'http://127.0.0.1:1234' });
+  assert.equal(readPidFile(file).pid, process.pid);
+  assert.equal(removePidFile(file), true);
+  assert.equal(removePidFile(file), false);
+  assert.equal(readPidFile(file), null);
+});
+
+test('reclaimStaleChild removes a dead record without signalling', async () => {
+  const home = tempHome();
+  const file = pidFilePath(home);
+  writePidFile(file, { pid: 999999, port: 1 });
+  let terminated = false;
+  const result = await reclaimStaleChild({ file, isAlive: () => false, terminate: async () => { terminated = true; return {}; } });
+  assert.equal(result.action, 'removed');
+  assert.equal(terminated, false);
+  assert.equal(fs.existsSync(file), false);
+});
+
+test('reclaimStaleChild terminates a live record and removes the file', async () => {
+  const home = tempHome();
+  const file = pidFilePath(home);
+  writePidFile(file, { pid: 4321, port: 1 });
+  const killed = [];
+  const result = await reclaimStaleChild({
+    file,
+    isAlive: () => true,
+    terminate: async (pid) => { killed.push(pid); return { stopped: true, forced: false, orphan: false }; },
+  });
+  assert.deepEqual(killed, [4321]);
+  assert.equal(result.action, 'killed');
+  assert.equal(result.stopped, true);
+  assert.equal(fs.existsSync(file), false);
+});
+
+test('reclaimStaleChild reports an unkillable orphan', async () => {
+  const home = tempHome();
+  const file = pidFilePath(home);
+  writePidFile(file, { pid: 4321 });
+  const result = await reclaimStaleChild({
+    file,
+    isAlive: () => true,
+    terminate: async () => ({ stopped: false, forced: true, orphan: true }),
+  });
+  assert.equal(result.action, 'killed');
+  assert.equal(result.orphan, true);
+});
