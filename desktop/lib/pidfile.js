@@ -105,23 +105,37 @@ function removePidFile(file, { fsModule = fs } = {}) {
 }
 
 /**
- * Decide what to do with a recorded child.
+ * Decide what to do with a recorded child. A live pid is only killed when its
+ * identity was verified as the process we spawned; a reused pid is removed
+ * from the pid file and left alone.
  * @param {ReturnType<typeof parsePidFile>} record
- * @param {{isAlive?: (pid: number) => boolean, selfPid?: number}} [options]
+ * @param {{isAlive?: (pid: number) => boolean, selfPid?: number, identity?: 'match'|'mismatch'|'unknown'}} [options]
  * @returns {{action: 'none'|'remove'|'kill', pid?: number, reason: string}}
  */
-function staleChildPlan(record, { isAlive = isProcessAlive, selfPid = process.pid } = {}) {
+function staleChildPlan(record, { isAlive = isProcessAlive, selfPid = process.pid, identity = 'unknown' } = {}) {
   if (!record) return { action: 'none', reason: 'no pid file' };
   if (record.pid === selfPid) return { action: 'remove', pid: record.pid, reason: 'pid file points at this process' };
   if (!isAlive(record.pid)) return { action: 'remove', pid: record.pid, reason: 'recorded backend is not running' };
+  if (identity !== 'match') {
+    return {
+      action: 'remove',
+      pid: record.pid,
+      reason: identity === 'mismatch'
+        ? 'recorded pid now belongs to a different process'
+        : 'could not verify the recorded process identity',
+    };
+  }
   return { action: 'kill', pid: record.pid, reason: 'recorded backend from a previous run is still running' };
 }
 
 /**
- * Remove or terminate a stale child left by an earlier crash.
+ * Remove or terminate a stale child left by an earlier crash. Termination is
+ * gated on verifyIdentity: a pid that cannot be proven to be the recorded
+ * backend is never signalled.
  * @param {{
  *   file: string,
  *   isAlive?: (pid: number) => boolean,
+ *   verifyIdentity?: (record: {pid: number, executable: string|null}) => 'match'|'mismatch'|'unknown',
  *   terminate?: (pid: number) => Promise<{stopped: boolean, forced: boolean, orphan: boolean}>,
  *   fsModule?: typeof fs,
  *   log?: (message: string) => void,
@@ -129,13 +143,16 @@ function staleChildPlan(record, { isAlive = isProcessAlive, selfPid = process.pi
  * @returns {Promise<{action: string, pid?: number, stopped?: boolean, forced?: boolean, orphan?: boolean}>}
  */
 async function reclaimStaleChild({
-  file, isAlive = isProcessAlive, terminate = null, fsModule = fs, log = () => {},
+  file, isAlive = isProcessAlive, verifyIdentity = () => 'unknown', terminate = null, fsModule = fs, log = () => {},
 }) {
   const record = readPidFile(file, { fsModule });
-  const plan = staleChildPlan(record, { isAlive });
+  const alive = Boolean(record && isAlive(record.pid));
+  const identity = alive ? verifyIdentity(record) : 'unknown';
+  const plan = staleChildPlan(record, { isAlive, identity });
   if (plan.action === 'remove') {
     removePidFile(file, { fsModule });
-    log(`removed stale pid file (${plan.reason})`);
+    if (alive) log(`left pid ${plan.pid} alone: ${plan.reason}`);
+    else log(`removed stale pid file (${plan.reason})`);
     return { action: 'removed', pid: plan.pid };
   }
   if (plan.action === 'kill') {

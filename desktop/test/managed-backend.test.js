@@ -177,7 +177,7 @@ test('reclaims a backend left behind by a previous crash', async (t) => {
   await delay(100);
   assert.equal(isProcessAlive(sleeper.pid), true);
   fs.mkdirSync(home, { recursive: true });
-  fs.writeFileSync(pidFilePath(home), JSON.stringify({ pid: sleeper.pid, port: 1 }), { mode: 0o600 });
+  fs.writeFileSync(pidFilePath(home), JSON.stringify({ pid: sleeper.pid, port: 1, executable: process.execPath }), { mode: 0o600 });
 
   const { backend } = makeBackend({ home });
   t.after(async () => { await backend.stop(); });
@@ -185,6 +185,33 @@ test('reclaims a backend left behind by a previous crash', async (t) => {
   assert.equal(result.ok, true);
   await Promise.race([sleeperExited, delay(2000)]);
   assert.equal(isProcessAlive(sleeper.pid), false, 'stale child terminated');
+});
+
+test('leaves a live pid alone when it is not the recorded backend', async (t) => {
+  const home = tempHome();
+  const sleeper = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+  const sleeperExited = new Promise((resolve) => sleeper.once('exit', resolve));
+  t.after(() => { try { sleeper.kill('SIGKILL'); } catch { /* gone */ } });
+  await delay(100);
+  assert.equal(isProcessAlive(sleeper.pid), true);
+
+  fs.mkdirSync(home, { recursive: true });
+  fs.writeFileSync(
+    pidFilePath(home),
+    JSON.stringify({ pid: sleeper.pid, port: 1, executable: '/nonexistent/leo-backend' }),
+    { mode: 0o600 },
+  );
+
+  const { backend } = makeBackend({ home });
+  t.after(async () => { await backend.stop(); });
+  const result = await backend.start();
+  assert.equal(result.ok, true);
+  await delay(200);
+  assert.equal(isProcessAlive(sleeper.pid), true, 'unrelated process must survive');
+  assert.notEqual(readPidFile(pidFilePath(home)).pid, sleeper.pid, 'pid file now describes the new child');
+
+  sleeper.kill('SIGKILL');
+  await Promise.race([sleeperExited, delay(2000)]);
 });
 
 test('escalates to a forced tree kill when the backend ignores SIGTERM', async (t) => {

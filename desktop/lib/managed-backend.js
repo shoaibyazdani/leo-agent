@@ -16,6 +16,7 @@
 const { redactSecrets } = require('./token');
 const { isTreeAlive, terminateTree } = require('./process-tree');
 const { pidFilePath, writePidFile, removePidFile, reclaimStaleChild } = require('./pidfile');
+const { verifyProcessIdentity } = require('./process-identity');
 
 const STATES = Object.freeze({
   idle: 'idle',
@@ -75,6 +76,7 @@ function createManagedBackend(options) {
     stopTimeoutMs = 5000,
     preferredPort = null,
     terminate = (pid) => terminateTree(pid, { platform, timeoutMs: stopTimeoutMs, delayFn, log }),
+    verifyPidIdentity = verifyProcessIdentity,
     onStateChange = () => {},
     onUnexpectedExit = () => {},
   } = options;
@@ -219,6 +221,7 @@ function createManagedBackend(options) {
         const reclaimed = await reclaimStaleChild({
           file: pidFile,
           terminate: (pid) => terminate(pid),
+          verifyIdentity: (record) => verifyPidIdentity(record),
           log,
         });
         if (reclaimed.orphan) {

@@ -62,11 +62,13 @@ test('isProcessAlive distinguishes missing, alive and EPERM', () => {
   assert.equal(isProcessAlive(42, () => {}), true);
 });
 
-test('staleChildPlan: none, remove, kill, never self', () => {
+test('staleChildPlan: none, remove, kill, never self, never a reused pid', () => {
   assert.equal(staleChildPlan(null).action, 'none');
   assert.equal(staleChildPlan({ pid: 42 }, { isAlive: () => false }).action, 'remove');
-  assert.equal(staleChildPlan({ pid: 42 }, { isAlive: () => true }).action, 'kill');
+  assert.equal(staleChildPlan({ pid: 42 }, { isAlive: () => true, identity: 'match' }).action, 'kill');
   assert.equal(staleChildPlan({ pid: 42 }, { isAlive: () => true, selfPid: 42 }).action, 'remove');
+  assert.equal(staleChildPlan({ pid: 42 }, { isAlive: () => true, identity: 'mismatch' }).action, 'remove');
+  assert.equal(staleChildPlan({ pid: 42 }, { isAlive: () => true, identity: 'unknown' }).action, 'remove');
 });
 
 test('write/read/remove pid file', () => {
@@ -94,11 +96,12 @@ test('reclaimStaleChild removes a dead record without signalling', async () => {
 test('reclaimStaleChild terminates a live record and removes the file', async () => {
   const home = tempHome();
   const file = pidFilePath(home);
-  writePidFile(file, { pid: 4321, port: 1 });
+  writePidFile(file, { pid: 4321, port: 1, executable: '/old/leo-backend' });
   const killed = [];
   const result = await reclaimStaleChild({
     file,
     isAlive: () => true,
+    verifyIdentity: () => 'match',
     terminate: async (pid) => { killed.push(pid); return { stopped: true, forced: false, orphan: false }; },
   });
   assert.deepEqual(killed, [4321]);
@@ -107,13 +110,45 @@ test('reclaimStaleChild terminates a live record and removes the file', async ()
   assert.equal(fs.existsSync(file), false);
 });
 
-test('reclaimStaleChild reports an unkillable orphan', async () => {
+test('reclaimStaleChild never signals a pid that is not the recorded process', async () => {
   const home = tempHome();
   const file = pidFilePath(home);
-  writePidFile(file, { pid: 4321 });
+  writePidFile(file, { pid: 4321, port: 1, executable: '/old/leo-backend' });
+  let terminated = false;
   const result = await reclaimStaleChild({
     file,
     isAlive: () => true,
+    verifyIdentity: () => 'mismatch',
+    terminate: async () => { terminated = true; return { stopped: true, forced: false, orphan: false }; },
+  });
+  assert.equal(terminated, false, 'unrelated process must not be killed');
+  assert.equal(result.action, 'removed');
+  assert.equal(fs.existsSync(file), false);
+});
+
+test('reclaimStaleChild never signals a pid it cannot identify', async () => {
+  const home = tempHome();
+  const file = pidFilePath(home);
+  writePidFile(file, { pid: 4321, port: 1 });
+  let terminated = false;
+  const result = await reclaimStaleChild({
+    file,
+    isAlive: () => true,
+    verifyIdentity: () => 'unknown',
+    terminate: async () => { terminated = true; return {}; },
+  });
+  assert.equal(terminated, false);
+  assert.equal(result.action, 'removed');
+});
+
+test('reclaimStaleChild reports an unkillable orphan', async () => {
+  const home = tempHome();
+  const file = pidFilePath(home);
+  writePidFile(file, { pid: 4321, executable: '/old/leo-backend' });
+  const result = await reclaimStaleChild({
+    file,
+    isAlive: () => true,
+    verifyIdentity: () => 'match',
     terminate: async () => ({ stopped: false, forced: true, orphan: true }),
   });
   assert.equal(result.action, 'killed');
