@@ -90,6 +90,7 @@ For other providers, run `leo model presets` or see [model configuration](docs/S
 | `/update` | Check for updates without installing anything. |
 | `/update apply` | Request installation and restart on a Git checkout. |
 | `/update status` | Check the latest update receipt. |
+| `/tasks receipt <id>` | One consistent task receipt: outcome, evidence, elapsed time, usage (or an explicit unknown), unresolved actions and authorized memory references. |
 
 On Telegram, approve the update card to continue. LEO reports progress in chat. See [updates and recovery](docs/UPDATE.md) for other installation methods.
 
