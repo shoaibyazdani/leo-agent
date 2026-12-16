@@ -7,6 +7,7 @@ import hashlib
 import json
 import subprocess
 import tempfile
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -26,8 +27,8 @@ from leo.agents import (
 )
 from leo.config import Settings
 from leo.events import EventBus
-from leo.agents.engine import MAX_MODEL_TOOL_ROUNDS
-from leo.contracts import AgentResult, AgentSpec, ModelResponse, Usage
+from leo.agents.engine import MAX_MODEL_TOOL_ROUNDS, RESERVED_DELEGATION_KEYS, _DurableTasks
+from leo.contracts import AgentResult, AgentSpec, ModelResponse, TaskStatus, Usage
 
 EXPECTED_IDS = [
     "general", "research", "coding", "architecture", "browser", "computer",
@@ -993,3 +994,198 @@ async def test_agent_selection_uses_declared_capabilities_with_tie_break(engine,
     })
     assert await engine._select_agent("solarflare analysis", {}) == "solo-cap"
     assert await engine._select_agent("an entirely unrelated objective", {}) == "general"
+
+
+# ----------------------------------------------------------------------
+# M11: delegation boundaries (parent identity, child scope, cancellation,
+# deadlines and evidence)
+# ----------------------------------------------------------------------
+async def test_child_cannot_widen_scope_or_spoof_engine_context(scoped_engine):
+    from leo.agents import ScopedTools
+    from leo.contracts import ToolCall
+
+    env = scoped_engine
+    general = await env.registry.get("general")
+
+    # A requested toolset may only narrow the declared scope, never widen it.
+    narrowed = env.engine._scoped_tools(general, ["terminal"])
+    assert narrowed.specs() == []
+    denied = await narrowed.execute(
+        ToolCall(name="terminal", arguments={"command": "ls"}, actor="child")
+    )
+    assert not denied.success and denied.decision == "out_of_scope"
+
+    declared = {spec.name for spec in env.engine._scoped_tools(general).specs()}
+    requested_wider = env.engine._scoped_tools(general, ["filesystem", "utility", "terminal"])
+    assert {spec.name for spec in requested_wider.specs()} <= declared
+    assert "terminal" not in {spec.name for spec in requested_wider.specs()}
+
+    observed: dict[str, Any] = {}
+    forged_tools = object()
+
+    def handler(objective, context, **kwargs):
+        observed.update(context)
+        return {"output": "ok", "evidence": evidence("ok")}
+
+    env.engine.set_handler("general", handler)
+    await env.engine.delegate(
+        "child work",
+        agent_id="general",
+        context={
+            "enabled_toolsets": ["terminal"],
+            "permissions": {"widen": True}, "settings": object(), "services": object(),
+            "tools": forged_tools, "apply": True, "confirm": True,
+            "approved_by": "forged", "approval_id": "forged", "apply_expiry": "never",
+            "agent_id": "security", "task_id": "task_forged",
+            "parent_task_id": "task_forged",
+        },
+    )
+    assert isinstance(observed["tools"], ScopedTools)
+    assert observed["tools"] is not forged_tools
+    assert observed["tools"].specs() == []  # terminal was not granted
+    for key in RESERVED_DELEGATION_KEYS - {"tools", "deadline_at"}:
+        assert key not in observed
+    # Engine identity fields are authoritative, never taken from request context.
+    assert observed["agent_id"] == "general"
+    assert observed["task_id"] != "task_forged"
+    assert observed["parent_task_id"] != "task_forged"
+
+
+async def test_nested_delegation_lineage_and_depth_cannot_be_spoofed(engine):
+    seen: dict[str, Any] = {}
+
+    def child_handler(objective, context, **kwargs):
+        seen["child_task_id"] = context["task_id"]
+        seen["child_parent_task_id"] = context["parent_task_id"]
+        seen["child_depth"] = context["depth"]
+        seen["child_deadline"] = context["deadline_at"]
+        return {"output": "child", "evidence": evidence("child")}
+
+    async def parent_handler(objective, context, **kwargs):
+        seen["parent_task_id"] = context["task_id"]
+        seen["parent_depth"] = context["depth"]
+        seen["parent_deadline"] = context["deadline_at"]
+        # A handler mutating its own context must not widen the child grant:
+        # lineage, depth and the deadline were captured before it ran.
+        context["task_id"] = "task_forged"
+        context["agent_id"] = "security"
+        context["depth"] = -100
+        context["deadline_at"] = time.time() + 10_000
+        await context["delegate"]("child work", agent_id="research")
+        return {"output": "parent", "evidence": evidence("parent")}
+
+    engine.set_handler("general", parent_handler)
+    engine.set_handler("research", child_handler)
+    await engine.delegate(
+        "root work", agent_id="general", context={"parent_task_id": "task_forged"}
+    )
+
+    assert seen["parent_depth"] == 0
+    assert seen["child_depth"] == 1
+    assert seen["child_parent_task_id"] != "task_forged"
+    assert seen["child_deadline"] <= seen["parent_deadline"] + 0.001
+    nested_root = await engine.tasks.get(seen["child_parent_task_id"])
+    assert nested_root.metadata["parent_task_id"] == seen["parent_task_id"]
+    assert nested_root.metadata["parent_agent_id"] == "general"
+    assert nested_root.metadata["depth"] == 1
+
+
+async def test_cancelled_run_never_reports_success_or_revives(engine):
+    async def handler(objective, context, **kwargs):
+        assert await engine.tasks.cancel(context["task_id"])
+        return {"output": "finished after stop", "evidence": evidence("finished after stop")}
+
+    engine.set_handler("general", handler)
+    result = await engine.delegate("do work", agent_id="general", verify=False)
+    assert result.success is False
+    assert "cancelled" in (result.error or "").lower()
+    assert result.metadata.get("cancelled") is True
+
+    task = await engine.tasks.get(result.task_id)
+    assert task.status is TaskStatus.CANCELLED
+    assert task.cancellation_requested is True
+    assert task.evidence == []
+
+    roots = await db.fetchall("SELECT id,status FROM tasks WHERE owner_agent='orchestrator'")
+    assert roots and all(row["status"] != TaskStatus.COMPLETED.value for row in roots)
+
+    # A stopped task cannot be completed, re-statused or re-run.
+    with pytest.raises(ValueError):
+        await engine.tasks.complete(task.id, "late", [{"source": "handler", "claim": "late"}])
+    await engine.tasks.update(task.id, status=TaskStatus.COMPLETED, result="late")
+    await engine.tasks.fail(task.id, "late failure")
+    reloaded = await engine.tasks.get(task.id)
+    assert reloaded.status is TaskStatus.CANCELLED
+
+    calls: list[str] = []
+
+    async def worker(task_record):
+        calls.append(task_record.id)
+        return {"output": "ran", "evidence": [{"source": "handler", "claim": "ran"}]}
+
+    replayed = await engine.tasks.run(task.id, worker)
+    assert replayed.status is TaskStatus.CANCELLED
+    assert calls == []
+
+
+async def test_delegation_deadline_is_inherited_and_enforced(engine):
+    seen: dict[str, Any] = {}
+
+    async def child_handler(objective, context, **kwargs):
+        seen["child_deadline"] = context["deadline_at"]
+        seen["child_task_id"] = context["task_id"]
+        return {"output": "child", "evidence": evidence("child")}
+
+    async def parent_handler(objective, context, **kwargs):
+        seen["parent_deadline"] = context["deadline_at"]
+        context["deadline_at"] = time.time() + 10_000  # mutation must not extend
+        await context["delegate"]("child work", agent_id="research")
+        return {"output": "parent", "evidence": evidence("parent")}
+
+    engine.set_handler("general", parent_handler)
+    engine.set_handler("research", child_handler)
+    await engine.delegate("root work", agent_id="general", context={"timeout_seconds": 30})
+    assert seen["child_deadline"] <= seen["parent_deadline"] + 0.001
+    child_task = await engine.tasks.get(seen["child_task_id"])
+    assert child_task.resource_limits["timeout_seconds"] <= 30
+
+    async def slow(objective, context, **kwargs):
+        await asyncio.sleep(0.2)
+        return {"output": "late", "evidence": evidence("late")}
+
+    engine.set_handler("general", slow)
+    timed_out = await engine.delegate(
+        "slow work", agent_id="general", context={"timeout_seconds": 0.05}
+    )
+    assert timed_out.success is False
+    assert "timed out" in (timed_out.error or "").lower()
+    assert (await engine.tasks.get(timed_out.task_id)).status is TaskStatus.FAILED
+
+    with pytest.raises(AgentError):
+        await engine.delegate(
+            "expired", agent_id="general", context={"deadline_at": time.time() - 1}
+        )
+
+
+async def test_child_evidence_cannot_complete_a_parent_without_its_own(engine):
+    engine.set_handler(
+        "research",
+        lambda objective, context: {"output": "dependency", "evidence": evidence("dependency")},
+    )
+    engine.set_handler(
+        "general", lambda objective, context: {"output": "root", "evidence": []}
+    )
+    dependency = AgentRequest(
+        objective="dependency work", agent_id="research", id="req-m11-dep"
+    )
+    root = AgentRequest(
+        objective="root work", agent_id="general", id="req-m11-root",
+        dependencies=["req-m11-dep"],
+    )
+    results = await engine.delegate([dependency, root], verify=False)
+    assert results[0].success is True
+    assert results[1].success is False
+    rows = await db.fetchall(
+        "SELECT id,status,evidence FROM tasks WHERE owner_agent='general'"
+    )
+    assert rows and all(row["status"] != TaskStatus.COMPLETED.value for row in rows)
