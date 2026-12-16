@@ -149,6 +149,16 @@ def test_pid_file_lives_in_managed_backend_home(tmp_path: Path) -> None:
     assert qa_installed.pid_file(tmp_path) == tmp_path / "leo-home" / "desktop-backend.json"
 
 
+def test_parse_user_data_dir_handles_spaces_and_windows_quotes() -> None:
+    assert qa_installed.parse_user_data_dir(
+        "--user-data-dir=/Users/me/Library/Application Support/leo-desktop --lang=en"
+    ) == Path("/Users/me/Library/Application Support/leo-desktop")
+    assert qa_installed.parse_user_data_dir(
+        '"C:\\Program Files\\LEO Agent.exe" --user-data-dir="C:\\Users\\me\\AppData\\Roaming\\leo-desktop" --lang=en'
+    ) == Path("C:\\Users\\me\\AppData\\Roaming\\leo-desktop")
+    assert qa_installed.parse_user_data_dir("--lang=en --disable-gpu") is None
+
+
 def test_installed_backend_executable_paths(tmp_path: Path) -> None:
     mac = qa_installed.InstalledApp(tmp_path / "x.dmg", "mac", tmp_path)
     mac.app_dir = tmp_path / "LEO Agent.app"

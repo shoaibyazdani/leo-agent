@@ -57,12 +57,23 @@ BUNDLE_ID = "com.leo.desktop"
 # Electron's app.getPath('userData') uses the app name from desktop/package.json,
 # not the display productName: the packaged app writes to "leo-desktop".
 APP_DIR_NAME = "leo-desktop"
-MAC_MINIMUM = "13.0"  # LSMinimumSystemVersion recorded in the packaged Info.plist
 
 
 def expect(condition: bool, message: str) -> None:
     if not condition:
         raise AssertionError(message)
+
+
+def parse_user_data_dir(command: str) -> Path | None:
+    """Extract ``--user-data-dir`` from one Electron process command line.
+
+    The value may contain spaces ("Application Support") and Windows quotes
+    it, so stop at the next switch and strip the quotes.
+    """
+    match = re.search(r"--user-data-dir=(.+?)(?=\s--|$)", command or "")
+    if not match:
+        return None
+    return Path(match.group(1).strip().strip('"').strip("'"))
 
 
 def process_commands(root_pid: int) -> dict[int, str]:
@@ -243,11 +254,9 @@ class InstalledApp:
         directory if packaging ever renames the app.
         """
         for command in process_commands(self.proc.pid).values():
-            # The path may contain spaces ("Application Support") and Windows
-            # quotes the argument, so stop at the next switch and unquote.
-            match = re.search(r"--user-data-dir=(.+?)(?=\s--|$)", command or "")
-            if match:
-                return Path(match.group(1).strip().strip('"').strip("'"))
+            path = parse_user_data_dir(command)
+            if path is not None:
+                return path
         return None
 
     def wait_ready(self, started: float, timeout: float = 240.0) -> dict:
@@ -430,6 +439,15 @@ def run(
 
     checks.run("baselines: size, startup, disk, idle memory", baselines_idle)
 
+    def minimum_os():
+        if platform != "mac":
+            return "not applicable outside macOS"
+        value = app._plist("LSMinimumSystemVersion")
+        baselines["minimum_os"] = value
+        return f"LSMinimumSystemVersion={value} (read from the packaged Info.plist)"
+
+    checks.run("minimum OS: read from the packaged Info.plist", minimum_os)
+
     def first_quit():
         db = backend_db["path"]
         app.quit()
@@ -537,7 +555,6 @@ def main() -> int:
         json_out=args.json_out,
         md_out=args.md_out,
         extra={"baselines": baselines, "artifact": str(artifact)},
-        notes=[f"macOS minimum OS from Info.plist: {MAC_MINIMUM}"] if platform == "mac" else [],
     )
     print(f"[qa] installed-app QA {'PASS' if payload['ok'] else 'FAIL'} ({checks.summary()})")
     return 0 if checks.ok else 1

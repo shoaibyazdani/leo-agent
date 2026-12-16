@@ -294,61 +294,97 @@ def run_mock_scenarios(checks: Checks, backend: Backend, state: dict) -> None:
         )
         final = next((event for event in events if event.get("type") == "message.finished"), {})
         expect("stream smoke" in (content or final.get("content", "")), f"mock echo missing: {content!r}")
-        state["stream_conversation"] = events[0].get("conversation_id")
         return f"{len(events)} events, {len(content)} streamed chars"
 
     checks.run("streaming chat: /chat/stream completes with mock output", streaming_chat)
 
-    def stop_active_stream():
-        conversation_id = state.get("stream_conversation")
-        expect(bool(conversation_id), "no conversation from the streaming check")
-        status, _headers, payload = backend.post(
-            f"/conversations/{conversation_id}/stop", timeout=30
-        )
-        expect(status == 200, f"stop -> {status}: {payload[:200]!r}")
-        body = json_body(payload)
-        expect(isinstance(body.get("stopping"), bool), f"stop body={body}")
-        return f"stopping={body['stopping']} (finished stream: nothing left to stop)"
+    def seed_backlog(conversation_id: str, messages: int = 8000) -> None:
+        """Give a conversation enough history that a turn runs long enough to interrupt.
 
-    checks.run("stop: /conversations/{id}/stop answers truthfully", stop_active_stream)
+        This is test data, not a fake check: the turn loads and processes the
+        real backlog through the normal code path, which is what makes the
+        cancel land mid-flight instead of after the mock answered.
+        """
+        filler = "context filler " * 150
+        timestamp = "2026-01-01T00:00:00+00:00"
+        connection = sqlite3.connect(backend.db_path, timeout=60)
+        try:
+            if connection.execute(
+                "SELECT 1 FROM conversations WHERE id=?", (conversation_id,)
+            ).fetchone() is None:
+                connection.execute(
+                    "INSERT INTO conversations(id, channel, subject, created_at, updated_at) "
+                    "VALUES(?,?,?,?,?)",
+                    (conversation_id, "api", None, timestamp, timestamp),
+                )
+            connection.executemany(
+                "INSERT INTO messages(conversation_id, role, content, metadata, created_at) "
+                "VALUES(?,?,?,?,?)",
+                [
+                    (conversation_id, "user" if index % 2 == 0 else "assistant", f"{filler}{index}", "{}", timestamp)
+                    for index in range(messages)
+                ],
+            )
+            connection.commit()
+        finally:
+            connection.close()
 
-    def cancelling_stream():
-        events: list[dict] = []
-        started = threading.Event()
-        reader_error: list[BaseException] = []
+    def interrupt_stream(label: str, interrupt) -> str:
+        conversation_id = f"conv-qa-{label}"
+        seed_backlog(conversation_id)
+        status, details = 0, ""
+        for attempt in range(3):
+            events: list[dict] = []
+            started = threading.Event()
 
-        def reader() -> None:
-            try:
+            def reader() -> None:
                 with SseStream(
                     backend.base, "/chat/stream", token=None,
-                    body={"message": "cancel smoke " + "x" * 400},
+                    body={"message": f"interrupt {label}", "conversation_id": conversation_id},
                 ) as stream:
                     for event in stream.events():
                         events.append(event)
                         if event.get("type") == "run.started":
                             started.set()
-            except BaseException as exc:  # noqa: BLE001 - surfaced below
-                reader_error.append(exc)
 
-        thread = threading.Thread(target=reader, daemon=True)
-        thread.start()
-        expect(started.wait(120), "stream never produced run.started")
-        first = next(event for event in events if event["type"] == "run.started")
-        run_id = first["run_id"]
-        status, _headers, payload = backend.post(f"/runs/{run_id}/cancel", timeout=30)
-        expect(status in (200, 404, 409), f"cancel -> {status}: {payload[:200]!r}")
-        thread.join(180)
-        expect(not reader_error, f"stream reader failed: {reader_error}")
-        terminal = [event for event in events if event.get("type") == "run.finished"]
-        expect(terminal, f"stream ended without run.finished: {[e.get('type') for e in events]}")
-        final_status = terminal[-1].get("status")
-        if status == 200:
-            expect(final_status == "cancelled", f"cancel accepted but run finished {final_status}")
-        else:
-            expect(final_status == "completed", f"cancel refused ({status}) but run finished {final_status}")
-        return f"cancel HTTP {status}, run finished {final_status}"
+            thread = threading.Thread(target=reader, daemon=True)
+            thread.start()
+            expect(started.wait(180), "stream never produced run.started")
+            first = next(event for event in events if event["type"] == "run.started")
+            status, details = interrupt(first)
+            thread.join(300)
+            terminal = [event for event in events if event.get("type") == "run.finished"]
+            expect(terminal, f"stream ended without run.finished: {[e.get('type') for e in events]}")
+            final_status = terminal[-1].get("status")
+            if status == 200:
+                expect(final_status == "cancelled", f"interrupt accepted but run finished {final_status}")
+                return f"{details}; run finished cancelled (attempt {attempt + 1})"
+            seed_backlog(conversation_id)  # the turn won the race: make the next one longer
+        raise AssertionError(f"could not interrupt an active run: last HTTP {status} ({details})")
 
-    checks.run("stop/cancel: /runs/{id}/cancel is truthful", cancelling_stream)
+    def stop_mid_flight():
+        def interrupt(first):
+            status, _headers, payload = backend.post(
+                f"/conversations/{first['conversation_id']}/stop", timeout=30
+            )
+            expect(status == 200, f"/stop -> {status}: {payload[:200]!r}")
+            expect(json_body(payload).get("stopping") is True, f"/stop did not accept: {payload[:200]!r}")
+            return status, "/conversations/{id}/stop accepted mid-flight"
+
+        return interrupt_stream("stop", interrupt)
+
+    checks.run("stop: /conversations/{id}/stop interrupts an active run", stop_mid_flight)
+
+    def cancel_mid_flight():
+        def interrupt(first):
+            status, _headers, payload = backend.post(f"/runs/{first['run_id']}/cancel", timeout=30)
+            expect(status == 200, f"/runs/{{id}}/cancel -> {status}: {payload[:200]!r}")
+            expect(json_body(payload).get("cancelled") is True, f"cancel body={payload[:200]!r}")
+            return status, "/runs/{id}/cancel accepted mid-flight"
+
+        return interrupt_stream("cancel", interrupt)
+
+    checks.run("stop/cancel: /runs/{id}/cancel interrupts an active run", cancel_mid_flight)
 
     def memory_write():
         status, _headers, payload = backend.post(
@@ -518,6 +554,8 @@ def main() -> int:
         run_offline_first_launch(checks, backend, state)
         run_mock_scenarios(checks, backend, state)
         run_backup_restore(checks, backend, state)
+    except Exception as exc:  # noqa: BLE001 - a crashed phase still needs an evidence report
+        checks.run("QA aborted", lambda: (_ for _ in ()).throw(exc))
     finally:
         backend.stop()
     platform, arch = platform_tag()
