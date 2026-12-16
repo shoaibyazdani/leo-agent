@@ -1,0 +1,75 @@
+name: desktop-renderer
+
+# Reproducible renderer build across native Windows and macOS (x64 + arm64).
+# Part of #326.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'leo/interfaces/desktop/**'
+      - '.github/workflows/desktop-renderer.yml'
+  pull_request:
+    paths:
+      - 'leo/interfaces/desktop/**'
+      - '.github/workflows/desktop-renderer.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: desktop-renderer-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: build (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - windows-latest  # Windows x64
+          - macos-15        # macOS arm64
+          - macos-15-intel  # macOS x64
+    defaults:
+      run:
+        working-directory: leo/interfaces/desktop
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: leo/interfaces/desktop/package-lock.json
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm run build
+      - name: Assert build outputs exist and are non-empty
+        run: node test/assert-outputs.mjs
+      - run: npm test
+      - name: Upload renderer artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: renderer-${{ matrix.os }}
+          path: leo/interfaces/desktop/assets/app/
+          retention-days: 7
+
+  compare:
+    name: compare hashes across platforms
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - name: main.js must be byte-identical on every platform
+        run: |
+          sha256sum artifacts/renderer-*/main.js
+          unique=$(sha256sum artifacts/renderer-*/main.js | awk '{print $1}' | sort -u | wc -l)
+          if [ "$unique" -ne 1 ]; then
+            echo "::error::main.js differs across platforms"
+            exit 1
+          fi
+      - name: Report map/css hashes (documented as platform-dependent)
+        run: sha256sum artifacts/renderer-*/main.js.map artifacts/renderer-*/styles.css
