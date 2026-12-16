@@ -20,6 +20,30 @@ test('signalTree on Windows invokes taskkill for the forced fallback', () => {
   assert.deepEqual(calls, [['taskkill', ['/PID', '123', '/T', '/F']]]);
 });
 
+test('signalTree on Windows keeps the polite phase polite (no hard kill)', () => {
+  const spawns = [];
+  const kills = [];
+  const delivered = signalTree(123, 'SIGTERM', {
+    platform: 'win32',
+    spawnSync: (command, args) => { spawns.push([command, args]); return { status: 1 }; },
+    kill: (pid, signal) => { kills.push([pid, signal]); },
+  });
+  assert.equal(delivered, false);
+  assert.deepEqual(spawns, [['taskkill', ['/PID', '123', '/T']]]);
+  assert.deepEqual(kills, [], 'process.kill is TerminateProcess on Windows: never in the polite phase');
+});
+
+test('signalTree on Windows uses process.kill only as the forced last resort', () => {
+  const kills = [];
+  const delivered = signalTree(123, 'SIGKILL', {
+    platform: 'win32',
+    spawnSync: () => { throw new Error('taskkill unavailable'); },
+    kill: (pid, signal) => { kills.push([pid, signal]); },
+  });
+  assert.equal(delivered, true);
+  assert.deepEqual(kills, [[123, 'SIGKILL']]);
+});
+
 test('signalTree on POSIX signals the process group first', () => {
   const calls = [];
   const kill = (pid, signal) => { calls.push([pid, signal]); };

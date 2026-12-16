@@ -17,6 +17,9 @@ const childProcess = require('node:child_process');
 
 const DEFAULT_TIMEOUT_MS = 5000;
 const DEFAULT_INTERVAL_MS = 100;
+// Minimum time to wait for the OS to finish tearing down a process after the
+// forced kill, independent of the (possibly short) graceful timeout.
+const FORCED_SETTLE_MS = 2000;
 
 function delay(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -50,16 +53,21 @@ function signalTree(pid, signal, {
   if (platform === 'win32') {
     // SIGTERM is the polite attempt; SIGKILL is the documented forced fallback.
     const { command, args } = treeKillCommand(pid, platform, { force: signal === 'SIGKILL' });
+    let delivered = false;
     try {
       const result = spawnSync(command, args, { windowsHide: true, stdio: 'ignore' });
-      if (signal === 'SIGTERM' && result.status !== 0) {
-        // taskkill without /F can refuse console processes; try the plain kill.
-        try { kill(pid, 'SIGTERM'); } catch { /* fallback handles it */ }
-      }
-      return true;
+      delivered = Boolean(result && result.status === 0);
     } catch {
+      delivered = false;
+    }
+    if (delivered) return true;
+    // Never use process.kill for the polite phase on Windows: it maps to
+    // TerminateProcess (a hard kill), which would make the process look
+    // gracefully stopped and hide the forced tree-kill fallback.
+    if (signal === 'SIGKILL') {
       try { kill(pid, signal); return true; } catch { return false; }
     }
+    return false;
   }
   try { kill(-pid, signal); return true; } catch {
     try { kill(pid, signal); return true; } catch { return false; }
@@ -115,7 +123,11 @@ async function terminateTree(pid, {
   }
   log('backend did not exit after SIGTERM; forcing tree kill');
   signal(pid, 'SIGKILL', { platform });
-  for (let i = 0; i < attempts; i += 1) {
+  // The forced phase gets its own settle budget: `taskkill /F` returns before
+  // Windows finishes tearing the process down, so a short timeout would
+  // misreport a successfully killed child as an orphan.
+  const forceAttempts = Math.max(attempts, Math.ceil(FORCED_SETTLE_MS / intervalMs));
+  for (let i = 0; i < forceAttempts; i += 1) {
     if (!isAlive(pid)) return { stopped: true, forced: true, orphan: false };
     await delayFn(intervalMs);
   }
