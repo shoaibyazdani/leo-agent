@@ -82,10 +82,10 @@ jobs:
           uv pip install -e . -r packaging/backend/requirements-build.txt
 
       - name: Build backend bundle
-        run: uv run python packaging/backend/build.py --output desktop/resources/backend
+        run: uv run python packaging/backend/build.py
 
       - name: Smoke the frozen backend (serves /health and /desktop, SQLite, mock chat)
-        run: uv run python packaging/backend/smoke.py --backend desktop/resources/backend/leo-backend/${{ matrix.backend_exe }}
+        run: uv run python packaging/backend/smoke.py --exe desktop/resources/backend/leo-backend/${{ matrix.backend_exe }}
 
       - name: Install Electron shell dependencies
         working-directory: desktop

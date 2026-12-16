@@ -14,10 +14,10 @@ same gates pass.
 
 ## Component contracts
 
-- **Backend bundle** (`packaging/backend/`, issue #324): `build.py --output <dir>`
-  produces `<dir>/leo-backend/leo-backend[.exe]` (PyInstaller one-folder) with
-  the renderer inside it; `smoke.py --backend <exe>` proves `/health`,
-  `/desktop`, SQLite init, and a mock chat on a fresh `LEO_HOME`.
+- **Backend bundle** (`packaging/backend/`, issue #324): `build.py` writes the
+  one-folder payload to `desktop/resources/backend/leo-backend/` with the
+  renderer inside it; `smoke.py --exe <exe>` proves `/health`, `/desktop`,
+  SQLite init, and a mock chat on a fresh `LEO_HOME`.
 - **Managed launch** (`desktop/`, issue #325): packaged mode starts
   `<resources>/backend/leo-backend/leo-backend[.exe]` with a per-launch
   `LEO_API_TOKEN`; `LEO_HOME` lives under Electron `userData` and survives
@@ -37,8 +37,8 @@ cd leo/interfaces/desktop && npm ci && npm run build
 # backend (after #324)
 uv venv --python 3.12
 uv pip install -e . -r packaging/backend/requirements-build.txt
-uv run python packaging/backend/build.py --output desktop/resources/backend
-uv run python packaging/backend/smoke.py --backend desktop/resources/backend/leo-backend/leo-backend
+uv run python packaging/backend/build.py
+uv run python packaging/backend/smoke.py --exe desktop/resources/backend/leo-backend/leo-backend
 
 # installer
 cd desktop && npm ci
