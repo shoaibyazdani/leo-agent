@@ -1,0 +1,5 @@
+# Build-only dependencies for the frozen desktop backend.
+# The runtime dependencies come from the project itself (`pip install -e .`).
+# Pinned on purpose: the bundle layout and bootloader behaviour are part of
+# what the desktop installer ships, so an unpinned upgrade is a release change.
+pyinstaller==6.22.3
