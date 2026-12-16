@@ -20,6 +20,7 @@ from .compatibility import (
     translate_manifest,
     translate_skill_md,
 )
+from .workspace import WorkspaceIndex
 
 __all__ = [
     "SkillRegistry",
@@ -38,4 +39,5 @@ __all__ = [
     "translate_manifest",
     "translate_skill_md",
     "scan_security",
+    "WorkspaceIndex",
 ]
