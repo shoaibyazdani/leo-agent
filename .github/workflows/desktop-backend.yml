@@ -40,6 +40,8 @@ jobs:
             target: windows-x64
           - os: macos-15
             target: macos-arm64
+          - os: macos-15-intel
+            target: macos-x64
     steps:
       - uses: actions/checkout@v7
 
@@ -62,7 +64,7 @@ jobs:
       - name: Install backend build dependencies
         # Runtime versions come from uv.lock; only the build tool is added.
         run: |
-          uv sync --frozen
+          uv sync --frozen --python 3.12
           uv pip install --python .venv -r packaging/backend/requirements-build.txt
 
       - name: Build frozen backend
