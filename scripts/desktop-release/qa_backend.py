@@ -366,12 +366,15 @@ def run_mock_scenarios(checks: Checks, backend: Backend, state: dict) -> None:
             terminal = [event for event in events if event.get("type") == "run.finished"]
             expect(terminal, f"stream ended without run.finished: {[e.get('type') for e in events]}")
             final_status = terminal[-1].get("status")
-            if outcome["status"] == 200:
-                expect(outcome["accepted"], f"interrupt answered 200 but was not accepted: {outcome['details']}")
+            if outcome["status"] == 200 and outcome["accepted"]:
                 expect(final_status == "cancelled", f"interrupt accepted but run finished {final_status}")
                 return f"{outcome['details']}; run finished cancelled (attempt {attempt + 1})"
-            # The turn won the race: make the next one longer and retry.
-            last = f"HTTP {outcome['status']}: {outcome['details']} (run finished {final_status})"
+            # Lost race: a 200 without acceptance (stop found the turn already
+            # finished, cancel found nothing live) retries like any refusal.
+            last = (
+                f"HTTP {outcome['status']} accepted={outcome['accepted']} "
+                f"{outcome['details']} (run finished {final_status})"
+            )
             seed_backlog(conversation_id)
         raise AssertionError(f"could not interrupt an active run after 3 attempts; last {last}")
 
