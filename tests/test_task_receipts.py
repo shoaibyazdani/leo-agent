@@ -561,3 +561,25 @@ async def test_conversation_only_approval_still_matches_as_fallback() -> None:
     approvals = [item["ref"] for item in receipt["unresolved"] if item["kind"] == "approval"]
     assert approvals == ["appr_chat_only"]
     assert receipt["outcome"]["kind"] == "awaiting_approval"
+
+
+async def test_usage_read_failure_keeps_the_receipt(monkeypatch) -> None:
+    from leo.config import Settings
+    from leo.tasks.engine import DurableTaskEngine
+
+    engine = DurableTaskEngine(Settings(), EventBus())
+    task = await engine.create("usage store offline")
+
+    original = db.fetchall
+
+    async def broken(sql, params=()):
+        if "FROM model_usage" in str(sql):
+            raise RuntimeError("usage store offline")
+        return await original(sql, params)
+
+    monkeypatch.setattr(db, "fetchall", broken)
+    receipt = await collect_task_receipt(task.id, engine=engine)
+    assert receipt["usage"]["known"] is False
+    assert receipt["usage"]["truncated"] is False
+    assert "unknown" in receipt["usage"]["text"]
+    assert "Task receipt" in render_task_receipt(receipt)

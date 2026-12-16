@@ -782,6 +782,7 @@ async def collect_task_receipt(
     task = await engine.get(task_id)
     if task is None:
         raise KeyError(f"unknown task: {task_id}")
+    usage_truncated = False
     try:
         rows = await db.fetchall(
             "SELECT provider, model, input_tokens, output_tokens, latency_ms, cost, success "
