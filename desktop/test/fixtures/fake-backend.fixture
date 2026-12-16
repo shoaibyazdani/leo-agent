@@ -13,7 +13,10 @@
 //   crash           exit immediately with code 3
 //   hang            stay alive but never listen (readiness timeout)
 //   exit-after-ready  listen, then exit 300ms later (unexpected exit)
+//   exit-after-delay  stay alive, then exit without listening (slow child dies)
 //   ignore-sigterm  listen and ignore SIGTERM (forced tree-kill path)
+//
+// --ready-delay <ms> delays binding the port (simulates a cold first launch).
 //
 // It prints the token it received so tests can prove log redaction.
 'use strict';
@@ -30,6 +33,7 @@ function arg(name, fallback) {
 
 const port = Number(arg('--port', 0));
 const mode = arg('--mode', 'ok');
+const readyDelay = Math.max(0, Number(arg('--ready-delay', 0)) || 0);
 const token = process.env.LEO_API_TOKEN || '';
 const expectedToken = arg('--expected-token', token);
 const home = process.env.LEO_HOME || '';
@@ -68,6 +72,10 @@ if (mode === 'crash') {
 recordLaunch();
 if (mode === 'hang') {
   setInterval(() => {}, 1000);
+} else if (mode === 'exit-after-delay') {
+  // Alive but never ready, then gone: the supervisor must notice the exit
+  // instead of waiting for the readiness deadline.
+  setTimeout(() => process.exit(5), readyDelay || 300);
 } else {
   const server = http.createServer((req, res) => {
     if (req.url === '/health') {
@@ -105,10 +113,12 @@ if (mode === 'hang') {
     res.writeHead(404, { 'content-type': 'text/plain' });
     res.end('not found');
   });
-  server.listen(port, '127.0.0.1', () => {
+  const listen = () => server.listen(port, '127.0.0.1', () => {
     console.log(`fake-backend listening on ${server.address().port}`);
     if (mode === 'exit-after-ready') setTimeout(() => process.exit(4), 300);
   });
+  if (readyDelay > 0) setTimeout(listen, readyDelay);
+  else listen();
 }
 
 process.on('SIGTERM', () => {

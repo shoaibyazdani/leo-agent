@@ -167,13 +167,18 @@ function offlinePage(state) {
   const starting = state.mode === 'starting';
   const title = degraded ? 'LEO is degraded' : starting ? 'LEO is starting' : 'LEO is offline';
   const detail = state.reason || 'The local API did not pass its health check.';
+  // A cold first launch can legitimately take minutes (OS scan of the app
+  // payload), so the starting page explains the wait instead of implying a
+  // failure. The readiness wait itself is bounded in managed-backend.js.
+  const hint = starting
+    ? '<p>This can take a minute or two on the first launch while the system scans the app. LEO keeps waiting while the backend process is alive.</p>'
+    : '<p>Use the LEO menu (Reload Backend) to retry. No remote service is contacted.</p>';
   const html = '<!doctype html><html lang="en"><head><meta charset="utf-8"><title>' +
     title + '</title><style>body{margin:0;min-height:100vh;display:grid;place-items:center;' +
     'background:#101317;color:#e7e9ea;font:15px -apple-system,sans-serif}' +
     'main{max-width:520px;padding:32px}h1{font-size:22px}p{line-height:1.6;color:#a8b0b8}' +
     '</style></head><body><main><h1>' + title + '</h1><p>' + escapeHtml(safeText(detail, 400)) +
-    '</p><p>Use the LEO menu (Reload Backend) to retry. No remote service is contacted.</p>' +
-    '</main></body></html>';
+    '</p>' + hint + '</main></body></html>';
   return `data:text/html;charset=utf-8,${encodeURIComponent(html)}`;
 }
 
@@ -298,7 +303,10 @@ async function startManagedBackend() {
   });
   installAuthHeaders();
   createWindow();
-  if (mainWindow) await mainWindow.loadURL(offlinePage(healthResult('starting', null, 'Starting the local LEO backend…'))).catch(() => {});
+  const starting = healthResult('starting', null, 'Starting the local LEO backend…');
+  startupState = starting;
+  if (mainWindow) await mainWindow.loadURL(offlinePage(starting)).catch(() => {});
+  setStartupState(starting);
 
   const result = await managedBackend.start();
   if (!result.ok) {
