@@ -1,0 +1,326 @@
+name: Signed desktop release
+
+# Owner-gated signed release lane. Builds the three first-release installers
+# natively from one commit, signs and (macOS) notarizes them, verifies the
+# exact shipped files, and opens a DRAFT GitHub release. Public publication is
+# an owner action on that draft; this workflow never publishes a release.
+#
+# Unsigned PR builds live in desktop-release.yml and stay credential-free.
+# Required owner secrets and environment protection are documented in
+# docs/desktop-release/SIGNING.md.
+
+"on":
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version (must match desktop/package.json and pyproject.toml)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: desktop-signed-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  preflight:
+    name: Version preflight
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.resolve.outputs.version }}
+      tag: ${{ steps.resolve.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Resolve and verify version
+        id: resolve
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            VERSION="${INPUT_VERSION#v}"
+          else
+            VERSION="${GITHUB_REF_NAME#v}"
+          fi
+          if [ -z "$VERSION" ]; then
+            echo "::error::A release version is required."
+            exit 1
+          fi
+          PKG=$(python3 -c "import json; print(json.load(open('desktop/package.json'))['version'])")
+          PY=$(python3 -c "import tomllib; print(tomllib.load(open('pyproject.toml','rb'))['project']['version'])")
+          echo "version=$VERSION package.json=$PKG pyproject.toml=$PY"
+          if [ "$PKG" != "$VERSION" ] || [ "$PY" != "$VERSION" ]; then
+            echo "::error::Version mismatch: requested '$VERSION', desktop/package.json '$PKG', pyproject.toml '$PY'. Bump both and commit before releasing."
+            exit 1
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "tag=v$VERSION" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: ${{ matrix.name }}
+    needs: preflight
+    runs-on: ${{ matrix.os }}
+    environment: release-signing
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: windows-x64
+            os: windows-latest
+            platform: win
+            arch: x64
+            backend_exe: leo-backend.exe
+            builder_args: --win nsis --x64
+          - name: macos-arm64
+            os: macos-15
+            platform: mac
+            arch: arm64
+            backend_exe: leo-backend
+            builder_args: --mac dmg --arm64
+          - name: macos-x64
+            os: macos-15-intel
+            platform: mac
+            arch: x64
+            backend_exe: leo-backend
+            builder_args: --mac dmg --x64
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: |
+            desktop/package-lock.json
+            leo/interfaces/desktop/package-lock.json
+
+      - uses: astral-sh/setup-uv@v4
+
+      - name: Build renderer
+        working-directory: leo/interfaces/desktop
+        run: |
+          npm ci
+          npm run build
+
+      - name: Create Python environment
+        run: |
+          uv venv --python 3.12
+          uv pip install -e . -r packaging/backend/requirements-build.txt
+
+      - name: Build backend bundle
+        run: uv run python packaging/backend/build.py
+
+      # ---- Windows signing preparation ----
+      - name: Check Windows signing secrets
+        if: matrix.platform == 'win'
+        shell: pwsh
+        env:
+          WINDOWS_CSC_LINK: ${{ secrets.WINDOWS_CSC_LINK }}
+          WINDOWS_CSC_KEY_PASSWORD: ${{ secrets.WINDOWS_CSC_KEY_PASSWORD }}
+          WINDOWS_PUBLISHER_NAME: ${{ secrets.WINDOWS_PUBLISHER_NAME }}
+        run: |
+          foreach ($name in 'WINDOWS_CSC_LINK','WINDOWS_CSC_KEY_PASSWORD','WINDOWS_PUBLISHER_NAME') {
+            if ([string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable($name))) {
+              throw "Missing required signing secret $name; configure the release-signing environment before running the signed workflow."
+            }
+          }
+
+      - name: Prepare Windows signing certificate
+        if: matrix.platform == 'win'
+        shell: pwsh
+        env:
+          WINDOWS_CSC_LINK: ${{ secrets.WINDOWS_CSC_LINK }}
+        run: |
+          $cert = Join-Path $env:RUNNER_TEMP 'leo-win-cert.pfx'
+          [IO.File]::WriteAllBytes($cert, [Convert]::FromBase64String($env:WINDOWS_CSC_LINK))
+          Write-Host "Prepared signing certificate at $cert"
+
+      - name: Sign bundled backend executable (Windows)
+        if: matrix.platform == 'win'
+        shell: pwsh
+        env:
+          WINDOWS_CSC_KEY_PASSWORD: ${{ secrets.WINDOWS_CSC_KEY_PASSWORD }}
+        run: |
+          $cert = Join-Path $env:RUNNER_TEMP 'leo-win-cert.pfx'
+          & ./scripts/desktop-release/sign-windows-payload.ps1 `
+            -File "desktop/resources/backend/leo-backend/leo-backend.exe" `
+            -CertificatePath $cert `
+            -CertificatePassword $env:WINDOWS_CSC_KEY_PASSWORD
+
+      # ---- macOS signing preparation ----
+      - name: Check macOS signing secrets
+        if: matrix.platform == 'mac'
+        env:
+          MAC_CSC_LINK: ${{ secrets.MAC_CSC_LINK }}
+          MAC_CSC_KEY_PASSWORD: ${{ secrets.MAC_CSC_KEY_PASSWORD }}
+          MAC_SIGNING_IDENTITY: ${{ secrets.MAC_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          for name in MAC_CSC_LINK MAC_CSC_KEY_PASSWORD MAC_SIGNING_IDENTITY APPLE_ID APPLE_APP_SPECIFIC_PASSWORD APPLE_TEAM_ID; do
+            if [ -z "${!name:-}" ]; then
+              echo "::error::Missing required signing secret $name; configure the release-signing environment before running the signed workflow."
+              exit 1
+            fi
+          done
+
+      - name: Prepare macOS signing certificate
+        if: matrix.platform == 'mac'
+        env:
+          MAC_CSC_LINK: ${{ secrets.MAC_CSC_LINK }}
+        run: |
+          CERT="${{ runner.temp }}/leo-mac-cert.p12"
+          python3 -c 'import base64, pathlib, sys; pathlib.Path(sys.argv[2]).write_bytes(base64.b64decode(sys.argv[1]))' "$MAC_CSC_LINK" "$CERT"
+          chmod 600 "$CERT"
+          echo "Prepared signing certificate at $CERT"
+
+      - name: Install Electron shell dependencies
+        working-directory: desktop
+        run: npm ci
+
+      - name: Run Electron shell tests
+        working-directory: desktop
+        run: npm test
+
+      # ---- Signed installer builds ----
+      - name: Build signed Windows installer
+        if: matrix.platform == 'win'
+        working-directory: desktop
+        env:
+          WIN_CSC_LINK: ${{ runner.temp }}\leo-win-cert.pfx
+          WIN_CSC_KEY_PASSWORD: ${{ secrets.WINDOWS_CSC_KEY_PASSWORD }}
+        run: npx electron-builder --win nsis --x64 --publish never
+
+      - name: Build signed macOS disk image (app is signed + notarized + stapled)
+        if: matrix.platform == 'mac'
+        working-directory: desktop
+        env:
+          CSC_LINK: ${{ runner.temp }}/leo-mac-cert.p12
+          CSC_KEY_PASSWORD: ${{ secrets.MAC_CSC_KEY_PASSWORD }}
+          CSC_NAME: ${{ secrets.MAC_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: npx electron-builder --mac dmg --${{ matrix.arch }} --publish never
+
+      - name: Notarize and staple macOS DMG
+        if: matrix.platform == 'mac'
+        env:
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          DMG=$(ls desktop/dist/LEO-Agent-*-mac-${{ matrix.arch }}.dmg | head -n 1)
+          ./scripts/desktop-release/notarize-mac.sh "$DMG"
+
+      - name: Verify installer artifacts and write report
+        run: node scripts/desktop-release/verify.mjs --platform ${{ matrix.platform }} --arch ${{ matrix.arch }} --commit "${{ github.sha }}"
+
+      - name: Verify Windows signatures (installer, app, backend, uninstaller)
+        if: matrix.platform == 'win'
+        shell: pwsh
+        env:
+          PUBLISHER: ${{ secrets.WINDOWS_PUBLISHER_NAME }}
+        run: |
+          $installer = (Get-ChildItem desktop/dist/*setup.exe | Select-Object -First 1).FullName
+          $installDir = Join-Path $env:RUNNER_TEMP 'leo-signed-install'
+          if (Test-Path $installDir) { Remove-Item $installDir -Recurse -Force }
+          $p = Start-Process -FilePath $installer -ArgumentList @('/S', "/D=$installDir") -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "Silent install failed with exit $($p.ExitCode)" }
+          node scripts/desktop-release/verify-signatures.mjs --platform win --artifact $installer --name win-x64 --publisher "$env:PUBLISHER" --unpacked-dir desktop/dist/win-unpacked --installed-dir $installDir --report-dir desktop/dist
+          if ($LASTEXITCODE -ne 0) { throw "Windows signature verification failed" }
+          $uninstaller = Get-ChildItem $installDir -Filter 'Uninstall*.exe' | Select-Object -First 1
+          if ($uninstaller) { Start-Process -FilePath $uninstaller.FullName -ArgumentList '/S' -Wait | Out-Null }
+
+      - name: Verify macOS signatures, notarization and stapling
+        if: matrix.platform == 'mac'
+        env:
+          PUBLISHER: ${{ secrets.MAC_SIGNING_IDENTITY }}
+          TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          DMG=$(ls desktop/dist/LEO-Agent-*-mac-${{ matrix.arch }}.dmg | head -n 1)
+          node scripts/desktop-release/verify-signatures.mjs --platform mac --artifact "$DMG" --name mac-${{ matrix.arch }} --publisher "$PUBLISHER" --team-id "$TEAM_ID" --report-dir desktop/dist
+
+      - name: Remove temporary signing certificate
+        if: always()
+        shell: bash
+        run: |
+          rm -f "${{ runner.temp }}/leo-mac-cert.p12" "${{ runner.temp }}/leo-win-cert.pfx" || true
+
+      - name: Upload signed artifacts and verification reports
+        uses: actions/upload-artifact@v4
+        with:
+          name: signed-${{ matrix.name }}
+          if-no-files-found: error
+          retention-days: 90
+          path: |
+            desktop/dist/LEO-Agent-*.dmg
+            desktop/dist/LEO-Agent-*.exe
+            desktop/dist/report-*.md
+            desktop/dist/report-*.json
+            desktop/dist/signatures-*.md
+            desktop/dist/signatures-*.json
+
+  draft-release:
+    name: Open draft GitHub release
+    needs: [preflight, build]
+    runs-on: ubuntu-latest
+    environment: release-draft
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Download all signed artifacts and reports
+        uses: actions/download-artifact@v4
+        with:
+          pattern: signed-*
+          path: release-in
+
+      - name: Verify exact shipped files and assemble release inputs
+        run: |
+          node scripts/desktop-release/assemble-release.mjs \
+            --input release-in \
+            --output release-out \
+            --version "${{ needs.preflight.outputs.version }}" \
+            --tag "${{ needs.preflight.outputs.tag }}" \
+            --commit "${{ github.sha }}"
+
+      - name: Create DRAFT GitHub release (publishing stays an owner action)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.preflight.outputs.tag }}
+          VERSION: ${{ needs.preflight.outputs.version }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "::error::Release $TAG already exists; refusing to overwrite. Review or delete the draft manually."
+            exit 1
+          fi
+          gh release create "$TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --draft \
+            --title "LEO Agent $VERSION" \
+            --target "$GITHUB_SHA" \
+            --notes-file release-out/release-notes.md \
+            release-out/LEO-Agent-* \
+            release-out/SHA256SUMS \
+            release-out/inventory.json \
+            release-out/LICENSE \
+            release-out/NOTICE \
+            release-out/THIRD_PARTY_NOTICES.md
