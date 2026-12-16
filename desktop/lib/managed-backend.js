@@ -15,9 +15,9 @@
 //   Windows: console children have no graceful signal (process.kill is
 //   TerminateProcess), so one polite `taskkill /T` attempt is followed by
 //   `taskkill /T /F` after stopTimeoutMs; `forced: true` is the honest result
-//   there. The shell never writes backend data: LEO_HOME holds only the pid
-//   file, which is removed on stop, and interrupted jobs are recovered by the
-//   backend from its WAL-mode database on the next launch.
+//   there. The only file the shell writes under LEO_HOME is the pid file,
+//   which is removed on stop; interrupted jobs are recovered by the backend
+//   from its WAL-mode database on the next launch.
 'use strict';
 
 const { redactSecrets } = require('./token');
