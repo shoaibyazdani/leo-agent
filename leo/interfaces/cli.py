@@ -946,6 +946,35 @@ def task_show(task_id: str) -> None:
     show(task.model_dump(mode="json"))
 
 
+@task_app.command("receipt")
+def task_receipt(
+    task_id: str,
+    as_json: bool = typer.Option(False, "--json", help="stable machine-readable receipt"),
+    conversation: str | None = typer.Option(
+        None, "--conversation", help="authorize memory references for this chat"
+    ),
+) -> None:
+    """One consistent receipt: outcome, evidence, elapsed, usage, open actions, memory refs."""
+    from ..tasks.receipt import collect_task_receipt, render_task_receipt
+
+    async def _collect() -> dict:
+        app = ready()
+        return await collect_task_receipt(
+            task_id,
+            engine=app.tasks,
+            memory=app.memory,
+            permissions=app.permissions,
+            conversation_id=conversation,
+        )
+
+    with _handle_errors("task receipt"):
+        receipt = run(_collect)
+    if as_json:
+        show(receipt)
+    else:
+        typer.echo(render_task_receipt(receipt))
+
+
 @task_app.command("cancel")
 def task_cancel(task_id: str) -> None:
     with _handle_errors("task cancel"):

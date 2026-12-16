@@ -1,0 +1,56 @@
+{
+  "receipt": {
+    "elapsed": {
+      "finished_at": "2026-12-16T10:05:00+00:00",
+      "known": true,
+      "open": true,
+      "seconds": 300.0,
+      "started_at": "2026-12-16T10:00:00+00:00",
+      "text": "5m"
+    },
+    "evidence": [],
+    "evidence_count": 0,
+    "memory_refs": [],
+    "memory_refs_status": "none",
+    "objective": "Audit memory retention",
+    "outcome": {
+      "detail": "a pending approval must be resolved before this task can continue",
+      "kind": "awaiting_approval",
+      "label": "Awaiting approval",
+      "status": "waiting",
+      "terminal": false,
+      "verified": false
+    },
+    "schema": "leo.task-receipt.v1",
+    "task_id": "task_awaiting",
+    "unresolved": [
+      {
+        "kind": "approval",
+        "ref": "appr_shell_1",
+        "summary": "shell.execute \u00b7 high risk \u00b7 high-risk action requires explicit approval"
+      },
+      {
+        "kind": "tool_call",
+        "ref": "shell",
+        "summary": "shell did not run (approval or round cap)"
+      }
+    ],
+    "usage": {
+      "cost": 0.0008,
+      "input_tokens": 400,
+      "known": true,
+      "latency_ms": 500.0,
+      "model_calls": 1,
+      "models": [
+        "subq-savant"
+      ],
+      "output_tokens": 50,
+      "providers": [
+        "opencode-go"
+      ],
+      "text": "450 tokens (400 in \u00b7 50 out) \u00b7 $0.0008 \u00b7 0.5s model time \u00b7 1 call(s)",
+      "total_tokens": 450
+    }
+  },
+  "text": "Task receipt \u00b7 task_awaiting\nObjective: Audit memory retention\nOutcome: \u23f8 Awaiting approval \u00b7 waiting\n  a pending approval must be resolved before this task can continue\nElapsed: 5m (2026-12-16T10:00:00+00:00 \u2192 2026-12-16T10:05:00+00:00)\nUsage: 450 tokens (400 in \u00b7 50 out) \u00b7 $0.0008 \u00b7 0.5s model time \u00b7 1 call(s)\n\nEvidence (0):\n  none recorded\n\nUnresolved (2):\n  - approval appr_shell_1: shell.execute \u00b7 high risk \u00b7 high-risk action requires explicit approval\n  - tool_call shell: shell did not run (approval or round cap)"
+}

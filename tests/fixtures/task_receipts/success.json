@@ -1,0 +1,76 @@
+{
+  "receipt": {
+    "elapsed": {
+      "finished_at": "2026-12-16T10:01:05+00:00",
+      "known": true,
+      "open": false,
+      "seconds": 65.0,
+      "started_at": "2026-12-16T10:00:00+00:00",
+      "text": "1m 5s"
+    },
+    "evidence": [
+      {
+        "kind": "audit",
+        "source": "MemoryStore.list",
+        "summary": "audited 12 live memories"
+      },
+      {
+        "kind": "check",
+        "source": "tests",
+        "summary": "pytest tests/test_memory.py passed"
+      }
+    ],
+    "evidence_count": 2,
+    "memory_refs": [
+      {
+        "line": "- memory mem_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa v1 [source memory_add; scope user from shared across your chats]",
+        "memory_id": "mem_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "provenance": {
+          "conversation_id": null,
+          "correction": null,
+          "created_at": "2026-12-10T09:00:00+00:00",
+          "memory_id": "mem_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "person": null,
+          "scope": "user",
+          "source": "memory_add",
+          "status": "available",
+          "supersedes": null,
+          "supersedes_status": "not-recorded",
+          "updated_at": "2026-12-10T09:00:00+00:00",
+          "version": 1
+        },
+        "status": "available"
+      }
+    ],
+    "memory_refs_status": "authorized",
+    "objective": "Audit memory retention",
+    "outcome": {
+      "detail": "Retention audit finished; no duplicate groups found.",
+      "kind": "success",
+      "label": "Success",
+      "status": "completed",
+      "terminal": true,
+      "verified": true
+    },
+    "schema": "leo.task-receipt.v1",
+    "task_id": "task_success",
+    "unresolved": [],
+    "usage": {
+      "cost": 0.0052,
+      "input_tokens": 1500,
+      "known": true,
+      "latency_ms": 2000.0,
+      "model_calls": 2,
+      "models": [
+        "subq-savant"
+      ],
+      "output_tokens": 400,
+      "providers": [
+        "opencode-go"
+      ],
+      "text": "1,900 tokens (1,500 in \u00b7 400 out) \u00b7 $0.0052 \u00b7 2s model time \u00b7 2 call(s)",
+      "total_tokens": 1900
+    }
+  },
+  "text": "Task receipt \u00b7 task_success\nObjective: Audit memory retention\nOutcome: \u2705 Success \u00b7 completed\n  Retention audit finished; no duplicate groups found.\nElapsed: 1m 5s (2026-12-16T10:00:00+00:00 \u2192 2026-12-16T10:01:05+00:00)\nUsage: 1,900 tokens (1,500 in \u00b7 400 out) \u00b7 $0.0052 \u00b7 2s model time \u00b7 2 call(s)\n\nEvidence (2):\n  - MemoryStore.list: audited 12 live memories\n  - tests: pytest tests/test_memory.py passed\n\nUnresolved (0):\n  none\n\nMemory references:\n  - memory mem_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa v1 [source memory_add; scope user from shared across your chats]"
+}

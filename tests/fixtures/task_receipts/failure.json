@@ -1,0 +1,45 @@
+{
+  "receipt": {
+    "elapsed": {
+      "finished_at": "2026-12-16T10:00:31+00:00",
+      "known": true,
+      "open": false,
+      "seconds": 31.0,
+      "started_at": "2026-12-16T10:00:00+00:00",
+      "text": "31s"
+    },
+    "evidence": [],
+    "evidence_count": 0,
+    "memory_refs": [],
+    "memory_refs_status": "none",
+    "objective": "Audit memory retention",
+    "outcome": {
+      "detail": "provider timeout after 30s",
+      "kind": "failure",
+      "label": "Failure",
+      "status": "failed",
+      "terminal": true,
+      "verified": false
+    },
+    "schema": "leo.task-receipt.v1",
+    "task_id": "task_failed",
+    "unresolved": [],
+    "usage": {
+      "cost": 0.0,
+      "input_tokens": 0,
+      "known": false,
+      "latency_ms": 15.0,
+      "model_calls": 1,
+      "models": [
+        "mock-1"
+      ],
+      "output_tokens": 0,
+      "providers": [
+        "mock"
+      ],
+      "text": "unknown (1 call(s) recorded without token counts)",
+      "total_tokens": 0
+    }
+  },
+  "text": "Task receipt \u00b7 task_failed\nObjective: Audit memory retention\nOutcome: \u274c Failure \u00b7 failed\n  provider timeout after 30s\nElapsed: 31s (2026-12-16T10:00:00+00:00 \u2192 2026-12-16T10:00:31+00:00)\nUsage: unknown (1 call(s) recorded without token counts)\n\nEvidence (0):\n  none recorded\n\nUnresolved (0):\n  none"
+}

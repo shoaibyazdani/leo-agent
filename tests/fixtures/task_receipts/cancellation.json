@@ -1,0 +1,41 @@
+{
+  "receipt": {
+    "elapsed": {
+      "finished_at": "2026-12-16T10:00:42+00:00",
+      "known": true,
+      "open": false,
+      "seconds": 42.0,
+      "started_at": "2026-12-16T10:00:00+00:00",
+      "text": "42s"
+    },
+    "evidence": [],
+    "evidence_count": 0,
+    "memory_refs": [],
+    "memory_refs_status": "none",
+    "objective": "Audit memory retention",
+    "outcome": {
+      "detail": "",
+      "kind": "cancellation",
+      "label": "Cancellation",
+      "status": "cancelled",
+      "terminal": true,
+      "verified": false
+    },
+    "schema": "leo.task-receipt.v1",
+    "task_id": "task_cancelled",
+    "unresolved": [],
+    "usage": {
+      "cost": 0,
+      "input_tokens": 0,
+      "known": false,
+      "latency_ms": 0,
+      "model_calls": 0,
+      "models": [],
+      "output_tokens": 0,
+      "providers": [],
+      "text": "unknown (no model usage recorded)",
+      "total_tokens": 0
+    }
+  },
+  "text": "Task receipt \u00b7 task_cancelled\nObjective: Audit memory retention\nOutcome: \u23f9 Cancellation \u00b7 cancelled\nElapsed: 42s (2026-12-16T10:00:00+00:00 \u2192 2026-12-16T10:00:42+00:00)\nUsage: unknown (no model usage recorded)\n\nEvidence (0):\n  none recorded\n\nUnresolved (0):\n  none"
+}

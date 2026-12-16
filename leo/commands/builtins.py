@@ -2962,6 +2962,21 @@ async def tasks_command(ctx: CommandContext) -> CommandResult:
         if record is None:
             raise ValueError(f"unknown task: {task_id}")
         return _summary(ctx, "tasks", f"Task {task_id}: {record.status.value}", {"task": _dump(record)})
+    if sub in ("receipt", "report"):
+        from ..tasks.receipt import collect_task_receipt, render_task_receipt
+
+        task_id = ctx.require(1, "task id")
+        try:
+            receipt = await collect_task_receipt(
+                task_id,
+                engine=tasks,
+                memory=getattr(ctx.app, "memory", None),
+                permissions=getattr(ctx.app, "permissions", None),
+                conversation_id=ctx.conversation_id,
+            )
+        except KeyError as exc:
+            raise ValueError(f"unknown task: {task_id}") from exc
+        return _summary(ctx, "tasks", render_task_receipt(receipt), {"receipt": receipt})
     if sub == "cancel":
         task_id = ctx.require(1, "task id")
         await tasks.cancel(task_id)
@@ -3016,7 +3031,7 @@ async def tasks_command(ctx: CommandContext) -> CommandResult:
         return _summary(ctx, "tasks", f"Task {task_id}: {finished.status.value}",
                         {"task": _dump(finished)})
     raise ValueError(
-        f"unknown /tasks subcommand {sub!r}; try list, blocked, create, status, cancel, run, continue"
+        f"unknown /tasks subcommand {sub!r}; try list, blocked, create, status, receipt, cancel, run, continue"
     )
 
 
@@ -4200,7 +4215,7 @@ def register_builtins(registry: CommandRegistry | None = None) -> CommandRegistr
     # -- tasks, agents, tools ------------------------------------------------
     registry.register(_spec(
         "tasks", "List, create, inspect, cancel or run durable tasks",
-        tasks_command, aliases=("task",), args_hint="[list|blocked|create <objective>|status <id>|cancel <id>|run <id>|continue <id> --reason <why>]",
+        tasks_command, aliases=("task",), args_hint="[list|blocked|create <objective>|status <id>|receipt <id>|cancel <id>|run <id>|continue <id> --reason <why>]",
         category="tasks",
     ))
     registry.register(_spec(
