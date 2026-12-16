@@ -50,6 +50,18 @@ tree. The shell writes no config file and never overwrites a user one.
 `LEO_HOME` can be overridden by an environment variable for development. The
 bearer token is never written to disk or exposed to the renderer.
 
+## Importing existing data
+
+**LEO Agent → Import Existing LEO Data…** imports the database of an older
+checkout, CLI install or desktop home (a folder containing `data/leo.db`,
+`.leo/data/leo.db` or `leo.db`). It shows the source and destination, stops the
+backend, writes a verified backup of the current database to
+`leo-home/backups/<timestamp>/`, imports with `VACUUM INTO`, verifies integrity,
+foreign keys and row counts, and atomically replaces the database. Provider
+credentials and sign-in are not imported. See
+[docs/desktop-release/MIGRATION.md](../docs/desktop-release/MIGRATION.md) for
+the full flow and the exact recovery commands.
+
 ## Shutdown and in-progress jobs
 
 Quitting stops the managed backend and waits for the result. On macOS/POSIX the
