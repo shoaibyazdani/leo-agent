@@ -25,6 +25,12 @@ from .instructions import (
     StandingInstruction,
 )
 from .intent import MemoryIntent, classify_memory_intent
+from .provenance import (
+    CorrectionReference,
+    MemoryProvenance,
+    ProvenanceResolver,
+    resolve_provenance,
+)
 from .recall import format_recall, provenance_line
 from .recall_state import RecallState
 from .secrets import (
@@ -53,13 +59,16 @@ __all__ = [
     "NON_FACT_KINDS",
     "ConsolidationResult",
     "Consolidator",
+    "CorrectionReference",
     "EvaluationReport",
     "InstructionStore",
     "LabelledQuery",
     "MemoryEvaluation",
     "MemoryIntent",
+    "MemoryProvenance",
     "MemorySearch",
     "MemoryStore",
+    "ProvenanceResolver",
     "RecallState",
     "RetrievalMetrics",
     "StandingInstruction",
@@ -77,5 +86,6 @@ __all__ = [
     "provenance_line",
     "purge_expired",
     "redact_secrets",
+    "resolve_provenance",
     "tokenize",
 ]
