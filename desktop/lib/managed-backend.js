@@ -1,0 +1,303 @@
+// Managed backend supervisor: spawn, readiness, pid file, shutdown.
+//
+// All Node/Electron specifics are injected so this module is testable with a
+// fake backend (desktop/test/fixtures/fake-backend.js) and fake timers, while
+// main.js only wires Electron paths, dialogs and the real HTTP probe.
+//
+// Lifecycle rules:
+// - One child at a time, bounded startup attempts (no crash loop: a backend
+//   that keeps dying ends in the "failed" state with the last reason).
+// - A pid file from a previous run is reclaimed before spawning.
+// - Unexpected exit after readiness moves to "failed"; the shell shows an
+//   error page and only the explicit "Reload Backend" action retries.
+// - stop() signals the tree, waits, escalates, then verifies no orphan.
+'use strict';
+
+const { redactSecrets } = require('./token');
+const { isTreeAlive, terminateTree } = require('./process-tree');
+const { pidFilePath, writePidFile, removePidFile, reclaimStaleChild } = require('./pidfile');
+const { verifyProcessIdentity } = require('./process-identity');
+
+const STATES = Object.freeze({
+  idle: 'idle',
+  starting: 'starting',
+  online: 'online',
+  failed: 'failed',
+  stopped: 'stopped',
+});
+
+function delay(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/**
+ * @param {{
+ *   commandFactory: (ctx: {port: number, token: string, leoHome: string}) => {command: string, args: string[], cwd?: string, env?: Record<string,string>},
+ *   probeReadiness: (ctx: {origin: string, token: string, timeoutMs: number}) => Promise<{ready: boolean, mode: string, reason: string|null, version?: string|null}>,
+ *   spawn: typeof import('node:child_process').spawn,
+ *   leoHome: string,
+ *   token?: string,
+ *   pidFile?: string,
+ *   choosePort?: (ctx: {preferredPort: number|null}) => Promise<number>,
+ *   env?: NodeJS.ProcessEnv,
+ *   platform?: NodeJS.Platform,
+ *   log?: (line: string) => void,
+ *   delayFn?: (ms: number) => Promise<void>,
+ *   now?: () => Date,
+ *   readinessTimeoutMs?: number,
+ *   pollIntervalMs?: number,
+ *   probeTimeoutMs?: number,
+ *   maxAttempts?: number,
+ *   stopTimeoutMs?: number,
+ *   preferredPort?: number|null,
+ *   terminate?: (pid: number) => Promise<{stopped: boolean, forced: boolean, orphan: boolean}>,
+ *   onStateChange?: (state: {state: string, origin: string|null, port: number|null}) => void,
+ *   onUnexpectedExit?: (info: {reason: string, code: number|null, signal: string|null}) => void,
+ * }} options
+ */
+function createManagedBackend(options) {
+  const {
+    commandFactory,
+    probeReadiness,
+    spawn,
+    leoHome,
+    token = '',
+    pidFile = pidFilePath(leoHome),
+    choosePort = async () => 0,
+    env = process.env,
+    platform = process.platform,
+    log = () => {},
+    delayFn = delay,
+    now = () => new Date(),
+    readinessTimeoutMs = 30000,
+    pollIntervalMs = 250,
+    probeTimeoutMs = 1500,
+    maxAttempts = 3,
+    stopTimeoutMs = 5000,
+    preferredPort = null,
+    terminate = (pid) => terminateTree(pid, { platform, timeoutMs: stopTimeoutMs, delayFn, log }),
+    verifyPidIdentity = verifyProcessIdentity,
+    onStateChange = () => {},
+    onUnexpectedExit = () => {},
+  } = options;
+  if (typeof commandFactory !== 'function') throw new TypeError('commandFactory is required');
+  if (typeof probeReadiness !== 'function') throw new TypeError('probeReadiness is required');
+  if (typeof spawn !== 'function') throw new TypeError('spawn is required');
+  if (!leoHome) throw new TypeError('leoHome is required');
+
+  let child = null;
+  let state = STATES.idle;
+  let origin = null;
+  let port = null;
+  let startPromise = null;
+  let generation = 0;
+  let stopping = false;
+
+  function setState(next, detail = {}) {
+    state = next;
+    try {
+      onStateChange({ state, origin, port, ...detail });
+    } catch { /* UI callback must never break the supervisor */ }
+  }
+
+  function attachOutput(stream, name) {
+    if (!stream) return;
+    if (typeof stream.setEncoding === 'function') stream.setEncoding('utf8');
+    stream.on('data', (chunk) => {
+      const text = redactSecrets(String(chunk), [token]);
+      for (const line of text.split(/\r?\n/)) {
+        if (line.trim()) log(`${name} ${line.trim()}`);
+      }
+    });
+  }
+
+  async function waitForReadiness(originValue, exitState) {
+    const maxPolls = Math.max(1, Math.ceil(readinessTimeoutMs / Math.max(1, pollIntervalMs)));
+    let last = { ready: false, mode: 'offline', reason: 'backend has not been probed' };
+    for (let poll = 0; poll < maxPolls; poll += 1) {
+      if (stopping) return { ...last, aborted: true, reason: 'startup cancelled' };
+      if (exitState.value) {
+        return {
+          ...last,
+          childExited: true,
+          reason: `backend exited before it was ready (code ${exitState.value.code ?? 'none'}, signal ${exitState.value.signal || 'none'})`,
+        };
+      }
+      try {
+        last = await probeReadiness({ origin: originValue, token, timeoutMs: probeTimeoutMs });
+      } catch (err) {
+        last = { ready: false, mode: 'offline', reason: err && err.message ? err.message : 'readiness probe failed' };
+      }
+      if (last.ready) return last;
+      await delayFn(pollIntervalMs);
+    }
+    return {
+      ...last,
+      childExited: Boolean(exitState.value),
+      timedOut: true,
+      reason: `backend did not become ready: ${last.reason || 'timed out'}`,
+    };
+  }
+
+  async function spawnAttempt(attempt) {
+    const chosen = await choosePort({ preferredPort: attempt === 1 ? preferredPort : null });
+    if (stopping) return { ok: false, aborted: true, reason: 'startup cancelled' };
+    const originValue = `http://127.0.0.1:${chosen}`;
+    const spec = commandFactory({ port: chosen, token, leoHome });
+    let thisChild;
+    try {
+      thisChild = spawn(spec.command, spec.args, {
+        cwd: spec.cwd,
+        // The child reads LEO_API_TOKEN and LEO_HOME from its environment,
+        // exactly like `python -m leo.interfaces.cli serve`.
+        env: { ...env, ...(spec.env || {}), LEO_API_TOKEN: token, LEO_HOME: leoHome },
+        stdio: ['ignore', 'pipe', 'pipe'],
+        windowsHide: true,
+        // POSIX: own process group so shutdown can signal the whole tree.
+        detached: platform !== 'win32',
+      });
+    } catch (err) {
+      return { ok: false, mode: 'offline', reason: `backend failed to spawn: ${err.message}` };
+    }
+    child = thisChild;
+    origin = originValue;
+    port = chosen;
+    const exitState = { value: null };
+    thisChild.once('exit', (code, signal) => { exitState.value = { code, signal }; });
+    thisChild.once('error', (err) => {
+      log(`backend process error: ${err && err.message ? err.message : err}`);
+      if (!exitState.value) exitState.value = { code: null, signal: null };
+    });
+    attachOutput(thisChild.stdout, 'stdout');
+    attachOutput(thisChild.stderr, 'stderr');
+    if (Number.isInteger(thisChild.pid)) {
+      try {
+        writePidFile(pidFile, {
+          pid: thisChild.pid,
+          port: chosen,
+          origin: originValue,
+          executable: spec.command,
+          startedAt: now().toISOString(),
+        });
+      } catch (err) {
+        log(`could not write pid file: ${err && err.message ? err.message : err}`);
+      }
+    }
+
+    const readiness = await waitForReadiness(originValue, exitState);
+    if (readiness.ready) {
+      // Lifetime exit handler: error UI, no automatic restart loop.
+      thisChild.once('exit', (code, signal) => {
+        if (stopping) return;
+        child = null;
+        origin = null;
+        port = null;
+        try { removePidFile(pidFile); } catch { /* best effort */ }
+        const reason = `Backend exited (code ${code === null ? 'none' : code}, signal ${signal || 'none'})`;
+        setState(STATES.failed, { reason });
+        try { onUnexpectedExit({ reason, code, signal }); } catch { /* ignore */ }
+      });
+      return { ok: true, origin: originValue, port: chosen, mode: 'online', version: readiness.version || null };
+    }
+
+    // Failed attempt: never leave the child behind.
+    const failedPid = thisChild.pid;
+    child = null;
+    origin = null;
+    port = null;
+    if (Number.isInteger(failedPid)) await terminate(failedPid);
+    try { removePidFile(pidFile); } catch { /* best effort */ }
+    return { ok: false, ...readiness, exited: Boolean(exitState.value) };
+  }
+
+  async function start() {
+    if (startPromise) return startPromise;
+    generation += 1;
+    const myGeneration = generation;
+    stopping = false;
+    setState(STATES.starting);
+    startPromise = (async () => {
+      try {
+        const reclaimed = await reclaimStaleChild({
+          file: pidFile,
+          terminate: (pid) => terminate(pid),
+          verifyIdentity: (record) => verifyPidIdentity(record),
+          log,
+        });
+        if (reclaimed.orphan) {
+          const failed = {
+            ok: false,
+            mode: 'offline',
+            reason: 'a backend from a previous run could not be terminated',
+            orphan: true,
+          };
+          setState(STATES.failed, { reason: failed.reason });
+          return failed;
+        }
+      } catch (err) {
+        log(`stale backend cleanup failed: ${err && err.message ? err.message : err}`);
+      }
+
+      let last = { ok: false, mode: 'offline', reason: 'backend did not start' };
+      const attempts = Math.max(1, maxAttempts);
+      for (let attempt = 1; attempt <= attempts; attempt += 1) {
+        if (stopping || myGeneration !== generation) return { ok: false, aborted: true, reason: 'startup cancelled' };
+        last = await spawnAttempt(attempt);
+        if (last.ok) {
+          setState(STATES.online, { version: last.version });
+          return last;
+        }
+        if (last.aborted) return last;
+        // Retry only when the child actually died (typically a port that was
+        // taken between the free-port check and bind). A live-but-unready or
+        // token-rejecting backend will not fix itself by respawning, so stay
+        // bounded instead of burning another full readiness timeout.
+        if (attempt < attempts && last.exited) {
+          log(`backend attempt ${attempt} failed (${last.reason || last.mode}); retrying on a new port`);
+          continue;
+        }
+        break;
+      }
+      setState(STATES.failed, { reason: last.reason || last.mode });
+      return last;
+    })();
+    try {
+      return await startPromise;
+    } finally {
+      startPromise = null;
+    }
+  }
+
+  async function stop() {
+    generation += 1;
+    stopping = true;
+    const current = child;
+    const pending = startPromise;
+    child = null;
+    origin = null;
+    port = null;
+    let result = { stopped: true, forced: false, orphan: false };
+    if (current && Number.isInteger(current.pid)) {
+      result = await terminate(current.pid);
+    }
+    if (pending) {
+      try { await pending; } catch { /* the aborted start resolves with ok:false */ }
+    }
+    try { removePidFile(pidFile); } catch { /* best effort */ }
+    setState(STATES.stopped, result);
+    return result;
+  }
+
+  async function restart() {
+    await stop();
+    return start();
+  }
+
+  function getState() {
+    return { state, origin, port, pid: child && Number.isInteger(child.pid) ? child.pid : null };
+  }
+
+  return { start, stop, restart, getState, STATES };
+}
+
+module.exports = { STATES, createManagedBackend };

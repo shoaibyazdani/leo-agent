@@ -1,0 +1,93 @@
+#!/usr/bin/env node
+// Minimal fake LEO backend for managed-launch tests.
+//
+// The file has no .js extension on purpose: `node --test` treats every file
+// under test/ as a test, and this fixture is a long-running server. Node runs
+// it as CommonJS anyway (tests spawn it with process.execPath).
+//
+// Modes:
+//   ok              (default) serve /health + /desktop, require the bearer token
+//   foreign         200 on /health with a payload that is not LEO
+//   html            /health answers 200 with HTML, not JSON
+//   not-init        LEO identity but status "not-initialized"
+//   crash           exit immediately with code 3
+//   hang            stay alive but never listen (readiness timeout)
+//   exit-after-ready  listen, then exit 300ms later (unexpected exit)
+//   ignore-sigterm  listen and ignore SIGTERM (forced tree-kill path)
+//
+// It prints the token it received so tests can prove log redaction.
+'use strict';
+
+const http = require('node:http');
+
+const args = process.argv.slice(2);
+function arg(name, fallback) {
+  const index = args.indexOf(name);
+  return index >= 0 && index + 1 < args.length ? args[index + 1] : fallback;
+}
+
+const port = Number(arg('--port', 0));
+const mode = arg('--mode', 'ok');
+const token = process.env.LEO_API_TOKEN || '';
+const expectedToken = arg('--expected-token', token);
+const home = process.env.LEO_HOME || '';
+
+console.log(`fake-backend starting pid=${process.pid} port=${port} token=${token} home=${home}`);
+
+if (mode === 'crash') {
+  console.error('fake-backend crashing on purpose');
+  process.exit(3);
+}
+if (mode === 'hang') {
+  setInterval(() => {}, 1000);
+} else {
+  const server = http.createServer((req, res) => {
+    if (req.url === '/health') {
+      if (mode === 'foreign') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ hello: 'world', ok: true }));
+        return;
+      }
+      if (mode === 'html') {
+        res.writeHead(200, { 'content-type': 'text/html' });
+        res.end('<html><body>not leo</body></html>');
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({
+        status: mode === 'not-init' ? 'not-initialized' : 'ok',
+        version: '0.1.0',
+        db: `${home || '.'}/leo.db`,
+        providers: {},
+        pid: process.pid,
+      }));
+      return;
+    }
+    if (req.url === '/desktop') {
+      const header = req.headers.authorization || '';
+      if (expectedToken && header !== `Bearer ${expectedToken}`) {
+        res.writeHead(401, { 'content-type': 'application/json' });
+        res.end('{"detail":"unauthorized"}');
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'text/html' });
+      res.end('<!doctype html><title>fake desktop</title>');
+      return;
+    }
+    res.writeHead(404, { 'content-type': 'text/plain' });
+    res.end('not found');
+  });
+  server.listen(port, '127.0.0.1', () => {
+    console.log(`fake-backend listening on ${server.address().port}`);
+    if (mode === 'exit-after-ready') setTimeout(() => process.exit(4), 300);
+  });
+}
+
+process.on('SIGTERM', () => {
+  if (mode === 'ignore-sigterm') {
+    console.log('fake-backend ignoring SIGTERM');
+    return;
+  }
+  console.log('fake-backend received SIGTERM, exiting');
+  process.exit(0);
+});
