@@ -2704,20 +2704,43 @@ async def memory_command(ctx: CommandContext) -> CommandResult:
         items = [_dump(record) for record in results]
         return _summary(ctx, "memory", f"{len(items)} memories match {query!r}", {"results": items})
     if sub == "recall":
+        from ..memory.provenance import ProvenanceResolver
         from ..memory.recall import format_recall
 
-        query = ctx.rest(1).strip()
+        # Attribution is opt-in: the default answer and payload stay exactly
+        # as they were. --provenance is a switch, not part of the topic.
+        with_provenance = ctx.has_flag("--provenance")
+        words = [token for token in ctx.argv[1:] if token != "--provenance"]
+        query = " ".join(words).strip()
         if not query:
-            raise ValueError("usage: /memory recall <topic>")
+            raise ValueError("usage: /memory recall <topic> [--provenance]")
         results = await _require_service(ctx, "search").search(
             query, limit=_token_limit(ctx), conversation_id=ctx.conversation_id
         )
-        answer = format_recall(query, results)
-        return _summary(
-            ctx, "memory", answer,
-            {"query": query, "results": [_dump(record) for record in results],
-             "answer": answer},
-        )
+        details = None
+        resolved = []
+        if with_provenance:
+            # One resolver per app keeps the bounded cache useful without
+            # ever widening what this caller may see: every id is re-read and
+            # authorized for this conversation before an answer is served.
+            resolver = getattr(ctx.app, "_memory_provenance", None)
+            if resolver is None:
+                resolver = ProvenanceResolver(memory)
+                # Subscribe so a correction, forget or re-scope drops cached
+                # attribution immediately; the version fingerprint still
+                # guards against a missed event.
+                await resolver.attach(memory.bus)
+                ctx.app._memory_provenance = resolver
+            resolved = await resolver.resolve_many(
+                results, conversation_id=ctx.conversation_id
+            )
+            details = {item.memory_id: item for item in resolved}
+        answer = format_recall(query, results, details=details)
+        data = {"query": query, "results": [_dump(record) for record in results],
+                "answer": answer}
+        if details is not None:
+            data["provenance"] = [item.to_dict() for item in resolved]
+        return _summary(ctx, "memory", answer, data)
     if sub in ("instructions", "standing"):
         store = getattr(ctx.app, "instructions", None)
         if store is None:
@@ -4126,7 +4149,7 @@ def register_builtins(registry: CommandRegistry | None = None) -> CommandRegistr
     registry.register(_spec(
         "memory", "List, search, get, add or forget durable memories; toggle recall",
         memory_command,
-        args_hint="[list|search <q>|get <id>|add <text>|forget <id>|recall-enabled on|off|clear]",
+        args_hint="[list|search <q>|get <id>|add <text>|forget <id>|recall <topic> [--provenance]|recall-enabled on|off|clear]",
         args=(ArgumentSpec("subcommand", "memory operation", variadic=True),),
         category="memory", risk=RiskLevel.MEDIUM,
     ))
