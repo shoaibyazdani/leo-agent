@@ -12,6 +12,7 @@ import asyncio
 import hashlib
 import json
 import re
+import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -48,7 +49,7 @@ _LOG = get_logger("agents")
 # the engine's scoped tool facade into a specialist handler context.
 RESERVED_DELEGATION_KEYS: frozenset[str] = frozenset({
     "apply", "confirm", "approved_by", "approval_id", "apply_expiry",
-    "services", "permissions", "settings", "tools",
+    "services", "permissions", "settings", "tools", "deadline_at",
 })
 
 # Bounded tool loop for model workers. A model may call tools repeatedly, but
@@ -71,6 +72,31 @@ class AgentLimitError(AgentError):
 
 def _json(value: Any) -> str:
     return json.dumps(value, default=str, ensure_ascii=False)
+
+
+def _positive_seconds(value: Any) -> float | None:
+    """A positive duration, or None for missing/zero/malformed input."""
+    if isinstance(value, bool):
+        return None
+    try:
+        seconds = float(value)
+    except (TypeError, ValueError):
+        return None
+    return seconds if seconds > 0 else None
+
+
+def _task_timeout_seconds(limits: Mapping[str, Any] | None) -> float | None:
+    """Deadline carried by a task's resource limits.
+
+    Mirrors ``leo.tasks.engine._timeout`` so the lightweight task store used
+    when no durable engine is injected enforces the same keys.
+    """
+    limits = dict(limits or {})
+    for key in ("timeout_seconds", "timeout", "task_timeout_seconds"):
+        seconds = _positive_seconds(limits.get(key))
+        if seconds is not None:
+            return seconds
+    return None
 
 
 class _DurableTasks:
@@ -158,6 +184,14 @@ class _DurableTasks:
             raise KeyError(f"unknown task: {task_id}")
         if task.status.terminal:
             return task
+        if task.cancellation_requested:
+            # Cancellation outranks a worker's failure report, exactly like the
+            # durable engine: a stopped task settles CANCELLED, not FAILED.
+            task.status = TaskStatus.CANCELLED
+            task.completed_at = task.completed_at or utcnow()
+            task.history.append({"event": "cancelled", "note": f"cancelled before failure: {error}"})
+            await self.save(task)
+            return task
         task.status = TaskStatus.FAILED
         task.errors.append(str(error))
         task.result = AgentResult(agent_id="unknown", task_id=task_id, success=False, error=str(error))
@@ -181,11 +215,20 @@ class _DurableTasks:
             task.metadata.update(metadata)
         if result is not None:
             task.result = result
-        if status is not None and TaskStatus(status) is not task.status and not task.status.terminal:
-            task.status = TaskStatus(status)
-            task.history.append({
-                "event": "transition", "to": TaskStatus(status).value, "note": note or "updated by caller",
-            })
+        if status is not None and not task.status.terminal:
+            target = TaskStatus(status)
+            if task.cancellation_requested and target is not TaskStatus.CANCELLED:
+                # Cancellation is an operator instruction. Bookkeeping may not
+                # move the row to another state, because that is exactly how a
+                # stopped task would get revived.
+                target = TaskStatus.CANCELLED
+            if target is not task.status:
+                task.status = target
+                if target.terminal:
+                    task.completed_at = task.completed_at or utcnow()
+                task.history.append({
+                    "event": "transition", "to": target.value, "note": note or "updated by caller",
+                })
         await self.save(task)
         return task
 
@@ -216,36 +259,94 @@ class _DurableTasks:
         task.status = TaskStatus.RUNNING
         task.updated_at = utcnow()
         await self.save(task)
+        timeout = _task_timeout_seconds(task.resource_limits)
         try:
-            result = await worker(task)
+            if timeout is not None:
+                result = await asyncio.wait_for(worker(task), timeout=timeout)
+            else:
+                result = await worker(task)
             value = result.result if isinstance(result, TaskRecord) else result
-            task.result = value
             success = value if isinstance(value, bool) else (
                 bool(value.success) if isinstance(value, BaseModel) and hasattr(value, "success")
                 else bool(value.get("success", True)) if isinstance(value, Mapping) else True
             )
             collected = list(getattr(value, "evidence", []) or []) if not isinstance(value, Mapping) else list(value.get("evidence") or [])
-            if success and task.cancellation_requested:
-                task.status = TaskStatus.CANCELLED
-            elif success and collected:
-                task.status = TaskStatus.COMPLETED
-                task.evidence = [dict(item) if isinstance(item, dict) else {"claim": str(item)} for item in collected]
+            outcome: TaskStatus
+            if success and collected:
+                outcome = TaskStatus.COMPLETED
             elif success:
-                task.status = TaskStatus.FAILED
-                task.errors.append("completion requires evidence")
+                outcome = TaskStatus.FAILED
             else:
-                task.status = TaskStatus.FAILED
-            task.result = value
+                outcome = TaskStatus.FAILED
+            stored_result = value
+            stored_evidence = [
+                dict(item) if isinstance(item, dict) else {"claim": str(item)} for item in collected
+            ]
+        except asyncio.TimeoutError:
+            latest = await self.get(task_id) or task
+            if latest.status.terminal:
+                return latest
+            if latest.cancellation_requested:
+                latest.status = TaskStatus.CANCELLED
+                latest.completed_at = latest.completed_at or utcnow()
+                latest.history.append({"event": "cancelled", "note": "cancellation won at the deadline"})
+                await self.save(latest)
+                return latest
+            message = f"task timed out after {timeout:g} seconds"
+            latest.status = TaskStatus.FAILED
+            latest.errors.append(message)
+            latest.result = AgentResult(
+                agent_id=latest.owner_agent or "unknown", task_id=task_id,
+                success=False, error=message,
+            )
+            latest.completed_at = utcnow()
+            await self.save(latest)
+            return latest
         except Exception as exc:  # worker-level failures are durable too
-            task.status = TaskStatus.FAILED
-            task.errors.append(str(exc))
-            task.result = AgentResult(
-                agent_id=task.owner_agent or "unknown", task_id=task_id,
+            latest = await self.get(task_id) or task
+            if latest.cancellation_requested:
+                if not latest.status.terminal:
+                    latest.status = TaskStatus.CANCELLED
+                    latest.completed_at = latest.completed_at or utcnow()
+                    latest.history.append({"event": "cancelled", "note": f"cancelled after worker error: {exc}"})
+                    await self.save(latest)
+                return latest
+            if latest.status.terminal:
+                return latest
+            latest.status = TaskStatus.FAILED
+            latest.errors.append(str(exc))
+            latest.result = AgentResult(
+                agent_id=latest.owner_agent or "unknown", task_id=task_id,
                 success=False, error=str(exc),
             )
-        task.completed_at = utcnow()
-        await self.save(task)
-        return task
+            latest.completed_at = utcnow()
+            await self.save(latest)
+            return latest
+
+        # Reload instead of trusting the pre-run snapshot: cancelling while the
+        # worker ran writes the flag on a different object, and saving the stale
+        # one would erase it and mark the stopped task completed.
+        latest = await self.get(task_id) or task
+        if latest.cancellation_requested:
+            if not latest.status.terminal:
+                latest.status = TaskStatus.CANCELLED
+                latest.completed_at = latest.completed_at or utcnow()
+                latest.history.append({"event": "cancelled", "note": "worker finished after cancellation"})
+                await self.save(latest)
+            return latest
+        if latest.status.terminal:
+            return latest
+        latest.result = stored_result
+        if outcome is TaskStatus.COMPLETED:
+            latest.status = TaskStatus.COMPLETED
+            latest.evidence = stored_evidence
+        else:
+            latest.status = TaskStatus.FAILED
+            if success:
+                latest.errors.append("completion requires evidence")
+        latest.completed_at = utcnow()
+        await self.save(latest)
+        return latest
 
     async def get(self, task_id: str) -> TaskRecord | None:
         row = await db.fetchone("SELECT * FROM tasks WHERE id=?", (task_id,))
@@ -419,6 +520,37 @@ class AgentEngine:
             return max(1, int(limit or 3))
         except (TypeError, ValueError):
             return 3
+
+    def _default_delegation_seconds(self) -> float:
+        automation = getattr(self.settings, "automation", None)
+        value = getattr(automation, "default_task_timeout_seconds", None)
+        if value is None and isinstance(self.settings, Mapping):
+            value = dict(self.settings.get("automation", {})).get("default_task_timeout_seconds")
+        return _positive_seconds(value) or 3600.0
+
+    def _delegation_deadline(self, context: Mapping[str, Any]) -> float:
+        """Absolute epoch deadline for a delegation.
+
+        An inherited ``deadline_at`` is a hard ceiling; ``timeout_seconds`` can
+        only tighten it. Without either, the task engine's default budget
+        applies, so a delegation is always bounded.
+        """
+        now = time.time()
+        deadline: float | None = None
+        inherited = context.get("deadline_at")
+        if isinstance(inherited, (int, float)) and not isinstance(inherited, bool):
+            deadline = float(inherited)
+        requested = _positive_seconds(context.get("timeout_seconds"))
+        if requested is not None:
+            candidate = now + requested
+            deadline = candidate if deadline is None else min(deadline, candidate)
+        return deadline if deadline is not None else now + self._default_delegation_seconds()
+
+    @staticmethod
+    def _remaining_limits(deadline_at: float) -> dict[str, float] | None:
+        """Task resource limits carrying this delegation's remaining budget."""
+        remaining = deadline_at - time.time()
+        return {"timeout_seconds": remaining} if remaining > 0 else None
 
     async def _on_message(self, event: Any) -> None:
         payload = dict(getattr(event, "payload", event) or {})
@@ -595,6 +727,12 @@ class AgentEngine:
         depth = max(0, depth)
         if depth >= self.max_depth:
             raise AgentLimitError(f"maximum agent depth {self.max_depth} exceeded at depth {depth}")
+        # One absolute deadline for the whole delegation. A nested delegation
+        # inherits its parent's deadline (see _make_delegator) and may only
+        # shorten it, never extend it.
+        deadline_at = self._delegation_deadline(outer_context)
+        if deadline_at <= time.time():
+            raise AgentError("delegation deadline exceeded")
         correlation_id = str(outer_context.get("correlation_id") or new_id("orch"))
         shared = self._shared.setdefault(correlation_id, {
             "correlation_id": correlation_id, "results": {}, "messages": [], "artifacts": {},
@@ -651,8 +789,14 @@ class AgentEngine:
             metadata={
                 "correlation_id": correlation_id, "depth": depth, "shared_state": shared,
                 "parallel": parallel, "agent_ids": sorted({r.agent_id or "" for r in request_list}),
+                # Lineage: a nested delegation records the task/agent that
+                # called it, so the task graph is traceable across levels.
+                "parent_task_id": str(outer_context.get("parent_task_id") or "") or None,
+                "parent_agent_id": str(outer_context.get("parent_agent_id") or "") or None,
+                "deadline_at": deadline_at,
             },
             owner_agent="orchestrator",
+            resource_limits=self._remaining_limits(deadline_at),
         )
         shared["root_task_id"] = root_task.id
 
@@ -665,6 +809,7 @@ class AgentEngine:
                     *(self._run_request(
                         request, depth=depth, correlation_id=correlation_id, shared=shared,
                         root_task_id=root_task.id, results_by_request=results_by_request, usage=usage,
+                        deadline_at=deadline_at,
                     ) for request in wave),
                     return_exceptions=True,
                 )
@@ -675,6 +820,7 @@ class AgentEngine:
                         wave_results.append(await self._run_request(
                             request, depth=depth, correlation_id=correlation_id, shared=shared,
                             root_task_id=root_task.id, results_by_request=results_by_request, usage=usage,
+                            deadline_at=deadline_at,
                         ))
                     except Exception as exc:
                         wave_results.append(self._failure(request.agent_id or "unknown", "", exc))
@@ -771,6 +917,13 @@ class AgentEngine:
             task = await self.tasks.get(task_id)
             if task is None or task.status.terminal:
                 return
+            if getattr(task, "cancellation_requested", False):
+                # Cancellation wins over finalization: never complete a task
+                # an operator stopped, and settle it now if nothing is running.
+                cancel = getattr(self.tasks, "cancel", None)
+                if callable(cancel):
+                    await cancel(task_id)
+                return
             if error is not None:
                 await self.tasks.fail(task_id, error)
             else:
@@ -815,8 +968,20 @@ class AgentEngine:
     def _failure(self, agent_id: str, task_id: str, error: Any) -> AgentResult:
         return AgentResult(agent_id=agent_id, task_id=task_id, success=False, error=str(error))
 
-    async def _create_task(self, objective: str, *, metadata: dict[str, Any], owner_agent: str | None = None, dependencies: Sequence[str] = ()) -> TaskRecord:
-        kwargs = {"metadata": metadata, "owner_agent": owner_agent, "dependencies": list(dependencies)}
+    async def _create_task(
+        self,
+        objective: str,
+        *,
+        metadata: dict[str, Any],
+        owner_agent: str | None = None,
+        dependencies: Sequence[str] = (),
+        resource_limits: Mapping[str, Any] | None = None,
+    ) -> TaskRecord:
+        kwargs: dict[str, Any] = {
+            "metadata": metadata, "owner_agent": owner_agent, "dependencies": list(dependencies),
+        }
+        if resource_limits:
+            kwargs["resource_limits"] = dict(resource_limits)
         try:
             return await self.tasks.create(objective, **kwargs)
         except TypeError:
@@ -873,7 +1038,11 @@ class AgentEngine:
         root_task_id: str,
         results_by_request: dict[str, AgentResult],
         usage: dict[str, int],
+        deadline_at: float,
     ) -> AgentResult:
+        remaining = deadline_at - time.time()
+        if remaining <= 0:
+            raise AgentError("delegation deadline exceeded")
         agent_id = request.agent_id or "general"
         spec = await self.registry.get(agent_id)
         if spec is None or not spec.enabled:
@@ -892,10 +1061,11 @@ class AgentEngine:
             metadata={
                 "correlation_id": correlation_id, "depth": depth, "parent_task_id": root_task_id,
                 "agent_id": spec.id, "dependencies": request.dependencies, "shared_state": shared,
-                "label": request.label,
+                "label": request.label, "deadline_at": deadline_at,
             },
             owner_agent=spec.id,
             dependencies=request.dependencies,
+            resource_limits=self._remaining_limits(deadline_at),
         )
         run_id = await self.registry.start_run(
             spec.id, task_id=task.id,
@@ -925,6 +1095,7 @@ class AgentEngine:
                 # Delegations above this agent: 0 at the top level, 1 for its
                 # child. Tool calls made by this agent carry the same value.
                 "depth": depth,
+                "deadline_at": deadline_at,
                 "shared_state": shared,
                 "task_id": actual_task_id,
                 "parent_task_id": root_task_id,
@@ -1082,7 +1253,21 @@ class AgentEngine:
             # engine refused to complete the task (e.g. success with no
             # evidence). Reflect that refusal so the result and the task row
             # never disagree about whether the work actually completed.
-            if getattr(task_record, "status", None) is TaskStatus.FAILED and result.success:
+            cancelled = (
+                getattr(task_record, "status", None) is TaskStatus.CANCELLED
+                or bool(getattr(task_record, "cancellation_requested", False))
+            )
+            if cancelled:
+                # A stopped task is not a success, even if its worker managed
+                # to return before observing the stop. Its evidence must never
+                # be counted as completion evidence by the parent.
+                result = result.model_copy(deep=True)
+                result.success = False
+                result.error = (
+                    f"task cancelled: {result.error}" if result.error else "task cancelled"
+                )
+                result.metadata = {**(getattr(result, "metadata", {}) or {}), "cancelled": True}
+            elif getattr(task_record, "status", None) is TaskStatus.FAILED and result.success:
                 result = result.model_copy(deep=True)
                 result.success = False
                 result.error = result.error or (
@@ -1500,9 +1685,27 @@ def _make_sender(engine: AgentEngine, agent_id: str, task_id: str, correlation_i
 
 
 def _make_delegator(engine: AgentEngine, context: dict[str, Any]) -> Callable[..., Any]:
+    # Capture lineage and the deadline now: the child handler receives this
+    # context as a plain dict and must not be able to widen its own grant by
+    # mutating it before delegating.
+    parent_task_id = context.get("task_id")
+    parent_agent_id = context.get("agent_id")
+    try:
+        parent_depth = max(0, int(context.get("depth", 0) or 0))
+    except (TypeError, ValueError):
+        parent_depth = 0
+    deadline_at = context.get("deadline_at")
+    correlation_id = context.get("correlation_id")
+
     async def delegate(objective: Any, **kwargs: Any) -> Any:
         nested = dict(context)
-        nested["depth"] = int(context.get("depth", 0)) + 1
-        nested["correlation_id"] = context.get("correlation_id")
+        nested["depth"] = parent_depth + 1
+        nested["correlation_id"] = correlation_id
+        nested["parent_task_id"] = parent_task_id
+        nested["parent_agent_id"] = parent_agent_id
+        if isinstance(deadline_at, (int, float)) and not isinstance(deadline_at, bool):
+            nested["deadline_at"] = float(deadline_at)
+        else:
+            nested.pop("deadline_at", None)
         return await engine.delegate(objective, context=nested, **kwargs)
     return delegate
