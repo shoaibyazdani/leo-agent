@@ -100,8 +100,3 @@ uploads the backend/smoke logs as an artifact. It is path-filtered (packaging,
 renderer, `pyproject.toml`, `uv.lock`, the workflow) and runs on PRs to main
 plus pushes to main, so a head is built once, not twice. macOS x64 is proven
 locally on the owner's Intel Mac.
-
-Known dependency: the renderer build on Windows currently needs the `.cmd`-shim
-fix from #328 (renderer lane) - until it merges, the `windows-x64` job fails in
-"Build renderer" before reaching the backend build. Everything after that step
-is unchanged.
