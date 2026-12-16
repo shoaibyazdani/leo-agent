@@ -40,6 +40,8 @@ integrity before publishing the new file. Existing destinations are refused.
 The live database stays in place. For multi-file backups containing a WAL,
 follow the archive's recovery instructions and preserve the matching filenames.
 Verify the recovered data in isolation before planning a service cutover.
+To rehearse the whole path offline on synthetic data, run the
+[clean-host restore drill](RECOVERY_DRILL.md) (`scripts/rehearse_restore.py`).
 
 ## Disk and CPU
 
