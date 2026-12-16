@@ -199,6 +199,7 @@ def main() -> int:
         stdin=subprocess.DEVNULL,
         start_new_session=(os.name != "nt"),
     )
+    ok = False
     try:
         wait_for_health(base, proc, log_path, args.timeout)
         check_renderer(base, token)
@@ -218,7 +219,7 @@ def main() -> int:
 
         check_chat(base, token)
         log("PASS: frozen backend serves /health, /desktop, SQLite and a mock chat turn")
-        shutil.rmtree(work, ignore_errors=True)
+        ok = True
         return 0
     except Exception as exc:  # noqa: BLE001 - report, never mask the log
         print(f"[smoke] FAIL: {exc}", file=sys.stderr, flush=True)
@@ -226,7 +227,6 @@ def main() -> int:
         print(f"[smoke] work dir kept for inspection: {work}", file=sys.stderr, flush=True)
         return 1
     finally:
-        log_file.close()
         if proc.poll() is None:
             if os.name == "nt":
                 proc.terminate()
@@ -242,6 +242,11 @@ def main() -> int:
             except subprocess.TimeoutExpired:
                 proc.kill()
                 proc.wait(timeout=10)
+        # Close the log handle and reap the child before deleting the tree:
+        # Windows refuses to remove files that are still open.
+        log_file.close()
+        if ok:
+            shutil.rmtree(work, ignore_errors=True)
 
 
 if __name__ == "__main__":

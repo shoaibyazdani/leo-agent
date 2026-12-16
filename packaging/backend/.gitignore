@@ -1,3 +1,5 @@
 .venv/
 .build/
+.notices/
+.smoke/
 __pycache__/

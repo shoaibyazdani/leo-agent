@@ -46,16 +46,36 @@ def _run(cmd: list[str], cwd: Path | None = None) -> None:
     subprocess.run(cmd, cwd=cwd, check=True)
 
 
-def build_renderer() -> None:
+def _npm_command() -> list[str]:
+    """Resolve npm to something subprocess can actually execute.
+
+    On Windows ``shutil.which("npm")`` returns ``npm.cmd``, a batch shim that
+    CreateProcess cannot run without a shell (same class of bug as #326). Run
+    npm's JS entry point with Node instead.
+    """
     npm = shutil.which("npm")
     if npm is None:
         raise SystemExit("npm not found on PATH; install Node.js to build the renderer")
-    _run([npm, "ci"], cwd=RENDERER_DIR)
-    _run([npm, "run", "build"], cwd=RENDERER_DIR)
+    if sys.platform == "win32":
+        node = shutil.which("node")
+        npm_cli = Path(npm).parent / "node_modules" / "npm" / "bin" / "npm-cli.js"
+        if node and npm_cli.is_file():
+            return [node, str(npm_cli)]
+    return [npm]
+
+
+def build_renderer() -> None:
+    npm = _npm_command()
+    _run(npm + ["ci"], cwd=RENDERER_DIR)
+    _run(npm + ["run", "build"], cwd=RENDERER_DIR)
 
 
 def check_renderer() -> None:
-    missing = [str(path.relative_to(ROOT)) for path in REQUIRED_RENDERER_FILES if not path.is_file()]
+    missing = [
+        str(path.relative_to(ROOT))
+        for path in REQUIRED_RENDERER_FILES
+        if not path.is_file() or path.stat().st_size == 0
+    ]
     if missing:
         raise SystemExit(
             "renderer build missing: " + ", ".join(missing) + "\n"
@@ -85,10 +105,14 @@ def summarize(bundle_dir: Path) -> None:
         internal / "leo" / "interfaces" / "desktop" / "index.html",
         internal / "leo" / "interfaces" / "desktop" / "assets" / "app" / "main.js",
         internal / "leo" / "interfaces" / "desktop" / "assets" / "app" / "styles.css",
+        internal / "THIRD_PARTY_NOTICES.generated.txt",
+        internal / "THIRD_PARTY_NOTICES.md",
+        internal / "LICENSE",
     ):
         if not required.is_file():
             raise SystemExit(f"payload missing from bundle: {required.relative_to(bundle_dir)}")
     print("payload: renderer index.html + assets/app/main.js + styles.css present")
+    print("payload: LICENSE, NOTICE, THIRD_PARTY_NOTICES(.md + generated) present")
 
 
 def main() -> int:

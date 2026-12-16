@@ -15,6 +15,7 @@ Output (one-folder), per platform:
 """
 
 from importlib.util import find_spec
+import sys
 from pathlib import Path
 
 from PyInstaller.utils.hooks import collect_all, collect_data_files, collect_submodules
@@ -22,6 +23,10 @@ from PyInstaller.utils.hooks import collect_all, collect_data_files, collect_sub
 # ``SPECPATH`` is injected by PyInstaller: the directory holding this spec.
 spec_dir = Path(SPECPATH)
 entry = spec_dir / "leo_backend_entry.py"
+
+# The notices generator lives beside this spec, not in the leo package.
+sys.path.insert(0, str(spec_dir))
+from leo_backend_notices import write_notices  # noqa: E402
 
 # Every non-Python file shipped inside the ``leo`` package: the dashboard
 # static files, the desktop renderer (index.html + built assets/app/main.js and
@@ -36,6 +41,18 @@ datas = collect_data_files(
         "**/__pycache__",
     ],
 )
+
+# Licence material travels with the binary: LEO's own notices plus the
+# generated inventory of every bundled third-party distribution.
+repo_root = spec_dir.parents[1]
+for notice_name in ("LICENSE", "NOTICE", "THIRD_PARTY_NOTICES.md"):
+    notice = repo_root / notice_name
+    if notice.is_file():
+        datas.append((str(notice), "."))
+generated_notices = write_notices(
+    spec_dir / ".notices" / "THIRD_PARTY_NOTICES.generated.txt"
+)
+datas.append((str(generated_notices), "."))
 
 hiddenimports = [
     # uvicorn resolves these dynamically; the import string in `serve` is
