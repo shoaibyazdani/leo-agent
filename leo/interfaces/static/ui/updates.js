@@ -1,4 +1,6 @@
 // Shared by the dashboard and Electron. Only a human click can start an install.
+const RELEASE_URL = 'https://github.com/shoaibyazdani/leo-agent/releases/latest';
+
 class LeoUpdates extends HTMLElement {
   constructor() {
     super();
@@ -92,12 +94,60 @@ class LeoUpdates extends HTMLElement {
     }
   }
 
+  // The Electron shell reports the installed desktop version; a plain
+  // browser has no shell, so the backend version is the fallback.
+  async installedVersion() {
+    const bridge = window.leo;
+    if (bridge && typeof bridge.invoke === 'function') {
+      try {
+        const shell = await bridge.invoke('leo:api-status');
+        if (shell && shell.shellVersion) return shell.shellVersion;
+      } catch { /* fall through to /health */ }
+    }
+    try {
+      const response = await fetch('/health');
+      if (response.ok) {
+        const health = await response.json();
+        if (health && health.version) return health.version;
+      }
+    } catch { /* version is supplementary */ }
+    return null;
+  }
+
+  // A packaged desktop install is frozen or unknown to the installer
+  // detector AND runs inside the Electron shell. Git checkouts keep the
+  // checkout update flow even in the desktop app.
+  isPackagedDesktop(data) {
+    const bridge = window.leo;
+    const inShell = Boolean(bridge && typeof bridge.invoke === 'function');
+    return inShell && (data.install_kind === 'standalone' || data.install_kind === 'unknown');
+  }
+
+  openRelease() {
+    window.open(RELEASE_URL, '_blank', 'noopener');
+  }
+
+  async showPackagedInstall() {
+    const version = await this.installedVersion();
+    this.show(
+      `Installed version: ${version || 'unavailable'}.\n\n`
+      + 'LEO Desktop is updated by installing a new official release. '
+      + 'Download the latest release and run its installer; your data stays in place.\n\n'
+      + 'Automatic updates and staged rollout are not available yet.',
+      [['Download latest release', () => this.openRelease()]],
+    );
+  }
+
   check(manual) {
     return this.run('Checking for updates…', async () => {
       const data = await this.request('/updates/check' + (manual ? '?manual=true' : ''));
       this.badge(data.available);
       if (!manual && !this.dialog.open) {
         this.footer.replaceChildren();
+        return;
+      }
+      if (this.isPackagedDesktop(data)) {
+        await this.showPackagedInstall();
         return;
       }
       const actions = [['Last update', () => this.status()], ['Check again', () => this.check(true)]];

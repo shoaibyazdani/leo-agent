@@ -142,7 +142,7 @@ def test_standalone_app_directory_is_not_self_updating(tmp_path, marker):
     assert source.kind == "standalone"
     assert source.root == root.resolve()
     assert source.can_self_update is False
-    assert source.update_hint == "re-run the installer from the checkout"
+    assert source.update_hint == "install a new official LEO release: https://github.com/shoaibyazdani/leo-agent/releases/latest"
     assert marker in source.detail
 
 

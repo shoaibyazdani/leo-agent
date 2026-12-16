@@ -16,7 +16,7 @@ exact update instruction. Its hints are:
 | pip / venv | package under `site-packages` or `dist-packages` | `python -m pip install -U leo-agent-os` | no |
 | uv tool | package under `~/.local/share/uv/tools/<name>` (or `UV_TOOL_DIR`) | `uv tool upgrade leo-agent-os` | no |
 | Homebrew | package under a Homebrew prefix `Cellar`/`opt` | `brew upgrade leo` | no |
-| standalone | frozen bundle, or an app dir with `pyproject.toml` / `.venv` | re-run the installer from the checkout | no |
+| standalone | frozen bundle, or an app dir with `pyproject.toml` / `.venv` | install a new official LEO release from the [releases page](https://github.com/shoaibyazdani/leo-agent/releases/latest) | no |
 | unknown | none of the above | `install.sh` / `install.ps1` reinstall | no |
 
 Only a git checkout is self-updating: the running process may rewrite that
@@ -42,7 +42,26 @@ LEO rechecks the commit before installation. **Last update** shows the latest
 receipt, including verification or rollback. The desktop app can restart its
 own backend. Externally managed services may need a manual restart.
 A checkout with an existing desktop build needs npm to rebuild changed renderer
-sources. Packaged Electron binaries use their own distribution channel.
+sources.
+
+### Packaged desktop app
+
+A packaged LEO Desktop install (frozen backend running inside the Electron
+shell) does not update itself from git. Its Updates dialog shows the installed
+version - the Electron shell version when the shell reports it, otherwise the
+backend `/health` version - and explains that LEO Desktop is updated by
+installing a new official release. A **Download latest release** action opens
+https://github.com/shoaibyazdani/leo-agent/releases/latest in the system
+browser. No git **Install update** action is offered.
+
+To update, download the latest official installer for your platform, quit LEO
+Desktop, and run the installer. Your data under `LEO_HOME` is kept in place.
+The current channel is replacement by the official signed installer;
+auto-update manifests, in-app download/verification and staged rollout are
+future work.
+
+A git checkout keeps the checkout flow above even when it runs inside the
+desktop app.
 
 In the TUI, Telegram and other connected slash-command channels, send
 `/update` to check, `/update apply` to install and `/update status` to

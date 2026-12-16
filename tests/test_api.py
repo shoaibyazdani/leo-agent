@@ -2108,6 +2108,7 @@ async def test_update_controls_use_approved_commit_and_respect_auto_check(
         assert (await client.post("/updates/check", headers={"Origin": "https://other.example"})).status_code == 403
         report = (await client.post("/updates/check?manual=true")).json()
         assert report["available"] and report["target"] == git("rev-parse", "HEAD")
+        assert report["install_kind"] == "git"
         assert (await client.post("/updates/check")).json() == report
         for channel, surface in [("cli", "cli"), ("telegram", "chat"), ("discord", "chat")]:
             checked = await offline_app.commands.dispatch(

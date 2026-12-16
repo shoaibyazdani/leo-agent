@@ -35,7 +35,7 @@ UPDATE_HINTS: dict[InstallKind, str] = {
     "pip": f"python -m pip install -U {DISTRIBUTION_NAME}",
     "uv-tool": f"uv tool upgrade {DISTRIBUTION_NAME}",
     "brew": "brew upgrade leo",
-    "standalone": "re-run the installer from the checkout",
+    "standalone": "install a new official LEO release: https://github.com/shoaibyazdani/leo-agent/releases/latest",
     "unknown": "reinstall LEO with install.sh or install.ps1",
 }
 
