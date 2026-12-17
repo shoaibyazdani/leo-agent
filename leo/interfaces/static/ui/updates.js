@@ -73,9 +73,13 @@ class LeoUpdates extends HTMLElement {
     }
   }
 
-  badge(available) {
+  badge(available, { browser = false } = {}) {
     this.trigger.classList.toggle('available', available);
-    this.trigger.textContent = available ? 'Update available' : 'Updates';
+    this.trigger.textContent = available ? (browser ? 'Update ready' : 'Update available') : 'Updates';
+  }
+
+  isBrowserGit(data) {
+    return data.install_kind === 'git' && typeof window.leo?.invoke !== 'function';
   }
 
   async run(message, operation) {
@@ -141,7 +145,8 @@ class LeoUpdates extends HTMLElement {
   check(manual) {
     return this.run('Checking for updates…', async () => {
       const data = await this.request('/updates/check' + (manual ? '?manual=true' : ''));
-      this.badge(data.available);
+      const browser = this.isBrowserGit(data);
+      this.badge(data.available, { browser });
       if (!manual && !this.dialog.open) {
         this.footer.replaceChildren();
         return;
@@ -151,13 +156,19 @@ class LeoUpdates extends HTMLElement {
         return;
       }
       const actions = [['Last update', () => this.status()], ['Check again', () => this.check(true)]];
-      if (data.available) actions.push(['Install update', () => this.apply(data.target)]);
       const details = data.message || 'Update information unavailable.';
+      if (browser && data.available) {
+        actions.push(['Restart to update', () => this.apply(data.target)]);
+        this.show(details + '\n\nThe update is ready on the LEO host. Nothing is installed until you continue. Save your work first; restarting the service can interrupt active chats.', actions);
+        return;
+      }
+      if (data.available) actions.push(['Install update', () => this.apply(data.target)]);
       this.show(data.available ? details + '\n\nSave your work first. Restarting can interrupt active chats.' : details, actions);
     });
   }
 
   apply(target, approvalId) {
+    const browser = typeof window.leo?.invoke !== 'function';
     return this.run('Installing update…', async () => {
       if (approvalId) {
         await this.request('/approvals/' + encodeURIComponent(approvalId) + '/resolve', {
@@ -168,7 +179,10 @@ class LeoUpdates extends HTMLElement {
       const result = await this.request('/updates/apply', { target, approval_id: approvalId });
       if (result.approval_id) {
         this.awaitingDecision = true;
-        this.show('Approval required for slash.update\nInstall commit ' + target + ' and restart LEO?', [
+        const confirmation = browser
+          ? ' on the LEO host and restart the service if supported?'
+          : ' and restart LEO?';
+        this.show('Approval required for slash.update\nInstall commit ' + target + confirmation, [
           ['Deny', () => this.deny(result.approval_id)],
           ['Approve and install', () => this.apply(target, result.approval_id)],
         ]);
@@ -187,7 +201,7 @@ class LeoUpdates extends HTMLElement {
       this.show(message, actions);
       if (result.restarted) {
         this.trigger.textContent = 'Restarting…';
-        await this.watchRestart(result.receipt_id);
+        await this.watchRestart(result.receipt_id, { browser });
       }
     });
   }
@@ -209,15 +223,24 @@ class LeoUpdates extends HTMLElement {
     });
   }
 
-  async watchRestart(id) {
+  async watchRestart(id, { browser = false } = {}) {
+    if (!id) {
+      this.trigger.textContent = 'Review update';
+      this.show('The restart did not return a verification receipt.', [['Last update', () => this.status()]]);
+      return;
+    }
     for (let attempt = 0; attempt < 45; attempt++) {
       await new Promise((resolve) => setTimeout(resolve, 2000));
       let receipt;
       try { receipt = await this.request('/updates/status'); }
       catch { continue; }
       if (receipt.id !== id || receipt.outcome === 'running') continue;
-      this.trigger.textContent = receipt.verified && !receipt.rolled_back ? 'Updated' : 'Review update';
-      this.show(receipt.message, [['Reload', () => location.reload()]]);
+      const verified = receipt.outcome === 'success' && receipt.verified === true && !receipt.rolled_back;
+      this.trigger.textContent = verified ? 'Updated' : 'Review update';
+      const actions = !browser || verified
+        ? [[browser ? 'Reload updated page' : 'Reload', () => location.reload()]]
+        : [['Last update', () => this.status()]];
+      this.show(receipt.message, actions);
       return;
     }
     this.trigger.textContent = 'Review update';
