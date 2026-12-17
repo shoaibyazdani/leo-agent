@@ -430,6 +430,53 @@ async def test_empty_tool_scope_is_denied_by_default(scoped_engine):
     assert denied.decision == "out_of_scope"
 
 
+async def test_unattended_scope_offers_the_read_only_network_tools(scoped_engine):
+    """A scheduled run may fetch URLs (the executor allows it), so its scope must too.
+
+    Regression: the unattended prompt told the pinned ``general`` agent to use
+    ``http_get`` for RSS feeds, its declared scope never contained that tool,
+    and every such task failed with "worker returned without evidence-backed
+    completion".
+    """
+    env = scoped_engine
+    general = await env.registry.get("general")
+    interactive = {spec.name for spec in env.engine._scoped_tools(general).specs()}
+    unattended = env.engine._scoped_tools(general, unattended=True)
+    assert "http_get" not in interactive
+    assert "http_get" in {spec.name for spec in unattended.specs()}
+    assert {"http_get", "http_json", "http_json_paths"} <= set(unattended.allow)
+
+    narrowed = env.engine._scoped_tools(general, ["filesystem"], unattended=True)
+    assert "http_get" not in {spec.name for spec in narrowed.specs()}
+
+
+async def test_model_worker_offers_http_get_only_when_unattended(scoped_engine):
+    from leo.contracts import ModelResponse
+
+    captured: list = []
+
+    class FakeRouter:
+        providers: dict = {}
+
+        async def complete(self, request):
+            captured.append(request)
+            return ModelResponse(content="done", model="m", provider="p")
+
+    env = scoped_engine
+    env.engine.router = FakeRouter()
+    general = await env.registry.get("general")
+    await env.engine._model_worker(
+        general,
+        AgentRequest(objective="fetch the feeds"),
+        {"unattended": "scheduled"},
+    )
+    advertised = {tool["name"] for tool in captured[0].tools}
+    assert "http_get" in advertised
+
+    await env.engine._model_worker(general, AgentRequest(objective="fetch the feeds"), {})
+    assert "http_get" not in {tool["name"] for tool in captured[1].tools}
+
+
 async def test_model_worker_advertises_only_scoped_tools(scoped_engine):
     import json as _json
 

@@ -422,6 +422,11 @@ _KEYWORD_AGENTS: tuple[tuple[tuple[str, ...], str], ...] = (
 
 
 _UNSET_ENABLED_TOOLSETS = object()
+# Read-only HTTP fetches the unattended executor already allows (see
+# ``leo.tools.executor._UNATTENDED_ALLOWED_TOOLS``): an unattended turn may use
+# them, so its agent scope must offer them. Kept as names, not a category, so a
+# future tool added to the executor's allowlist is a deliberate addition here.
+_UNATTENDED_READ_TOOLS = frozenset({"http_get", "http_json", "http_json_paths"})
 
 
 class ScopedTools:
@@ -1085,6 +1090,7 @@ class AgentEngine:
                     "enabled_toolsets", _UNSET_ENABLED_TOOLSETS
                 ),
                 depth=depth,
+                unattended=bool(str(request.context.get("unattended") or "").strip()),
             )
             handler_context: dict[str, Any] = {
                 **{
@@ -1290,17 +1296,25 @@ class AgentEngine:
         enabled_toolsets: Any = _UNSET_ENABLED_TOOLSETS,
         *,
         depth: int = 0,
+        unattended: bool = False,
     ) -> ScopedTools | None:
         """The agent's tool view: its declared permissions, deny-by-default.
 
         ``enabled_toolsets`` can only narrow the declared scope, never widen it.
         Absent means inherit; an explicit empty list means no tools at all.
+
+        An unattended run adds the read-only HTTP fetches the executor already
+        allows with no operator present. Without them a scheduled job pinned to
+        ``general`` is told in its prompt to use ``http_get`` and has no such
+        tool, so it answers "cannot fetch" with no evidence and the task fails.
         """
         if self.tools is None:
             return None
         allow = frozenset(
             str(entry).strip() for entry in (spec.tool_permissions or []) if str(entry).strip()
         )
+        if unattended:
+            allow = allow | _UNATTENDED_READ_TOOLS
         if enabled_toolsets is not _UNSET_ENABLED_TOOLSETS:
             requested = frozenset(
                 str(entry).strip()
@@ -1385,7 +1399,8 @@ class AgentEngine:
             preferred = [pinned_provider, *[name for name in preferred if name != pinned_provider]]
         pinned_model = str(context.get("pinned_model") or "").strip() or None
         scoped = self._scoped_tools(
-            spec, context.get("enabled_toolsets", _UNSET_ENABLED_TOOLSETS)
+            spec, context.get("enabled_toolsets", _UNSET_ENABLED_TOOLSETS),
+            unattended=bool(str(context.get("unattended") or "").strip()),
         )
         # Advertise exactly the agent's declared tool scope; an agent whose
         # permissions reference no registered tool gets no tools at all.
