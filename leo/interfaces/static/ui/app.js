@@ -108,7 +108,7 @@
   }
   function toast(message, kind = 'info', action) {
     const el = document.createElement('div');
-    el.className = `toast toast--${kind}`;
+    el.className = `toast glass toast--${kind}`;
     el.innerHTML = `${ico(kind === 'danger' ? 'alert' : kind === 'success' ? 'check' : 'bolt', 'icon icon--sm')}<span class="toast__text">${esc(message)}</span><button class="toast__close" aria-label="Dismiss message">${ico('x', 'icon icon--sm')}</button>`;
     const dismiss = () => el.remove();
     el.querySelector('.toast__close').addEventListener('click', dismiss);
@@ -1264,6 +1264,19 @@
     script.dataset.leoWave1 = '1';
     document.head.appendChild(script);
   }
+
+  // Source-only installs still have the glass materials but may lack the
+  // compiled React renderer. Never send those users to an empty shell.
+  async function offerGlassView() {
+    const link = $('glass-view');
+    if (!link || window.leo) return;
+    try {
+      const responses = await Promise.all(['main.js', 'styles.css'].map(name =>
+        fetch('/desktop/assets/app/' + name, { method: 'HEAD' })));
+      if (responses.every(r => r.ok)) link.hidden = false;
+    } catch { /* Optional renderer; the dashboard remains fully usable. */ }
+  }
+  void offerGlassView();
 
   // ---- boot -------------------------------------------------------------
   if (state.compact) $('app').classList.add('app--compact');
