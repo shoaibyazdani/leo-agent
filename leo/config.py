@@ -729,7 +729,7 @@ class AgentRuntimeConfig(BaseModel):
     # A specialist needs more room than the old global 12 for research work
     # (read, search, cross-check, answer). Bounded so a loop still cannot run
     # forever.
-    max_tool_rounds: int = Field(default=20, ge=1, le=80)
+    max_tool_rounds: int = Field(default=40, ge=1, le=80)
     # Freshness window for the live agent-activity panel: a transcript with no
     # final report counts as "recent" while its mtime is inside this window,
     # and a still-running agent run is treated as live only if it started
