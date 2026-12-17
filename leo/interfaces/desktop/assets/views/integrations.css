@@ -136,14 +136,11 @@
 }
 
 .integrations__sheet {
-  position: fixed;
-  inset: 0;
-  margin: auto;
+  /* .sheet owns the fixed viewport centering (top/left 50% + translate, and
+     the pop animation's matching transform). Overriding inset/margin here
+     would stack a second centering method on top of the translate and throw
+     the sheet off-screen; only the width and internal layout differ. */
   width: min(520px, calc(100vw - 48px));
-  height: fit-content;
-  max-height: calc(100vh - 96px);
-  overflow: auto;
-  z-index: 71;
   display: flex;
   flex-direction: column;
   gap: var(--l-space-4);

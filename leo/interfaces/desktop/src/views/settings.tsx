@@ -66,7 +66,8 @@ type ShellApiStatus = {
 /** "pending_approvals" -> "Pending approvals". */
 export function humanize(key: unknown): string {
   return String(key ?? '')
-    .replace(/[._-]+/g, ' ')
+    .replace(/[_-]+/g, ' ')
+    .replace(/\.(?!\d)/g, ' ')
     .trim()
     .replace(/^\w/, (c) => c.toUpperCase());
 }

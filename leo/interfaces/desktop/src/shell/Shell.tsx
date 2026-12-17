@@ -56,11 +56,19 @@ function writeStored(key: string, value: string) {
   }
 }
 
-/** "system" removes the attribute so CSS follows prefers-color-scheme. */
+const DARK_QUERY = '(prefers-color-scheme: dark)';
+
+/** Resolve the stored preference to the concrete theme. */
+function resolveTheme(theme: Theme): 'light' | 'dark' {
+  if (theme === 'light' || theme === 'dark') return theme;
+  return globalThis.matchMedia?.(DARK_QUERY).matches ? 'dark' : 'light';
+}
+
+/** Always publish an explicit data-theme: both the design tokens and
+ *  Tailwind's dark: utilities follow this attribute. "system" is resolved
+ *  against the OS preference and kept in sync when it changes. */
 function applyTheme(theme: Theme) {
-  const html = document.documentElement;
-  if (theme === 'system') html.removeAttribute('data-theme');
-  else html.setAttribute('data-theme', theme);
+  document.documentElement.setAttribute('data-theme', resolveTheme(theme));
 }
 
 function detectPlatform(): string {
@@ -145,6 +153,12 @@ export function Shell() {
   useEffect(() => {
     applyTheme(theme);
     writeStored(THEME_KEY, theme);
+    if (theme !== 'system') return undefined;
+    const media = globalThis.matchMedia?.(DARK_QUERY);
+    if (!media) return undefined;
+    const onChange = () => applyTheme('system');
+    media.addEventListener('change', onChange);
+    return () => media.removeEventListener('change', onChange);
   }, [theme]);
 
   useEffect(() => {

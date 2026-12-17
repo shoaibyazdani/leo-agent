@@ -43,6 +43,7 @@ body {
   color: var(--color-selection-text);
 }
 
+@layer base {
 /* ---- Typography defaults ---- */
 h1,
 h2,
@@ -139,6 +140,8 @@ textarea,
 select {
   font: inherit;
   color: inherit;
+}
+
 }
 
 /* ---- Focus ---- */

@@ -130,9 +130,10 @@ export default function ModelsView() {
               <p className="models-default__current">
                 <span className="badge badge--success">default</span>
                 <span className="models-default__name">{defaultProvider}</span>
-                {providers.find((p) => p.name === defaultProvider)?.model && (
-                  <span className="muted">{providers.find((p) => p.name === defaultProvider)?.model}</span>
-                )}
+                {(() => {
+                  const model = providers.find((p) => p.name === defaultProvider)?.model;
+                  return model && model !== defaultProvider ? <span className="muted">{model}</span> : null;
+                })()}
               </p>
             )}
             {!providers.length ? (
@@ -141,11 +142,13 @@ export default function ModelsView() {
               <ul className="models-providers">
                 {providers.map((provider) => {
                   const isDefault = provider.name === defaultProvider;
+                  const label = provider.provider?.startsWith('ChatGPT · ') ? provider.provider : provider.name;
+                  const detail = provider.model && provider.model !== label ? provider.model : '';
                   return (
                     <li key={provider.name} className="models-provider">
                       <div className="models-provider__label">
-                        <span className="models-provider__name">{provider.provider?.startsWith('ChatGPT · ') ? provider.provider : provider.name}</span>
-                        {provider.model && <span className="muted">{provider.model}</span>}
+                        <span className="models-provider__name">{label}</span>
+                        {detail && <span className="muted">{detail}</span>}
                       </div>
                       <button
                         type="button"
