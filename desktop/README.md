@@ -19,7 +19,10 @@ In an installed app the shell starts the bundled backend
 (`<resources>/backend/leo-backend/leo-backend[.exe]`) on `127.0.0.1` with a
 random per-launch bearer token and loads the UI only after `/health` identifies
 the LEO backend and an authenticated route accepts that token. If the preferred
-port is taken, another free loopback port is used. A pid file lets the next
+port is taken, another free loopback port is used. Readiness waits while the
+backend process is alive (up to two minutes, with backoff) because the first
+launch can be slow while the OS scans the app; it fails early only when the
+child exits or another service answers on the port. A pid file lets the next
 launch reclaim a backend left behind by a crash; quitting signals the process
 tree and verifies it is gone.
 

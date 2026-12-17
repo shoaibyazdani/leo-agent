@@ -66,6 +66,14 @@ function delay(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+// Readiness wait: the managed child may legitimately take minutes on a cold
+// first launch (unsigned payload scan, dyld, antivirus). Keep waiting while it
+// is alive, with exponential backoff, up to a bounded total.
+const DEFAULT_READINESS_TIMEOUT_MS = 120000;
+const DEFAULT_POLL_INTERVAL_MS = 250;
+const DEFAULT_MAX_POLL_INTERVAL_MS = 2000;
+const READINESS_BACKOFF_FACTOR = 2;
+
 /**
  * @param {{
  *   commandFactory: (ctx: {port: number, token: string, leoHome: string}) => {command: string, args: string[], cwd?: string, env?: Record<string,string>},
@@ -82,6 +90,8 @@ function delay(ms) {
  *   now?: () => Date,
  *   readinessTimeoutMs?: number,
  *   pollIntervalMs?: number,
+ *   maxPollIntervalMs?: number,
+ *   backoffFactor?: number,
  *   probeTimeoutMs?: number,
  *   maxAttempts?: number,
  *   stopTimeoutMs?: number,
@@ -105,8 +115,10 @@ function createManagedBackend(options) {
     log = () => {},
     delayFn = delay,
     now = () => new Date(),
-    readinessTimeoutMs = 30000,
-    pollIntervalMs = 250,
+    readinessTimeoutMs = DEFAULT_READINESS_TIMEOUT_MS,
+    pollIntervalMs = DEFAULT_POLL_INTERVAL_MS,
+    maxPollIntervalMs = DEFAULT_MAX_POLL_INTERVAL_MS,
+    backoffFactor = READINESS_BACKOFF_FACTOR,
     probeTimeoutMs = 1500,
     maxAttempts = 3,
     stopTimeoutMs = 5000,
@@ -147,10 +159,14 @@ function createManagedBackend(options) {
     });
   }
 
+  // Waits while the child is alive; returns early on readiness, child exit or
+  // a foreign service on the port. Backoff keeps a cold start cheap to poll.
   async function waitForReadiness(originValue, exitState) {
-    const maxPolls = Math.max(1, Math.ceil(readinessTimeoutMs / Math.max(1, pollIntervalMs)));
     let last = { ready: false, mode: 'offline', reason: 'backend has not been probed' };
-    for (let poll = 0; poll < maxPolls; poll += 1) {
+    let elapsed = 0;
+    let interval = Math.max(1, pollIntervalMs);
+    let nextLogAt = 10000;
+    while (elapsed < readinessTimeoutMs) {
       if (stopping) return { ...last, aborted: true, reason: 'startup cancelled' };
       if (exitState.value) {
         return {
@@ -165,13 +181,24 @@ function createManagedBackend(options) {
         last = { ready: false, mode: 'offline', reason: err && err.message ? err.message : 'readiness probe failed' };
       }
       if (last.ready) return last;
-      await delayFn(pollIntervalMs);
+      if (last.identity === 'foreign') {
+        // Another service owns this port; our child cannot be the one that
+        // will answer. Retry on a new port instead of waiting for the deadline.
+        return { ...last, foreign: true, reason: last.reason || 'another service is answering on the selected port' };
+      }
+      if (elapsed >= nextLogAt) {
+        log(`backend still starting after ${Math.round(elapsed / 1000)}s (child alive)`);
+        nextLogAt += 10000;
+      }
+      await delayFn(interval);
+      elapsed += interval;
+      interval = Math.min(maxPollIntervalMs, Math.round(interval * backoffFactor));
     }
     return {
       ...last,
       childExited: Boolean(exitState.value),
       timedOut: true,
-      reason: `backend did not become ready: ${last.reason || 'timed out'}`,
+      reason: `backend did not become ready within ${Math.round(readinessTimeoutMs / 1000)}s: ${last.reason || 'timed out'}`,
     };
   }
 
@@ -295,7 +322,7 @@ function createManagedBackend(options) {
         // taken between the free-port check and bind). A live-but-unready or
         // token-rejecting backend will not fix itself by respawning, so stay
         // bounded instead of burning another full readiness timeout.
-        if (attempt < attempts && last.exited) {
+        if (attempt < attempts && (last.exited || last.foreign)) {
           log(`backend attempt ${attempt} failed (${last.reason || last.mode}); retrying on a new port`);
           continue;
         }
@@ -343,4 +370,12 @@ function createManagedBackend(options) {
   return { start, stop, restart, getState, STATES };
 }
 
-module.exports = { STATES, MANAGED_PATH_ENV, managedDataEnv, createManagedBackend };
+module.exports = {
+  STATES,
+  MANAGED_PATH_ENV,
+  managedDataEnv,
+  DEFAULT_READINESS_TIMEOUT_MS,
+  DEFAULT_POLL_INTERVAL_MS,
+  DEFAULT_MAX_POLL_INTERVAL_MS,
+  createManagedBackend,
+};

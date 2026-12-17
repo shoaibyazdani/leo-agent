@@ -13,7 +13,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { spawn } = require('node:child_process');
 
-const { createManagedBackend, managedDataEnv } = require('../lib/managed-backend');
+const { createManagedBackend, managedDataEnv, DEFAULT_READINESS_TIMEOUT_MS } = require('../lib/managed-backend');
 const { probeReadiness } = require('../lib/probe');
 const { choosePort } = require('../lib/ports');
 const { pidFilePath, readPidFile, isProcessAlive } = require('../lib/pidfile');
@@ -41,6 +41,7 @@ function makeBackend(overrides = {}) {
         '--port', String(port),
         ...(overrides.mode ? ['--mode', overrides.mode] : []),
         ...(overrides.expectedToken ? ['--expected-token', overrides.expectedToken] : []),
+        ...(overrides.readyDelayMs ? ['--ready-delay', String(overrides.readyDelayMs)] : []),
       ],
       cwd: overrides.cwd || __dirname,
     }),
@@ -53,7 +54,8 @@ function makeBackend(overrides = {}) {
     env: overrides.env ? { ...process.env, ...overrides.env } : process.env,
     preferredPort: overrides.preferredPort ?? null,
     readinessTimeoutMs: overrides.readinessTimeoutMs ?? 5000,
-    pollIntervalMs: 50,
+    pollIntervalMs: overrides.pollIntervalMs ?? 50,
+    maxPollIntervalMs: overrides.maxPollIntervalMs ?? 2000,
     probeTimeoutMs: 1000,
     maxAttempts: overrides.maxAttempts ?? 2,
     stopTimeoutMs: overrides.stopTimeoutMs ?? 3000,
@@ -89,6 +91,46 @@ test('managedDataEnv pins every persistent backend path under LEO_HOME', () => {
     LEO_PATHS_EXPORTS: path.join(home, 'exports'),
     LEO_PATHS_OUTBOUND_MEDIA: path.join(home, 'media', 'outbound'),
   });
+});
+
+test('the default readiness bound covers a cold first launch', () => {
+  assert.ok(
+    DEFAULT_READINESS_TIMEOUT_MS >= 120000,
+    `expected at least 120s, got ${DEFAULT_READINESS_TIMEOUT_MS}`,
+  );
+});
+
+test('waits for a slow first launch instead of declaring offline at 15s', { timeout: 60000 }, async (t) => {
+  const { backend, logs } = makeBackend({
+    readyDelayMs: 16000,
+    readinessTimeoutMs: DEFAULT_READINESS_TIMEOUT_MS,
+    pollIntervalMs: 250,
+    maxPollIntervalMs: 1000,
+  });
+  t.after(async () => { await backend.stop(); });
+
+  const startedAt = Date.now();
+  const result = await backend.start();
+  const elapsed = Date.now() - startedAt;
+  assert.equal(result.ok, true, result.reason);
+  assert.ok(elapsed > 15000, `waited past the old 15s bound (${elapsed}ms)`);
+  assert.match(logs.join('\n'), /backend still starting after \d+s/, 'progress logged while waiting');
+});
+
+test('a slow child that exits fails promptly, not at the readiness deadline', { timeout: 20000 }, async (t) => {
+  const { backend } = makeBackend({
+    mode: 'exit-after-delay',
+    readyDelayMs: 500,
+    readinessTimeoutMs: DEFAULT_READINESS_TIMEOUT_MS,
+    maxAttempts: 1,
+  });
+  t.after(async () => { await backend.stop(); });
+
+  const startedAt = Date.now();
+  const result = await backend.start();
+  assert.equal(result.ok, false);
+  assert.match(String(result.reason), /exited before it was ready/);
+  assert.ok(Date.now() - startedAt < 10000, 'did not wait for the 120s deadline');
 });
 
 test('starts the backend, passes LEO_HOME and a redacted token, and shuts down cleanly', async (t) => {

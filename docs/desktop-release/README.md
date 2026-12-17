@@ -48,8 +48,8 @@ node ../scripts/desktop-release/verify.mjs --platform mac --arch x64
 
 ## User data locations
 
-- Electron profile: `app.getPath('userData')` = `~/Library/Application Support/LEO Agent` (macOS),
-  `%APPDATA%\LEO Agent` (Windows).
+- Electron profile: `app.getPath('userData')` = `~/Library/Application Support/leo-desktop` (macOS),
+  `%APPDATA%\leo-desktop` (Windows) - derived from the package name `leo-desktop`, not productName.
 - LEO home (database, logs, update receipts): `LEO_HOME`, set by the shell to
   `<userData>/leo-home`. Default outside the desktop app is `~/.config/leo`.
 - Installers never write into the install tree during normal use. Uninstall
