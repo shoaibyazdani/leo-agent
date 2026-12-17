@@ -4,6 +4,8 @@
 
 **A personal AI agent you can run on your laptop or VPS.**
 
+Built and maintained by [Shoaib Yazdani](https://github.com/shoaibyazdani).
+
 Give LEO a task and approve sensitive steps right in the chat.<br>
 Work from your terminal, browser, desktop app, or phone.
 
