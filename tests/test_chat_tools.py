@@ -572,6 +572,14 @@ def test_system_prompt_keeps_a_same_chat_reply_in_the_assistant_message() -> Non
     assert "live reply can stream" in prompt
 
 
+def test_system_prompt_names_leos_creator() -> None:
+    """LEO must know who built it: Shoaib Yazdani, not the model provider."""
+    prompt = LeoApp.__new__(LeoApp)._conversation_system_prompt()
+    assert "built and is maintained by Shoaib Yazdani" in prompt
+    assert "github.com/shoaibyazdani/leo-agent" in prompt
+    assert "Never claim another creator" in prompt
+
+
 def test_system_prompt_keeps_web_search_queries_free_of_operator_data() -> None:
     prompt = LeoApp.__new__(LeoApp)._conversation_system_prompt()
     assert "WEB SEARCH PRIVACY" in prompt
