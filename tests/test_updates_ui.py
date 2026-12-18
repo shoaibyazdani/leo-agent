@@ -67,15 +67,85 @@ def test_packaged_branch_returns_before_any_checkout_action() -> None:
     assert "return;" in check[packaged_at:actions_at]
 
 
+@pytest.mark.skipif(shutil.which("node") is None, reason="node is not installed")
 def test_git_checkout_keeps_the_existing_update_flow() -> None:
-    check = block("check(manual) {", "apply(target, approvalId) {")
-    assert "['Last update', () => this.status()]" in check
-    assert "['Check again', () => this.check(true)]" in check
-    assert "if (data.available) actions.push(['Install update', () => this.apply(data.target)]);" in check
-    apply = block("apply(target, approvalId) {", "deny(id) {")
-    assert "'/updates/apply'" in apply
-    assert "'/approvals/'" in apply
-    assert "window.leo.invoke('leo:reload')" in apply
+    subprocess.run(
+        ["node", "-e", r"""
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const vm = require('node:vm');
+let Updates;
+const hostWindow = {};
+vm.runInNewContext(fs.readFileSync(process.argv[1], 'utf8'), {
+  customElements: { define: (_name, Type) => { Updates = Type; } },
+  HTMLElement: class {},
+  window: hostWindow,
+});
+
+(async () => {
+  const target = 'a'.repeat(40);
+  for (const inShell of [true, false]) {
+    const wire = [];
+    const ipc = [];
+    hostWindow.leo = inShell ? {
+      packagedUpdate: true,
+      async invoke(channel) {
+        ipc.push(channel);
+        assert.ok(['leo:api-status', 'leo:reload'].includes(channel), channel);
+        return { external: false };
+      },
+    } : undefined;
+    const ui = Object.create(Updates.prototype);
+    ui.trigger = { classList: { toggle() {} } };
+    ui.dialog = { open: true };
+    ui.show = (_message, actions = []) => { ui.actions = new Map(actions); };
+    ui.request = async (path, body) => {
+      wire.push([path, body]);
+      switch (path) {
+        case '/updates/check?manual=true':
+          return { available: true, install_kind: 'git', target };
+        case '/updates/apply':
+          assert.equal(body.target, target);
+          if (!body.approval_id) return { approval_id: 'approve-1' };
+          assert.equal(body.approval_id, 'approve-1');
+          assert.deepEqual(wire.map(([route]) => route), [
+            '/updates/check?manual=true', '/updates/apply',
+            '/approvals/approve-1/resolve', '/updates/apply',
+          ]);
+          return { updated: true, restarted: false, deps_ok: true };
+        case '/approvals/approve-1/resolve':
+          assert.equal(body.confirm_action, 'slash.update');
+          assert.equal(body.approved, true);
+          return {};
+        default:
+          assert.fail('unexpected request: ' + path);
+      }
+    };
+    await ui.check(true);
+    assert.deepEqual(ipc, []);
+    assert.deepEqual(wire.map(([path]) => path), ['/updates/check?manual=true']);
+    assert.ok(ui.actions.has('Last update'));
+    assert.ok(ui.actions.has('Check again'));
+    const correctAction = inShell ? 'Install update' : 'Restart to update';
+    const wrongAction = inShell ? 'Restart to update' : 'Install update';
+    assert.equal(ui.actions.has(wrongAction), false);
+    assert.equal(ui.actions.has('Download latest release'), false);
+    await ui.actions.get(correctAction)();
+    assert.equal(wire.length, 2); // Only requested approval, not resolved it.
+    await ui.actions.get('Approve and install')();
+    if (inShell) {
+      assert.deepEqual(ipc, ['leo:api-status']);
+      await ui.actions.get('Restart LEO')();
+      assert.deepEqual(ipc, ['leo:api-status', 'leo:reload']);
+    } else {
+      assert.equal(ui.actions.has('Restart LEO'), false);
+      assert.deepEqual(ipc, []);
+    }
+  }
+})().catch((error) => { console.error(error); process.exitCode = 1; });
+""", str(UPDATES_JS)],
+        check=True,
+    )
 
 
 @pytest.mark.skipif(shutil.which("node") is None, reason="node is not installed")
