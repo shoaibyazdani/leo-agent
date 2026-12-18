@@ -485,7 +485,6 @@ def test_type_chunks_never_split_a_surrogate_pair():
 
 async def test_a_dry_frame_session_captures_a_real_image():
     _pil()  # capture needs Pillow; skip cleanly without it
-    pytest.importorskip("PIL")
     backends = PlatformBackends(
         display=DISPLAY,
         input=DryRunBackend(),
