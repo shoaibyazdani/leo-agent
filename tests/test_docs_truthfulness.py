@@ -41,18 +41,20 @@ TEST_PATH_RE = re.compile(r"(?:tests/)[A-Za-z0-9_./-]+\.py")
 
 
 def _platform_tool_counts(live_tools: int) -> set[int]:
-    """Tool totals a truthful doc may quote: this platform and the other one.
+    """Tool totals a truthful doc may quote: every platform's.
 
-    The four ``computer_*`` operator tools register only on macOS, so a doc
-    that states both figures is correct on either host and this test must not
-    depend on the platform it runs on.
+    Beyond the platform-agnostic roster, desktop tools register per OS: the
+    five ``computer_*`` tools on macOS and Windows, none on Linux; and the
+    four legacy ``computer_*`` operator tools only on macOS. A doc stating one
+    figure per platform is correct on any host, so this test must not depend
+    on the platform it runs on.
     """
-    from leo.tools.operator_tools import _COMPUTER_SPECS
+    from leo.tools.desktop_tools import TOOL_NAMES as DESKTOP_TOOLS
 
-    other = live_tools - len(_COMPUTER_SPECS) if sys.platform == "darwin" else \
-        live_tools + len(_COMPUTER_SPECS)
-    return {live_tools, other}
-
+    max_computer = len(DESKTOP_TOOLS) + 4  # + the macOS-only operator tools
+    per_platform = {"darwin": max_computer, "win32": len(DESKTOP_TOOLS), "linux": 0}
+    here = per_platform.get(sys.platform, 0)
+    return {live_tools - here + count for count in per_platform.values()}
 
 
 def _live_roster_counts() -> tuple[int, int, int, int]:
@@ -155,13 +157,10 @@ def test_tool_command_and_agent_counts_match_test_backed_roster() -> None:
     assert live_commands >= MIN_LIVE_COMMANDS, f"live slash roster shrank to {live_commands}"
     assert all_commands >= live_commands
     assert live_agents >= MIN_LIVE_AGENTS, f"live agent roster shrank to {live_agents}"
-    # The platform-agnostic tool allowance must stay a tight pair, not a range:
-    # any other total is still a stale claim.
-    from leo.tools.operator_tools import _COMPUTER_SPECS
-
+    # The platform tool allowance must stay a tight set (one total per OS),
+    # not a range: any other total is still a stale claim.
     allowed_tools = _platform_tool_counts(live_tools)
-    delta = -len(_COMPUTER_SPECS) if sys.platform == "darwin" else len(_COMPUTER_SPECS)
-    assert allowed_tools == {live_tools, live_tools + delta}, allowed_tools
+    assert len(allowed_tools) == 3, allowed_tools
 
     progress = PROGRESS.read_text(encoding="utf-8")
     current = progress.split("## Milestone scope", 1)[0]
