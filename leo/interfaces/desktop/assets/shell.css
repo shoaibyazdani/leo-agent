@@ -301,7 +301,9 @@ body {
   overflow-y: auto;
   padding: var(--l-space-5);
   --view-max: var(--shell-content-max);
-  animation: view-enter var(--motion-dur-base) var(--motion-ease-out) both;
+  /* backwards, not both: a retained transform creates a containing block for
+     position: fixed descendants (sheets, scrims) and pins them to the view. */
+  animation: view-enter var(--motion-dur-base) var(--motion-ease-out) backwards;
 }
 
 .view-body > * {

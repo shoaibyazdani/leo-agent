@@ -85,6 +85,9 @@
 /* One conversation row: title + preview + time/count. It carries `.row` for
  * the shared hover/selected treatment; these rules refine it for density. */
 .cv-conv {
+  /* A scrollable flex column must not shrink its rows: without this the
+     conversation rows squish below their content height and overlap. */
+  flex: 0 0 auto;
   align-items: flex-start;
   gap: var(--l-space-2);
   min-height: 0;
@@ -172,6 +175,7 @@
 }
 
 .cv-thread > * {
+  flex: 0 0 auto;
   width: 100%;
   max-width: var(--cv-thread-max);
   margin-inline: auto;
@@ -723,6 +727,7 @@
 }
 
 .cv-palette__item {
+  flex: 0 0 auto;
   display: flex;
   align-items: baseline;
   gap: var(--l-space-2);

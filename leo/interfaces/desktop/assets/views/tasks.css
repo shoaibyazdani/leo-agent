@@ -24,6 +24,7 @@
 
 /* The chip row scrolls sideways instead of wrapping (eleven statuses). */
 .tasks-filters {
+  flex: 1 1 100%;
   max-width: 100%;
   overflow-x: auto;
   scrollbar-width: none;
@@ -31,6 +32,12 @@
 
 .tasks-filters::-webkit-scrollbar {
   display: none;
+}
+
+/* Tighten the chip padding a little so all eleven statuses fit the default
+   window width; on narrower windows the row still scrolls sideways. */
+.tasks-filters button {
+  padding-inline: 10px;
 }
 
 /* -------------------------------------------------------------- notice */

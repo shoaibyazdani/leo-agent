@@ -82,6 +82,15 @@ export function integrationDetail(detail: unknown): string {
 /** Render a stored value as one line of text. */
 export function formatValue(value: unknown): string {
   if (value === null || value === undefined || value === '') return '--';
+  if (typeof value === 'string' && /^\s*[[{]/.test(value)) {
+    try {
+      const parsed = JSON.parse(value);
+      if (parsed && typeof parsed === 'object') return formatValue(parsed);
+    } catch {
+      /* plain text that merely starts with a bracket */
+    }
+  }
+  if (Array.isArray(value)) return value.length ? value.map((item) => formatValue(item)).join(', ') : '--';
   if (typeof value === 'object') {
     try {
       return JSON.stringify(value);
@@ -97,9 +106,11 @@ export function formatValue(value: unknown): string {
 export function metaEntries(row: IntegrationRow): [string, string][] {
   const entries: [string, string][] = [];
   for (const [key, value] of Object.entries(row)) {
-    if (['name', 'channel', 'enabled', 'status', 'state'].includes(key)) continue;
+    if (['name', 'channel', 'enabled', 'status', 'state', 'updated_at'].includes(key)) continue;
     if (value === null || value === undefined || value === '') continue;
-    entries.push([key.replace(/_/g, ' '), formatValue(value)]);
+    const label = key.replace(/_/g, ' ');
+    const formatted = /_at$/.test(key) ? relativeTime(value) : formatValue(value);
+    entries.push([label, formatted === '—' ? formatValue(value) : formatted]);
   }
   // updated_at gets the human relative line; skip it if the row already
   // carries its own "updated" field, so the label never appears twice.

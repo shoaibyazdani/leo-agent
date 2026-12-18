@@ -8,6 +8,12 @@
 
 @import "tailwindcss";
 
+/* The app switches theme with <html data-theme="light|dark"> (see Shell.tsx
+   and tokens.css), not only the OS media query. Make Tailwind's dark:
+   utilities follow the same attribute so vendored glass components match
+   the active theme. */
+@custom-variant dark (&:where([data-theme="dark"], [data-theme="dark"] *, .dark, .dark *));
+
 /* Every source file that may use utility classes. */
 @source "./";
 
