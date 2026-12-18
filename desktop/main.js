@@ -598,8 +598,11 @@ function createWindow() {
     },
   });
   // Show only once the first paint is ready, so the window never flashes empty.
-  mainWindow.once('ready-to-show', () => { if (mainWindow && !mainWindow.isDestroyed()) mainWindow.show(); });
-  installNavigationGuards(mainWindow);
+  const win = mainWindow;
+  win.once('ready-to-show', () => {
+    if (!quitting && !win.isDestroyed()) win.show();
+  });
+  installNavigationGuards(win);
   mainWindow.on('closed', () => { mainWindow = null; });
   return mainWindow;
 }

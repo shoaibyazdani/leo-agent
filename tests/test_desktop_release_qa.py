@@ -6,9 +6,11 @@ import http.server
 import json
 import os
 import sqlite3
+import subprocess
 import sys
 import threading
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
@@ -170,6 +172,25 @@ def test_installed_backend_executable_paths(tmp_path: Path) -> None:
     assert win.backend_executable() == (
         tmp_path / "LEO Agent" / "resources" / "backend" / "leo-backend" / "leo-backend.exe"
     )
+
+
+def test_windows_quit_waits_until_the_main_window_accepts_close(monkeypatch, tmp_path: Path) -> None:
+    app = qa_installed.InstalledApp(tmp_path / "x.exe", "win", tmp_path)
+    app.proc = Mock(pid=501)
+    app.proc.poll.return_value = None
+    responses = iter(("False", "True"))
+    commands = []
+
+    def close_window(command, **kwargs):
+        commands.append(command[-1])
+        return subprocess.CompletedProcess(command, 0, stdout=next(responses))
+
+    monkeypatch.setattr(qa_installed, "run_checked", close_window)
+    app.quit(timeout=2)
+
+    assert len(commands) == 2
+    assert all("Get-Process -Id 501" in cmd and ".CloseMainWindow()" in cmd for cmd in commands)
+    assert 0 < app.proc.wait.call_args.kwargs["timeout"] < 2
 
 
 # --------------------------------------------------------------------------- #

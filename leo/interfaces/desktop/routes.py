@@ -37,7 +37,6 @@ async def desktop_index() -> FileResponse:
     return FileResponse(_INDEX, headers={"Cache-Control": "no-cache"})
 
 
-
 class DesktopAssets(StaticFiles):
     async def get_response(self, path: str, scope: Scope) -> Response:
         # Renderer files are replaced in place during an update. Revalidate

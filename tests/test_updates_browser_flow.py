@@ -52,7 +52,7 @@ function fixture({ result, receipt, kind = 'git', available = kind === 'git' } =
       };
     }
     if (path === '/updates/apply' && !body.approval_id) return { approval_id: 'approval-1' };
-    if (path === '/updates/apply') return result;
+    if (path === '/updates/apply') return typeof result === 'function' ? result() : result;
     if (path === '/updates/status') return typeof receipt === 'function' ? receipt() : receipt;
     return {};
   };
@@ -92,6 +92,14 @@ const select = (component, label) => {
   assert.equal(reloads, 0);
   await select(component, 'Reload updated page');
   assert.equal(reloads, 1);
+
+  const repeated = fixture({ result: { approval_id: 'approval-2' } });
+  repeated.component.dialog.open = true;
+  await repeated.component.check(true);
+  await select(repeated.component, 'Restart to update');
+  await select(repeated.component, 'Approve and install');
+  assert.ok(repeated.component.message.includes(target.slice(0, 12)));
+  assert.equal(repeated.component.highlights[0][0], 'Refreshed web controls');
 
   const canReload = (component) => component.actions.some(([name]) => name.startsWith('Reload'));
   const good = { id: 'x', outcome: 'success', verified: true, rolled_back: false, message: 'Verified' };

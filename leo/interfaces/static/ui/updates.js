@@ -399,7 +399,7 @@ class LeoUpdates extends HTMLElement {
           highlights,
           note: 'Save your work before approving. LEO may restart and interrupt active chats.',
           actions: [['Decline update', () => this.deny(result.approval_id)]],
-          primary: ['Approve and install', () => this.apply(target, result.approval_id)],
+          primary: ['Approve and install', () => this.apply(target, result.approval_id, highlights)],
         });
         return;
       }
