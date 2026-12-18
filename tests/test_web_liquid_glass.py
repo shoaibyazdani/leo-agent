@@ -80,6 +80,8 @@ def _open_dashboard(browser, *, with_renderer=False, media_feature=None):
 
 @pytest.mark.parametrize("with_renderer", [False, True])
 def test_browser_glass_view(glass_browser, with_renderer):
+    from playwright.sync_api import expect
+
     page = _open_dashboard(glass_browser, with_renderer=with_renderer)
     assert page.locator("#message").is_editable()
     page.locator("#nav-more-btn").click()
@@ -90,7 +92,7 @@ def test_browser_glass_view(glass_browser, with_renderer):
     if with_renderer:
         link.click()
         page.get_by_role("navigation", name="Main").wait_for()
-        assert page.locator(".cv-composer.glass").count() == 1
+        expect(page.locator(".cv-composer.glass")).to_have_count(1)
         assert page.evaluate("typeof window.leo") == "undefined"
 
 
