@@ -200,6 +200,16 @@ def run_hook(monitor) -> None:
 def stop_hook(monitor) -> None:
     thread_id = getattr(monitor, "_hook_thread_id", None)
     if not thread_id:
+        # The thread may still be between start and publishing its id: wake
+        # the message loop anyway, and wait for the thread to finish below.
+        thread = getattr(monitor, "_thread", None)
+        if (
+            thread is not None
+            and thread.is_alive()
+            and thread is not threading.current_thread()
+        ):
+            thread.join(timeout=2.0)
+        monitor._thread = None
         return
     user32, _kernel32 = _api()
     user32.PostThreadMessageW(int(thread_id), WM_QUIT, 0, 0)
@@ -211,3 +221,4 @@ def stop_hook(monitor) -> None:
     ):
         thread.join(timeout=2.0)
     monitor._hook_thread_id = None
+    monitor._thread = None

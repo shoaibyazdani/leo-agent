@@ -373,3 +373,105 @@ def test_linux_is_not_registered_without_a_backend(monkeypatch):
         )
         == []
     )
+
+
+async def test_a_dry_hold_and_release_never_post_or_track_held_state():
+    """A dry run must not mutate held state: otherwise a later release_all
+    would let go of keys the host never pressed."""
+    backends = PlatformBackends(
+        display=DISPLAY,
+        input=RecordingLiveBackend(),
+        front=None,
+        capture=FakeCapture(),
+        killswitch=KillSwitch(),
+    )
+    session = DesktopSession(
+        backends, live=True, capture=False, interrupt=False
+    ).start()
+    try:
+        await session.execute(cmd("hold cmd"), dry_run=True)
+        await session.execute(cmd("release cmd"), dry_run=True)
+        assert backends.input.posted == []
+        assert session.executor.held.keys == []
+        session.executor.release_all()
+        assert backends.input.posted == []
+    finally:
+        session.stop()
+
+
+async def test_a_dry_run_reports_injected_false():
+    backends = PlatformBackends(
+        display=DISPLAY,
+        input=RecordingLiveBackend(),
+        front=None,
+        capture=FakeCapture(),
+        killswitch=KillSwitch(),
+    )
+    session = DesktopSession(
+        backends, live=True, capture=False, interrupt=False
+    ).start()
+    try:
+        result = await session.executor.execute(cmd("click 1 1"), FRAME, post=False)
+        assert result.injected is False
+    finally:
+        session.stop()
+
+
+def test_a_live_session_fails_closed_when_the_monitor_cannot_start(monkeypatch):
+    from leo.integrations.desktop import interrupt
+
+    def broken(self):
+        self.error = "could not create event tap"
+        return self
+
+    monkeypatch.setattr(interrupt.UserInputMonitor, "start", broken)
+    backends = PlatformBackends(
+        display=DISPLAY,
+        input=RecordingLiveBackend(),
+        front=None,
+        capture=FakeCapture(),
+        killswitch=KillSwitch(),
+    )
+    with pytest.raises(RuntimeError, match="input monitor unavailable"):
+        DesktopSession(backends, live=True, capture=False).start()
+
+
+def test_esc_twice_releases_held_keys_and_reports_killed():
+    backends = PlatformBackends(
+        display=DISPLAY,
+        input=RecordingLiveBackend(),
+        front=None,
+        capture=FakeCapture(),
+        killswitch=KillSwitch(),
+    )
+    session = DesktopSession(backends, live=True, capture=False, interrupt=False)
+    session.executor.held.keys.append("cmd")
+    session._on_kill()
+    assert session.killed is True
+    # release_all posted the key_up for the held key
+    assert [e.kind for e in backends.input.posted] == ["key_up"]
+
+
+def test_type_chunks_never_split_a_surrogate_pair():
+    from leo.integrations.desktop.events import _utf16_chunks
+
+    text = "a😀" * 30
+    chunks = _utf16_chunks(text)
+    assert "".join(chunks) == text
+    assert all(len(c.encode("utf-16-le")) // 2 <= 20 for c in chunks)
+
+
+async def test_a_dry_frame_session_captures_a_real_image():
+    backends = PlatformBackends(
+        display=DISPLAY,
+        input=DryRunBackend(),
+        front=None,
+        capture=FakeCapture(),
+        killswitch=KillSwitch(),
+    )
+    session = DesktopSession(backends, live=False, capture=True).start()
+    try:
+        frame = await session.frame()
+        assert (frame.width, frame.height) == (1280, 800)
+    finally:
+        session.stop()

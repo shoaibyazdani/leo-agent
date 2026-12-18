@@ -83,7 +83,7 @@ class Executor:
         backend only records; a live one is used only when the session says
         so).
         """
-        self._post = True if post is None else post
+        posting = True if post is None else post
         res = ExecResult(cmd)
         if cmd.verb in ELEMENT_VERBS:
             # Only a client that sent the element table can act on its ids.
@@ -115,20 +115,25 @@ class Executor:
             res.error = str(exc)
             return res
         try:
-            await self._post_events(res)
+            await self._post_events(res, posting)
         except BaseException:
-            self.release_all()
+            # Only a real posting may have left keys down; a dry run holds
+            # nothing on the host, so releasing there would be phantom input.
+            if posting:
+                self.release_all()
             raise
-        if res.error:
+        if res.error and posting:
             self.release_all()
         res.posted_t = self.clock.now()
-        res.injected = self.live and res.error is None
+        res.injected = posting and self.live and res.error is None
         return res
 
-    async def _post_events(self, res: ExecResult) -> None:
+    async def _post_events(self, res: ExecResult, posting: bool) -> None:
         prev: OSEvent | None = None
         count = (
-            self.user_event_count if self.live and res.command.verb == "type" else None
+            self.user_event_count
+            if posting and self.live and res.command.verb == "type"
+            else None
         )
         before = count() if count is not None else 0
         posted = 0
@@ -149,7 +154,6 @@ class Executor:
             if self.killswitch.stopped:
                 res.error = "stopped by kill switch"
                 break
-            posting = getattr(self, "_post", self.live)
             if posting:
                 self.backend.post(ev)
             posted = index
@@ -163,25 +167,29 @@ class Executor:
                 if count is not None and count() != before:
                     res.error = "typing interrupted by user input"
                     break
-            if ev.kind == "key_down" and ev.key not in self.held.keys:
-                self.held.keys.append(ev.key)
-            elif ev.kind == "key_up" and ev.key in self.held.keys:
-                self.held.keys.remove(ev.key)
-            elif ev.kind == "mouse_down":
-                self.held.button = ev.button
-                # `hold mouse` goes down where the last move left the pointer.
-                self.pressed_at = (
-                    (ev.x, ev.y)
-                    if ev.x is not None and ev.y is not None
-                    else self.pointer
-                )
-            elif ev.kind == "mouse_up":
-                self.held.button = None
-                self.pressed_at = None
-            if ev.x is not None and ev.y is not None:
-                self.pointer = (ev.x, ev.y)
+            if posting:
+                # Held state is the host's state: a dry run must not change
+                # it, or a later release_all would let go of keys it never
+                # pressed.
+                if ev.kind == "key_down" and ev.key not in self.held.keys:
+                    self.held.keys.append(ev.key)
+                elif ev.kind == "key_up" and ev.key in self.held.keys:
+                    self.held.keys.remove(ev.key)
+                elif ev.kind == "mouse_down":
+                    self.held.button = ev.button
+                    # `hold mouse` goes down where the last move left the pointer.
+                    self.pressed_at = (
+                        (ev.x, ev.y)
+                        if ev.x is not None and ev.y is not None
+                        else self.pointer
+                    )
+                elif ev.kind == "mouse_up":
+                    self.held.button = None
+                    self.pressed_at = None
+                if ev.x is not None and ev.y is not None:
+                    self.pointer = (ev.x, ev.y)
             prev = ev
-        if getattr(self, "_post", self.live) and res.error:
+        if posting and res.error:
             # The CLI reports these events as posted. Omit the unsent tail.
             del res.events[posted:]
 

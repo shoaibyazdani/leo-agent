@@ -12,6 +12,7 @@ through the ``Operator`` loop, not as one tool per verb.
 
 from __future__ import annotations
 
+import atexit
 import sys
 import time
 from typing import Any
@@ -46,15 +47,26 @@ def _session(ctx: dict[str, Any], *, need_frame: bool = False) -> DesktopSession
     capture = live or need_frame
     key = f"{actor}:{'live' if live else 'dry'}:{'capture' if capture else 'record'}"
     now = time.monotonic()
+    # Only this actor's sessions: a dry call must never stop another actor's
+    # live session mid-execute.
+    prefix = f"{actor}:"
     stale = [
         k
         for k, (s, used) in _SESSIONS.items()
-        if now - used > SESSION_IDLE_SECONDS
-        or (k.endswith(":live:capture") and not live)
+        if k.startswith(prefix)
+        and (
+            now - used > SESSION_IDLE_SECONDS
+            or (k.endswith(":live:capture") and not live)
+        )
     ]
     for k in stale:
         _SESSIONS.pop(k)[0].stop()
     entry = _SESSIONS.get(key)
+    if entry is not None and entry[0].stopped:
+        # Esc twice stopped it: let go of what it holds and start a new one.
+        entry[0].stop()
+        _SESSIONS.pop(key)
+        entry = None
     if entry is None:
         display = pick_display(0)
         if live:
@@ -226,6 +238,7 @@ def register_computer_tools(registry: Any) -> list[str]:
     # registering there would only fail on a Quartz import.
     if sys.platform not in ("darwin", "win32"):
         return []
+    atexit.register(close_sessions)
     names: list[str] = []
     for spec, invoke in COMPUTER_SPECS:
 

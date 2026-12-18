@@ -46,6 +46,7 @@ class DesktopSession:
         *,
         live: bool = False,
         capture: bool = True,
+        interrupt: bool = True,
         clock: SessionClock | None = None,
         fps: float = 4.0,
         max_edge: int = 1280,
@@ -74,9 +75,7 @@ class DesktopSession:
         # The listen-only input monitor: real user input interrupts typing and
         # Esc twice stops everything. On a dry session it is not started.
         self.monitor: UserInputMonitor | None = None
-        if live and backends.front is not None:
-            # A real run installs the listen-only input tap; a live backend with
-            # no real front-app reader is a test double and gets no OS monitor.
+        if live and interrupt:
             self.monitor = UserInputMonitor(
                 backends.killswitch,
                 on_kill=self._on_kill,
@@ -90,14 +89,25 @@ class DesktopSession:
         return not self.live
 
     def _on_kill(self) -> None:
+        # Esc twice: stop, and let go of anything held, now.
         self._killed = True
+        self.executor.release_all()
 
     def start(self) -> DesktopSession:
+        """Start capture and (live only) the interrupt monitor.
+
+        Fails closed: a live session whose monitor cannot start raises rather
+        than running input with no user stop.
+        """
         if not self._started:
             if self.capture:
                 self.capturer.start()
             if self.monitor is not None:
                 self.monitor.start()
+                if self.monitor.error:
+                    raise RuntimeError(
+                        f"input monitor unavailable: {self.monitor.error}"
+                    )
             self._started = True
         return self
 

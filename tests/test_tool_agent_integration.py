@@ -70,15 +70,18 @@ async def test_full_tool_roster_is_registered_once(app: LeoApp) -> None:
     # speech_tools adds text_to_speech and policy_tools adds policy_list/
     # policy_propose (the model can propose a policy change but never apply it).
     # The remaining rosters are asserted explicitly below.
-    assert len(app.tool_roster) == 38, (
+    # desktop_tools has a backend on macOS and Windows only; elsewhere it
+    # registers nothing and is not part of the roster.
+    desktop_tools = 1 if sys.platform in ("darwin", "win32") else 0
+    assert len(app.tool_roster) == 38 + desktop_tools, (
         "expected the live 38-module tool roster including preview_tools, "
         f"http_tools, conversation_tools, edit_tools, vision_tools, "
         f"skill_manage_tools, web_search_tools, transcript_search_tools, "
-        f"goal_tools, speech_tools, policy_tools, service_tools and process_tools; "
-        f"got {sorted(app.tool_roster)}"
+        f"goal_tools, speech_tools, policy_tools, service_tools and process_tools "
+        f"(and desktop_tools on macOS/Windows); got {sorted(app.tool_roster)}"
     )
     registrars = {key: value for key, value in app.tool_roster.items() if key != "operator_tools"}
-    assert len(registrars) == 37, sorted(registrars)
+    assert len(registrars) == 37 + desktop_tools, sorted(registrars)
     assert {
         "preview_tools", "http_tools", "conversation_tools", "edit_tools",
         "vision_tools", "memory_propose_tools", "skill_manage_tools",
@@ -91,7 +94,7 @@ async def test_full_tool_roster_is_registered_once(app: LeoApp) -> None:
     # -> 102 with artifact_tools and idea_tools, -> 111 with service_tools'
     # owner trio, process_tools' bounded process tools and the durable-counter
     # and config additions.
-    assert sum(len(value) for value in registrars.values()) == 112
+    assert sum(len(value) for value in registrars.values()) == 112 + 5 * desktop_tools
     # The operator registrar declares 9 specs, but four of them drive the macOS
     # desktop through osascript/screencapture/pbcopy and are only registered on
     # darwin - on any other platform they would be advertised and then fail at
@@ -100,7 +103,7 @@ async def test_full_tool_roster_is_registered_once(app: LeoApp) -> None:
     # computer tools can actually run.
     operator_specs = 9 if sys.platform == "darwin" else 5
     assert len(app.tool_roster["operator_tools"]) == operator_specs
-    assert len(names) == 121 + operator_specs
+    assert len(names) == 121 + operator_specs + 5 * desktop_tools
     assert "json_query" not in names  # operator/offline only, never model-callable
     assert all(app.tool_roster.values())
     for roster_names in app.tool_roster.values():
@@ -272,6 +275,11 @@ async def test_every_toolset_executes_through_real_executor(
         ("context_tools", "context_stats", {}),
         ("conversation_tools", "conversation_messages", {"conversation_id": conversation_id}),
         ("data_tools", "base64_codec", {"operation": "encode", "text": "hello"}),
+        *(
+            [("desktop_tools", "computer_move", {"x": 10, "y": 20})]
+            if sys.platform in ("darwin", "win32")
+            else []
+        ),
         ("edit_tools", "patch", {
             "path": str(patch_target), "old_string": "alpha", "new_string": "beta",
         }),
@@ -341,7 +349,7 @@ async def test_every_toolset_executes_through_real_executor(
         outputs[module] = result.output
         seen_modules.add(module)
     app.settings.security.high_risk_requires_approval = high_risk_backup
-    assert len(seen_modules) == 38
+    assert len(seen_modules) == 38 + (1 if sys.platform in ("darwin", "win32") else 0)
     # The added toolsets really ran: a value decoded from the fetched HTTP
     # response, the process-local preview table's close handler, and a real
     # page read from the seeded durable conversation.

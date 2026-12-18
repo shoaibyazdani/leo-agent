@@ -34,6 +34,8 @@ class UserInputMonitor:
         self.user_events = 0
         self.error: str | None = None
         self._loop = None
+        self._tap = None
+        self._source = None
         self._thread: threading.Thread | None = None
         self._ready = threading.Event()
 
@@ -133,14 +135,26 @@ class UserInputMonitor:
             self._ready.set()
             return
         holder["tap"] = tap
+        self._tap = tap
         src = Q.CFMachPortCreateRunLoopSource(None, tap, 0)
         self._loop = Q.CFRunLoopGetCurrent()
+        self._source = src
         Q.CFRunLoopAddSource(self._loop, src, Q.kCFRunLoopCommonModes)
         Q.CGEventTapEnable(tap, True)
         self._ready.set()
         Q.CFRunLoopRun()
 
     def start(self) -> "UserInputMonitor":
+        """Start the monitor thread and wait (bounded) until it is ready.
+
+        A fresh start clears the previous run's state: a leftover error would
+        make the Windows hook loop exit at once, and a stale ready event would
+        claim success before the tap exists.
+        """
+        if self._thread is not None and self._thread.is_alive():
+            return self
+        self.error = None
+        self._ready.clear()
         self._thread = threading.Thread(
             target=self._run, name="leo-input-tap", daemon=True
         )
@@ -158,5 +172,17 @@ class UserInputMonitor:
         if self._loop is not None:
             import Quartz as Q
 
+            if getattr(self, "_tap", None) is not None:
+                Q.CGEventTapEnable(self._tap, False)
             Q.CFRunLoopStop(self._loop)
+            thread = self._thread
+            if (
+                thread is not None
+                and thread.is_alive()
+                and thread is not threading.current_thread()
+            ):
+                thread.join(timeout=2.0)
             self._loop = None
+            self._tap = None
+            self._source = None
+            self._thread = None
