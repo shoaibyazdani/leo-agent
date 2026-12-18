@@ -1065,8 +1065,6 @@ class PermissionManagerImpl:
         seconds: int,
         granted_by: str,
     ) -> str:
-        if action not in _SHELL_GRANT_ACTIONS:
-            raise ValueError("workspace trust applies to shell/terminal only")
         """Trust ordinary shell/terminal work in one workspace for a bounded time.
 
         Every HIGH classifier reason is excluded by :func:`delegation_allowed`;
@@ -1074,8 +1072,8 @@ class PermissionManagerImpl:
         """
         from datetime import timedelta
 
-        if action not in ALWAYS_ARG_SCOPED_ACTIONS:
-            raise ValueError("a workspace trust applies to shell/terminal only")
+        if action not in _SHELL_GRANT_ACTIONS:
+            raise ValueError("workspace trust applies to shell/terminal only")
         boundary = str(
             Path(str(workspace or self.settings.root)).expanduser().resolve()
         )

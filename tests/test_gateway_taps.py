@@ -8,6 +8,8 @@ gateway-side path, which is the one that sees the tap.
 
 from __future__ import annotations
 
+import json
+
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -17,7 +19,7 @@ from leo import db
 from leo.config import ChannelsConfig, ModelProviderConfig, Settings
 from leo.contracts import RiskLevel, RiskReason
 from leo.gateway.callbacks import handle_tap, install
-from leo.security.approval_buttons import build_callback_data
+from leo.security.approval_buttons import build_callback_data, build_keyboard
 from leo.security.permissions import PermissionManagerImpl
 
 OWNER = "100000001"
@@ -509,3 +511,73 @@ async def test_no_admission_path_is_reported_not_crashed(tmp_path, data: str) ->
 
     assert result == {"ok": False, "reason": "no admission path"}
     assert adapter.edits == []
+
+
+async def test_always_on_a_computer_card_mints_the_exact_grant(env) -> None:
+    """The "Always this command" tap for computer.exec: the exact digest grant
+    the permission manager consults, and the approval is resolved."""
+    from leo.security.permissions import arguments_digest
+
+    digest = arguments_digest({"command": "press #15", "verb": "press"})
+    decision = await env.permissions.authorize(
+        "operator", "computer.exec", "computer", RiskLevel.HIGH,
+        action_class="computer", command_preview="press #15",
+        arguments_digest=digest,
+        risk_reason=RiskReason("computer: target is button", trustable=True),
+    )
+    assert decision.approval_id
+
+    result = await handle_tap(
+        "telegram", _tap(decision.approval_id, decision="exact"),
+        settings=env.settings, permissions=env.permissions, adapters=env.adapters,
+    )
+
+    assert result["ok"] is True and result["grant_id"]
+    grants = await db.fetchall("SELECT action, resource, metadata FROM approval_grants")
+    assert [g["action"] for g in grants] == ["computer.exec"]
+    assert json.loads(grants[0]["metadata"])["arguments_digest"] == digest
+    row = await db.fetchone("SELECT status FROM approvals WHERE id=?", (decision.approval_id,))
+    assert row["status"] == "approved"
+    again = await env.permissions.authorize(
+        "operator", "computer.exec", "computer", RiskLevel.HIGH,
+        arguments_digest=digest,
+        risk_reason=RiskReason("computer: target is button", trustable=True),
+    )
+    assert again.allowed is True
+
+
+async def test_always_on_a_resource_scoped_card_still_uses_the_session_grant(env) -> None:
+    """No digest, resource-scoped approval (skill provenance): Always must keep
+    minting the resource grant, not the exact-digest path that refuses it."""
+    path = str(env.tmp_path / "skill.md")
+    decision = await env.permissions.authorize(
+        "operator", "skill.provenance.approve", path, RiskLevel.HIGH,
+    )
+    assert decision.approval_id
+    keyboard = build_keyboard(
+        decision.approval_id, "skill.provenance.approve", resource=path, arguments_digest=None
+    )
+    callbacks = [
+        b["callback_data"] for row in keyboard["inline_keyboard"] for b in row
+    ]
+    assert build_callback_data("tool", "session", decision.approval_id) in callbacks
+    assert build_callback_data("tool", "exact", decision.approval_id) not in callbacks
+
+    result = await handle_tap(
+        "telegram", _tap(decision.approval_id, decision="session"),
+        settings=env.settings, permissions=env.permissions, adapters=env.adapters,
+    )
+    assert result["ok"] is True and result["grant_id"]
+    grants = await db.fetchall("SELECT action, resource FROM approval_grants")
+    assert [(g["action"], g["resource"]) for g in grants] == [
+        ("skill.provenance.approve", path)
+    ]
+
+
+async def test_a_computer_card_offers_no_workspace_trust(env) -> None:
+    keyboard = build_keyboard(
+        "apr_x", "computer.exec", resource="computer", arguments_digest="d"
+    )
+    labels = [b["text"] for row in keyboard["inline_keyboard"] for b in row]
+    assert not any("Trust workspace" in label for label in labels)
+    assert any("Always this command" in label for label in labels)

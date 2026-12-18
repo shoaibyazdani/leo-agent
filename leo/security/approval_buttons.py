@@ -241,17 +241,23 @@ def build_keyboard(
     rows = [first_row]
     second: list[dict[str, str]] = []
     # Shell/terminal authority is a command family, remembered as a pattern.
-    # Every other argument-scoped action (computer.exec) has no family to
-    # remember: its "Always" is the exact command, and there is no workspace
-    # trust to offer.
-    shell_action = str(action or "") in SHELL_GRANT_ACTIONS
+    # computer.exec has no family to remember: its "Always" is the exact
+    # command, and there is no workspace trust to offer. Every other action is
+    # resource-scoped: its "Always" is the ordinary grant on that resource.
+    action_name = str(action or "")
+    shell_action = action_name in SHELL_GRANT_ACTIONS
+    exact_action = action_name in ALWAYS_ARG_SCOPED_ACTIONS and not shell_action
     if include_session and allow_command_grant and scoped:
-        if shell_action:
-            label = f"🔁 Always ({ALWAYS_GRANT_DAYS}d)"
-            decision = "session"
-        else:
+        if exact_action:
             label = f"🔁 Always this command ({SESSION_GRANT_SECONDS // 3600}h)"
             decision = "exact"
+        else:
+            label = (
+                f"🔁 Always ({ALWAYS_GRANT_DAYS}d)"
+                if shell_action
+                else f"🔁 Always ({SESSION_GRANT_SECONDS // 3600}h)"
+            )
+            decision = "session"
         second.append({
             "text": label,
             "callback_data": build_callback_data(kind, decision, approval_id),
