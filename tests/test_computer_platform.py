@@ -124,20 +124,26 @@ async def test_killswitch_stops_between_events():
 # -- session ---------------------------------------------------------------
 
 
-# Pillow is an optional dependency (the `computer` extra); these tests use it
-# for the fake capture and are skipped where it is not installed (CI's plain
-# install). The operator's own imports do not need it.
-pytest.importorskip("PIL")
-from PIL import Image  # noqa: E402
+# Pillow is an optional dependency (the `computer` extra). Only a test that
+# actually grabs/encodes a frame needs it: FakeCapture.grab imports it then,
+# and those tests skip where it is missing (CI's plain install). Everything
+# else in this file runs everywhere.
+def _pil():
+    """Skip the calling test when Pillow (the optional `computer` extra) is
+    not installed. CI's plain install has no Pillow."""
+    try:
+        import PIL  # noqa: F401
+    except ImportError:
+        pytest.skip("Pillow is not installed (the `computer` extra)")
 
 
 class FakeCapture:
     name = "fake"
 
-    def __init__(self, real: bool = False):
-        self.real = real
-
     def grab(self, display, max_edge):
+        _pil()
+        from PIL import Image
+
         return Image.new("RGB", (1280, 800), (20, 30, 40))
 
 
@@ -154,6 +160,7 @@ def fake_backends():
 
 
 async def test_a_session_captures_frames_and_executes_on_the_dry_run_backend():
+    _pil()  # capture needs Pillow; skip cleanly without it
     backends = fake_backends()
     session = DesktopSession(backends, live=False).start()
     try:
@@ -232,6 +239,7 @@ class ScriptedProvider:
 
 
 async def test_the_operator_drives_a_real_session_in_dry_run():
+    _pil()  # capture needs Pillow; skip cleanly without it
     backends = fake_backends()
     session = DesktopSession(backends, live=False).start()
     try:
@@ -476,12 +484,13 @@ def test_type_chunks_never_split_a_surrogate_pair():
 
 
 async def test_a_dry_frame_session_captures_a_real_image():
+    _pil()  # capture needs Pillow; skip cleanly without it
     pytest.importorskip("PIL")
     backends = PlatformBackends(
         display=DISPLAY,
         input=DryRunBackend(),
         front=None,
-        capture=FakeCapture(real=True),
+        capture=FakeCapture(),
         killswitch=KillSwitch(),
     )
     session = DesktopSession(backends, live=False, capture=True).start()
