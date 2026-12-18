@@ -588,23 +588,29 @@ async def test_the_model_decider_sends_the_frame_as_an_image():
     assert image["type"] == "image" and image["source"]["media_type"] == "image/jpeg"
 
 
-async def test_the_screen_reader_parses_a_table_and_clamps_to_the_frame():
+async def test_the_screen_reader_drops_off_frame_rows_and_clamps_overflow():
     from leo.computer.reader import ModelScreenReader
 
     reply = (
         '{"elements": ['
         '{"role": "AXButton", "title": "Save", "x": 10, "y": 20, "w": 80, "h": 24},'
         '{"role": "AXButton", "title": "Off", "x": 9000, "y": -5, "w": 100, "h": 20},'
+        '{"role": "AXButton", "title": "Overflow", "x": 80, "y": 30, "w": 100, "h": 100},'
+        '{"role": "AXButton", "title": "Bool", "x": true, "y": 1, "w": 10, "h": 10},'
+        '{"role": "AXButton", "title": "Inf", "x": 1e999, "y": 1, "w": 10, "h": 10},'
         '{"role": "", "title": "bad", "x": 1, "y": 1, "w": 20, "h": 20}'
         "]}"
     )
     frame = Frame(jpeg=b"", width=100, height=50, t=0.0)
     table = await ModelScreenReader(JsonProvider(reply)).read(frame)
-    assert table is not None and len(table) == 2
+    assert table is not None
     assert table.width == 100 and table.height == 50
-    second = table.get(2)
-    assert 0 <= second["x"] < 100 and 0 <= second["y"] < 50
-    assert second["w"] <= 100 - second["x"] and second["h"] <= 50 - second["y"]
+    # "Off" (centre far outside) and "Inf" are dropped; the rest fit the frame.
+    titles = [el.get("title") for el in table.elements.values()]
+    assert titles == ["Save", "Overflow", "Bool"]
+    for el in table.elements.values():
+        assert 0 <= el["x"] < 100 and 0 <= el["y"] < 50
+        assert el["w"] <= 100 - el["x"] and el["h"] <= 50 - el["y"]
 
 
 async def test_the_screen_reader_returns_no_table_for_a_malformed_reply():
@@ -663,3 +669,176 @@ def test_the_operator_uses_the_reader_when_the_backend_has_no_table():
     # and with no approval channel the press was denied.
     assert result.status == "done"
     assert any(e.kind == "denied" for e in result.events)
+
+
+async def test_a_malformed_value_field_is_malformed_not_a_crash():
+    """A missing or mistyped value must be MalformedDecision (the gate asks),
+    never a KeyError (which the gate reads as a failed decider and falls back
+    to the offline heuristic, which can allow)."""
+    from leo.computer.decide.base import MalformedDecision, Question
+    from leo.computer.decide.model import ModelDecider
+
+    cases = [
+        '{"answers": [{"name": "risk", "type": "score"}]}',
+        '{"answers": [{"name": "risk", "type": "score", "score": "high"}]}',
+        '{"answers": [{"name": "risk", "type": "score", "score": 1e999}]}',
+        '{"answers": [{"name": "p", "type": "predicate"}]}',
+        '{"answers": [{"name": "c", "type": "choice"}]}',
+        '{"answers": [{"name": "c", "type": "choice", "choice": "x", "probabilities": [{"value": "x"}]}]}',
+        '{"answers": [{"name": "c", "type": "choice", "choice": "x", "probabilities": [1, 2]}]}',
+    ]
+    questions = [
+        Question("risk", "score", "?", levels=5),
+        Question("p", "predicate", "?"),
+        Question("c", "choice", "?", options=["x", "y"]),
+    ]
+    for reply in cases:
+        with pytest.raises(MalformedDecision):
+            await ModelDecider(JsonProvider(reply)).decide(questions)
+
+
+async def test_the_gate_asks_when_the_decider_reply_is_malformed():
+    from leo.computer.decide.model import ModelDecider
+
+    reply = '{"answers": [{"name": "risk", "type": "score"}]}'
+    gate = SafetyGate(ModelDecider(JsonProvider(reply)), platform="macos")
+    verdict = await gate.check(cmd("click 10 10"))
+    # Not an allow from the heuristic fallback: the gate asks.
+    assert verdict.action == "confirm"
+
+
+def test_a_denied_line_is_reported_to_the_planner():
+    gate = SafetyGate(FakeDecider({"risk": 0.0}), platform="macos")
+    backend = DryRunBackend(elements=FORM)
+    op, _, _ = make_operator(['press #15\ndone "ok"\n'], gate=gate, backend=backend)
+    asyncio.run(op.run("delete it"))
+    assert any("(denied:" in line for line in op.confirmed)
+
+
+def test_the_cli_never_goes_live_without_the_setting():
+    from types import SimpleNamespace
+
+    from leo.computer.cli import resolve_live
+
+    settings = SimpleNamespace(computer=SimpleNamespace(live_actions=False))
+    assert resolve_live(settings, True) is False
+    assert resolve_live(settings, False) is False
+    settings.computer.live_actions = True
+    assert resolve_live(settings, True) is True
+    assert resolve_live(settings, False) is False
+
+
+async def test_the_cli_dry_run_uses_capture_capable_backends(monkeypatch, tmp_path):
+    """A dry run needs frames for the reader, so it takes the read-only capture
+    seam (recording input), not the null-capture dry backends."""
+    from types import SimpleNamespace
+
+    from leo.computer import cli as computer_cli
+    from leo.integrations.desktop import registry
+
+    picked: list[str] = []
+    real_capture = registry.capture_backends
+    real_live = registry.live_backends
+
+    def spy_capture(display):
+        picked.append("capture")
+        return real_capture(display)
+
+    def spy_live(display):
+        picked.append("live")
+        return real_live(display)
+
+    monkeypatch.setattr(registry, "capture_backends", spy_capture)
+    monkeypatch.setattr(registry, "live_backends", spy_live)
+    monkeypatch.setattr(computer_cli, "_run", computer_cli._run)  # no-op, clarity
+
+    class Backend:
+        dry_run = True
+
+        async def frame(self):
+            from leo.computer.types import Frame
+
+            return Frame(jpeg=b"", width=100, height=100, t=0.0)
+
+        async def elements(self):
+            return None
+
+        async def execute(self, cmd, *, dry_run=False):
+            from leo.computer.loop import ExecResult
+
+            return ExecResult(True, "ok")
+
+    class Provider:
+        name = "p"
+
+        async def complete(self, request):
+            raise NotImplementedError
+
+        async def stream(self, request):
+            yield 'done "ok"\n'
+
+    class App:
+        settings = SimpleNamespace(computer=SimpleNamespace(live_actions=False))
+        router = Provider()
+        permissions = object()
+
+    # Replace the session with an injected fake so no real display or thread runs.
+    from leo.integrations.desktop import session as session_module
+
+    class FakeSession:
+        def __init__(self, backends, **kw):
+            self.backends = backends
+            self.dry_run = not kw.get("live", False)
+
+        def start(self):
+            return self
+
+        def stop(self):
+            pass
+
+        async def frame(self):
+            from leo.computer.types import Frame
+
+            return Frame(jpeg=b"", width=100, height=100, t=0.0)
+
+        async def elements(self):
+            return None
+
+        async def execute(self, cmd, *, dry_run=False):
+            from leo.computer.loop import ExecResult
+
+            return ExecResult(True, "ok")
+
+    monkeypatch.setattr(session_module, "DesktopSession", FakeSession)
+    monkeypatch.setattr(computer_cli, "build_gate", None, raising=False)
+    # pick_display would import Quartz off macOS; give it a display.
+    from leo.computer.types import DisplayGeometry
+
+    monkeypatch.setattr(
+        "leo.integrations.desktop.displays.pick_display",
+        lambda i: DisplayGeometry(1, 0.0, 0.0, 100.0, 100.0, 1.0),
+    )
+    from leo.computer.approvals import build_gate as real_build_gate
+    from leo.computer.decide.local import LocalDecider
+
+    def fake_build_gate(decider, permissions, **kw):
+        return real_build_gate(decider, permissions, platform="macos", live=False)
+
+    monkeypatch.setattr(computer_cli, "build_gate", fake_build_gate, raising=False)
+    # The real app permissions are needed for the gate; use a policy env instead.
+    from leo.config import Settings
+    from leo.events import EventBus
+    from leo.security.permissions import PermissionManagerImpl
+
+    app = App()
+    app.settings = Settings()
+    app.settings.security.allowed_roots = [tmp_path]
+    app.permissions = PermissionManagerImpl(app.settings, EventBus())
+    import leo.computer.cli as real_cli
+
+    monkeypatch.setattr(real_cli, "LocalDecider", LocalDecider, raising=False)
+    result = await real_cli._run(
+        app, "t", live=False, decider_spec="local", max_turns=1, read_screen=False
+    )
+    assert picked == ["capture"]
+    assert result.status == "done"

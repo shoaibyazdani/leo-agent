@@ -53,6 +53,16 @@ def _number(value, maximum=1):
     return float(value)
 
 
+def _field(row, key):
+    """One required field of an answer row; a ValueError when missing."""
+    if not isinstance(row, dict):
+        raise ValueError("Invalid decision answer")
+    try:
+        return row[key]
+    except KeyError:
+        raise ValueError(f"Missing {key} in decision answer") from None
+
+
 def _rows(raw: str) -> list:
     try:
         rows = json.loads(raw)["answers"]
@@ -66,12 +76,21 @@ def _rows(raw: str) -> list:
 def answers(
     questions: Sequence[Question], rows, backend: str, start: float
 ) -> list[Answer]:
+    """Validated answers, or MalformedDecision for anything unusable.
+
+    Every malformed shape (missing value field, wrong type, bad probabilities
+    row) becomes MalformedDecision: the gate treats that as "ask the human",
+    while any other exception would be read as "the decider failed" and fall
+    back to the offline heuristic, which can allow a line unasked.
+    """
     try:
         return _answers(questions, rows, backend, start)
     except MalformedDecision:
         raise
-    except ValueError as exc:
-        raise MalformedDecision(str(exc)) from None
+    except (ValueError, KeyError, TypeError, AttributeError, OverflowError) as exc:
+        raise MalformedDecision(
+            f"invalid decision answer ({type(exc).__name__})"
+        ) from None
 
 
 def _answers(questions, rows, backend, start) -> list[Answer]:
@@ -93,18 +112,22 @@ def _answers(questions, rows, backend, start) -> list[Answer]:
             raise ValueError(f"Refusal or wrong type for {q.name}")
         answer = Answer(q.name, q.kind, backend=backend, latency_ms=elapsed)
         if q.kind == "predicate":
-            answer.probability = _number(row["probability"])
+            answer.probability = _number(_field(row, "probability"))
         elif q.kind == "choice":
-            choice = row["choice"]
+            choice = _field(row, "choice")
             if choice not in q.options:
                 raise ValueError("Unknown choice")
             answer.choice = choice
         else:
-            answer.score = _number(row["score"], (q.levels or 5) - 1)
+            answer.score = _number(_field(row, "score"), (q.levels or 5) - 1)
         probs = row.get("probabilities")
         if probs is not None:
             if isinstance(probs, list):
-                probs = {str(p["value"]): p["probability"] for p in probs}
+                probs = {
+                    str(_field(p, "value")): _field(p, "probability")
+                    for p in probs
+                    if isinstance(p, dict)
+                }
             if not isinstance(probs, dict):
                 raise ValueError("Invalid probabilities")
             if q.kind == "choice" and set(probs) != set(q.options):

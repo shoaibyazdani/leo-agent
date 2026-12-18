@@ -14,6 +14,7 @@ made-up one.
 from __future__ import annotations
 
 import json
+import math
 import re
 from typing import Any
 
@@ -91,13 +92,18 @@ class ModelScreenReader:
                 continue
             role = _text(row.get("role"))
             try:
-                x, y, w, h = (int(row.get(k) or 0) for k in ("x", "y", "w", "h"))
-            except (TypeError, ValueError):
+                x, y, w, h = (_coord(row.get(k)) for k in ("x", "y", "w", "h"))
+            except ValueError:
                 continue
             if not role or w <= 0 or h <= 0:
                 continue
-            # Clamp to the frame: nothing the screenshot does not show may
-            # reach the model through the table.
+            # A row entirely outside the frame is dropped, not moved to the
+            # edge: a clamped row would fabricate a target carrying a benign
+            # title where something else actually sits. A row that starts on
+            # screen but overflows it is kept, clamped.
+            if x >= frame.width or y >= frame.height or x + w <= 0 or y + h <= 0:
+                continue
+            # Clamp only overflow of a row whose centre is on screen.
             x = min(max(x, 0), frame.width - 1)
             y = min(max(y, 0), frame.height - 1)
             w = min(w, frame.width - x)
@@ -111,6 +117,17 @@ class ModelScreenReader:
         if not elements:
             return None
         return ElementTable("lm1", 0, frame.width, frame.height, elements)
+
+
+def _coord(value: Any) -> int:
+    """A pixel coordinate: a finite number, never a bool or an infinity."""
+    if isinstance(value, bool) or value is None:
+        return 0
+    if not isinstance(value, (int, float)):
+        raise ValueError("not a number")
+    if not math.isfinite(value):
+        raise ValueError("not finite")
+    return int(value)
 
 
 def _text(value: Any) -> str:
