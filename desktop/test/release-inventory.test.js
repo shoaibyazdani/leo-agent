@@ -73,11 +73,16 @@ test('packaging marker opts in only the selected release policy', async (t) => {
   assert.deepEqual(JSON.parse(fs.readFileSync(at(unsigned))), { schema: 1, policy: 'unsigned' });
   process.env.LEO_SIGNED_UPDATE_FEED = '1';
   await assert.rejects(afterPack(context('mixed')), /Conflicting/);
+  const mac = {
+    ...context('mixed-mac'), electronPlatformName: 'darwin',
+    packager: { appInfo: { productFilename: 'LEO' } },
+  };
+  await assert.rejects(afterPack(mac), /Conflicting/);
   delete process.env.LEO_UNSIGNED_UPDATE_FEED;
   await assert.rejects(afterPack(context('unknown')), /exact publisher/);
-  process.env.LEO_UPDATE_WINDOWS_PUBLISHER = 'Expected publisher';
+  process.env.LEO_UPDATE_WINDOWS_PUBLISHER = 'CN=Expected Publisher, O=Expected Organization';
   const signed = context('signed');
   await afterPack(signed);
   assert.deepEqual(JSON.parse(fs.readFileSync(at(signed))),
-    { schema: 1, policy: 'pinned-windows-publisher', publishers: ['Expected publisher'] });
+    { schema: 1, policy: 'pinned-windows-publisher', publishers: ['CN=Expected Publisher, O=Expected Organization'] });
 });

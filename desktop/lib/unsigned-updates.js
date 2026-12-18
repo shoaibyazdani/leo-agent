@@ -152,7 +152,33 @@ async function prepareCache(directory) {
   return fs.promises.readdir(directory, { withFileTypes: true });
 }
 
-function createUnsignedUpdates({ installed, platform, arch, directory, eligible, confirm, preserveProvenance, handoff, policy = 'unsigned', verifyInstallerTrust = null, fetchImpl = globalThis.fetch }) {
+const RETRY_INITIAL_MS = 15 * 60_000;
+const RETRY_MAX_MS = 6 * 60 * 60_000;
+const RETRY_RECORDS = 8;
+const retryKey = ({ version, file, sha512 }) => [version, file, sha512].join('/');
+
+function createRetryState(now) {
+  // Avoid redownloading a repeatedly rejected asset every poll. A new
+  // version or digest starts fresh; storage is bounded per app session.
+  const records = new Map();
+  return {
+    blocked(update) {
+      return now() < (records.get(retryKey(update))?.nextAt ?? 0);
+    },
+    fail(update) {
+      const key = retryKey(update);
+      const attempts = Math.min(6, (records.get(key)?.attempts ?? 0) + 1);
+      records.delete(key);
+      records.set(key, { attempts, nextAt: now() + Math.min(RETRY_MAX_MS, RETRY_INITIAL_MS * 2 ** (attempts - 1)) });
+      if (records.size > RETRY_RECORDS) records.delete(records.keys().next().value);
+    },
+    clear(update) {
+      records.delete(retryKey(update));
+    },
+  };
+}
+
+function createUnsignedUpdates({ installed, platform, arch, directory, eligible, confirm, preserveProvenance, handoff, policy = 'unsigned', verifyInstallerTrust = null, fetchImpl = globalThis.fetch, now = () => performance.now() }) {
   const target = targetFor(platform, arch);
   if (!target) throw new Error('Unsupported unsigned update target.');
   versionParts(installed);
@@ -160,17 +186,20 @@ function createUnsignedUpdates({ installed, platform, arch, directory, eligible,
   let state = { phase: 'idle', version: null, action: platform === 'win32' ? 'restart-to-update' : 'open-installer' };
   let staged = null;
   let pending = false;
+  const retry = createRetryState(now);
   const set = (phase, version = null) => { state = { ...state, phase, version }; };
   const getState = () => ({ ...state });
   async function check() {
     if (pending || staged || state.phase === 'installing') return;
     pending = true;
     let work;
+    let update;
     try {
       if (!await eligible()) { set('unavailable'); return; }
       set('checking');
-      const update = await lookup(fetchImpl, installed, target, policy);
+      update = await lookup(fetchImpl, installed, target, policy);
       if (!update) { set('idle'); return; }
+      if (retry.blocked(update)) { set('retry-wait', update.version); return; }
       set('downloading', update.version);
       const entries = await prepareCache(directory);
       for (const entry of entries) {
@@ -195,6 +224,7 @@ function createUnsignedUpdates({ installed, platform, arch, directory, eligible,
       set('ready', update.version);
     } catch {
       if (work) await fs.promises.rm(work, { recursive: true, force: true }).catch(() => {});
+      if (update) retry.fail(update);
       set('error');
     } finally { pending = false; }
   }
@@ -214,11 +244,16 @@ function createUnsignedUpdates({ installed, platform, arch, directory, eligible,
         await verifyInstallerTrust?.(file);
         await preserveProvenance(file, update.url);
       });
+      retry.clear(update);
+      // Opening the DMG cannot tell us whether the user replaced the app.
+      // Keep the verified file available for another explicit attempt.
+      if (platform === 'darwin') set('ready', update.version);
       return true;
     } catch {
       // Failed/changed files must never be re-used. Remove only our cache path.
       staged = null;
       await fs.promises.rm(work, { recursive: true, force: true }).catch(() => {});
+      retry.fail(update);
       set('install-error', update.version);
       return false;
     } finally { pending = false; }

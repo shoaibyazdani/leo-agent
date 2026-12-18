@@ -226,6 +226,13 @@ installer's signature against that identity; checksum-only mode must not accept
 an unsigned update in their place. The first switch from an unsigned Windows
 build to a signed Windows build requires one manual install. A later Windows
 signing lane can opt in at packaging with `LEO_SIGNED_UPDATE_FEED=1` and
-`LEO_UPDATE_WINDOWS_PUBLISHER`, and supply an inventory entry marked signed
-with the digest of the final signed installer. This does not configure SignPath. Git checkouts and ordinary browser sessions
-continue to use the Git update flow above, not desktop installers.
+`LEO_UPDATE_WINDOWS_PUBLISHER` (the exact full Authenticode certificate
+subject), and must supply a signed inventory entry with the SHA-512 digest
+of the final signed installer. The current signed release workflow does not
+opt in or supply that inventory contract; this does not configure SignPath.
+
+Before announcing in-app updates, verify an upgrade between two
+updater-enabled published stable versions on Windows x64 and both Mac
+architectures. Include cancellation, ordinary quit, normal OS security
+prompts, relaunch, and data preservation. Git checkouts and ordinary browser
+sessions continue to use the Git update flow above, not desktop installers.

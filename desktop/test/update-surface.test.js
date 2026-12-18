@@ -65,6 +65,8 @@ test('the shared dashboard uses checkout flow for Git and preserves controls on 
   installKind = 'standalone';
   await ui.check(true);
   assert.ok(rendered.at(-1)[1].includes('Restart to update'));
+  assert.match(rendered.at(-1)[0], /matches the official release inventory/);
+  assert.doesNotMatch(rendered.at(-1)[0], /downloaded and verified/);
   const count = rendered.length;
   await ui.refreshNativeUpdate();
   assert.equal(rendered.length, count);
@@ -75,4 +77,8 @@ test('the shared dashboard uses checkout flow for Git and preserves controls on 
   await ui.refreshNativeUpdate();
   assert.equal(rendered.length, count + 2);
   assert.ok(!rendered.at(-1)[1].includes('Restart to update'));
+  phase = 'retry-wait';
+  await ui.refreshNativeUpdate();
+  assert.match(rendered.at(-1)[0], /waiting before trying this installer again/);
+  assert.deepEqual(Array.from(rendered.at(-1)[1]), ['Download latest release']);
 });

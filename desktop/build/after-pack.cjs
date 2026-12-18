@@ -16,9 +16,9 @@ exports.default = async function afterPack(context) {
     : null;
   if (!resources) return;
   const unsignedFeed = process.env.LEO_UNSIGNED_UPDATE_FEED === '1';
-  const signedWindowsFeed = process.env.LEO_SIGNED_UPDATE_FEED === '1'
-    && context.electronPlatformName === 'win32';
-  if (unsignedFeed && signedWindowsFeed) throw new Error('Conflicting desktop update policies.');
+  const signedFeed = process.env.LEO_SIGNED_UPDATE_FEED === '1';
+  if (unsignedFeed && signedFeed) throw new Error('Conflicting desktop update policies.');
+  const signedWindowsFeed = signedFeed && context.electronPlatformName === 'win32';
   if (unsignedFeed || signedWindowsFeed) {
     // Only a release packaging lane supplies these flags. Runtime executable and
     // artifact trust checks independently verify the Windows signing mode.
@@ -26,7 +26,7 @@ exports.default = async function afterPack(context) {
     if (signedWindowsFeed) {
       const publisher = process.env.LEO_UPDATE_WINDOWS_PUBLISHER;
       if (!publisher?.trim() || publisher !== publisher.trim()) {
-        throw new Error('Signed Windows desktop updates require an exact publisher.');
+        throw new Error('Signed Windows desktop updates require an exact publisher certificate subject.');
       }
       marker.policy = 'pinned-windows-publisher';
       marker.publishers = [publisher];

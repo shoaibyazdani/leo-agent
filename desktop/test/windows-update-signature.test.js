@@ -16,10 +16,11 @@ test('Windows update signature checks fail closed and require the exact publishe
         assert.ok(!args.includes(file));
         return { stdout: JSON.stringify({ status, subject, name }), stderr: '' };
       };
-    assert.equal(await verifyWindowsUpdate(['Publisher'], file, run({ status: 0 })), null);
+    assert.ok(await verifyWindowsUpdate(['Publisher'], file, run({ status: 0 })));
+    assert.ok(await verifyWindowsUpdate(['CN=Publisher, O=Org'], file, run({ status: 0, subject: 'CN=Publisher, O=Other Org' })));
     assert.equal(await verifyWindowsUpdate(['CN=Publisher, O=Org'], file, run({ status: 0 })), null);
     assert.ok(await verifyWindowsUpdate(['Publish'], file, run({ status: 0 })));
-    assert.ok(await verifyWindowsUpdate(['Publisher'], file, run({ status: 2 })));
+    assert.ok(await verifyWindowsUpdate(['CN=Publisher, O=Org'], file, run({ status: 2 })));
     assert.ok(await verifyWindowsUpdate([], file, run({ status: 0 })));
     assert.ok(await verifyWindowsUpdate(['Publisher'], file, async () => { throw new Error('unavailable'); }));
   } finally {

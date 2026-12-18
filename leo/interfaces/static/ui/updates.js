@@ -165,12 +165,13 @@ class LeoUpdates extends HTMLElement {
     if (this.nativeDialogKey === dialogKey && this.footer.childElementCount) return true;
     const release = ['Download latest release', () => this.openRelease()];
     const titles = {
-      ready: 'LEO ' + version + ' is downloaded and verified. Open the installer to finish the update.',
+      ready: 'LEO ' + version + ' matches the official release inventory. Open the installer to finish the update.',
       checking: 'LEO is checking the official release feed.',
       downloading: 'LEO is downloading an update in the background.',
       installing: 'Finish the update in the installer. It does not complete automatically.',
       error: 'The update could not be downloaded or verified. LEO will check again in the background.',
-      'install-error': 'The verified installer could not be opened. Use the official release or reopen LEO to try again.',
+      'retry-wait': 'LEO is waiting before trying this installer again. You can download it from the official release instead.',
+      'install-error': 'The downloaded installer could not be opened. Use the official release or try again later.',
       idle: 'LEO checks for updates and downloads them in the background. Quitting never installs them.',
     };
     const actions = phase === 'ready'

@@ -8,8 +8,7 @@ const POWERSHELL_CODE = [
   "$ErrorActionPreference = 'Stop'",
   "$sig = Get-AuthenticodeSignature -LiteralPath $env:LEO_UPDATE_FILE",
   "if ($null -eq $sig.SignerCertificate) { throw 'No signing certificate' }",
-  "@{ status = [int]$sig.Status; subject = $sig.SignerCertificate.Subject;",
-  "name = $sig.SignerCertificate.GetNameInfo([Security.Cryptography.X509Certificates.X509NameType]::SimpleName, $false) }",
+  "@{ status = [int]$sig.Status; subject = $sig.SignerCertificate.Subject }",
   "| ConvertTo-Json -Compress",
 ].join(' ');
 
@@ -28,10 +27,10 @@ async function verifyWindowsUpdate(publishers, file, run = promisify(execFile)) 
       timeout: 20_000,
     });
     if (stderr) return 'Windows signature verification did not complete cleanly.';
-    const { status, subject, name } = JSON.parse(stdout);
+    const { status, subject } = JSON.parse(stdout);
     if (status === 0 && publishers.some((publisher) =>
       typeof publisher === 'string' && publisher.trim()
-      && (publisher === subject || publisher === name))) return null;
+      && publisher === subject)) return null;
     return 'The update does not have a valid signature from the pinned publisher.';
   } catch {
     return 'Windows signature verification failed.';

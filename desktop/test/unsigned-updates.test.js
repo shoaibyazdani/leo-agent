@@ -16,12 +16,12 @@ const target = targetFor('win32', 'x64');
 const artifact = Buffer.from('test installer bytes');
 const digest = createHash('sha512').update(artifact).digest('hex');
 
-function fixtures({ destination = cdn, inventoryMutate = () => {}, releaseMutate = () => {}, bytes = artifact } = {}) {
-  const file = 'LEO-Agent-1.2.3-win-x64-setup.exe';
+function fixtures({ destination = cdn, inventoryMutate = () => {}, releaseMutate = () => {}, bytes = artifact, artifactTarget = target } = {}) {
+  const file = 'LEO-Agent-1.2.3-' + artifactTarget.suffix;
   const name = 'inventory.json';
   const inventory = {
     product: 'leo-desktop', version: '1.2.3', tag: 'v1.2.3', signed: false,
-    artifacts: [{ platform: 'win', arch: 'x64', file, bytes: artifact.length, sha512: digest, signed: false, verificationPass: true }],
+    artifacts: [{ platform: artifactTarget.platform, arch: artifactTarget.arch, file, bytes: artifact.length, sha512: digest, signed: false, verificationPass: true }],
   };
   inventoryMutate(inventory);
   const body = JSON.stringify(inventory);
@@ -94,12 +94,15 @@ test('mixed releases preserve the pinned-Windows policy and do not downgrade tru
 async function withService(t, opts = {}) {
   const dir = opts.dir || await fs.promises.mkdtemp(path.join(os.tmpdir(), 'leo-test-unsigned-updates-'));
   if (!opts.dir) t.after(() => fs.promises.rm(dir, { recursive: true, force: true }));
-  const source = fixtures(opts);
+  const platform = opts.platform ?? 'win32';
+  const arch = opts.arch ?? 'x64';
+  const artifactTarget = targetFor(platform, arch);
+  let source = fixtures({ ...opts, artifactTarget });
   const calls = [];
   let downloads = 0;
   let allow = false;
   const service = createUnsignedUpdates({
-    installed: '1.2.2', platform: 'win32', arch: 'x64', directory: dir, fetchImpl: async (url, req) => {
+    installed: '1.2.2', platform, arch, directory: dir, now: opts.now, fetchImpl: async (url, req) => {
       if (url.endsWith(source.file)) downloads++;
       return source.fetch(url, req);
     },
@@ -116,7 +119,7 @@ async function withService(t, opts = {}) {
       calls.push(['handoff', file]);
     },
   });
-  return { service, calls, dir, downloadCount: () => downloads, allow: () => { allow = true; } };
+  return { service, calls, dir, downloadCount: () => downloads, allow: (value = true) => { allow = value; }, release: (next) => { source = fixtures({ ...opts, ...next, artifactTarget }); } };
 }
 
 test('stages a SHA-512 verified installer and opens only after positive confirmation', async (t) => {
@@ -215,4 +218,63 @@ test('blocks a signed target with a failing local publisher policy before showin
   await testService.service.check();
   assert.equal(testService.service.getState().phase, 'error');
   assert.equal(testService.calls.length, 0);
+});
+
+test('both Macs keep the verified DMG ready after handoff and require consent on each reopen', async (t) => {
+  for (const arch of ['x64', 'arm64']) {
+    const { service, calls, allow, downloadCount } = await withService(t, { platform: 'darwin', arch });
+    await service.check();
+    assert.equal(service.getState().phase, 'ready');
+    assert.equal(service.getState().action, 'open-installer');
+    assert.equal(calls.filter((call) => call[0] === 'handoff').length, 0);
+    allow();
+    assert.equal(await service.restart(), true);
+    assert.equal(service.getState().phase, 'ready');
+    allow(false);
+    assert.equal(await service.restart(), false);
+    assert.equal(calls.filter((call) => call[0] === 'handoff').length, 1);
+    allow();
+    assert.equal(await service.restart(), true);
+    assert.equal(service.getState().phase, 'ready');
+    const paths = calls.filter((call) => call[0] === 'handoff').map((call) => call[1]);
+    assert.equal(paths.length, 2);
+    assert.equal(paths[0], paths[1]);
+    assert.ok(paths[0].endsWith('-mac-' + arch + '.dmg'));
+    assert.equal(downloadCount(), 1);
+  }
+});
+
+test('backs off a repeatedly rejected installer with a capped retry interval', async (t) => {
+  let now = 0;
+  const minute = 60_000;
+  const { service, downloadCount, calls, allow } = await withService(t, { now: () => now, provenanceFailure: true });
+  for (const [index, delay] of [15, 30, 60, 120, 240, 360, 360].entries()) {
+    await service.check();
+    assert.equal(service.getState().phase, 'error');
+    assert.equal(downloadCount(), index + 1);
+    now += delay * minute - 1;
+    await service.check();
+    assert.equal(service.getState().phase, 'retry-wait');
+    assert.equal(downloadCount(), index + 1);
+    now += 1;
+  }
+  allow();
+  assert.equal(await service.restart(), false);
+  assert.equal(calls.filter((call) => call[0] === 'handoff').length, 0);
+});
+
+test('a corrected SHA-512 in the same release is not blocked by the prior digest', async (t) => {
+  const repaired = Buffer.alloc(artifact.length, 1);
+  const { service, release, downloadCount } = await withService(t, { now: () => 0, bytes: repaired });
+  await service.check();
+  assert.equal(service.getState().phase, 'error');
+  await service.check();
+  assert.equal(service.getState().phase, 'retry-wait');
+  assert.equal(downloadCount(), 1);
+  release({ bytes: repaired, inventoryMutate: (inventory) => {
+    inventory.artifacts[0].sha512 = createHash('sha512').update(repaired).digest('hex');
+  } });
+  await service.check();
+  assert.equal(downloadCount(), 2);
+  assert.equal(service.getState().phase, 'ready');
 });
