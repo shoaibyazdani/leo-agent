@@ -19,9 +19,10 @@ narrative changelog.
   catalog. Pipes and Windows keep the line-mode fallback. See
   [docs/TUI.md](docs/TUI.md).
 - Measured from the live `LeoApp.initialize()` composition root: 126
-  registered tools on Linux (130 on macOS, which adds the four `computer_*`
-  operator tools), 53 available slash commands (131 registered slash
-  commands in total) and 24 specialist agents.
+  registered tools on Linux (131 on Windows, which adds the five `computer_*`
+  desktop tools, and 135 on macOS, which also adds the four legacy
+  `computer_*` operator tools), 53 available slash commands (131 registered
+  slash commands in total) and 24 specialist agents.
 - Agent-managed skills: `skill_manage` creates documentation-only skills
   (no executable handler) with a fresh-read requirement, a 60-character
   index description, credential/bidi sanitization, audit and usage

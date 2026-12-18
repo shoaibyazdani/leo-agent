@@ -1,0 +1,105 @@
+/* Computer view (src/views/computer.tsx). Tokens only: no raw colors, no blur
+ * here - sections and the log reuse the shared surfaces from components.css. */
+
+.cv-form {
+  display: flex;
+  flex-direction: column;
+  gap: var(--l-space-3);
+}
+
+.cv-task {
+  width: 100%;
+  min-height: 6rem;
+  padding: var(--l-space-3);
+  border: 1px solid var(--color-hairline);
+  border-radius: var(--radius-control);
+  background: var(--color-surface);
+  color: var(--color-text);
+  font: var(--font-body);
+  resize: vertical;
+}
+
+.cv-task:focus {
+  outline: 2px solid var(--color-focus);
+  outline-offset: 1px;
+}
+
+.cv-options {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--l-space-4);
+  font: var(--font-caption);
+  color: var(--color-text-secondary);
+}
+
+.cv-options label {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--l-space-2);
+}
+
+.cv-select,
+.cv-turns {
+  padding: 2px var(--l-space-2);
+  border: 1px solid var(--color-hairline);
+  border-radius: var(--l-radius-sm);
+  background: var(--color-surface);
+  color: var(--color-text);
+  font: inherit;
+}
+
+.cv-turns {
+  width: 5rem;
+}
+
+.cv-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--l-space-3);
+}
+
+.cv-live-note {
+  font: var(--font-caption);
+  color: var(--color-warning);
+}
+
+.cv-log {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  font: var(--font-code);
+}
+
+.cv-log__row {
+  display: flex;
+  gap: var(--l-space-2);
+  padding: 2px 0;
+  border-bottom: 1px solid var(--color-hairline);
+}
+
+.cv-log__kind {
+  flex: 0 0 5.5rem;
+  color: var(--color-text-tertiary);
+}
+
+.cv-log__body {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.cv-log__detail {
+  color: var(--color-text-tertiary);
+}
+
+/* Event kinds: tone comes from the shared semantic tokens. */
+.cv-log__kind--command { color: var(--color-success); }
+.cv-log__kind--confirmed { color: var(--color-warning); }
+.cv-log__kind--denied,
+.cv-log__kind--rejected,
+.cv-log__kind--failed { color: var(--color-danger); }
+.cv-log__kind--done,
+.cv-log__kind--say { color: var(--color-info); }

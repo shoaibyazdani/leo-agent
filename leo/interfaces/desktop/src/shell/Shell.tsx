@@ -22,6 +22,7 @@ const VIEWS: ViewEntry[] = [
   { id: 'memory', label: 'Memory', icon: 'memory', load: () => import('@/views/memory') },
   { id: 'models', label: 'Models', icon: 'models', load: () => import('@/views/models') },
   { id: 'tools', label: 'Tools', icon: 'tools', load: () => import('@/views/tools') },
+  { id: 'computer', label: 'Computer', icon: 'monitor', load: () => import('@/views/computer') },
   { id: 'approvals', label: 'Approvals', icon: 'approvals', load: () => import('@/views/approvals') },
   { id: 'integrations', label: 'Integrations', icon: 'integrations', load: () => import('@/views/integrations') },
   { id: 'events', label: 'Events', icon: 'events', load: () => import('@/views/events') },
