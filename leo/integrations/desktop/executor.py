@@ -179,14 +179,6 @@ class Executor:
                 if count is not None and count() != before:
                     res.error = "typing interrupted by user input"
                     break
-            if posting:
-                # Held state is the host's state: a dry run must not change
-                # it, or a later release_all would let go of keys it never
-                # pressed. Under the lock: the kill path releases from the
-                # monitor thread.
-                with self._state_lock:
-                    self._track_held(ev)
-
             prev = ev
         if posting and res.error:
             # The CLI reports these events as posted. Omit the unsent tail.

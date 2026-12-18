@@ -75,22 +75,25 @@ def _session(ctx: dict[str, Any], *, need_frame: bool = False) -> DesktopSession
             entry[0].stop()
             _SESSIONS.pop(key)
             entry = None
-    if entry is None:
-        display = pick_display(0)
-        if live:
-            backends: PlatformBackends = live_backends(display)
-        elif need_frame:
-            # Screen capture is read-only: a dry session may capture, while
-            # its input stays on the recording backend.
-            backends = capture_backends(display)
-        else:
-            backends = dry_run_backends(display)
-        session = DesktopSession(backends, live=live, capture=capture).start()
-        entry = (session, now)
-        _SESSIONS[key] = entry
-    _SESSIONS[key] = (entry[0], now)
-    _arm_reaper()
-    return entry[0]
+        if entry is None:
+            # Created under the lock too: two concurrent calls for the same
+            # key must not each start a live session and leak one.
+            display = pick_display(0)
+            if live:
+                backends: PlatformBackends = live_backends(display)
+            elif need_frame:
+                # Screen capture is read-only: a dry session may capture, while
+                # its input stays on the recording backend.
+                backends = capture_backends(display)
+            else:
+                backends = dry_run_backends(display)
+            session = DesktopSession(backends, live=live, capture=capture).start()
+            entry = (session, now)
+        # Refresh under the lock: the reaper checks `used` under it, so it can
+        # never stop a session between this lookup and its use.
+        _SESSIONS[key] = (entry[0], now)
+        _arm_reaper()
+        return entry[0]
 
 
 def close_sessions() -> None:
@@ -121,6 +124,7 @@ def _reap_idle() -> None:
 
 
 def _arm_reaper() -> None:
+    """Arm the reaper timer (caller holds _SESSIONS_LOCK)."""
     global _REAPER
     if _REAPER is None and _SESSIONS:
         # Wake at the earliest possible expiry instead of a full window.

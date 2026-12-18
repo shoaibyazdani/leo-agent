@@ -604,3 +604,36 @@ def test_a_stop_after_the_windows_hooks_install_unhooks(monkeypatch):
     interrupt_win.run_hook(monitor)
     assert user32.unhooked == [1234, 1234]
     assert monitor._hook_thread_id is None
+
+
+
+def test_the_refresh_and_reaper_arm_happen_under_the_sessions_lock(monkeypatch):
+    """The reaper checks `used` under _SESSIONS_LOCK; the refresh must be under
+    it too, or a just-found session can be stopped before it executes."""
+    import threading
+
+    from leo.integrations.desktop import tools as desktop_tools
+
+    monkeypatch.setattr(desktop_tools, "pick_display", lambda i: DISPLAY)
+    desktop_tools._SESSIONS.clear()
+    held: list[bool] = []
+
+    def probe_arm():
+        # Called right after the refresh: can another thread (the reaper) take
+        # the lock now? It must not: we still hold it.
+        acquired = []
+
+        def try_lock():
+            acquired.append(desktop_tools._SESSIONS_LOCK.acquire(timeout=0.2))
+            if acquired[-1]:
+                desktop_tools._SESSIONS_LOCK.release()
+
+        t = threading.Thread(target=try_lock)
+        t.start()
+        t.join()
+        held.append(not acquired[0])
+
+    monkeypatch.setattr(desktop_tools, "_arm_reaper", probe_arm)
+    desktop_tools._session({"actor": "a", "dry_run": True})
+    desktop_tools._SESSIONS.clear()
+    assert held == [True]
