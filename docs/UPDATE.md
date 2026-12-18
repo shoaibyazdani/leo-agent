@@ -48,7 +48,7 @@ sources.
 
 The authenticated dashboard checks for updates when opened and periodically in an active tab, subject to the host's auto-check settings and cache. Checking a remote branch fetches Git objects on the LEO host; it does not replace the checkout or restart the service. An available Git update is marked **Update ready** in the browser.
 
-Choose **Restart to update** and complete the existing update approval if prompted. The server's guarded updater still checks the exact commit and handles the lock, snapshot, dependency checks and rollback. If the host cannot restart itself, the dashboard tells you to restart the service manually. After a verified restart, **Reload updated page** switches the tab to the new web UI. Packages, containers, and managed deployments still need their own update mechanism; the browser never downloads or runs a desktop installer automatically.
+Choose **Restart to update** and complete the existing update approval if prompted. The server's guarded updater still checks the exact commit and handles the lock, snapshot, dependency checks and rollback. If the host cannot restart itself, the dashboard tells you to restart the service manually. After a verified restart, **Reload updated page** switches the tab to the new web UI. If verification is still pending, use **Last update** in the same tab to check for that restart’s result. Packages, containers, and managed deployments still need their own update mechanism; the browser never downloads or runs a desktop installer automatically.
 
 ### Packaged desktop app
 
