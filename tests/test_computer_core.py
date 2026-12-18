@@ -732,65 +732,35 @@ def test_the_cli_never_goes_live_without_the_setting():
 
 async def test_the_cli_dry_run_uses_capture_capable_backends(monkeypatch, tmp_path):
     """A dry run needs frames for the reader, so it takes the read-only capture
-    seam (recording input), not the null-capture dry backends."""
+    seam (recording input), not the null-capture dry backends. Backends and the
+    session are fakes: this checks the selection, not the OS."""
     from types import SimpleNamespace
 
     from leo.computer import cli as computer_cli
-    from leo.integrations.desktop import registry
+    from leo.computer.types import DisplayGeometry, Frame
+    from leo.integrations.desktop import registry, session as session_module
 
     picked: list[str] = []
-    real_capture = registry.capture_backends
-    real_live = registry.live_backends
 
     def spy_capture(display):
         picked.append("capture")
-        return real_capture(display)
+        return "capture-backends"
 
     def spy_live(display):
         picked.append("live")
-        return real_live(display)
+        return "live-backends"
 
     monkeypatch.setattr(registry, "capture_backends", spy_capture)
     monkeypatch.setattr(registry, "live_backends", spy_live)
-    monkeypatch.setattr(computer_cli, "_run", computer_cli._run)  # no-op, clarity
-
-    class Backend:
-        dry_run = True
-
-        async def frame(self):
-            from leo.computer.types import Frame
-
-            return Frame(jpeg=b"", width=100, height=100, t=0.0)
-
-        async def elements(self):
-            return None
-
-        async def execute(self, cmd, *, dry_run=False):
-            from leo.computer.loop import ExecResult
-
-            return ExecResult(True, "ok")
-
-    class Provider:
-        name = "p"
-
-        async def complete(self, request):
-            raise NotImplementedError
-
-        async def stream(self, request):
-            yield 'done "ok"\n'
-
-    class App:
-        settings = SimpleNamespace(computer=SimpleNamespace(live_actions=False))
-        router = Provider()
-        permissions = object()
-
-    # Replace the session with an injected fake so no real display or thread runs.
-    from leo.integrations.desktop import session as session_module
+    monkeypatch.setattr(
+        "leo.integrations.desktop.displays.pick_display",
+        lambda i: DisplayGeometry(1, 0.0, 0.0, 100.0, 100.0, 1.0),
+    )
 
     class FakeSession:
         def __init__(self, backends, **kw):
             self.backends = backends
-            self.dry_run = not kw.get("live", False)
+            self.live = kw.get("live", False)
 
         def start(self):
             return self
@@ -799,8 +769,6 @@ async def test_the_cli_dry_run_uses_capture_capable_backends(monkeypatch, tmp_pa
             pass
 
         async def frame(self):
-            from leo.computer.types import Frame
-
             return Frame(jpeg=b"", width=100, height=100, t=0.0)
 
         async def elements(self):
@@ -812,34 +780,28 @@ async def test_the_cli_dry_run_uses_capture_capable_backends(monkeypatch, tmp_pa
             return ExecResult(True, "ok")
 
     monkeypatch.setattr(session_module, "DesktopSession", FakeSession)
-    monkeypatch.setattr(computer_cli, "build_gate", None, raising=False)
-    # pick_display would import Quartz off macOS; give it a display.
-    from leo.computer.types import DisplayGeometry
 
-    monkeypatch.setattr(
-        "leo.integrations.desktop.displays.pick_display",
-        lambda i: DisplayGeometry(1, 0.0, 0.0, 100.0, 100.0, 1.0),
-    )
-    from leo.computer.approvals import build_gate as real_build_gate
-    from leo.computer.decide.local import LocalDecider
+    class Provider:
+        name = "p"
 
-    def fake_build_gate(decider, permissions, **kw):
-        return real_build_gate(decider, permissions, platform="macos", live=False)
+        async def complete(self, request):
+            raise NotImplementedError
 
-    monkeypatch.setattr(computer_cli, "build_gate", fake_build_gate, raising=False)
-    # The real app permissions are needed for the gate; use a policy env instead.
+        async def stream(self, request):
+            yield 'done "ok"\n'
+
     from leo.config import Settings
     from leo.events import EventBus
     from leo.security.permissions import PermissionManagerImpl
 
-    app = App()
-    app.settings = Settings()
-    app.settings.security.allowed_roots = [tmp_path]
-    app.permissions = PermissionManagerImpl(app.settings, EventBus())
-    import leo.computer.cli as real_cli
-
-    monkeypatch.setattr(real_cli, "LocalDecider", LocalDecider, raising=False)
-    result = await real_cli._run(
+    settings = Settings()
+    settings.security.allowed_roots = [tmp_path]
+    app = SimpleNamespace(
+        settings=settings,
+        router=Provider(),
+        permissions=PermissionManagerImpl(settings, EventBus()),
+    )
+    result = await computer_cli._run(
         app, "t", live=False, decider_spec="local", max_turns=1, read_screen=False
     )
     assert picked == ["capture"]
