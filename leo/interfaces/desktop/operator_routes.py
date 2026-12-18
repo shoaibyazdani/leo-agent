@@ -7,10 +7,13 @@ Two routes under ``/desktop/operator``:
 * ``POST /run/stream`` - the same run as server-sent events, one event per
   line the operator dispatches, so the shell can show the pointer working.
 
-The whole desktop surface stays loopback-only, behind the API's bearer-token
-middleware, and a run is a dry run unless the request asks for live *and*
-``settings.computer.live_actions`` allows it. A live run also needs a live
-gate: its confirmations become ordinary LEO approval cards.
+Both are operator surfaces and guarded like the neighbouring mutating routes:
+a cross-site browser request is rejected (origin / ``Sec-Fetch-Site``, shared
+with the approval routes), and the principal must be ``local`` or
+``api-token``. A run is a dry run unless the request asks for live *and*
+``settings.computer.live_actions`` allows it -- the service enforces that --
+and a live run's confirmations become ordinary LEO approval cards. Only one
+run at a time is allowed (409 for a second one).
 """
 
 from __future__ import annotations
@@ -22,8 +25,11 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
-from ...computer.cli import DECIDERS, resolve_live
-from ...computer.operator_service import OperatorService, OperatorServiceError
+from ...computer.operator_service import (
+    DECIDERS,
+    OperatorService,
+    OperatorServiceError,
+)
 
 router = APIRouter()
 
@@ -42,15 +48,32 @@ def _app(request: Request) -> Any:
     return get_app()
 
 
+def _require_operator_origin(request: Request) -> str:
+    """Reject drive-by browsers, then require an operator principal.
+
+    The origin check is the API's own (shared, not copied): any page open in a
+    local browser can POST to the loopback bind, and CORS only blocks reading
+    the response, not the side effect.
+    """
+    from ..api import _require_decision_origin
+
+    _require_decision_origin(request)
+    principal = str(getattr(request.state, "principal", "") or "")
+    if principal not in ("local", "api-token"):
+        raise HTTPException(403, "computer operator requires an operator surface")
+    return principal
+
+
 def _service(app: Any, req: OperatorRunRequest, request: Request) -> OperatorService:
+    principal = _require_operator_origin(request)
     decider = req.decider.strip().lower()
     if decider not in DECIDERS:
         raise HTTPException(400, "decider must be model or local")
-    principal = str(getattr(request.state, "principal", "local") or "local")
     return OperatorService(
         app,
-        actor=principal,
-        live=resolve_live(app.settings, req.live),
+        # The audit/grant rows name the surface the action came from.
+        actor=f"operator:{principal}",
+        live=req.live,
         decider_spec=decider,
         read_screen=req.read_screen,
         max_turns=req.max_turns,
@@ -65,6 +88,8 @@ async def operator_run(request: Request, req: OperatorRunRequest) -> dict[str, A
         result = await service.run(req.task)
     except OperatorServiceError as exc:
         raise HTTPException(exc.status, str(exc)) from exc
+    if result.status == "failed":
+        raise HTTPException(500, result.summary or "computer run failed")
     return {
         "status": result.status,
         "summary": result.summary,
@@ -80,22 +105,15 @@ async def operator_run_stream(
     request: Request, req: OperatorRunRequest
 ) -> StreamingResponse:
     """The same run as SSE: ``operator.event`` per dispatched line, then
-    ``operator.finished`` with the result."""
+    ``operator.finished`` (or ``operator.error``)."""
     service = _service(_app(request), req, request)
 
     async def generate():
-        try:
-            async for kind, payload in service.stream(req.task):
-                data = json.dumps(
-                    {"type": kind, **payload}, default=str, ensure_ascii=False
-                )
-                yield f"data: {data}\n\n"
-        except OperatorServiceError as exc:
-            error = json.dumps(
-                {"type": "operator.error", "status": exc.status, "detail": str(exc)},
-                ensure_ascii=False,
+        async for kind, payload in service.stream(req.task):
+            data = json.dumps(
+                {"type": kind, **payload}, default=str, ensure_ascii=False
             )
-            yield f"data: {error}\n\n"
+            yield f"data: {data}\n\n"
 
     return StreamingResponse(
         generate(),

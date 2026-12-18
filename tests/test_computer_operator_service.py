@@ -160,6 +160,14 @@ def client(env, monkeypatch):
     from leo.interfaces.desktop import operator_routes
 
     app = FastAPI()
+
+    # The real API's middleware decides the principal; a test is the loopback
+    # operator surface.
+    @app.middleware("http")
+    async def principal(request, call_next):
+        request.state.principal = "local"
+        return await call_next(request)
+
     app.include_router(operator_routes.router, prefix="/desktop/operator")
     monkeypatch.setattr(
         "leo.interfaces.desktop.operator_routes._app",
@@ -200,3 +208,93 @@ def test_the_stream_route_sends_sse_data_lines(client):
     payloads = [json.loads(line[len("data: ") :]) for line in lines]
     assert payloads[-1]["type"] == "operator.finished"
     assert payloads[-1]["status"] == "done"
+
+
+# -- review round: guards, single-flight, live resolution -------------------
+
+
+async def test_the_service_resolves_live_against_the_setting(env):
+    """live=True is not enough: the deployment setting decides."""
+    env.settings.computer.live_actions = False
+    service = OperatorService(env.app, live=True, decider_spec="local")
+    assert service.live is False
+    env.settings.computer.live_actions = True
+    assert OperatorService(env.app, live=True, decider_spec="local").live is True
+
+
+async def test_a_second_concurrent_run_is_refused(env):
+
+    first = OperatorService(env.app, decider_spec="local")
+    second = OperatorService(env.app, decider_spec="local")
+    first._acquire()
+    try:
+        with pytest.raises(OperatorServiceError) as raised:
+            await second.run("t")
+        assert raised.value.status == 409
+    finally:
+        first._release()
+    # The lock is free again.
+    assert (await second.run("t")).status == "done"
+
+
+async def test_a_failing_run_ends_the_stream_with_an_error(env):
+    from leo.integrations.desktop import session as session_module
+
+    class BrokenBackend(FakeSession):
+        async def execute(self, cmd, *, dry_run=False):
+            raise RuntimeError("backend died")
+
+    original = session_module.DesktopSession
+    session_module.DesktopSession = BrokenBackend
+    env.app.router = Provider(['click 10 10\ndone "ok"\n'])
+    try:
+        service = OperatorService(env.app, decider_spec="local", max_turns=1)
+        seen = [(kind, payload) async for kind, payload in service.stream("t")]
+    finally:
+        session_module.DesktopSession = original
+    assert seen[-1][0] == "operator.error"
+    assert "backend died" in seen[-1][1]["detail"]
+
+
+async def test_a_failed_build_ends_the_stream_with_an_error(env, monkeypatch):
+    def no_display(index):
+        raise RuntimeError("no active display")
+
+    monkeypatch.setattr("leo.integrations.desktop.displays.pick_display", no_display)
+    service = OperatorService(env.app, decider_spec="local")
+    seen = [(kind, payload) async for kind, payload in service.stream("t")]
+    assert seen[-1][0] == "operator.error" and seen[-1][1]["status"] == 503
+
+
+def test_a_cross_site_request_is_refused(client):
+    response = client.post(
+        "/desktop/operator/run",
+        json={"task": "t", "decider": "local"},
+        headers={"sec-fetch-site": "cross-site"},
+    )
+    assert response.status_code == 403
+
+
+def test_a_non_operator_principal_is_refused(env):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from leo.interfaces.desktop import operator_routes
+
+    app = FastAPI()
+
+    @app.middleware("http")
+    async def principal(request, call_next):
+        request.state.principal = "webhook"
+        return await call_next(request)
+
+    app.include_router(operator_routes.router, prefix="/desktop/operator")
+    original = operator_routes._app
+    operator_routes._app = lambda request: env.app
+    try:
+        response = TestClient(app).post(
+            "/desktop/operator/run", json={"task": "t", "decider": "local"}
+        )
+    finally:
+        operator_routes._app = original
+    assert response.status_code == 403
