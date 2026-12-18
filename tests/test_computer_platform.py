@@ -8,6 +8,7 @@ to end without touching the pointer or the keyboard.
 from __future__ import annotations
 
 import asyncio
+import sys
 
 from types import SimpleNamespace
 
@@ -123,12 +124,20 @@ async def test_killswitch_stops_between_events():
 # -- session ---------------------------------------------------------------
 
 
+# Pillow is an optional dependency (the `computer` extra); these tests use it
+# for the fake capture and are skipped where it is not installed (CI's plain
+# install). The operator's own imports do not need it.
+pytest.importorskip("PIL")
+from PIL import Image  # noqa: E402
+
+
 class FakeCapture:
     name = "fake"
 
-    def grab(self, display, max_edge):
-        from PIL import Image
+    def __init__(self, real: bool = False):
+        self.real = real
 
+    def grab(self, display, max_edge):
         return Image.new("RGB", (1280, 800), (20, 30, 40))
 
 
@@ -269,6 +278,9 @@ class _SessionAdapter:
 # -- registered tools ------------------------------------------------------
 
 
+@pytest.mark.skipif(
+    sys.platform not in ("darwin", "win32"), reason="no desktop backend on this OS"
+)
 async def test_desktop_tools_register_and_run_through_the_executor(policy_env):
     from leo.contracts import ToolCall
     from leo.events import EventBus
@@ -336,7 +348,7 @@ async def test_a_dry_run_on_a_live_session_posts_nothing():
     )
     # A live session without an interrupt monitor (injected: no real event tap
     # in tests) and without capture.
-    session = DesktopSession(backends, live=True, capture=False).start()
+    session = DesktopSession(backends, live=True, capture=False, interrupt=False).start()
     try:
         result = await session.execute(cmd("click 10 10"), dry_run=True)
         assert result.ok
@@ -464,11 +476,12 @@ def test_type_chunks_never_split_a_surrogate_pair():
 
 
 async def test_a_dry_frame_session_captures_a_real_image():
+    pytest.importorskip("PIL")
     backends = PlatformBackends(
         display=DISPLAY,
         input=DryRunBackend(),
         front=None,
-        capture=FakeCapture(),
+        capture=FakeCapture(real=True),
         killswitch=KillSwitch(),
     )
     session = DesktopSession(backends, live=False, capture=True).start()
