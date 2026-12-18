@@ -39,57 +39,30 @@ async def _run(
     max_turns: int,
     read_screen: bool,
 ) -> Any:
-    if decider_spec not in DECIDERS:
-        raise ValueError(
-            f"unknown decider {decider_spec!r}; use one of {', '.join(DECIDERS)}"
-        )
-    from ..integrations.desktop.displays import pick_display
-    from ..integrations.desktop.registry import capture_backends, live_backends
-    from ..integrations.desktop.session import DesktopSession
-    from .approvals import build_gate
-    from .decide.base import Decider
-    from .decide.local import LocalDecider
-    from .decide.model import ModelDecider
-    from .loop import Operator, OperatorConfig, TurnEvent
-    from .platforms import local_platform
-    from .reader import ModelScreenReader
+    """Run one task from the command line, printing each dispatched line.
 
-    settings = app.settings
-    live = resolve_live(settings, live)
-    display = pick_display(0)
-    # A dry operator still wants frames for the reader: real capture is
-    # read-only, while its input stays on the recording backend.
-    backends = live_backends(display) if live else capture_backends(display)
-    session = DesktopSession(backends, live=live, capture=True).start()
+    The run itself (session, gate, decider, reader, safety locks) is
+    :class:`leo.computer.operator_service.OperatorService`, shared with the
+    desktop API so both surfaces behave identically.
+    """
+    from .loop import TurnEvent
+    from .operator_service import OperatorService, OperatorServiceError
+
+    def on_event(event: TurnEvent) -> None:
+        line = f"[{event.kind}] {event.command}"
+        if event.detail:
+            line += f"  ({event.detail})"
+        print(line, flush=True)
+
+    service = OperatorService(
+        app,
+        live=resolve_live(app.settings, live),
+        decider_spec=decider_spec,
+        read_screen=read_screen,
+        max_turns=max_turns,
+        on_event=on_event,
+    )
     try:
-        provider = app.router
-        decider: Decider = (
-            LocalDecider() if decider_spec == "local" else ModelDecider(provider)
-        )
-        gate = build_gate(
-            decider,
-            app.permissions,
-            platform=local_platform(),
-            live=live,
-        )
-        reader = ModelScreenReader(provider) if read_screen else None
-
-        def on_event(event: TurnEvent) -> None:
-            line = f"[{event.kind}] {event.command}"
-            if event.detail:
-                line += f"  ({event.detail})"
-            print(line, flush=True)
-
-        operator = Operator(
-            provider,
-            session,
-            gate=gate,
-            config=OperatorConfig(
-                max_turns=max_turns, dry_run=not live, task_context=task
-            ),
-            on_event=on_event,
-            reader=reader,
-        )
-        return await operator.run(task)
-    finally:
-        session.stop()
+        return await service.run(task)
+    except OperatorServiceError as exc:
+        raise ValueError(str(exc)) from None
