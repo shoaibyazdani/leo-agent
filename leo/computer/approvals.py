@@ -212,18 +212,22 @@ def build_gate(
     *,
     actor: str = "local",
     platform: str | None = None,
+    live: bool = True,
 ) -> SafetyGate:
     """A :class:`SafetyGate` wired to LEO's approvals.
 
-    ``live=True`` and confirmations on are the point: a confirmation must go
-    to the operator through LEO's approval protocol. There is deliberately no
-    ``**gate_kwargs``: ``confirmations=False`` would turn every confirmation
-    into an allow (except close combos), which this helper must never allow.
+    With ``live=True`` (a real run) a confirmation goes to the operator
+    through LEO's approval protocol. With ``live=False`` (a dry run, which
+    executes nothing) the gate is not live: it reports the confirmation as
+    "would ask" and the line does not run, without creating an approval card.
+    There is deliberately no ``**gate_kwargs``: ``confirmations=False`` would
+    turn every confirmation into an allow (except close combos), which this
+    helper must never allow.
     """
     return SafetyGate(
         decider,
-        confirm=gate_confirm(permissions, actor=actor),
-        live=True,
+        confirm=gate_confirm(permissions, actor=actor) if live else None,
+        live=live,
         confirmations=True,
         platform=platform,
     )
