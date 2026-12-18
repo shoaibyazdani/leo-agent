@@ -88,7 +88,9 @@ export default function ComputerView() {
 
   const start = useCallback(() => {
     const text = task.trim();
-    if (!text) return;
+    // Cheap insurance against a double submit (which would orphan the first
+    // stream server-side); the Run button also unmounts while running.
+    if (!text || outcome.kind === 'running') return;
     const turns = Math.max(1, Math.min(200, Number(maxTurns) || 1));
     const mine = generation.current + 1;
     generation.current = mine;
@@ -128,7 +130,7 @@ export default function ComputerView() {
         },
       },
     );
-  }, [task, live, decider, maxTurns, push]);
+  }, [task, live, decider, maxTurns, push, outcome.kind]);
 
   const running = outcome.kind === 'running';
   const finish = outcome.kind === 'finished' ? outcome.finish : null;
