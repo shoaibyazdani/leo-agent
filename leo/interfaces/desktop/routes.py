@@ -36,6 +36,11 @@ async def desktop_index() -> FileResponse:
     return FileResponse(_INDEX, headers={"Cache-Control": "no-cache"})
 
 
+from .operator_routes import router as operator_router
+
+router.include_router(operator_router, prefix="/operator")
+
+
 if _ASSETS.is_dir():
     # Same guard as api.py's ``_static`` mount: only serve the known directory,
     # and only when it exists (a stripped install may omit assets).
