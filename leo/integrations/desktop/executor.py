@@ -164,8 +164,9 @@ class Executor:
                 # Post and track under one lock: Esc twice on the monitor
                 # thread must never run between a posted key_down and its
                 # tracking, or release_all would see nothing held and the
-                # key would stay down. release_all triggers the killswitch
-                # before taking the lock, so a re-check here is decisive:
+                # key would stay down. The kill-path callers (DesktopSession.stop,
+                # Esc twice) trigger the killswitch before release_all takes the
+                # lock, so a re-check here is decisive:
                 # either this post happens before the release (and is let
                 # go), or the trigger is visible and nothing posts.
                 with self._state_lock:
