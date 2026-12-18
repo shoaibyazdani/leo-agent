@@ -65,7 +65,10 @@ class MSLLHOOKSTRUCT(ctypes.Structure):
     ]
 
 
-HOOKPROC = ctypes.WINFUNCTYPE(LRESULT, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM)
+def _hookproc_type():
+    """The WINFUNCTYPE callback type. Built lazily: WINFUNCTYPE exists only on
+    Windows, and the module (and its tests) must import everywhere."""
+    return ctypes.WINFUNCTYPE(LRESULT, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM)
 
 
 def key_event(wparam: int, info: KBDLLHOOKSTRUCT) -> tuple[str, int, bool] | None:
@@ -88,7 +91,7 @@ def _api():
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
     user32.SetWindowsHookExW.argtypes = [
         ctypes.c_int,
-        HOOKPROC,
+        _hookproc_type(),
         wintypes.HINSTANCE,
         wintypes.DWORD,
     ]
@@ -168,8 +171,9 @@ def run_hook(monitor) -> None:
         # stop() ran before the hooks were installed: install nothing.
         monitor._ready.set()
         return
-    kb_proc = HOOKPROC(keyboard_proc)
-    mouse_proc_ref = HOOKPROC(mouse_proc)
+    hookproc = _hookproc_type()
+    kb_proc = hookproc(keyboard_proc)
+    mouse_proc_ref = hookproc(mouse_proc)
     hmod = kernel32.GetModuleHandleW(None)
     h_keyboard = user32.SetWindowsHookExW(WH_KEYBOARD_LL, kb_proc, hmod, 0)
     if not h_keyboard:
@@ -188,6 +192,13 @@ def run_hook(monitor) -> None:
     # Both callback objects stay in this stack frame until we unhook.
     monitor._hook_thread_id = int(kernel32.GetCurrentThreadId())
     monitor._ready.set()
+    if monitor._stop_requested.is_set():
+        # stop() ran between the check above and publishing the id: it saw no
+        # id and gave up, so the thread must unhook itself.
+        user32.UnhookWindowsHookEx(h_keyboard)
+        user32.UnhookWindowsHookEx(h_mouse)
+        monitor._hook_thread_id = None
+        return
     try:
         while not monitor.error:
             ret = user32.GetMessageW(ctypes.byref(msg), None, 0, 0)

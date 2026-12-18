@@ -529,3 +529,78 @@ def test_stop_before_the_monitor_publishes_its_tap(monkeypatch):
     monitor.stop()
     # A stop before the thread published sets the flag the thread checks.
     assert monitor._stop_requested.is_set()
+
+
+def test_a_stop_after_the_windows_hooks_install_unhooks(monkeypatch):
+    """stop_hook racing run_hook between the first check and publishing the id
+    must end with no hooks installed and no thread id."""
+    import ctypes as _ctypes
+
+    from leo.integrations.desktop import interrupt_win
+
+    class FakeUser32:
+        def __init__(self):
+            self.unhooked = []
+
+        def SetWindowsHookExW(self, *a):
+            return 1234
+
+        def UnhookWindowsHookEx(self, handle):
+            self.unhooked.append(handle)
+            return True
+
+        def PostThreadMessageW(self, *a):
+            return True
+
+        def PeekMessageW(self, *a):
+            return True
+
+        def GetMessageW(self, *a):
+            raise AssertionError("must not enter the message loop after a stop")
+
+        def CallNextHookEx(self, *a):
+            return 0
+
+    class FakeKernel:
+        def GetCurrentThreadId(self):
+            return 77
+
+        def GetModuleHandleW(self, name):
+            return 1
+
+    user32, kernel32 = FakeUser32(), FakeKernel()
+    monkeypatch.setattr(interrupt_win, "_api", lambda: (user32, kernel32))
+    monkeypatch.setattr(interrupt_win, "_hookproc_type", lambda: (lambda fn: fn))
+    # WINFUNCTYPE is Windows-only; the structures are not needed here.
+    for name in ("KBDLLHOOKSTRUCT", "MSLLHOOKSTRUCT"):
+        monkeypatch.setattr(
+            interrupt_win, name, SimpleNamespace(from_address=lambda addr: None)
+        )
+
+    class Monitor:
+        _stop_requested = __import__("threading").Event()
+        _hook_thread_id = None
+        _thread = None
+        error = None
+        _ready = __import__("threading").Event()
+
+        def handle(self, *a):
+            pass
+
+        def _set_stop(self):
+            self._stop_requested.set()
+
+    monitor = Monitor()
+    # The stop lands while the hooks are being installed: simulate it from
+    # SetWindowsHookExW by setting the flag on the first install.
+    real_install = user32.SetWindowsHookExW
+
+    def install_then_stop(*a):
+        handle = real_install(*a)
+        monitor._stop_requested.set()
+        return handle
+
+    user32.SetWindowsHookExW = install_then_stop
+    interrupt_win.run_hook(monitor)
+    assert user32.unhooked == [1234, 1234]
+    assert monitor._hook_thread_id is None

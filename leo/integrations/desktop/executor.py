@@ -114,7 +114,9 @@ class Executor:
                 return res
         try:
             mapping = Mapping.for_frame(frame) if frame is not None else None
-            res.events = plan_events(cmd, mapping, deepcopy(self.held))
+            with self._state_lock:
+                held = deepcopy(self.held)
+            res.events = plan_events(cmd, mapping, held)
         except Exception as exc:
             res.error = str(exc)
             return res
@@ -159,7 +161,13 @@ class Executor:
                 res.error = "stopped by kill switch"
                 break
             if posting:
-                self.backend.post(ev)
+                # Post and track under one lock: Esc twice on the monitor
+                # thread must never run between a posted key_down and its
+                # tracking, or release_all would see nothing held and the
+                # key would stay down. release_all waits for one post.
+                with self._state_lock:
+                    self.backend.post(ev)
+                    self._track_held(ev)
             posted = index
             if posting and self.live and ev.kind == "unicode":
                 # Backends pace each chunk synchronously. Let queued stops run
@@ -178,6 +186,7 @@ class Executor:
                 # monitor thread.
                 with self._state_lock:
                     self._track_held(ev)
+
             prev = ev
         if posting and res.error:
             # The CLI reports these events as posted. Omit the unsent tail.

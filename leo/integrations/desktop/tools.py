@@ -36,6 +36,9 @@ _SESSIONS: dict[str, tuple[DesktopSession, float]] = {}
 SESSION_IDLE_SECONDS = 15 * 60
 _REAPER: threading.Timer | None = None
 _ATEXIT_REGISTERED = False
+# Guards _SESSIONS and _REAPER: the reaper runs on its own thread while a tool
+# call may be refreshing (and executing on) the same session.
+_SESSIONS_LOCK = threading.RLock()
 
 
 def _live_enabled(settings: Any, ctx: dict[str, Any]) -> bool:
@@ -54,23 +57,24 @@ def _session(ctx: dict[str, Any], *, need_frame: bool = False) -> DesktopSession
     # Only this actor's sessions: a dry call must never stop another actor's
     # live session mid-execute.
     prefix = f"{actor}:"
-    stale = [
-        k
-        for k, (s, used) in _SESSIONS.items()
-        if k.startswith(prefix)
-        and (
-            now - used > SESSION_IDLE_SECONDS
-            or (k.endswith(":live:capture") and not live)
-        )
-    ]
-    for k in stale:
-        _SESSIONS.pop(k)[0].stop()
-    entry = _SESSIONS.get(key)
-    if entry is not None and entry[0].stopped:
-        # Esc twice stopped it: let go of what it holds and start a new one.
-        entry[0].stop()
-        _SESSIONS.pop(key)
-        entry = None
+    with _SESSIONS_LOCK:
+        stale = [
+            k
+            for k, (s, used) in _SESSIONS.items()
+            if k.startswith(prefix)
+            and (
+                now - used > SESSION_IDLE_SECONDS
+                or (k.endswith(":live:capture") and not live)
+            )
+        ]
+        for k in stale:
+            _SESSIONS.pop(k)[0].stop()
+        entry = _SESSIONS.get(key)
+        if entry is not None and entry[0].stopped:
+            # Esc twice stopped it: let go of what it holds and start a new one.
+            entry[0].stop()
+            _SESSIONS.pop(key)
+            entry = None
     if entry is None:
         display = pick_display(0)
         if live:
@@ -83,6 +87,7 @@ def _session(ctx: dict[str, Any], *, need_frame: bool = False) -> DesktopSession
             backends = dry_run_backends(display)
         session = DesktopSession(backends, live=live, capture=capture).start()
         entry = (session, now)
+        _SESSIONS[key] = entry
     _SESSIONS[key] = (entry[0], now)
     _arm_reaper()
     return entry[0]
@@ -90,31 +95,38 @@ def _session(ctx: dict[str, Any], *, need_frame: bool = False) -> DesktopSession
 
 def close_sessions() -> None:
     global _REAPER
-    if _REAPER is not None:
-        _REAPER.cancel()
-        _REAPER = None
-    for session, _ in _SESSIONS.values():
-        session.stop()
-    _SESSIONS.clear()
+    with _SESSIONS_LOCK:
+        if _REAPER is not None:
+            _REAPER.cancel()
+            _REAPER = None
+        for session, _ in _SESSIONS.values():
+            session.stop()
+        _SESSIONS.clear()
 
 
 def _reap_idle() -> None:
     """Close sessions idle for SESSION_IDLE_SECONDS, then re-arm the timer."""
     global _REAPER
-    _REAPER = None
-    now = time.monotonic()
-    for key, (session, used) in list(_SESSIONS.items()):
-        if now - used >= SESSION_IDLE_SECONDS:
-            _SESSIONS.pop(key, None)
-            session.stop()
-    if _SESSIONS:
-        _arm_reaper()
+    with _SESSIONS_LOCK:
+        _REAPER = None
+        now = time.monotonic()
+        # Re-read `used` under the lock: a call that refreshed a session after
+        # this timer was armed must not have it stopped mid-execute.
+        for key, (session, used) in list(_SESSIONS.items()):
+            if now - used >= SESSION_IDLE_SECONDS:
+                _SESSIONS.pop(key, None)
+                session.stop()
+        if _SESSIONS:
+            _arm_reaper()
 
 
 def _arm_reaper() -> None:
     global _REAPER
-    if _REAPER is None:
-        _REAPER = threading.Timer(SESSION_IDLE_SECONDS, _reap_idle)
+    if _REAPER is None and _SESSIONS:
+        # Wake at the earliest possible expiry instead of a full window.
+        oldest = min(used for _, used in _SESSIONS.values())
+        delay = max(1.0, oldest + SESSION_IDLE_SECONDS - time.monotonic())
+        _REAPER = threading.Timer(delay, _reap_idle)
         _REAPER.daemon = True
         _REAPER.start()
 
