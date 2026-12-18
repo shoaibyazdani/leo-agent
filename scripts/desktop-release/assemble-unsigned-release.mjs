@@ -30,6 +30,21 @@ export function sha256File(file) {
   return hash.digest('hex');
 }
 
+function sha512File(file) {
+  const hash = createHash('sha512');
+  const buffer = Buffer.allocUnsafe(1024 * 1024);
+  const descriptor = fs.openSync(file, 'r');
+  try {
+    let read;
+    while ((read = fs.readSync(descriptor, buffer, 0, buffer.length, null)) > 0) {
+      hash.update(buffer.subarray(0, read));
+    }
+    return hash.digest('hex');
+  } finally {
+    fs.closeSync(descriptor);
+  }
+}
+
 function walk(dir, out = [], budget = { n: 100000 }) {
   if (!fs.existsSync(dir) || budget.n <= 0) return out;
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
@@ -53,6 +68,7 @@ export const TARGETS = [
 
 export function assembleUnsigned({ input, output, version, tag, commit, repoRoot }) {
   if (!input || !output || !version || !tag || !commit) throw new Error('input, output, version, tag and commit are required');
+  if (!/^(0|[1-9]\d{0,17})\.(0|[1-9]\d{0,17})\.(0|[1-9]\d{0,17})$/.test(version) || tag !== `v${version}`) throw new Error('Version and stable tag must match');
   if (!fs.existsSync(input)) throw new Error(`input directory not found: ${input}`);
   fs.mkdirSync(output, { recursive: true });
   const allFiles = walk(input);
@@ -67,6 +83,7 @@ export function assembleUnsigned({ input, output, version, tag, commit, repoRoot
     const source = matches[0];
     const bytes = fs.statSync(source).size;
     const sha256 = sha256File(source);
+    const sha512 = sha512File(source);
 
     const verifyFile = allFiles.find((f) => path.basename(f) === `report-${target.platform}-${target.arch}.json`);
     if (!verifyFile) problems.push(`missing verification report for ${fileName}`);
@@ -79,7 +96,7 @@ export function assembleUnsigned({ input, output, version, tag, commit, repoRoot
       else if (reported.sha256 !== sha256 || reported.bytes !== bytes) problems.push(`artifact hash/size differs from verification report for ${fileName}`);
     }
 
-    artifacts.push({ ...target, fileName, source, bytes, sha256, verification: verify });
+    artifacts.push({ ...target, fileName, source, bytes, sha256, sha512, verification: verify });
   }
 
   if (problems.length > 0) throw new Error(`unsigned release assembly failed:\n- ${problems.join('\n- ')}`);
@@ -114,6 +131,7 @@ export function assembleUnsigned({ input, output, version, tag, commit, repoRoot
       file: a.fileName,
       bytes: a.bytes,
       sha256: a.sha256,
+      sha512: a.sha512,
       signed: false,
       verificationPass: Boolean(a.verification && a.verification.ok),
       payload: a.verification ? a.verification.payload : null,

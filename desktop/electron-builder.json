@@ -23,6 +23,7 @@
     { "from": "../THIRD_PARTY_NOTICES.md", "to": "THIRD_PARTY_NOTICES.md" }
   ],
   "asar": true,
+  "publish": null,
   "afterPack": "build/after-pack.cjs",
   "mac": {
     "category": "public.app-category.productivity",

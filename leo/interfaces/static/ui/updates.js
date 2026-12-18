@@ -58,9 +58,14 @@ class LeoUpdates extends HTMLElement {
     this.timer = setInterval(() => {
       if (!document.hidden && !this.dialog.open && !this.awaitingDecision) this.check(false);
     }, 300000);
+    if (window.leo?.invoke) this.nativeTimer = setInterval(() => {
+      if (this.nativeUpdateEnabled && !document.hidden && !this.busy && !this.awaitingDecision) {
+        void this.refreshNativeUpdate();
+      }
+    }, 5000);
   }
 
-  disconnectedCallback() { clearInterval(this.timer); }
+  disconnectedCallback() { clearInterval(this.timer); clearInterval(this.nativeTimer); }
 
   async request(path, body = {}) {
     const headers = { 'Content-Type': 'application/json', 'X-Leo-Update': '1' };
@@ -73,6 +78,7 @@ class LeoUpdates extends HTMLElement {
   }
 
   show(message, actions = []) {
+    this.nativeDialogKey = null;
     this.message.textContent = message;
     this.footer.replaceChildren();
     for (const [label, run] of [['Close', () => this.dialog.close()], ...actions]) {
@@ -143,13 +149,48 @@ class LeoUpdates extends HTMLElement {
     window.open(RELEASE_URL, '_blank', 'noopener');
   }
 
+  async refreshNativeUpdate() {
+    let shell;
+    try { shell = await window.leo?.invoke('leo:api-status'); } catch { return false; }
+    if (!this.nativeUpdateEnabled || !shell?.packagedUpdate || this.awaitingDecision) return false;
+    const { phase, version, action } = shell.packagedUpdate;
+    const label = action === 'restart-to-update' ? 'Restart to update' : 'Open installer';
+    if (phase === 'unavailable') return false;
+    this.badge(phase === 'ready' || phase === 'downloading');
+    if (phase === 'ready') this.trigger.textContent = label;
+    if (phase === 'downloading') this.trigger.textContent = 'Downloading update…';
+    if (phase === 'installing') this.trigger.textContent = 'Opening installer…';
+    if (!this.dialog.open && !this.busy) return true;
+    const dialogKey = JSON.stringify([phase, version, action, shell.shellVersion]);
+    if (this.nativeDialogKey === dialogKey && this.footer.childElementCount) return true;
+    const release = ['Download latest release', () => this.openRelease()];
+    const titles = {
+      ready: 'LEO ' + version + ' is downloaded and verified. Open the installer to finish the update.',
+      checking: 'LEO is checking the official release feed.',
+      downloading: 'LEO is downloading an update in the background.',
+      installing: 'Finish the update in the installer. It does not complete automatically.',
+      error: 'The update could not be downloaded or verified. LEO will check again in the background.',
+      'install-error': 'The verified installer could not be opened. Use the official release or reopen LEO to try again.',
+      idle: 'LEO checks for updates and downloads them in the background. Quitting never installs them.',
+    };
+    const actions = phase === 'ready'
+      ? [[label, () => this.run('Waiting for confirmation…', async () => {
+          await window.leo.invoke('leo:restart-to-update');
+          await this.refreshNativeUpdate();
+        })]] : [];
+    if (phase !== 'installing') actions.push(release);
+    this.show('Installed version: ' + shell.shellVersion + '.\n\n' + (titles[phase] ?? titles.idle), actions);
+    this.nativeDialogKey = dialogKey;
+    return true;
+  }
+
   async showPackagedInstall() {
     const version = await this.installedVersion();
     this.show(
       `Installed version: ${version || 'unavailable'}.\n\n`
       + 'LEO Desktop is updated by installing a new official release. '
       + 'Download the latest release and run its installer; your data stays in place.\n\n'
-      + 'Automatic updates and staged rollout are not available yet.',
+      + 'Automatic updates are not available for this installation.',
       [['Download latest release', () => this.openRelease()]],
     );
   }
@@ -157,6 +198,8 @@ class LeoUpdates extends HTMLElement {
   check(manual) {
     return this.run('Checking for updates…', async () => {
       const data = await this.request('/updates/check' + (manual ? '?manual=true' : ''));
+      this.nativeUpdateEnabled = this.isPackagedDesktop(data);
+      if (this.nativeUpdateEnabled && await this.refreshNativeUpdate()) return;
       const browser = typeof window.leo?.invoke !== 'function';
       const available = data.available && (!browser || this.isBrowserGit(data));
       this.badge(available, { browser });

@@ -62,9 +62,8 @@ browser. No git **Install update** action is offered.
 
 To update, download the latest official installer for your platform, quit LEO
 Desktop, and run the installer. Your data under `LEO_HOME` is kept in place.
-The current channel is replacement by the official signed installer;
-auto-update manifests, in-app download/verification and staged rollout are
-future work.
+Manual replacement remains available. Desktop releases that include the updater
+can stage newer official installers; see [Packaged desktop updates](#packaged-desktop-updates).
 
 A git checkout keeps the checkout flow above even when it runs inside the
 desktop app.
@@ -205,3 +204,28 @@ when recovering from an interrupted install.
 If LEO no longer starts, the safe sequence is: inspect `git log --oneline -3`
 and `git status`, `git reset --hard <pre>`, reinstall dependencies, restart.
 Then restore a database backup only if the rollback crosses a migration.
+
+### Packaged desktop updates
+
+Older desktop builds without the updater require one manual upgrade. Supported
+packaged builds check for newer stable releases from the official LEO GitHub
+repository and download the installer in the background. Drafts and prereleases
+are not updates. The installer must match its release inventory, including its
+size and SHA-512 checksum, before LEO can offer it. A checksum checks integrity
+against the official release inventory; it is not a publisher signature.
+
+Nothing installs on ordinary quit. Choose the update action and confirm it only
+after saving your work. On Windows, **Restart to update** opens the verified installer with normal OS
+prompts and closes LEO. On an unsigned Mac, LEO opens the verified disk image and you finish
+installing through macOS; it does not replace the running app automatically.
+OS security checks still apply. Manual replacement is available if an update
+cannot be verified or offered, and does not change your `LEO_HOME`.
+
+Windows builds configured for a trusted signing identity must also verify the
+installer's signature against that identity; checksum-only mode must not accept
+an unsigned update in their place. The first switch from an unsigned Windows
+build to a signed Windows build requires one manual install. A later Windows
+signing lane can opt in at packaging with `LEO_SIGNED_UPDATE_FEED=1` and
+`LEO_UPDATE_WINDOWS_PUBLISHER`, and supply an inventory entry marked signed
+with the digest of the final signed installer. This does not configure SignPath. Git checkouts and ordinary browser sessions
+continue to use the Git update flow above, not desktop installers.

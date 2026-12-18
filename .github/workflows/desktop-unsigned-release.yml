@@ -137,6 +137,7 @@ jobs:
       - name: Build unsigned installer
         working-directory: desktop
         env:
+          LEO_UNSIGNED_UPDATE_FEED: "1"
           # Deliberately unsigned: no certificate is configured in this
           # lane. Users get SmartScreen/Gatekeeper warnings; the release
           # notes explain the clicks to proceed.

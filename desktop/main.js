@@ -15,6 +15,11 @@
 const { app, BrowserWindow, dialog, Menu, ipcMain, Notification, shell, session } = require('electron');
 const { spawn } = require('node:child_process');
 const path = require('node:path');
+const fs = require('node:fs');
+const { createUnsignedUpdates, MARKER, targetFor } = require('./lib/unsigned-updates');
+const { isUnsignedWindowsExecutable, markWindowsInstaller } = require('./lib/windows-unsigned-updates');
+const { markMacInstaller } = require('./lib/mac-unsigned-updates');
+const { verifyWindowsUpdate } = require('./lib/windows-update-signature');
 
 const { generateToken, redactSecrets } = require('./lib/token');
 const { choosePort, portFromUrl } = require('./lib/ports');
@@ -28,6 +33,7 @@ const {
 const { healthResult } = require('./lib/health');
 const { probeHealth, probeReadiness, probeRoute } = require('./lib/probe');
 const { pidFilePath } = require('./lib/pidfile');
+const { isTreeAlive } = require('./lib/process-tree');
 const { createManagedBackend } = require('./lib/managed-backend');
 const { detectSourceDatabase, migrateDatabase } = require('./lib/home-import');
 
@@ -46,6 +52,7 @@ const CHANNELS = Object.freeze({
   OPEN_SETTINGS: 'leo:open-settings',
   RELOAD: 'leo:reload',
   API_STATUS: 'leo:api-status',
+  RESTART_TO_UPDATE: 'leo:restart-to-update',
   // Notification-only: shows schedule copy, never approves or denies. This is
   // not a second event transport; it is a one-way display request.
   NOTIFY: 'leo:notify',
@@ -75,6 +82,7 @@ const CSP = [
 ].join('; ') + ';';
 
 let mainWindow = null;
+let packagedUpdates = null;
 let managedBackend = null;
 let quitting = false;
 /** @type {import('./lib/health').HealthResult} */
@@ -542,6 +550,7 @@ function apiStatus() {
     tokenSource: API_TOKEN_SOURCE,
     backendState: managedBackend ? managedBackend.getState().state : 'external',
     shellVersion: app.getVersion(),
+    packagedUpdate: packagedUpdates?.getState() || null,
   };
 }
 
@@ -672,12 +681,94 @@ function buildApplicationMenu() {
   Menu.setApplicationMenu(Menu.buildFromTemplate(template));
 }
 
+function startPackagedUpdates() {
+  if (!app.isPackaged || !targetFor(process.platform, process.arch)
+      || process.env.LEO_EXTERNAL_API === '1' || quitting) return;
+  // Only the owner-reviewed unsigned lane opts in at packaging. Ordinary PR,
+  // source, and signed builds must not inherit this policy.
+  const marker = path.join(process.resourcesPath, MARKER);
+  if (!fs.existsSync(marker)) return;
+  const policyConfig = JSON.parse(fs.readFileSync(marker, 'utf8'));
+  if (policyConfig.schema !== 1) return;
+  const windows = process.platform === 'win32';
+  const policy = policyConfig.policy;
+  const publishers = policyConfig.publishers;
+  if (policy !== 'unsigned' && (policy !== 'pinned-windows-publisher' || !windows
+      || !Array.isArray(publishers) || !publishers.length
+      || publishers.some((value) => typeof value !== 'string' || !value.trim() || value !== value.trim()))) return;
+  if (fs.existsSync(path.join(process.resourcesPath, 'app-update.yml'))) return;
+  const verifyPinned = (file) => verifyWindowsUpdate(publishers, file);
+  packagedUpdates = createUnsignedUpdates({
+    installed: app.getVersion(),
+    platform: process.platform,
+    arch: process.arch,
+    directory: path.join(app.getPath('userData'), 'verified-desktop-update-cache-v1'),
+    policy,
+    eligible: !windows ? async () => true : policy === 'unsigned'
+      ? () => isUnsignedWindowsExecutable(process.execPath)
+      : async () => await verifyPinned(process.execPath) === null,
+    verifyInstallerTrust: async (file) => {
+      if (policy === 'pinned-windows-publisher' && await verifyPinned(file) !== null) {
+        throw new Error('Installer publisher does not match the trusted Windows build.');
+      }
+    },
+    preserveProvenance: windows ? markWindowsInstaller : (file) => markMacInstaller(file),
+    confirm: async (version) => {
+      if (quitting || !mainWindow || mainWindow.isDestroyed()) return false;
+      const { response } = await dialog.showMessageBox(mainWindow, {
+        type: 'question',
+        title: 'Open the LEO installer?',
+        message: 'Open the downloaded installer for LEO ' + version + '?',
+        detail: windows
+          ? 'Save your work. LEO will open the Windows installer and close. Finish the installer to update. If you cancel it, reopen your current copy of LEO.'
+          : 'macOS requires you to finish this update yourself. LEO will open the disk image; quit LEO before replacing the app, then reopen it. macOS security checks still apply.',
+        buttons: ['Later', 'Open installer'],
+        defaultId: 0,
+        cancelId: 0,
+      });
+      return response === 1 && !quitting;
+    },
+    handoff: async (file, verifyBeforeOpen) => {
+      const oldPid = windows && managedBackend?.getState().pid;
+      let stopped = false;
+      let stopStarted = false;
+      try {
+        if (quitting) throw new Error('LEO is already closing.');
+        if (windows && managedBackend) {
+          stopStarted = true;
+          const result = await managedBackend.stop();
+          if (result?.orphan || result?.stopped === false) throw new Error('The backend did not stop cleanly.');
+          stopped = true;
+        }
+        await verifyBeforeOpen();
+        if (quitting || await shell.openPath(file)) throw new Error('Could not open the verified installer.');
+        if (windows) app.quit();
+      } catch (err) {
+        // Never restart a backend while its prior process may still be alive.
+        if (windows && stopStarted && !quitting && (stopped || (oldPid && !isTreeAlive(oldPid)))) {
+          await reloadShell().catch(() => {});
+        }
+        throw err;
+      }
+    },
+  });
+  void packagedUpdates.check();
+  const timer = setInterval(() => { if (!quitting) void packagedUpdates.check(); }, 5 * 60_000);
+  timer.unref();
+}
+
 // Typed invoke bridge. Handlers take no renderer-controlled arguments and
 // return only whitelisted, serialisable fields.
 ipcMain.handle(CHANNELS.HEALTH, async () => refreshHealth());
 ipcMain.handle(CHANNELS.OPEN_SETTINGS, async () => openSettings());
 ipcMain.handle(CHANNELS.RELOAD, async () => reloadShell());
 ipcMain.handle(CHANNELS.API_STATUS, async () => apiStatus());
+ipcMain.handle(CHANNELS.RESTART_TO_UPDATE, async (event) => {
+  if (!mainWindow || event.sender !== mainWindow.webContents
+      || event.senderFrame !== mainWindow.webContents.mainFrame
+      || !isSameOrigin(event.senderFrame?.url)) return { started: false };
+  return { started: Boolean(await packagedUpdates?.restart()) };
+});
 // Notification-only bridge: bounded text, no buttons, no approval channel.
 ipcMain.handle(CHANNELS.NOTIFY, async (_event, payload = {}) => {
   const title = safeText(payload && payload.title ? payload.title : 'LEO', 120);
@@ -711,6 +802,8 @@ if (!hasSingleInstanceLock) {
     buildApplicationMenu();
     if (process.env.LEO_EXTERNAL_API === '1') await startExternalBackend();
     else await startManagedBackend();
+    if (quitting) return;
+    try { startPackagedUpdates(); } catch { /* optional updater cannot block startup */ }
   }).catch((err) => {
     if (quitting) return;
     dialog.showErrorBox('LEO failed to start', safeText(err && err.message ? err.message : err));
