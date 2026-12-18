@@ -20,9 +20,9 @@ from typing import Any
 from .. import db
 from ..logging import get_logger
 from ..security.approval_buttons import (
-    ALWAYS_ARG_SCOPED_ACTIONS,
     ALWAYS_GRANT_DAYS,
     SESSION_GRANT_SECONDS,
+    SHELL_GRANT_ACTIONS,
     is_authorized,
     parse_callback_data,
     resolve_locator,
@@ -311,7 +311,7 @@ async def handle_tap(
     decision = str(parsed.get("decision") or "")
     granted = ""
     grant_label = ""
-    if decision in {"session", "trust"}:
+    if decision in {"session", "trust", "exact"}:
         row = await db.fetchone(
             "SELECT action, resource, metadata FROM approvals WHERE id=?", (approval_id,)
         )
@@ -328,7 +328,7 @@ async def handle_tap(
         )
         action_name = str(row["action"])
         if decision == "trust":
-            if action_name not in ALWAYS_ARG_SCOPED_ACTIONS:
+            if action_name not in SHELL_GRANT_ACTIONS:
                 await reply("Workspace trust is only available for shell commands")
                 return {"ok": False, "reason": "workspace trust unavailable"}
             if not metadata_trustable(action_name, metadata):
@@ -345,6 +345,17 @@ async def handle_tap(
                 action_name, workspace, int(days * 86400), actor,
             )
             grant_label = f"workspace for {int(days)}d"
+        elif decision == "exact":
+            # "Always this command" for a desktop action: the exact digest,
+            # the only grant computer.exec consults.
+            if not digest:
+                await reply("This command grant is not available — approve it once")
+                return {"ok": False, "reason": "unscoped approval"}
+            granted = await permissions.grant_session(
+                action_name, row["resource"], SESSION_GRANT_SECONDS, actor,
+                arguments_digest=digest,
+            )
+            grant_label = f"this command for {SESSION_GRANT_SECONDS // 3600}h"
         else:
             # "Always" names the kind of work, not the exact call: a
             # `git status` approval becomes a `git status *` pattern grant
@@ -364,7 +375,7 @@ async def handle_tap(
                     "This command grant does not cover a high-risk command — approve it once"
                 )
                 return {"ok": False, "reason": "hardline approval"}
-            if action_name in ALWAYS_ARG_SCOPED_ACTIONS:
+            if action_name in SHELL_GRANT_ACTIONS:
                 pattern = _command_pattern(
                     str(metadata.get("command_preview") or "")
                 )

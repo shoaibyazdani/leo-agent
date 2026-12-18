@@ -76,6 +76,7 @@ ACTION_CLASSES: dict[str, str] = {
     "send_message": "send messages to people or channels",
     "install": "install or remove dependencies",
     "browser": "drive a browser surface",
+    "computer": "act on the desktop: clicks, typing, shortcuts",
     "memory_write": "write durable memory",
     "self_modify": "change LEO's own configuration, models or skills",
     "password_change": "change credentials or passwords",
@@ -244,6 +245,8 @@ def classify_action(
         return mapped
     if name.startswith("browser_"):
         return "browser"
+    if name.startswith("computer_") or name == "computer.exec":
+        return "computer"
     if name.startswith("policy."):
         return "policy_change"
     return "general"
