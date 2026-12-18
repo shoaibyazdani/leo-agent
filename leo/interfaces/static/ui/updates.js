@@ -370,17 +370,18 @@ class LeoUpdates extends HTMLElement {
         return;
       }
       const [title, summary] = updateCheckCopy(data);
+      const highlights = available ? updateHighlights(data) : undefined;
       this.show(title, {
         summary: available ? '' : summary,
-        highlights: available ? updateHighlights(data) : undefined,
+        highlights,
         note: available ? summary : '',
         actions: [['Last update', () => this.status()], ['Check again', () => this.check(true)]],
-        primary: available ? [browser ? 'Restart to update' : 'Install update', () => this.apply(data.target)] : undefined,
+        primary: available ? [browser ? 'Restart to update' : 'Install update', () => this.apply(data.target, undefined, highlights)] : undefined,
       });
     });
   }
 
-  apply(target, approvalId) {
+  apply(target, approvalId, highlights) {
     const browser = typeof window.leo?.invoke !== 'function';
     return this.run(approvalId ? 'Installing update…' : 'Preparing update…', async () => {
       if (browser) this.browserRestartReceiptId = null;
@@ -394,7 +395,9 @@ class LeoUpdates extends HTMLElement {
       if (result.approval_id) {
         this.awaitingDecision = true;
         this.show('Approve this update?', {
-          summary: 'Approving installs the update. LEO may restart, so save any work you have open.',
+          summary: 'Install LEO update ' + target.slice(0, 12) + '?',
+          highlights,
+          note: 'Save your work before approving. LEO may restart and interrupt active chats.',
           actions: [['Decline update', () => this.deny(result.approval_id)]],
           primary: ['Approve and install', () => this.apply(target, result.approval_id)],
         });

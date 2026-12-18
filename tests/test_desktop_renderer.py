@@ -207,7 +207,12 @@ def test_router_serves_shell_and_assets() -> None:
     # sends the app to the legacy dashboard instead.
     assert client.head("/desktop").status_code == 200
     assert "/desktop/assets/app/main.js" in shell.text
-    assert client.get("/desktop/assets/tokens.css").status_code == 200
+    asset = client.get("/desktop/assets/tokens.css")
+    assert asset.status_code == 200
+    assert asset.headers["cache-control"] == "no-cache"
+    cached = client.get("/desktop/assets/tokens.css", headers={"If-None-Match": asset.headers["etag"]})
+    assert cached.status_code == 304
+    assert cached.headers["cache-control"] == "no-cache"
     # No path parameter exists, so traversal is just an unknown asset.
     assert client.get("/desktop/assets/../../api.py").status_code == 404
 

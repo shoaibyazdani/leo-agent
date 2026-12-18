@@ -59,7 +59,7 @@ def test_packaged_desktop_offers_release_download_and_no_git_install() -> None:
 
 
 def test_packaged_branch_returns_before_any_checkout_action() -> None:
-    check = block("check(manual) {", "apply(target, approvalId) {")
+    check = block("check(manual) {", "apply(target, approvalId, highlights) {")
     packaged_at = check.index("if (this.nativeUpdateEnabled) {")
     actions_at = check.index("const [title, summary] =")
     assert packaged_at < actions_at

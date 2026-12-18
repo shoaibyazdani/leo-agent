@@ -144,7 +144,7 @@ async function waitForHealth(attempts = 60, intervalMs = 250) {
 async function refreshHealth() {
   const health = await probeHealth({ origin: API_ORIGIN, token: API_TOKEN });
   setStartupState(health);
-  return health;
+  return { ...health, reason: rendererHealthReason(health.reason) };
 }
 
 function notifyRenderer(type, payload = {}) {
@@ -160,6 +160,10 @@ function notifyRenderer(type, payload = {}) {
   });
 }
 
+function rendererHealthReason(reason) {
+  return safeText(redactSecrets(reason, [API_TOKEN])) || null;
+}
+
 function setStartupState(next) {
   startupState = next;
   const onSplash = mainWindow && !mainWindow.isDestroyed() && mainWindow.webContents.getURL() === STARTUP_URL;
@@ -167,7 +171,7 @@ function setStartupState(next) {
     mode: next.mode,
     healthy: next.healthy,
     version: next.version,
-    message: onSplash && next.reason ? redactSecrets(next.reason, [API_TOKEN]) : null,
+    message: onSplash ? rendererHealthReason(next.reason) : null,
   });
 }
 
@@ -334,7 +338,7 @@ function healthSummary(health) {
     ok: health.mode === 'online',
     mode: health.mode,
     healthy: health.healthy,
-    reason: health.reason,
+    reason: rendererHealthReason(health.reason),
     checkedAt: health.checkedAt,
   };
 }

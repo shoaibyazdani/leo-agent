@@ -32,6 +32,38 @@ test('restart IPC rejects foreign webContents, subframes and foreign origins', a
   assert.equal(restartCount, 1);
 });
 
+test('the startup event and retry response send the same redacted and bounded reason', () => {
+  const source = fs.readFileSync(path.join(desktop, 'main.js'), 'utf8');
+  const { redactSecrets, REDACTED } = require('../lib/token');
+  const secret = 'example-launch-token';
+  const failure = {
+    mode: 'offline',
+    healthy: false,
+    reason: `Launch failed: ${secret}\n${'x'.repeat(400)}`,
+  };
+  const context = {
+    API_TOKEN: secret,
+    STARTUP_URL: 'file:///startup/index.html',
+    startupState: null,
+    mainWindow: { isDestroyed: () => false, webContents: { getURL: () => 'file:///startup/index.html' } },
+    notifyRenderer: (_name, payload) => { context.startupMessage = payload.message; },
+    redactSecrets,
+  };
+  for (const name of ['safeText', 'rendererHealthReason', 'setStartupState', 'healthSummary']) {
+    const start = source.indexOf(`function ${name}(`);
+    const end = source.indexOf('\n}', start) + 2;
+    vm.runInNewContext(source.slice(start, end), context);
+  }
+  context.setStartupState(failure);
+  const summary = context.healthSummary(failure);
+  assert.equal(summary.reason, context.startupMessage);
+  assert.ok(summary.reason.includes(REDACTED));
+  assert.ok(!summary.reason.includes(secret));
+  assert.ok(!summary.reason.includes('\n'));
+  assert.equal(summary.reason.length, 301);
+  assert.equal(context.healthSummary({ mode: 'online', reason: null }).reason, null);
+});
+
 test('the shared dashboard uses checkout flow for Git and preserves controls on repeated native polls', async () => {
   const source = fs.readFileSync(path.join(desktop, '../leo/interfaces/static/ui/updates.js'), 'utf8');
   let component;

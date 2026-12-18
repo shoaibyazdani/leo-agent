@@ -38,14 +38,18 @@ function fixture({ result, receipt, kind = 'git', available = kind === 'git' } =
   component.dialog = { open: false };
   component.trigger = { classList: { toggle() {} } };
   component.footer = { replaceChildren() { component.actions = []; } };
-  component.show = (message, { summary, details, actions = [], primary } = {}) => {
+  component.show = (message, { summary, details, highlights, actions = [], primary } = {}) => {
     component.message = [message, summary, details].filter(Boolean).join(' ');
     component.actions = primary ? [...actions, primary] : actions;
+    component.highlights = highlights;
   };
   component.request = async (path, body) => {
     calls.push([path, body]);
     if (path.startsWith('/updates/check')) {
-      return { available, install_kind: kind, target, message: 'Checked origin' };
+      return {
+        available, install_kind: kind, target, message: 'Checked origin',
+        changes: ['9a2b8f2 Merge pull request #362'],
+      };
     }
     if (path === '/updates/apply' && !body.approval_id) return { approval_id: 'approval-1' };
     if (path === '/updates/apply') return result;
@@ -71,7 +75,10 @@ const select = (component, label) => {
   assert.equal(component.actions.length, 0);
   component.dialog.open = true;
   await component.check(true);
+  assert.equal(component.highlights[0][0], 'Refreshed web controls');
   await select(component, 'Restart to update');
+  assert.ok(component.message.includes(target.slice(0, 12)));
+  assert.equal(component.highlights[0][0], 'Refreshed web controls');
   assert.equal(calls.at(-1)[0], '/updates/apply');
   assert.equal(calls.at(-1)[1].target, target);
   assert.equal(calls.at(-1)[1].approval_id, undefined);

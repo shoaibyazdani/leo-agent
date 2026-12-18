@@ -11,8 +11,9 @@ from __future__ import annotations
 from pathlib import Path
 
 from fastapi import APIRouter
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
+from starlette.types import Scope
 
 # Absolute, derived from this file so the router works from any cwd.
 _DESKTOP_DIR = Path(__file__).resolve().parent
@@ -36,7 +37,17 @@ async def desktop_index() -> FileResponse:
     return FileResponse(_INDEX, headers={"Cache-Control": "no-cache"})
 
 
+
+class DesktopAssets(StaticFiles):
+    async def get_response(self, path: str, scope: Scope) -> Response:
+        # Renderer files are replaced in place during an update. Revalidate
+        # cached assets even if their URLs stay the same.
+        response = await super().get_response(path, scope)
+        response.headers["Cache-Control"] = "no-cache"
+        return response
+
+
 if _ASSETS.is_dir():
     # Same guard as api.py's ``_static`` mount: only serve the known directory,
     # and only when it exists (a stripped install may omit assets).
-    router.mount("/assets", StaticFiles(directory=_ASSETS), name="desktop-assets")
+    router.mount("/assets", DesktopAssets(directory=_ASSETS), name="desktop-assets")
