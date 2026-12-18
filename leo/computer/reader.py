@@ -120,10 +120,10 @@ class ModelScreenReader:
 
 
 def _coord(value: Any) -> int:
-    """A pixel coordinate: a finite number, never a bool or an infinity."""
-    if isinstance(value, bool) or value is None:
-        return 0
-    if not isinstance(value, (int, float)):
+    """A pixel coordinate: a finite number. A bool, None or anything else
+    rejects the row (a defaulted 0 would fabricate an element at the origin
+    carrying whatever benign title the model wrote)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ValueError("not a number")
     if not math.isfinite(value):
         raise ValueError("not finite")

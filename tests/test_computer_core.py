@@ -597,6 +597,7 @@ async def test_the_screen_reader_drops_off_frame_rows_and_clamps_overflow():
         '{"role": "AXButton", "title": "Off", "x": 9000, "y": -5, "w": 100, "h": 20},'
         '{"role": "AXButton", "title": "Overflow", "x": 80, "y": 30, "w": 100, "h": 100},'
         '{"role": "AXButton", "title": "Bool", "x": true, "y": 1, "w": 10, "h": 10},'
+        '{"role": "AXButton", "title": "Missing", "y": 1, "w": 10, "h": 10},'
         '{"role": "AXButton", "title": "Inf", "x": 1e999, "y": 1, "w": 10, "h": 10},'
         '{"role": "", "title": "bad", "x": 1, "y": 1, "w": 20, "h": 20}'
         "]}"
@@ -605,9 +606,10 @@ async def test_the_screen_reader_drops_off_frame_rows_and_clamps_overflow():
     table = await ModelScreenReader(JsonProvider(reply)).read(frame)
     assert table is not None
     assert table.width == 100 and table.height == 50
-    # "Off" (centre far outside) and "Inf" are dropped; the rest fit the frame.
+    # "Off" (fully outside), "Bool" (bool coordinate) and "Inf" (infinite) are
+    # dropped; the rest fit the frame.
     titles = [el.get("title") for el in table.elements.values()]
-    assert titles == ["Save", "Overflow", "Bool"]
+    assert titles == ["Save", "Overflow"]
     for el in table.elements.values():
         assert 0 <= el["x"] < 100 and 0 <= el["y"] < 50
         assert el["w"] <= 100 - el["x"] and el["h"] <= 50 - el["y"]
