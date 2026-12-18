@@ -15,6 +15,24 @@ exports.default = async function afterPack(context) {
         : path.join(context.appOutDir, 'resources'))
     : null;
   if (!resources) return;
+  const unsignedFeed = process.env.LEO_UNSIGNED_UPDATE_FEED === '1';
+  const signedFeed = process.env.LEO_SIGNED_UPDATE_FEED === '1';
+  if (unsignedFeed && signedFeed) throw new Error('Conflicting desktop update policies.');
+  const signedWindowsFeed = signedFeed && context.electronPlatformName === 'win32';
+  if (unsignedFeed || signedWindowsFeed) {
+    // Only a release packaging lane supplies these flags. Runtime executable and
+    // artifact trust checks independently verify the Windows signing mode.
+    const marker = { schema: 1, policy: 'unsigned' };
+    if (signedWindowsFeed) {
+      const publisher = process.env.LEO_UPDATE_WINDOWS_PUBLISHER;
+      if (!publisher?.trim() || publisher !== publisher.trim()) {
+        throw new Error('Signed Windows desktop updates require an exact publisher certificate subject.');
+      }
+      marker.policy = 'pinned-windows-publisher';
+      marker.publishers = [publisher];
+    }
+    fs.writeFileSync(path.join(resources, 'leo-unsigned-updates-v1.json'), JSON.stringify(marker) + '\n', { mode: 0o644, flag: 'wx' });
+  }
   const backendRoot = path.join(resources, 'backend', 'leo-backend');
   if (!fs.existsSync(backendRoot)) {
     console.log(`[after-pack] backend bundle missing at ${backendRoot}`);

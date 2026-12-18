@@ -53,7 +53,7 @@ def test_packaged_desktop_offers_release_download_and_no_git_install() -> None:
     assert "['Download latest release', () => this.openRelease()]" in packaged
     assert "Install update" not in packaged
     assert "apply(" not in packaged
-    assert "Automatic updates and staged rollout are not available yet" in packaged
+    assert "Automatic updates are not available for this installation" in packaged
     opener = block("openRelease() {", "async showPackagedInstall() {")
     assert "window.open(RELEASE_URL, '_blank', 'noopener')" in opener
 
@@ -65,6 +65,14 @@ def test_packaged_branch_returns_before_any_checkout_action() -> None:
     assert packaged_at < actions_at
     assert "await this.showPackagedInstall();" in check[packaged_at:actions_at]
     assert "return;" in check[packaged_at:actions_at]
+
+
+def test_native_restart_only_uses_the_desktop_bridge_when_update_is_ready() -> None:
+    native = block('async refreshNativeUpdate() {', 'async showPackagedInstall() {')
+    assert "if (!this.nativeUpdateEnabled || !shell?.packagedUpdate || this.awaitingDecision) return false" in native
+    assert "phase === 'ready'" in native
+    assert "window.leo.invoke('leo:restart-to-update')" in native
+    assert "'/updates/apply'" not in native
 
 
 @pytest.mark.skipif(shutil.which("node") is None, reason="node is not installed")

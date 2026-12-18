@@ -48,8 +48,10 @@ def test_notify_handler_has_no_decision_payload_and_focuses_approvals() -> None:
 def test_main_channel_allowlist_has_no_extra_ipc() -> None:
     channels = block(MAIN, "const CHANNELS = Object.freeze({", "});")
     assert set(re.findall(r"([A-Z_]+):", channels)) == {
-        "HEALTH", "OPEN_SETTINGS", "RELOAD", "API_STATUS", "NOTIFY",
+        "HEALTH", "OPEN_SETTINGS", "RELOAD", "API_STATUS", "NOTIFY", "RESTART_TO_UPDATE",
     }
+    registered = re.findall(r"ipcMain\.handle\(CHANNELS\.([A-Z_]+),", MAIN)
+    assert sorted(registered) == sorted(re.findall(r"([A-Z_]+):", channels))
     assert "VIEWS" in MAIN and "approvals" in block(MAIN, "const VIEWS = new Set([", "]);")
 
 

@@ -1,4 +1,4 @@
-// Narrow, typed preload bridge: four invoke channels and one outbound event
+// Narrow, typed preload bridge: restricted invoke channels and one outbound event
 // channel. No credentials, storage, filesystem or arbitrary IPC access is
 // exposed to the renderer. The API token stays in renderer session storage
 // (or in the main process for request headers); its value is never bridged.
@@ -11,6 +11,7 @@ const CHANNELS = Object.freeze({
   OPEN_SETTINGS: 'leo:open-settings',
   RELOAD: 'leo:reload',
   API_STATUS: 'leo:api-status',
+  RESTART_TO_UPDATE: 'leo:restart-to-update',
   // Notification-only. Deliberately excluded from the generic no-argument
   // invoke allowlist; notify() passes bounded text and nothing else.
   NOTIFY: 'leo:notify',
