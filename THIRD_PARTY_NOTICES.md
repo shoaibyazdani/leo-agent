@@ -35,6 +35,18 @@ runtime dependency is present.
 Dependency inventory generated from `uv.lock` on 2026-11-21. Re-generate before
 each release; a new GPL/AGPL/MPL runtime dependency is a release blocker.
 
+## Vendored source
+
+Freefall — https://github.com/walidboulanouar/freefall
+  MIT License, Copyright (c) 2026 Freefall contributors.
+  The computer-operator core under `leo/computer/` (command grammar, drawing,
+  instant commands, accessibility element table, safety gate, offline decider,
+  planner prompt) is ported from Freefall at commit 6557f21. LEO renamed the
+  package and its self-launch rules to LEO, and routes the gate's
+  confirmations through LEO's own approval protocol. Its parity test data
+  (`tests/fixtures/computer/`) comes from the same project, stored gzipped.
+  The upstream license text is reproduced in `NOTICE`.
+
 ## Reference projects (no source copied)
 
 Hermes Agent — https://github.com/NousResearch/hermes-agent
