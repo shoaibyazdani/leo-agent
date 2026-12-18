@@ -119,6 +119,10 @@ class DesktopSession:
 
     def stop(self) -> None:
         if self._started:
+            # Fail closed first: an in-flight execute must halt at its next
+            # event boundary instead of posting the rest with no monitor and
+            # no capturer behind it. release_all still posts (it only lets go).
+            self.backends.killswitch.trigger("session stopped")
             self.executor.release_all()
             if self.monitor is not None:
                 self.monitor.stop()

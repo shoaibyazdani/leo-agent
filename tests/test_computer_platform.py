@@ -7,6 +7,8 @@ to end without touching the pointer or the keyboard.
 
 from __future__ import annotations
 
+import asyncio
+
 from types import SimpleNamespace
 
 import pytest
@@ -637,3 +639,30 @@ def test_the_refresh_and_reaper_arm_happen_under_the_sessions_lock(monkeypatch):
     desktop_tools._session({"actor": "a", "dry_run": True})
     desktop_tools._SESSIONS.clear()
     assert held == [True]
+
+
+async def test_a_stop_mid_execute_halts_the_remaining_events():
+    """A session stopped while a command is posting must not keep posting:
+    the killswitch stops the executor at its next event boundary."""
+    import threading
+
+    backends = PlatformBackends(
+        display=DISPLAY, input=RecordingLiveBackend(), front=None,
+        capture=FakeCapture(), killswitch=KillSwitch(),
+    )
+    session = DesktopSession(backends, live=False, capture=False).start()
+    try:
+        task = asyncio.create_task(session.execute(cmd("drag 0 0 100 100"), dry_run=True))
+        # Stop from another thread while the drag's sleeps are in flight.
+        await asyncio.sleep(0)
+        threading.Thread(target=session.stop).start()
+        result = await task
+        posted = len(backends.input.posted)
+        await asyncio.sleep(0.2)
+        # The killswitch stopped the run and nothing more was posted.
+        assert session.stopped
+        assert len(backends.input.posted) == posted
+        # The halt is reported honestly as a stop, not a success.
+        assert result.ok is False and "kill switch" in result.detail
+    finally:
+        session.stop()
