@@ -13,15 +13,24 @@ through the ``Operator`` loop, not as one tool per verb.
 from __future__ import annotations
 
 import sys
+import time
 from typing import Any
 
 from ...computer.commands import Command
 from ...contracts import RiskLevel, ToolSpec
 from .displays import pick_display
-from .registry import PlatformBackends, dry_run_backends, live_backends
+from .registry import (
+    PlatformBackends,
+    capture_backends,
+    dry_run_backends,
+    live_backends,
+)
 from .session import DesktopSession
 
-_SESSIONS: dict[str, DesktopSession] = {}
+_SESSIONS: dict[str, tuple[DesktopSession, float]] = {}
+# A live session holds the capture thread and the input monitor, so it is
+# closed when it has been idle this long (checked on the next tool call).
+SESSION_IDLE_SECONDS = 15 * 60
 
 
 def _live_enabled(settings: Any, ctx: dict[str, Any]) -> bool:
@@ -31,30 +40,45 @@ def _live_enabled(settings: Any, ctx: dict[str, Any]) -> bool:
     return bool(getattr(computer, "live_actions", False))
 
 
-def _session(ctx: dict[str, Any]) -> DesktopSession:
+def _session(ctx: dict[str, Any], *, need_frame: bool = False) -> DesktopSession:
     actor = str(ctx.get("actor") or "computer")
-    key = f"{actor}:{'live' if _live_enabled(ctx.get('settings'), ctx) else 'dry'}"
-    session = _SESSIONS.get(key)
-    if session is None:
+    live = _live_enabled(ctx.get("settings"), ctx)
+    capture = live or need_frame
+    key = f"{actor}:{'live' if live else 'dry'}:{'capture' if capture else 'record'}"
+    now = time.monotonic()
+    stale = [
+        k
+        for k, (s, used) in _SESSIONS.items()
+        if now - used > SESSION_IDLE_SECONDS
+        or (k.endswith(":live:capture") and not live)
+    ]
+    for k in stale:
+        _SESSIONS.pop(k)[0].stop()
+    entry = _SESSIONS.get(key)
+    if entry is None:
         display = pick_display(0)
-        backends: PlatformBackends = (
-            live_backends(display)
-            if key.endswith(":live")
-            else dry_run_backends(display)
-        )
-        session = DesktopSession(backends, live=key.endswith(":live")).start()
-        _SESSIONS[key] = session
-    return session
+        if live:
+            backends: PlatformBackends = live_backends(display)
+        elif need_frame:
+            # Screen capture is read-only: a dry session may capture, while
+            # its input stays on the recording backend.
+            backends = capture_backends(display)
+        else:
+            backends = dry_run_backends(display)
+        session = DesktopSession(backends, live=live, capture=capture).start()
+        entry = (session, now)
+    _SESSIONS[key] = (entry[0], now)
+    return entry[0]
 
 
 def close_sessions() -> None:
-    for session in _SESSIONS.values():
+    for session, _ in _SESSIONS.values():
         session.stop()
     _SESSIONS.clear()
 
 
 async def _screenshot(args: dict[str, Any], ctx: dict[str, Any]) -> Any:
-    session = _session(ctx)
+    session = _session(ctx, need_frame=True)
     frame = await session.frame()
     return {
         "width": frame.width,
@@ -98,7 +122,8 @@ COMPUTER_SPECS: list[tuple[ToolSpec, Any]] = [
             "computer_frame",
             "Capture the screen (a screenshot) the desktop operator sees.",
             {"type": "object", "properties": {}, "additionalProperties": False},
-            RiskLevel.LOW,
+            # Screen contents are sensitive, like the existing screenshot tool.
+            RiskLevel.MEDIUM,
         ),
         _screenshot,
     ),
@@ -197,7 +222,9 @@ COMPUTER_SPECS: list[tuple[ToolSpec, Any]] = [
 
 def register_computer_tools(registry: Any) -> list[str]:
     """Register the desktop tools when this OS has an input backend."""
-    if sys.platform not in ("darwin", "win32", "linux"):
+    # Linux has no input backend yet (the Rust client is reference only):
+    # registering there would only fail on a Quartz import.
+    if sys.platform not in ("darwin", "win32"):
         return []
     names: list[str] = []
     for spec, invoke in COMPUTER_SPECS:

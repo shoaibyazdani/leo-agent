@@ -5,9 +5,15 @@ and gives each running command to :meth:`DesktopSession.execute`; the executor
 turns it into OS input events (or records them in a dry run) and posts them in
 order, letting go of held keys and buttons on failure or stop.
 
-Safety: the executor is the only code here that posts input, and it runs only
-after the operator's gate allowed the line. ``live`` is decided once, at
-construction, from an explicit opt-in.
+Safety:
+
+* the executor is the only code here that posts input, and it runs only after
+  the operator's gate allowed the line;
+* ``live`` is decided once, at construction, from an explicit opt-in;
+* ``execute(dry_run=True)`` never posts, even on a live session;
+* one session per process owner is the caller's business: :func:`close_sessions`
+  in the tools module stops them, and the session stops its capture thread on
+  :meth:`stop`.
 """
 
 from __future__ import annotations
@@ -20,6 +26,7 @@ from ...computer.commands import Command
 from ...computer.types import Frame
 from .capturer import Capturer
 from .executor import Executor
+from .interrupt import UserInputMonitor
 from .registry import PlatformBackends
 from .ring import FrameRing
 
@@ -38,6 +45,7 @@ class DesktopSession:
         backends: PlatformBackends,
         *,
         live: bool = False,
+        capture: bool = True,
         clock: SessionClock | None = None,
         fps: float = 4.0,
         max_edge: int = 1280,
@@ -45,6 +53,10 @@ class DesktopSession:
     ) -> None:
         self.backends = backends
         self.live = live
+        # A dry session runs no capture thread by default: nothing needs a
+        # frame to record events, and a thread that cannot capture would only
+        # loop on errors.
+        self.capture = capture
         self.clock = clock or SessionClock()
         self.ring = FrameRing()
         self.capturer = Capturer(
@@ -59,26 +71,51 @@ class DesktopSession:
         self.executor = Executor(
             backends.input, self.clock, backends.killswitch, live=live
         )
+        # The listen-only input monitor: real user input interrupts typing and
+        # Esc twice stops everything. On a dry session it is not started.
+        self.monitor: UserInputMonitor | None = None
+        if live and backends.front is not None:
+            # A real run installs the listen-only input tap; a live backend with
+            # no real front-app reader is a test double and gets no OS monitor.
+            self.monitor = UserInputMonitor(
+                backends.killswitch,
+                on_kill=self._on_kill,
+            )
+            self.executor.user_event_count = lambda: self.monitor.user_events
         self._started = False
+        self._killed = False
 
     @property
     def dry_run(self) -> bool:
         return not self.live
 
+    def _on_kill(self) -> None:
+        self._killed = True
+
     def start(self) -> DesktopSession:
         if not self._started:
-            self.capturer.start()
+            if self.capture:
+                self.capturer.start()
+            if self.monitor is not None:
+                self.monitor.start()
             self._started = True
         return self
 
     def stop(self) -> None:
         if self._started:
             self.executor.release_all()
+            if self.monitor is not None:
+                self.monitor.stop()
             self.capturer.stop()
             self._started = False
 
     async def frame(self) -> Frame:
-        """The newest captured frame, waiting briefly for the first one."""
+        """The newest captured frame, waiting briefly for the first one.
+
+        A session with capture off has none: it says so instead of waiting.
+        """
+        if not self.capture:
+            raise RuntimeError("this session does not capture the screen")
         newest = self.ring.newest()
         if newest is not None:
             return newest
@@ -93,7 +130,7 @@ class DesktopSession:
 
     async def elements(self):
         """Accessibility table; the AX reader arrives with the tools phase."""
-        return
+        return None
 
     def _frame_for_events(self) -> Frame:
         """The newest frame, or a synthetic one from the display geometry.
@@ -116,22 +153,18 @@ class DesktopSession:
     async def execute(self, cmd: Command, *, dry_run: bool = False) -> SessionResult:
         """Run one allowed command through the executor.
 
-        ``dry_run`` is the operator's setting; a session that is live still
-        records instead of posting when the caller says dry run.
+        ``dry_run`` is the operator's setting: the events are planned and
+        recorded, but the input backend is never touched.
         """
-        executor = self.executor
-        frame = self._frame_for_events()
-        if dry_run and executor.live:
-            previous, executor.live = executor.live, False
-            try:
-                result = await executor.execute(cmd, frame)
-            finally:
-                executor.live = previous
-        else:
-            result = await executor.execute(cmd, frame)
+        # A recording backend (dry session) records; a live one is never
+        # touched while the caller asked for a dry run.
+        result = await self.executor.execute(
+            cmd, self._frame_for_events(), post=not (self.live and dry_run)
+        )
         if result.error:
             return SessionResult(False, result.error)
-        return SessionResult(True, f"posted {len(result.events)} event(s)")
+        posted = "posted" if self.live and not dry_run else "recorded"
+        return SessionResult(True, f"{posted} {len(result.events)} event(s)")
 
     def interrupt(self) -> None:
         """Stop the session (the kill switch, Esc twice)."""
@@ -140,3 +173,7 @@ class DesktopSession:
     @property
     def stopped(self) -> bool:
         return bool(self.backends.killswitch.stopped)
+
+    @property
+    def killed(self) -> bool:
+        return self._killed

@@ -45,7 +45,7 @@ class OSEvent:
             if sys.platform == "win32":
                 # The Windows backend sends the key name's virtual-key code and
                 # ignores the Quartz code and flags (public #290, #1260).
-                from .windows import VK_NAMES
+                from .windows_backend import VK_NAMES
 
                 vk = VK_NAMES.get(self.key or "")
                 code = f"0x{vk:02x}" if vk is not None else "none"
@@ -85,6 +85,27 @@ class HeldState:
 # Pixels per scroll "line" in the screenshot space the model sees.
 SCROLL_PX_PER_LINE = 40
 TYPE_CHUNK = 20  # CGEventKeyboardSetUnicodeString handles up to 20 UTF-16 units
+
+
+def _utf16_chunks(text: str, limit: int = TYPE_CHUNK) -> list[str]:
+    """Split `text` into chunks of at most `limit` UTF-16 code units.
+
+    Counting Python characters would split a surrogate pair (an emoji is two
+    UTF-16 units) and overflow CGEventKeyboardSetUnicodeString's limit.
+    """
+    chunks: list[str] = []
+    current: list[str] = []
+    units = 0
+    for ch in text:
+        width = 2 if ord(ch) > 0xFFFF else 1
+        if units + width > limit and current:
+            chunks.append("".join(current))
+            current, units = [], 0
+        current.append(ch)
+        units += width
+    if current:
+        chunks.append("".join(current))
+    return chunks
 
 
 def plan_events(
@@ -155,8 +176,8 @@ def plan_events(
     if v == "type":
         text = a["text"]
         evs = []
-        for i in range(0, len(text), TYPE_CHUNK):
-            evs.append(OSEvent("unicode", text=text[i : i + TYPE_CHUNK], flags=f))
+        for chunk in _utf16_chunks(text):
+            evs.append(OSEvent("unicode", text=chunk, flags=f))
         return evs
 
     if v == "press":

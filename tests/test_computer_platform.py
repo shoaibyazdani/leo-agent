@@ -311,3 +311,65 @@ async def policy_env(tmp_path, monkeypatch):
         permissions=PermissionManagerImpl(settings, EventBus()),
         tmp_path=tmp_path,
     )
+
+
+# -- review blockers -------------------------------------------------------
+
+
+class RecordingLiveBackend(DryRunBackend):
+    """Stands in for Quartz/SendInput: it is a *live* backend that records."""
+
+    name = "recording-live"
+
+
+async def test_a_dry_run_on_a_live_session_posts_nothing():
+    """The operator contract: dry_run means the input backend is never touched,
+    even when the session itself is live."""
+    backends = PlatformBackends(
+        display=DISPLAY,
+        input=RecordingLiveBackend(),
+        front=None,
+        capture=FakeCapture(),
+        killswitch=KillSwitch(),
+    )
+    # A live session without an interrupt monitor (injected: no real event tap
+    # in tests) and without capture.
+    session = DesktopSession(backends, live=True, capture=False).start()
+    try:
+        result = await session.execute(cmd("click 10 10"), dry_run=True)
+        assert result.ok
+        assert backends.input.posted == []  # nothing was posted
+        assert "recorded" in result.detail
+        # A live, non-dry execute does post.
+        result = await session.execute(cmd("click 10 10"), dry_run=False)
+        assert result.ok and len(backends.input.posted) == 3
+    finally:
+        session.stop()
+
+
+async def test_the_input_monitor_feeds_the_kill_switch_and_the_counter():
+    from leo.integrations.desktop.interrupt import ESC_KEYCODE, UserInputMonitor
+
+    ks = KillSwitch()
+    killed: list[bool] = []
+    m = UserInputMonitor(ks, on_kill=lambda: killed.append(True))
+    m.handle("key_down", 0x41, tagged=False, now=10.0)  # a user key
+    assert m.user_events == 1
+    m.handle("key_down", 0x41, tagged=True, now=10.1)  # our own injection: ignored
+    assert m.user_events == 1
+    m.handle("key_down", ESC_KEYCODE, tagged=False, now=20.0)
+    assert not ks.stopped
+    m.handle("key_down", ESC_KEYCODE, tagged=False, now=20.5)  # twice within 1 s
+    assert ks.stopped and killed == [True]
+
+
+def test_linux_is_not_registered_without_a_backend(monkeypatch):
+    from leo.integrations.desktop import tools as desktop_tools
+
+    monkeypatch.setattr(desktop_tools.sys, "platform", "linux")
+    assert (
+        desktop_tools.register_computer_tools(
+            SimpleNamespace(register=lambda *a, **k: None)
+        )
+        == []
+    )

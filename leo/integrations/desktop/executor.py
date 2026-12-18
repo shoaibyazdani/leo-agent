@@ -64,6 +64,7 @@ class Executor:
         self.clock = clock
         self.killswitch = killswitch or KillSwitch()
         self.live = live
+        self._post = True
         self.user_event_count: Callable[[], int] | None = None
         self.held = HeldState()
         # Where the last posted pointer event went, and where the held mouse
@@ -71,7 +72,18 @@ class Executor:
         self.pointer: tuple[float, float] | None = None
         self.pressed_at: tuple[float, float] | None = None
 
-    async def execute(self, cmd: Command, frame: Frame | None) -> ExecResult:
+    async def execute(
+        self, cmd: Command, frame: Frame | None, *, post: bool | None = None
+    ) -> ExecResult:
+        """Plan one command and post it (or record it).
+
+        ``post=False`` plans the events and keeps them in the result without
+        touching the input backend, even on a live executor: that is what the
+        operator's dry-run mode promises. The default posts (a recording
+        backend only records; a live one is used only when the session says
+        so).
+        """
+        self._post = True if post is None else post
         res = ExecResult(cmd)
         if cmd.verb in ELEMENT_VERBS:
             # Only a client that sent the element table can act on its ids.
@@ -137,9 +149,11 @@ class Executor:
             if self.killswitch.stopped:
                 res.error = "stopped by kill switch"
                 break
-            self.backend.post(ev)
+            posting = getattr(self, "_post", self.live)
+            if posting:
+                self.backend.post(ev)
             posted = index
-            if self.live and ev.kind == "unicode":
+            if posting and self.live and ev.kind == "unicode":
                 # Backends pace each chunk synchronously. Let queued stops run
                 # before the next chunk or a following command such as Enter.
                 await asyncio.sleep(0)
@@ -167,7 +181,7 @@ class Executor:
             if ev.x is not None and ev.y is not None:
                 self.pointer = (ev.x, ev.y)
             prev = ev
-        if self.live and res.error:
+        if getattr(self, "_post", self.live) and res.error:
             # The CLI reports these events as posted. Omit the unsent tail.
             del res.events[posted:]
 

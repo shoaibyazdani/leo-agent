@@ -62,6 +62,21 @@ def live_backends(
     )
 
 
+def capture_backends(display: Any) -> PlatformBackends:
+    """Real screen capture with recording input: read-only, changes nothing."""
+    from ...computer.killswitch import KillSwitch
+    from .capture_backends import make_backend
+    from .quartz_backend import DryRunBackend
+
+    return PlatformBackends(
+        display=display,
+        input=DryRunBackend(),
+        front=None,
+        capture=make_backend(),
+        killswitch=KillSwitch(),
+    )
+
+
 def dry_run_backends(display: Any) -> PlatformBackends:
     """Recording backends that change nothing on the host."""
     from ...computer.killswitch import KillSwitch
