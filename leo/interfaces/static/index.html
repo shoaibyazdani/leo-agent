@@ -12,11 +12,11 @@
 <link rel="stylesheet" href="/assets/ui/conversation/chat.css?v=20261212a" />
 <link rel="stylesheet" href="/assets/ui/motion.css" />
 <link rel="stylesheet" href="/assets/ui/quiet-depth.css?v=20261122a" />
-<link rel="stylesheet" href="/assets/ui/web-glass.css" />
+<link rel="stylesheet" href="/assets/ui/web-glass.css?v=20261218a" />
 <script src="/assets/ui/updates.js" defer></script>
 <script src="/assets/ui/onboarding.js" defer></script>
 <script src="/assets/ui/approvals.js?v=20261126a" defer></script>
-<script src="/assets/ui/app.js?v=20261217glass" defer></script>
+<script src="/assets/ui/app.js?v=20261218glass" defer></script>
 <script src="/assets/ui/conversation/markdown.js?v=20261122a" defer></script>
 <script src="/assets/ui/conversation/chat.js?v=20261212d" defer></script>
 </head>
@@ -80,7 +80,7 @@
           <button class="nav__item" data-view="integrations"><svg class="icon"><use href="#i-integrations"/></svg><span class="nav__label">Integrations</span></button>
           <button class="nav__item" data-view="events"><svg class="icon"><use href="#i-events"/></svg><span class="nav__label">Events</span></button>
           <a class="nav__item" href="/agent-activity/live" aria-label="Live agent activity dashboard"><svg class="icon"><use href="#i-agents"/></svg><span class="nav__label">Agent Activity</span></a>
-          <a id="glass-view" class="nav__item" href="/desktop" hidden>Open Liquid Glass view</a>
+          <a id="glass-view" class="nav__item" href="/desktop" hidden><svg class="icon" aria-hidden="true"><use href="#i-panel"/></svg><span class="nav__label">Open Liquid Glass view</span></a>
           <div class="nav__more-sep" role="separator"></div>
           <button class="nav__item" data-view="settings"><svg class="icon"><use href="#i-settings"/></svg><span class="nav__label">Settings</span></button>
         </div>
@@ -161,7 +161,7 @@
             </div>
           </div>
 
-          <aside class="chat-side glass--thin" id="chat-side" aria-label="Session status">
+          <aside class="chat-side" id="chat-side" aria-label="Session status">
             <div class="panel chat-card">
               <div class="chat-card__head"><span class="eyebrow">MODEL</span><span class="status status--live" id="chat-live-badge"><span class="status__dot"></span><span id="chat-live-text">live</span></span></div>
               <button class="chat-model-btn" id="chat-model-btn" type="button" title="Model and provider details">

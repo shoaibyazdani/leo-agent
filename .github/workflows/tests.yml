@@ -33,6 +33,32 @@ jobs:
       - name: Run tests
         run: .venv/bin/python -m pytest -q
 
+  web-glass-chromium:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: leo/interfaces/desktop/package-lock.json
+      - name: Install LEO and Chromium
+        run: |
+          uv venv --python 3.12
+          uv pip install --python .venv/bin/python -e ".[dev,browser]"
+          .venv/bin/python -m playwright install --with-deps chromium
+      - name: Build the optional renderer
+        working-directory: leo/interfaces/desktop
+        run: |
+          npm ci
+          npm run build
+      - name: Run Liquid Glass browser regressions
+        env:
+          LEO_REQUIRE_GLASS_BROWSER: "1"
+        run: .venv/bin/python -m pytest -q tests/test_web_liquid_glass.py
+
   # Issue 195: `import fcntl` at module scope made `leo` unrunnable on Windows,
   # and ubuntu-only CI could not see it. This job is deliberately not the full
   # suite — it proves the package imports and the CLI answers on Windows, which

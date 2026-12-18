@@ -1267,6 +1267,8 @@
 
   // Source-only installs still have the glass materials but may lack the
   // compiled React renderer. Never send those users to an empty shell.
+  // The probe is anonymous; if the host protects these assets with its
+  // API token, leave the link hidden rather than exposing the token.
   async function offerGlassView() {
     const link = $('glass-view');
     if (!link || window.leo) return;
