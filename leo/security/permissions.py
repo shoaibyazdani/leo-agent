@@ -1065,6 +1065,8 @@ class PermissionManagerImpl:
         seconds: int,
         granted_by: str,
     ) -> str:
+        if action not in _SHELL_GRANT_ACTIONS:
+            raise ValueError("workspace trust applies to shell/terminal only")
         """Trust ordinary shell/terminal work in one workspace for a bounded time.
 
         Every HIGH classifier reason is excluded by :func:`delegation_allowed`;
@@ -1109,7 +1111,7 @@ class PermissionManagerImpl:
         authorisation with no expiry; every grant remains revocable by id
         through :meth:`revoke_grant`.
         """
-        if str(action) not in ALWAYS_ARG_SCOPED_ACTIONS:
+        if str(action) not in _SHELL_GRANT_ACTIONS:
             raise ValueError("a command pattern applies to shell/terminal only")
         value = _normalise_pattern(pattern)
         boundary = str(

@@ -58,26 +58,6 @@ MAX_TURNS_DEFAULT = 24
 # At most this many commands per turn, like the prompt says; the rest of the
 # turn's lines are skipped and shown to the model next turn.
 MAX_COMMANDS_PER_TURN = 6
-# Verbs that change the outside world and so go through the gate.
-GATED_VERBS = frozenset(
-    {
-        "move",
-        "click",
-        "double",
-        "drag",
-        "scroll",
-        "type",
-        "press",
-        "hold",
-        "release",
-        "open",
-        "copy",
-        "inspect",
-        "el_press",
-        "el_type",
-        "el_focus",
-    }
-)
 
 
 @dataclass
@@ -189,7 +169,8 @@ class Operator:
         self.events: list[TurnEvent] = []
         self._stop = False
         self._table: ElementTable | None = None
-        if not self.config.dry_run and not getattr(gate, "live", False):
+        real_backend = not self.config.dry_run or not getattr(backend, "dry_run", True)
+        if real_backend and not getattr(gate, "live", False):
             # A non-dry-run backend with a gate that cannot ask would turn every
             # confirmation into a silent auto-approval.
             raise ValueError(
@@ -544,7 +525,7 @@ def _escalation(cmd: Command, targets: Sequence[dict[str, Any]]) -> str:
     targets are passed, kept here as a belt for backends without a table).
     """
     if cmd.verb == "open":
-        name = str(cmd.args.get("name") or cmd.args.get("target") or "")
+        name = str(cmd.args.get("text") or "")
         if _SENSITIVE_OPEN.search(name):
             return f"opens a sensitive app: {name[:80]}"
     return ""

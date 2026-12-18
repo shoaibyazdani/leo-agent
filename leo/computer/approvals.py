@@ -118,7 +118,9 @@ class LeoApprovalRequester:
             and decision.verified_approval
             and not await self.permissions.consume_approval(decision.approval_id or "")
         ):
-            return Decision(allowed=False, reason="approval already consumed", risk=COMPUTER_RISK)
+            return Decision(
+                allowed=False, reason="approval already consumed", risk=COMPUTER_RISK
+            )
         return decision
 
     def _context(self, cmd: Command, verdict: Verdict) -> dict[str, Any]:
@@ -134,8 +136,10 @@ class LeoApprovalRequester:
             "risk_reason": RiskReason(
                 f"computer: {verdict.reason or 'confirmation'}", trustable=True
             ),
-            # The exact command is the grant scope.
-            "arguments": {"command": cmd.raw, "verb": cmd.verb},
+            # The exact command is the grant scope. Only the digest is sent:
+            # ``authorize`` persists the whole context in the approval row's
+            # metadata, and the raw line may carry typed text (a password, a
+            # message). The human judges from ``command_preview``, redacted.
             "arguments_digest": arguments_digest(
                 {"command": cmd.raw, "verb": cmd.verb}
             ),
@@ -208,17 +212,18 @@ def build_gate(
     *,
     actor: str = "local",
     platform: str | None = None,
-    **gate_kwargs: Any,
 ) -> SafetyGate:
     """A :class:`SafetyGate` wired to LEO's approvals.
 
-    ``live=True`` is the point: in the library default a confirmation is only
-    labelled, and LEO's approval protocol is what actually asks the operator.
+    ``live=True`` and confirmations on are the point: a confirmation must go
+    to the operator through LEO's approval protocol. There is deliberately no
+    ``**gate_kwargs``: ``confirmations=False`` would turn every confirmation
+    into an allow (except close combos), which this helper must never allow.
     """
     return SafetyGate(
         decider,
         confirm=gate_confirm(permissions, actor=actor),
         live=True,
+        confirmations=True,
         platform=platform,
-        **gate_kwargs,
     )

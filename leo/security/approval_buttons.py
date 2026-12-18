@@ -52,6 +52,9 @@ DECISION_CODES: dict[str, str] = {
     # Schedule card choices. "once" is allow-once; "always" is the profile
     # grant; "deny" is the explicit no.
     "once": "o", "always": "l", "deny": "d",
+    # The exact-command grant for an argument-scoped action whose authority is
+    # its arguments, not a command family or a workspace (desktop actions).
+    "exact": "x",
 }
 _KIND_BY_CODE = {code: kind for kind, code in APPROVAL_KIND_CODES.items()}
 _DECISION_BY_CODE = {code: decision for decision, code in DECISION_CODES.items()}
@@ -189,6 +192,9 @@ ALWAYS_GRANT_DAYS = 30
 # "Always" for these is scoped to the exact call payload through the approval's
 # arguments digest; a cwd or the bare tool name would cover unrelated commands.
 ALWAYS_ARG_SCOPED_ACTIONS: frozenset[str] = frozenset({"tool:shell", "tool:terminal", "computer.exec"})
+# The subset whose "Always" is a command-family pattern (and which may have
+# workspace trust). The rest are exact-command only.
+SHELL_GRANT_ACTIONS: frozenset[str] = frozenset({"tool:shell", "tool:terminal"})
 
 
 def session_grant_scopable(
@@ -234,21 +240,27 @@ def build_keyboard(
     ]
     rows = [first_row]
     second: list[dict[str, str]] = []
+    # Shell/terminal authority is a command family, remembered as a pattern.
+    # Every other argument-scoped action (computer.exec) has no family to
+    # remember: its "Always" is the exact command, and there is no workspace
+    # trust to offer.
+    shell_action = str(action or "") in SHELL_GRANT_ACTIONS
     if include_session and allow_command_grant and scoped:
-        label = (
-            f"🔁 Always ({ALWAYS_GRANT_DAYS}d)"
-            if str(action or "") in ALWAYS_ARG_SCOPED_ACTIONS
-            else f"🔁 Always ({SESSION_GRANT_SECONDS // 3600}h)"
-        )
+        if shell_action:
+            label = f"🔁 Always ({ALWAYS_GRANT_DAYS}d)"
+            decision = "session"
+        else:
+            label = f"🔁 Always this command ({SESSION_GRANT_SECONDS // 3600}h)"
+            decision = "exact"
         second.append({
             "text": label,
-            "callback_data": build_callback_data(kind, "session", approval_id),
+            "callback_data": build_callback_data(kind, decision, approval_id),
         })
     if (
         include_session
         and allow_command_grant
         and allow_workspace_trust
-        and str(action or "") in ALWAYS_ARG_SCOPED_ACTIONS
+        and shell_action
     ):
         days = max(1, int(round(float(trust_days if trust_days is not None else 30))))
         second.append({

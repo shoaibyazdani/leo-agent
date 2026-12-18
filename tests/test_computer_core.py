@@ -255,6 +255,73 @@ async def test_build_gate_wires_the_real_approval_callback(policy_env, monkeypat
     assert gate.live is True and gate.confirm is not None
 
 
+async def test_typed_text_is_not_persisted_in_approval_metadata(
+    policy_env, monkeypatch
+):
+    monkeypatch.setenv("LEO_NO_NOTIFY", "1")
+    requester = LeoApprovalRequester(policy_env.permissions, poll_s=0.05)
+    secret = "hunter2-my-password"
+    # Typing a line break presses Return mid-text, which always asks.
+    verdict = await run_gate(f'type "{secret}\\n"', risk=0.0, elements=None)
+    assert verdict.action == "confirm", verdict
+
+    task = asyncio.create_task(
+        requester.request(cmd(f'type "{secret}\\n"', elements=None), verdict)
+    )
+    approval_id = await _pending_id(policy_env.permissions)
+    row = await db.fetchone("SELECT * FROM approvals WHERE id=?", (approval_id,))
+    assert secret not in str(row["metadata"])
+    assert secret not in str(row["reason"])
+    assert "<" in str(row["metadata"])  # the preview says how much, not what
+
+    await policy_env.permissions.resolve_approval(
+        approval_id, False, resolver="operator"
+    )
+    await task
+
+
+async def test_the_session_grant_button_is_what_a_computer_approval_consults(
+    policy_env, monkeypatch
+):
+    """An "Always" tap on a computer card mints the exact grant the next call finds."""
+    from leo.security import approval_buttons
+    from leo.security.permissions import arguments_digest
+
+    monkeypatch.setenv("LEO_NO_NOTIFY", "1")
+    permissions = policy_env.permissions
+    digest = arguments_digest({"command": "press #15", "verb": "press"})
+
+    # The card offers only "Always this command", never workspace trust.
+    keyboard = approval_buttons.build_keyboard(
+        "apr_x", "computer.exec", resource="computer", arguments_digest=digest
+    )
+    labels = [b["text"] for row in keyboard["inline_keyboard"] for b in row]
+    assert any("Always this command" in label for label in labels)
+    assert not any("Trust workspace" in label for label in labels)
+
+    # What the exact tap does (the gateway's "exact" branch).
+    await permissions.grant_session(
+        "computer.exec", "computer", 600, "operator", arguments_digest=digest
+    )
+    again = await permissions.authorize(
+        "local",
+        "computer.exec",
+        "computer",
+        RiskLevel.HIGH,
+        arguments_digest=digest,
+        risk_reason=RiskReason("computer: operator action", trustable=True),
+    )
+    assert again.allowed is True
+
+    # The shell-only grant APIs refuse a computer action outright.
+    with pytest.raises(ValueError):
+        await permissions.grant_command_pattern(
+            "press *", granted_by="operator", action="computer.exec"
+        )
+    with pytest.raises(ValueError):
+        await permissions.grant_workspace("computer.exec", "/tmp", 600, "operator")
+
+
 async def test_an_always_grant_for_a_computer_command_is_exact(policy_env, monkeypatch):
     monkeypatch.setenv("LEO_NO_NOTIFY", "1")
     permissions = policy_env.permissions
@@ -417,6 +484,38 @@ def test_a_live_backend_requires_a_live_gate():
             gate=SafetyGate(FakeDecider({"risk": 0.0})),
             backend=RealBackend(),
             dry_run=False,
+        )
+
+
+def test_sensitive_open_asks():
+    gate = SafetyGate(FakeDecider({"risk": 0.0}), platform="macos")
+    backend = DryRunBackend()
+    op, _, _ = make_operator(
+        ['open "Terminal"\ndone "ok"\n'], gate=gate, backend=backend
+    )
+    result = asyncio.run(op.run("open a terminal"))
+    assert not backend.ran
+    assert any(e.kind == "denied" for e in result.events)
+
+
+def test_a_real_backend_is_refused_whatever_the_config_says():
+    class RealBackend(DryRunBackend):
+        dry_run = False
+
+    with pytest.raises(ValueError, match="live gate"):
+        make_operator(
+            ['done "ok"\n'],
+            gate=SafetyGate(FakeDecider({"risk": 0.0})),
+            backend=RealBackend(),
+            dry_run=True,
+        )
+
+
+def test_build_gate_cannot_turn_confirmations_off(policy_env, monkeypatch):
+    monkeypatch.setenv("LEO_NO_NOTIFY", "1")
+    with pytest.raises(TypeError):
+        build_gate(
+            FakeDecider({"risk": 0.0}), policy_env.permissions, confirmations=False
         )
 
 
