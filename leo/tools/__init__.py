@@ -80,7 +80,11 @@ def register_all_toolsets(
             )
         else:
             raise RuntimeError(f"toolset {info.name} has no register() entry point")
-        roster[info.name] = names
+        if names:
+            # A toolset that registers nothing on this platform (desktop_tools
+            # off macOS/Windows) is not part of this host's roster. The roster
+            # is a map of live toolsets, and every entry must have tools.
+            roster[info.name] = names
 
     for forbidden in MODEL_FORBIDDEN_TOOLS:
         registry.unregister(forbidden)

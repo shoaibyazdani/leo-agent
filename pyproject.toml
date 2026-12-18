@@ -24,6 +24,16 @@ dependencies = [
 
 [project.optional-dependencies]
 browser = ["playwright>=1.48"]
+# Live desktop capture and input. The operator itself imports without these;
+# only a real capture (Pillow, mss) or macOS input (pyobjc) needs them.
+computer = [
+  "pillow>=10",
+  "mss>=9; sys_platform == 'darwin' or sys_platform == 'win32' or sys_platform == 'linux'",
+  "pyobjc-framework-Quartz>=10; sys_platform == 'darwin'",
+  "pyobjc-framework-Cocoa>=10; sys_platform == 'darwin'",
+  "pyobjc-framework-ScreenCaptureKit>=10; sys_platform == 'darwin' and platform_machine == 'arm64'",
+  "pyobjc-framework-ApplicationServices>=10; sys_platform == 'darwin'",
+]
 dev = ["pytest>=8", "pytest-asyncio>=0.24", "pytest-timeout>=2.3", "pytest-xdist>=3"]
 
 [project.scripts]
