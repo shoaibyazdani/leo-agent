@@ -1,0 +1,212 @@
+name: Unsigned desktop release
+
+# Free release lane: builds the three first-release installers natively from
+# one commit WITHOUT code signing (no paid certificates), verifies the exact
+# shipped files against their artifact reports, and opens a DRAFT GitHub
+# release whose notes clearly state the builds are unsigned and how to get
+# past the Windows SmartScreen / macOS Gatekeeper warnings. Public
+# publication is an owner action on that draft; this workflow never
+# publishes a release and refuses to overwrite an existing one.
+#
+# Free Windows code signing via the SignPath Foundation is planned/applied
+# for but not live; until then this lane is how installers ship. The signed
+# lane (desktop-signed-release.yml) is untouched and stays owner-gated on
+# paid credentials. Unsigned PR builds live in desktop-release.yml.
+
+"on":
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version (must match desktop/package.json and pyproject.toml)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: desktop-unsigned-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  preflight:
+    name: Version preflight
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.resolve.outputs.version }}
+      tag: ${{ steps.resolve.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Resolve and verify version
+        id: resolve
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            VERSION="${INPUT_VERSION#v}"
+          else
+            VERSION="${GITHUB_REF_NAME#v}"
+          fi
+          if [ -z "$VERSION" ]; then
+            echo "::error::A release version is required."
+            exit 1
+          fi
+          PKG=$(python3 -c "import json; print(json.load(open('desktop/package.json'))['version'])")
+          PY=$(python3 -c "import tomllib; print(tomllib.load(open('pyproject.toml','rb'))['project']['version'])")
+          echo "version=$VERSION package.json=$PKG pyproject.toml=$PY"
+          if [ "$PKG" != "$VERSION" ] || [ "$PY" != "$VERSION" ]; then
+            echo "::error::Version mismatch: requested '$VERSION', desktop/package.json '$PKG', pyproject.toml '$PY'. Bump both and commit before releasing."
+            exit 1
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "tag=v$VERSION" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: ${{ matrix.name }}
+    needs: [preflight]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: windows-x64
+            os: windows-latest
+            platform: win
+            arch: x64
+            backend_exe: leo-backend.exe
+            builder_args: --win nsis --x64
+          - name: macos-arm64
+            os: macos-15
+            platform: mac
+            arch: arm64
+            backend_exe: leo-backend
+            builder_args: --mac dmg --arm64
+          - name: macos-x64
+            os: macos-15-intel
+            platform: mac
+            arch: x64
+            backend_exe: leo-backend
+            builder_args: --mac dmg --x64
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: |
+            desktop/package-lock.json
+            leo/interfaces/desktop/package-lock.json
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v4
+
+      - name: Build renderer
+        working-directory: leo/interfaces/desktop
+        run: |
+          npm ci
+          npm run build
+
+      - name: Create Python environment
+        run: |
+          uv venv --python 3.12
+          uv pip install -e . -r packaging/backend/requirements-build.txt
+
+      - name: Build backend bundle
+        run: uv run python packaging/backend/build.py
+
+      - name: Smoke the frozen backend (serves /health and /desktop, SQLite, mock chat)
+        run: uv run python packaging/backend/smoke.py --exe desktop/resources/backend/leo-backend/${{ matrix.backend_exe }}
+
+      - name: Install Electron shell dependencies
+        working-directory: desktop
+        run: npm ci
+
+      - name: Run Electron shell tests
+        working-directory: desktop
+        run: npm test
+
+      - name: Build unsigned installer
+        working-directory: desktop
+        env:
+          # Deliberately unsigned: no certificate is configured in this
+          # lane. Users get SmartScreen/Gatekeeper warnings; the release
+          # notes explain the clicks to proceed.
+          CSC_IDENTITY_AUTO_DISCOVERY: "false"
+        run: npx electron-builder ${{ matrix.builder_args }} --publish never
+
+      - name: Verify artifacts and write report
+        run: node scripts/desktop-release/verify.mjs --platform ${{ matrix.platform }} --arch ${{ matrix.arch }} --commit "${{ github.sha }}"
+
+      - name: Upload unsigned artifacts and verification reports
+        uses: actions/upload-artifact@v4
+        with:
+          name: unsigned-${{ matrix.name }}
+          if-no-files-found: error
+          retention-days: 90
+          path: |
+            desktop/dist/LEO-Agent-*.dmg
+            desktop/dist/LEO-Agent-*.exe
+            desktop/dist/report-*.md
+            desktop/dist/report-*.json
+
+  draft-release:
+    name: Open draft GitHub release (unsigned)
+    needs: [preflight, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Download all unsigned artifacts and reports
+        uses: actions/download-artifact@v4
+        with:
+          pattern: unsigned-*
+          path: release-in
+
+      - name: Verify exact shipped files and assemble unsigned release inputs
+        run: |
+          node scripts/desktop-release/assemble-unsigned-release.mjs \
+            --input release-in \
+            --output release-out \
+            --version "${{ needs.preflight.outputs.version }}" \
+            --tag "${{ needs.preflight.outputs.tag }}" \
+            --commit "${{ github.sha }}"
+
+      - name: Create DRAFT GitHub release (publishing stays an owner action)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.preflight.outputs.tag }}
+          VERSION: ${{ needs.preflight.outputs.version }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "::error::Release $TAG already exists; refusing to overwrite. Review or delete the draft manually."
+            exit 1
+          fi
+          gh release create "$TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --draft \
+            --title "LEO Agent $VERSION (unsigned)" \
+            --target "$GITHUB_SHA" \
+            --notes-file release-out/release-notes.md \
+            release-out/LEO-Agent-* \
+            release-out/SHA256SUMS \
+            release-out/inventory.json \
+            release-out/LICENSE \
+            release-out/NOTICE \
+            release-out/THIRD_PARTY_NOTICES.md
