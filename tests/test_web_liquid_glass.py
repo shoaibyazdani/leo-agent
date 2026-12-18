@@ -47,7 +47,7 @@ def glass_browser():
             browser.close()
 
 
-def _open_dashboard(browser, *, with_renderer=False):
+def _open_dashboard(browser, *, with_renderer=False, media_feature=None):
     client = TestClient(api)
     if with_renderer and client.head("/desktop/assets/app/main.js").status_code != 200:
         _glass_browser_unavailable("Build the renderer to exercise the shared React view")
@@ -65,6 +65,15 @@ def _open_dashboard(browser, *, with_renderer=False):
         return route.fulfill(status=200, content_type="application/json", body="{}")
 
     page.route("**/*", serve)
+    if media_feature:
+        feature, value = media_feature
+        # Set the preference before the first paint, not while CSS transitions
+        # can still be interpolating the previous background color.
+        cdp = page.context.new_cdp_session(page)
+        cdp.send("Emulation.setEmulatedMedia", {"features": [
+            {"name": feature, "value": value},
+            {"name": "prefers-reduced-motion", "value": "reduce"},
+        ]})
     page.goto("http://leo.test/", wait_until="networkidle")
     return page
 
@@ -90,9 +99,7 @@ def test_browser_glass_view(glass_browser, with_renderer):
     [("prefers-reduced-transparency", "reduce"), ("prefers-contrast", "more")],
 )
 def test_browser_glass_accessibility_is_opaque(glass_browser, feature, value):
-    page = _open_dashboard(glass_browser)
-    cdp = page.context.new_cdp_session(page)
-    cdp.send("Emulation.setEmulatedMedia", {"features": [{"name": feature, "value": value}]})
+    page = _open_dashboard(glass_browser, media_feature=(feature, value))
     assert page.evaluate("(query) => matchMedia(query).matches", f"({feature}: {value})")
     page.evaluate(
         """() => {
@@ -103,7 +110,7 @@ def test_browser_glass_accessibility_is_opaque(glass_browser, feature, value):
     )
     for selector in (
         "#chat-form", "#command-palette", "#modal-backdrop .modal",
-        ".toast--danger", ".rail", ".nav__more-menu", "#modal-backdrop",
+        ".toast--danger", ".rail", ".nav__more-menu", ".menu", "#modal-backdrop",
     ):
         appearance = page.locator(selector).first.evaluate(
             """(element) => {

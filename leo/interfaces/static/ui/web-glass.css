@@ -18,7 +18,12 @@
   box-shadow: inset 0 1px 0 var(--glass-edge), var(--glass-shadow);
 }
 
-/* Keep the toast's existing 3px severity accent, including the info default. */
+/* Quiet Depth resets the earlier toast border; restore each semantic accent
+   after that cascade and keep the rest of the toast's border unchanged. */
+.toast.glass { border-left: 3px solid var(--glass-toast-accent, var(--info)); }
+.toast--success { --glass-toast-accent: var(--success); }
+.toast--warn { --glass-toast-accent: var(--warn); }
+.toast--danger { --glass-toast-accent: var(--danger); }
 .glass:not(.toast), .glass--sheet { border: 1px solid var(--border-strong); }
 .glass--sheet { box-shadow: inset 0 1px 0 var(--glass-edge), var(--glass-shadow-lg); }
 
