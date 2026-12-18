@@ -50,8 +50,9 @@ def _platform_tool_counts(live_tools: int) -> set[int]:
     on the platform it runs on.
     """
     from leo.tools.desktop_tools import TOOL_NAMES as DESKTOP_TOOLS
+    from leo.tools.operator_tools import _COMPUTER_SPECS
 
-    max_computer = len(DESKTOP_TOOLS) + 4  # + the macOS-only operator tools
+    max_computer = len(DESKTOP_TOOLS) + len(_COMPUTER_SPECS)
     per_platform = {"darwin": max_computer, "win32": len(DESKTOP_TOOLS), "linux": 0}
     here = per_platform.get(sys.platform, 0)
     return {live_tools - here + count for count in per_platform.values()}
