@@ -29,6 +29,7 @@ agent_app = typer.Typer(help="Specialized agents")
 service_app = typer.Typer(help="Inspect and restart the LEO service", no_args_is_help=True)
 whatsapp_app = typer.Typer(help="WhatsApp device linking", no_args_is_help=True)
 maintenance_app = typer.Typer(help="Durable-state housekeeping", no_args_is_help=True)
+computer_app = typer.Typer(help="Desktop computer operator", no_args_is_help=True)
 cli.add_typer(task_app, name="task")
 cli.add_typer(skill_app, name="skill")
 cli.add_typer(memory_app, name="memory")
@@ -38,6 +39,7 @@ cli.add_typer(agent_app, name="agent")
 cli.add_typer(service_app, name="service")
 cli.add_typer(whatsapp_app, name="whatsapp")
 cli.add_typer(maintenance_app, name="maintenance")
+cli.add_typer(computer_app, name="computer")
 
 console = Console()
 _state: dict[str, Any] = {}
@@ -1761,3 +1763,23 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+
+
+@computer_app.command("run")
+def computer_run(
+    task: str = typer.Argument(..., help="what to do on the desktop"),
+    live: bool = typer.Option(False, "--live", help="act for real (also needs computer.live_actions)"),
+    decider: str = typer.Option("model", "--decider", help="model | local"),
+    max_turns: int = typer.Option(24, "--max-turns", min=1, max=200),
+    read_screen: bool = typer.Option(True, "--read-screen/--no-read-screen", help="read the screen with the vision model when the client has no accessibility table"),
+) -> None:
+    """Plan and run one desktop task (dry-run unless --live)."""
+    from ..computer.cli import _run
+
+    app = ready()
+    result = run(
+        _run, app, task, live=live, decider_spec=decider,
+        max_turns=max_turns, read_screen=read_screen,
+    )
+    typer.echo(f"{result.status}: {result.summary or '(no summary)'}")
+    raise typer.Exit(code=0 if result.status == "done" else 1)
