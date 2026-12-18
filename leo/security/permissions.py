@@ -2375,7 +2375,15 @@ class PermissionManagerImpl:
         if not metadata_trustable(action, metadata):
             return
         resource = str(row["resource"] or "")
-        if action in ALWAYS_ARG_SCOPED_ACTIONS:
+        if action in _SHELL_GRANT_ACTIONS:
+            pattern = _command_pattern(metadata.get("command_preview") or "")
+            if pattern is None:
+                return
+            stored_resource, meta = pattern, {
+                "kind": "pattern", "pattern": pattern,
+                "workspace": resource or str(self.settings.root),
+            }
+        elif action in ALWAYS_ARG_SCOPED_ACTIONS:
             # The remembered grant is scoped to the exact call payload, never
             # to a command prefix: for computer.exec a "delete" prefix would
             # cover every later desktop action.
