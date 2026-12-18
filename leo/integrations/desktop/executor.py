@@ -164,8 +164,14 @@ class Executor:
                 # Post and track under one lock: Esc twice on the monitor
                 # thread must never run between a posted key_down and its
                 # tracking, or release_all would see nothing held and the
-                # key would stay down. release_all waits for one post.
+                # key would stay down. release_all triggers the killswitch
+                # before taking the lock, so a re-check here is decisive:
+                # either this post happens before the release (and is let
+                # go), or the trigger is visible and nothing posts.
                 with self._state_lock:
+                    if self.killswitch.stopped:
+                        res.error = "stopped by kill switch"
+                        break
                     self.backend.post(ev)
                     self._track_held(ev)
             posted = index

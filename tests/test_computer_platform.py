@@ -666,3 +666,19 @@ async def test_a_stop_mid_execute_halts_the_remaining_events():
         assert result.ok is False and "kill switch" in result.detail
     finally:
         session.stop()
+
+
+async def test_no_event_posts_once_the_session_is_stopped():
+    """The last check before a post is inside the lock: a stopped session
+    posts nothing, not even a single-event `hold`."""
+    backends = PlatformBackends(
+        display=DISPLAY, input=RecordingLiveBackend(), front=None,
+        capture=FakeCapture(), killswitch=KillSwitch(),
+    )
+    session = DesktopSession(backends, live=False, capture=False).start()
+    session.stop()
+    assert session.stopped
+    before = len(backends.input.posted)
+    result = await session.execute(cmd("hold cmd"), dry_run=True)
+    assert len(backends.input.posted) == before
+    assert result.ok is False and "kill switch" in result.detail
