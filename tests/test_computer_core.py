@@ -13,6 +13,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from leo import db
 from leo.computer import (
     Command,
     DryRunBackend,
@@ -29,7 +30,7 @@ from leo.computer.decide.fake import FakeDecider
 from leo.computer.decide.local import risky
 from leo.computer.elements import parse_table
 from leo.config import Settings
-from leo.contracts import RiskLevel
+from leo.contracts import RiskLevel, RiskReason
 from leo.events import EventBus
 from leo.security.permissions import PermissionManagerImpl
 
@@ -180,38 +181,112 @@ async def policy_env(tmp_path, monkeypatch):
     )
 
 
-async def test_a_gate_confirmation_is_a_leo_approval(policy_env, monkeypatch):
+async def _resolve_when_pending(
+    permissions, approval_id: str, approved: bool = True
+) -> None:
+    """Tap the card: resolve the pending approval as soon as it exists."""
+    for _ in range(200):
+        row = await db.fetchone(
+            "SELECT status FROM approvals WHERE id=?", (approval_id,)
+        )
+        if row is not None and row["status"] == "pending":
+            await permissions.resolve_approval(
+                approval_id, approved, resolver="operator"
+            )
+            return
+        await asyncio.sleep(0.01)
+    raise AssertionError(f"approval {approval_id} never became pending")
+
+
+async def _pending_id(permissions) -> str:
+    for _ in range(200):
+        pending = await permissions.pending_approvals()
+        if pending:
+            return str(pending[0]["id"])
+        await asyncio.sleep(0.01)
+    raise AssertionError("no approval became pending")
+
+
+async def test_a_gate_confirmation_is_a_leo_approval_and_runs_once(
+    policy_env, monkeypatch
+):
     monkeypatch.setenv("LEO_NO_NOTIFY", "1")
-    requester = LeoApprovalRequester(policy_env.permissions)
+    requester = LeoApprovalRequester(policy_env.permissions, poll_s=0.05)
     verdict = await run_gate("press #15", risk=0.0)
     assert verdict.action == "confirm"
 
-    decision = await requester.request(cmd("press #15", elements=FORM), verdict)
-
-    assert decision.requires_approval is True
-    assert decision.allowed is False
-    assert decision.approval_id
-    pending = await policy_env.permissions.pending_approvals()
-    row = next(r for r in pending if r["id"] == decision.approval_id)
+    task = asyncio.create_task(
+        requester.request(cmd("press #15", elements=FORM), verdict)
+    )
+    approval_id = await _pending_id(policy_env.permissions)
+    row = await db.fetchone("SELECT * FROM approvals WHERE id=?", (approval_id,))
     metadata = json.loads(row["metadata"])
     assert metadata["action_class"] == "computer"
     assert row["risk"] == RiskLevel.HIGH.value
     assert row["action"] == "computer.exec"
+    # The operator taps the card.
+    await policy_env.permissions.resolve_approval(
+        approval_id, True, resolver="operator"
+    )
+    decision = await task
+    assert decision.allowed and decision.verified_approval
+    # Consumed: the same approval cannot run the command twice.
+    assert not await policy_env.permissions.consume_approval(approval_id)
 
 
-async def test_build_gate_uses_the_approval_callback(policy_env, monkeypatch):
+async def test_a_denied_gate_confirmation_does_not_run(policy_env, monkeypatch):
     monkeypatch.setenv("LEO_NO_NOTIFY", "1")
-    asked: list[str] = []
+    requester = LeoApprovalRequester(policy_env.permissions, poll_s=0.05)
+    verdict = await run_gate("press #15", risk=0.0)
+    task = asyncio.create_task(
+        requester.request(cmd("press #15", elements=FORM), verdict)
+    )
+    approval_id = await _pending_id(policy_env.permissions)
+    await policy_env.permissions.resolve_approval(
+        approval_id, False, resolver="operator"
+    )
+    decision = await task
+    assert decision.allowed is False and "denied" in decision.reason
 
-    async def confirm(command, verdict):
-        asked.append(command.raw)
-        return True
 
+async def test_build_gate_wires_the_real_approval_callback(policy_env, monkeypatch):
+    monkeypatch.setenv("LEO_NO_NOTIFY", "1")
     gate = build_gate(FakeDecider({"risk": 0.0}), policy_env.permissions)
-    gate.confirm = confirm
-    verdict = await gate.check(cmd("press #15", elements=FORM))
-    assert verdict.action == "allow" and "confirmed by user" in verdict.reason
-    assert asked == ["press #15"]
+    assert gate.live is True and gate.confirm is not None
+
+
+async def test_an_always_grant_for_a_computer_command_is_exact(policy_env, monkeypatch):
+    monkeypatch.setenv("LEO_NO_NOTIFY", "1")
+    permissions = policy_env.permissions
+    grant_id = await permissions.grant_session(
+        "computer.exec",
+        "computer",
+        600,
+        "operator",
+        arguments_digest="digest-3",
+    )
+    trusted = RiskReason("computer: operator action", trustable=True)
+    granted = await permissions.authorize(
+        "local",
+        "computer.exec",
+        "computer",
+        RiskLevel.HIGH,
+        arguments_digest="digest-3",
+        risk_reason=trusted,
+    )
+    assert granted.allowed is True
+    # A different command is not covered by that grant.
+    other = await permissions.authorize(
+        "local",
+        "computer.exec",
+        "computer",
+        RiskLevel.HIGH,
+        arguments_digest="digest-4",
+        risk_reason=trusted,
+    )
+    assert other.allowed is False and other.requires_approval
+    grants = await permissions.list_grants()
+    assert any(g["id"] == grant_id for g in grants)
 
 
 # -- loop ------------------------------------------------------------------
@@ -237,10 +312,10 @@ class ScriptedProvider:
             yield reply[i : i + self.chunk]
 
 
-def make_operator(script: list[str], **cfg):
+def make_operator(script: list[str], *, gate=None, backend=None, **cfg):
     provider = ScriptedProvider(script)
-    backend = DryRunBackend()
-    gate = SafetyGate(FakeDecider({"risk": 0.0}), platform="macos")
+    backend = backend or DryRunBackend()
+    gate = gate or SafetyGate(FakeDecider({"risk": 0.0}), platform="macos")
     config = OperatorConfig(max_turns=cfg.pop("max_turns", 3), **cfg)
     return Operator(provider, backend, gate=gate, config=config), provider, backend
 
@@ -271,3 +346,88 @@ def test_a_rejected_line_stops_the_rest_of_its_reply_but_not_the_run():
     assert result.status == "done" and len(provider.requests) == 2
     assert not backend.ran
     assert any("did not run" in line for line in result.feedback)
+
+
+def test_an_unconfirmed_gate_never_executes():
+    # A confirm verdict from a gate with no approval channel is a denial: the
+    # click on "Delete selected" must not run.
+    gate = SafetyGate(FakeDecider({"risk": 0.0}), platform="macos")
+    table = FORM
+    backend = DryRunBackend(elements=table)
+    op, _, _ = make_operator(['press #15\ndone "ok"\n'], gate=gate, backend=backend)
+    result = asyncio.run(op.run("delete it"))
+    assert result.status == "done"
+    assert not backend.ran
+    assert any(
+        e.kind == "denied" and "approval channel" in e.detail for e in result.events
+    )
+
+
+def test_a_confirm_that_is_not_approved_never_executes():
+    gate = SafetyGate(FakeDecider({"risk": 0.0}), platform="macos", live=True)
+
+    async def refuse(command, verdict):
+        return False
+
+    gate.confirm = refuse
+    backend = DryRunBackend(elements=FORM)
+    op, _, _ = make_operator(['press #15\ndone "ok"\n'], gate=gate, backend=backend)
+    result = asyncio.run(op.run("delete it"))
+    assert not backend.ran
+    assert any(
+        e.kind == "denied" and "not confirmed" in e.detail for e in result.events
+    )
+
+
+def test_a_confirmed_line_runs_once_after_approval():
+    gate = SafetyGate(FakeDecider({"risk": 0.0}), platform="macos", live=True)
+    asked: list[str] = []
+
+    async def approve(command, verdict):
+        asked.append(command.raw)
+        return True
+
+    gate.confirm = approve
+    backend = DryRunBackend(elements=FORM)
+    op, _, _ = make_operator(['press #15\ndone "ok"\n'], gate=gate, backend=backend)
+    result = asyncio.run(op.run("delete it"))
+    assert asked == ["press #15"]
+    assert [c.raw for c in backend.ran] == ["press #15"]
+    assert result.status == "done"
+
+
+def test_a_pixel_click_on_a_delete_button_asks():
+    # The name floor must see the element under a pixel click, not only an
+    # element command's own id.
+    gate = SafetyGate(FakeDecider({"risk": 0.0}), platform="macos")
+    backend = DryRunBackend(elements=FORM)
+    op, _, _ = make_operator(['click 80 74\ndone "ok"\n'], gate=gate, backend=backend)
+    result = asyncio.run(op.run("tidy"))
+    assert not backend.ran
+    assert any(e.kind == "denied" for e in result.events)
+
+
+def test_a_live_backend_requires_a_live_gate():
+    class RealBackend(DryRunBackend):
+        dry_run = False
+
+    with pytest.raises(ValueError, match="live gate"):
+        make_operator(
+            ['done "ok"\n'],
+            gate=SafetyGate(FakeDecider({"risk": 0.0})),
+            backend=RealBackend(),
+            dry_run=False,
+        )
+
+
+def test_a_failed_command_is_reported_not_counted_as_done():
+    class FailingBackend(DryRunBackend):
+        async def execute(self, cmd, *, dry_run=False):
+            from leo.computer.loop import ExecResult
+
+            return ExecResult(False, "stale target")
+
+    op, _, _ = make_operator(['click 10 10\ndone "ok"\n'], backend=FailingBackend())
+    result = asyncio.run(op.run("t"))
+    assert result.status == "done"
+    assert any(e.kind == "failed" and e.detail == "stale target" for e in result.events)

@@ -79,4 +79,28 @@ def test_a_self_launch_of_leo_asks_and_a_checked_off_one_is_denied():
     assert starts_leo_agent("leo run --live --yes-live task") == "deny"
     assert starts_leo_agent("leo serve") == "confirm"
     assert starts_leo_agent("python -m leo.cli run x") == "confirm"
+    assert starts_leo_agent("fr''eefall run --live --yes-live") is None
     assert starts_leo_agent("echo hello") is None
+
+
+DECOYS = Path(__file__).resolve().parent / "fixtures" / "computer" / "decoys.json"
+
+
+def test_a_decoy_quote_before_case_esac_or_dollar_paren_hides_no_command():
+    """The reviewer's decoy shapes: a decoy quote ('a$', "$'", $"$'") before an
+    argument case or esac, or a $(( that bash reads as $( ( ... ), then a
+    spelling only the reader decodes (su$'\\0 x'do), to run sudo, a recursive
+    delete of the root or a fetch piped to sh. All 93 must be denied."""
+    from leo.computer.commands import Command
+    from leo.computer.gate import SafetyGate
+
+    decoys = json.loads(DECOYS.read_text(encoding="utf-8"))
+    assert len(decoys) >= 90
+    bad = []
+    for text, family in decoys:
+        verdict = SafetyGate(platform="macos").rule_check(
+            Command("type", {"text": text}, raw="")
+        )
+        if verdict is None or verdict.action != "deny":
+            bad.append((family, text[:80], verdict))
+    assert not bad, bad[:10]

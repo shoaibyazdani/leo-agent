@@ -135,6 +135,9 @@ _GRANT_SCOPE_PATTERN = "pattern"
 _GRANT_SCOPE_DIRECTORY = "directory"
 _GRANT_SCOPE_STANDING = "standing"
 _GRANT_SCOPE_CONVERSATION = "conversation"
+# Actions whose grants may be pattern-, workspace- or conversation-scoped.
+# computer.exec is deliberately not one: its grants are exact-digest only.
+_SHELL_GRANT_ACTIONS = frozenset({"tool:shell", "tool:terminal"})
 _STANDING_EXPIRY = "9999-12-31T23:59:59+00:00"
 _EXPIRY_GRACE_SECONDS = 2.0
 _MAX_PATTERN_CHARS = 300
@@ -950,6 +953,10 @@ class PermissionManagerImpl:
                     if exact is not None:
                         return True
                 text = str(command or "").strip()
+                # Pattern/workspace/remembered grants are shell-domain
+                # concepts. A computer.exec grant is only ever exact.
+                if action not in _SHELL_GRANT_ACTIONS:
+                    return False
                 rows = await db.fetchall(
                     "SELECT action,resource,metadata,conversation_id FROM approval_grants "
                     "WHERE action IN (?,?) AND scope IN (?,?,?) "
@@ -1024,7 +1031,7 @@ class PermissionManagerImpl:
         if action in ALWAYS_ARG_SCOPED_ACTIONS:
             if not digest:
                 raise ValueError(
-                    "a shell/terminal session grant needs the arguments digest"
+                    "an argument-scoped session grant needs the arguments digest"
                 )
             stored_resource = _grant_scope(action, digest)
         else:
@@ -1200,10 +1207,16 @@ class PermissionManagerImpl:
         revocable grant row with no expiry; :meth:`revoke_grant` withdraws it.
         """
         mode = str(kind or "").strip().lower()
+        action_name = str(action or "tool:shell")
         if mode == "pattern":
+            if action_name not in _SHELL_GRANT_ACTIONS:
+                raise ValueError(
+                    "a pattern grant applies to shell/terminal only; "
+                    f"{action_name} grants are exact-digest"
+                )
             return await self.grant_command_pattern(
                 value, granted_by=granted_by, workspace=workspace,
-                action=str(action or "tool:shell"), standing=True,
+                action=action_name, standing=True,
             )
         if mode == "directory":
             return await self.grant_directory(
@@ -2363,12 +2376,14 @@ class PermissionManagerImpl:
             return
         resource = str(row["resource"] or "")
         if action in ALWAYS_ARG_SCOPED_ACTIONS:
-            pattern = _command_pattern(metadata.get("command_preview") or "")
-            if pattern is None:
+            # The remembered grant is scoped to the exact call payload, never
+            # to a command prefix: for computer.exec a "delete" prefix would
+            # cover every later desktop action.
+            digest = str(metadata.get("arguments_digest") or "").strip()
+            if not digest:
                 return
-            stored_resource, meta = pattern, {
-                "kind": "pattern", "pattern": pattern,
-                "workspace": resource or str(self.settings.root),
+            stored_resource, meta = _grant_scope(action, digest), {
+                "kind": "exact", "arguments_digest": digest,
             }
         else:
             if not resource:

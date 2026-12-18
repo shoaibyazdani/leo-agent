@@ -188,7 +188,7 @@ ALWAYS_GRANT_DAYS = 30
 # Actions whose authority lives in their arguments, not in a path resource.
 # "Always" for these is scoped to the exact call payload through the approval's
 # arguments digest; a cwd or the bare tool name would cover unrelated commands.
-ALWAYS_ARG_SCOPED_ACTIONS: frozenset[str] = frozenset({"tool:shell", "tool:terminal"})
+ALWAYS_ARG_SCOPED_ACTIONS: frozenset[str] = frozenset({"tool:shell", "tool:terminal", "computer.exec"})
 
 
 def session_grant_scopable(
