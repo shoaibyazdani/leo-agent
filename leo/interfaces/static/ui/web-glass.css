@@ -1,0 +1,53 @@
+/* Match the desktop glass materials in the classic, dark Quiet Depth dashboard.
+   The optional React view uses the original components. */
+:root {
+  /* Keep these opaque: Quiet Depth's --surface-* tokens are translucent. */
+  --glass-fallback: #141720;
+  --glass-scrim-fallback: #080b11;
+  --glass-tint: rgba(20, 23, 32, .82);
+  --glass-blur: 22px;
+  --glass-blur-sheet: 30px;
+  --glass-saturate: 160%;
+  --glass-edge: rgba(255, 255, 255, .16);
+  --glass-shadow: var(--shadow-1);
+  --glass-shadow-lg: var(--shadow-2);
+}
+
+.glass, .glass--sheet {
+  background: var(--glass-fallback);
+  box-shadow: inset 0 1px 0 var(--glass-edge), var(--glass-shadow);
+}
+
+/* Quiet Depth resets the earlier toast border; restore each semantic accent
+   after that cascade and keep the rest of the toast's border unchanged. */
+.toast.glass { border-left: 3px solid var(--glass-toast-accent, var(--info)); }
+.toast--success { --glass-toast-accent: var(--success); }
+.toast--warn { --glass-toast-accent: var(--warn); }
+.toast--danger { --glass-toast-accent: var(--danger); }
+.glass:not(.toast), .glass--sheet { border: 1px solid var(--border-strong); }
+.glass--sheet { box-shadow: inset 0 1px 0 var(--glass-edge), var(--glass-shadow-lg); }
+
+@supports ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+  .glass, .glass--sheet {
+    background: var(--glass-tint);
+    -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturate));
+    backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturate));
+  }
+  .glass--sheet { --glass-blur: var(--glass-blur-sheet); }
+}
+
+@media (prefers-reduced-transparency: reduce), (prefers-contrast: more), (forced-colors: active) {
+  :is(.glass, .glass--sheet, .rail, .nav__more-menu, .menu) {
+    background: var(--glass-fallback);
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+
+  :is(.modal-backdrop, .onboarding-backdrop, .ob-modal-backdrop) {
+    background: var(--glass-scrim-fallback);
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+}
+
+#glass-view[hidden] { display: none; }

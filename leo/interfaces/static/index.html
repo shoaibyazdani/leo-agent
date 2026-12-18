@@ -12,10 +12,11 @@
 <link rel="stylesheet" href="/assets/ui/conversation/chat.css?v=20261212a" />
 <link rel="stylesheet" href="/assets/ui/motion.css" />
 <link rel="stylesheet" href="/assets/ui/quiet-depth.css?v=20261122a" />
+<link rel="stylesheet" href="/assets/ui/web-glass.css?v=20261218b" />
 <script src="/assets/ui/updates.js" defer></script>
 <script src="/assets/ui/onboarding.js" defer></script>
 <script src="/assets/ui/approvals.js?v=20261126a" defer></script>
-<script src="/assets/ui/app.js?v=20261212c" defer></script>
+<script src="/assets/ui/app.js?v=20261218glass" defer></script>
 <script src="/assets/ui/conversation/markdown.js?v=20261122a" defer></script>
 <script src="/assets/ui/conversation/chat.js?v=20261212d" defer></script>
 </head>
@@ -79,6 +80,7 @@
           <button class="nav__item" data-view="integrations"><svg class="icon"><use href="#i-integrations"/></svg><span class="nav__label">Integrations</span></button>
           <button class="nav__item" data-view="events"><svg class="icon"><use href="#i-events"/></svg><span class="nav__label">Events</span></button>
           <a class="nav__item" href="/agent-activity/live" aria-label="Live agent activity dashboard"><svg class="icon"><use href="#i-agents"/></svg><span class="nav__label">Agent Activity</span></a>
+          <a id="glass-view" class="nav__item" href="/desktop" hidden><svg class="icon" aria-hidden="true"><use href="#i-panel"/></svg><span class="nav__label">Open Liquid Glass view</span></a>
           <div class="nav__more-sep" role="separator"></div>
           <button class="nav__item" data-view="settings"><svg class="icon"><use href="#i-settings"/></svg><span class="nav__label">Settings</span></button>
         </div>
@@ -147,8 +149,8 @@
             </div>
             <div class="chat-composer-zone">
               <div class="chat-attachments" id="attachment-list" aria-label="Attachments"></div>
-              <div class="chat-palette" id="command-palette" role="listbox" aria-label="Slash commands" hidden></div>
-              <form class="chat-composer" id="chat-form">
+              <div class="chat-palette glass--sheet" id="command-palette" role="listbox" aria-label="Slash commands" hidden></div>
+              <form class="chat-composer glass" id="chat-form">
                 <button class="icon-btn chat-composer__attach" id="attach-btn" type="button" data-tip="Attach files or images" aria-label="Attach files or images"><svg class="icon"><use href="#i-paperclip"/></svg></button>
                 <input type="file" id="file-input" multiple accept="image/png,image/jpeg,image/webp,image/gif,text/plain,text/markdown,text/csv,application/json,application/pdf" hidden />
                 <textarea class="chat-composer__input" id="message" rows="1" placeholder="Message LEO…" aria-label="Message LEO" aria-autocomplete="list" aria-controls="command-palette" aria-expanded="false"></textarea>
@@ -294,7 +296,7 @@
 </div>
 
 <div class="modal-backdrop" id="modal-backdrop" hidden>
-  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+  <div class="modal glass--sheet" role="dialog" aria-modal="true" aria-labelledby="modal-title">
     <div class="modal__head"><div><h3 class="modal__title" id="modal-title">Run</h3><p class="modal__text" id="modal-text"></p></div><button class="icon-btn" id="modal-close" aria-label="Close dialog"><svg class="icon"><use href="#i-x"/></svg></button></div>
     <div class="field" id="modal-args-field"><label class="label" id="modal-args-label" for="modal-args">Arguments (JSON)</label><textarea class="textarea" id="modal-args">{}</textarea><div id="modal-fields" style="display:none"></div><p class="error-text" id="modal-error" hidden></p></div>
     <div class="modal__output" id="modal-output" hidden><span class="label">Backend output</span><pre class="code" id="modal-output-text"></pre></div>
