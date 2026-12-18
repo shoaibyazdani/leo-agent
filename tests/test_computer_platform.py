@@ -1,0 +1,313 @@
+"""The desktop platform layer: event planning, mapping, executor, session, tools.
+
+Every OS seam has a fake (a recording input backend, a capture that returns a
+plain image, an injectable front-app reader), so the whole operator runs end
+to end without touching the pointer or the keyboard.
+"""
+
+from __future__ import annotations
+
+from types import SimpleNamespace
+
+import pytest
+
+from leo.computer import (
+    Command,
+    Operator,
+    OperatorConfig,
+    SafetyGate,
+    parse_line,
+)
+from leo.computer.decide.fake import FakeDecider
+from leo.computer.killswitch import KillSwitch
+from leo.computer.types import DisplayGeometry, Frame
+from leo.integrations.desktop import DesktopSession, PlatformBackends, dry_run_backends
+from leo.integrations.desktop.events import HeldState, plan_events
+from leo.integrations.desktop.executor import Executor
+from leo.integrations.desktop.focus import bring_to_front
+from leo.integrations.desktop.mapping import Mapping
+from leo.integrations.desktop.quartz_backend import DryRunBackend
+
+DISPLAY = DisplayGeometry(1, 0.0, 0.0, 1280.0, 800.0, scale=1.0)
+FRAME = Frame(jpeg=b"jpeg", width=1280, height=800, t=0.0, display=DISPLAY)
+
+
+def cmd(line: str) -> Command:
+    parsed = parse_line(line)
+    assert isinstance(parsed, Command), parsed
+    return parsed
+
+
+def events(line: str, held: HeldState | None = None):
+    held = held or HeldState()
+    return plan_events(cmd(line), Mapping.for_frame(FRAME), held), held
+
+
+# -- mapping ---------------------------------------------------------------
+
+
+def test_mapping_round_trips_and_handles_retina_points():
+    m = Mapping.for_frame(FRAME)
+    # centre pixel -> point, and back
+    gx, gy = m.to_global(640, 400)
+    assert (gx, gy) == (640.5, 400.5)
+    assert m.to_shot(gx, gy) == (640, 400)
+    assert m.to_shot(-5, 10) is None  # off this display
+
+
+def test_mapping_is_clamped_to_the_screenshot():
+    m = Mapping.for_frame(FRAME)
+    assert m.to_global(-100, 5000) == (0.5, 799.5)
+
+
+# -- event planning (pure) -------------------------------------------------
+
+
+def test_click_plans_move_then_press_release():
+    evs, _ = events("click 10 20")
+    assert [e.kind for e in evs] == ["mouse_move", "mouse_down", "mouse_up"]
+    assert evs[0].x == 10.5 and evs[0].y == 20.5
+
+
+def test_hold_and_release_track_state():
+    held = HeldState()
+    evs, held = events("hold shift", held)
+    assert [e.kind for e in evs] == ["key_down"] and held.keys == ["shift"]
+    evs, held = events("release shift", held)
+    assert [e.kind for e in evs] == ["key_up"] and held.keys == []
+
+
+def test_typing_is_chunked_unicode():
+    evs, _ = events('type "' + "x" * 45 + '"')
+    assert [e.kind for e in evs] == ["unicode", "unicode", "unicode"]
+
+
+def test_pointer_command_needs_a_frame_mapping():
+    with pytest.raises(ValueError):
+        plan_events(cmd("click 1 2"), None, HeldState())
+
+
+# -- executor --------------------------------------------------------------
+
+
+async def test_executor_posts_to_the_backend_and_tracks_held_keys():
+    backend = DryRunBackend()
+    ex = Executor(backend, SimpleNamespace(now=lambda: 0.0), KillSwitch(), live=False)
+    result = await ex.execute(cmd("hold cmd"), FRAME)
+    assert not result.error
+    assert [e.kind for e in backend.posted] == ["key_down"]
+    await ex.execute(cmd("press t"), FRAME)
+    assert [e.kind for e in backend.posted] == ["key_down", "key_down", "key_up"]
+    ex.release_all()
+    assert backend.posted[-1].kind == "key_up"
+
+
+async def test_killswitch_stops_between_events():
+    backend = DryRunBackend()
+    ks = KillSwitch()
+    ex = Executor(backend, SimpleNamespace(now=lambda: 0.0), ks, live=False)
+
+    class Stopping(DryRunBackend):
+        def post(self, e):
+            super().post(e)
+            if e.kind == "mouse_down":
+                ks.trigger("test")
+
+    ex.backend = Stopping()
+    result = await ex.execute(cmd("click 5 5"), FRAME)
+    assert result.error == "stopped by kill switch"
+
+
+# -- session ---------------------------------------------------------------
+
+
+class FakeCapture:
+    name = "fake"
+
+    def grab(self, display, max_edge):
+        from PIL import Image
+
+        return Image.new("RGB", (1280, 800), (20, 30, 40))
+
+
+def fake_backends():
+    """The dry-run input seam with a fake capture: no real screen is read."""
+    backends = dry_run_backends(DISPLAY)
+    return PlatformBackends(
+        display=backends.display,
+        input=backends.input,
+        front=None,
+        capture=FakeCapture(),
+        killswitch=backends.killswitch,
+    )
+
+
+async def test_a_session_captures_frames_and_executes_on_the_dry_run_backend():
+    backends = fake_backends()
+    session = DesktopSession(backends, live=False).start()
+    try:
+        frame = await session.frame()
+        assert frame.width <= 1280 and frame.jpeg
+        result = await session.execute(cmd("move 10 10"), dry_run=True)
+        assert result.ok
+        assert [e.kind for e in backends.input.posted] == ["mouse_move"]
+    finally:
+        session.stop()
+
+
+def test_dry_run_backends_describe_themselves():
+    assert dry_run_backends(DISPLAY).describe() == {
+        "input": "dry-run",
+        "capture": "dry-run",
+        "front": "none",
+    }
+
+
+# -- front app (injected fake) ---------------------------------------------
+
+
+class FakeFront:
+    def __init__(self, front_pid: int | None, activate: bool = True) -> None:
+        self.pid = front_pid
+        self.can_activate = activate
+        self.activated: list[int] = []
+        self.opened: list[int] = []
+
+    def front_pid(self):
+        return self.pid
+
+    def activate(self, pid):
+        self.activated.append(pid)
+        if self.can_activate:
+            self.pid = pid
+            return True
+        return False
+
+    def open_app(self, pid):
+        self.opened.append(pid)
+        self.pid = pid
+        return True
+
+
+def test_bring_to_front_reads_back_the_target():
+    front = FakeFront(1, activate=False)
+    assert bring_to_front(front, 2, timeout_s=0.01, poll_s=0.001) == "open"
+    assert front.opened == [2]
+
+
+def test_bring_to_front_is_already_when_it_is_frontmost():
+    front = FakeFront(7)
+    assert bring_to_front(front, 7, timeout_s=0.01, poll_s=0.001) == "already"
+
+
+# -- operator + session, end to end ---------------------------------------
+
+
+class ScriptedProvider:
+    name = "scripted"
+
+    def __init__(self, replies: list[str]) -> None:
+        self.replies = replies
+        self.requests = []
+
+    async def complete(self, request):  # pragma: no cover
+        raise NotImplementedError
+
+    async def stream(self, request):
+        self.requests.append(request)
+        reply = self.replies[min(len(self.requests) - 1, len(self.replies) - 1)]
+        for i in range(0, len(reply), 5):
+            yield reply[i : i + 5]
+
+
+async def test_the_operator_drives_a_real_session_in_dry_run():
+    backends = fake_backends()
+    session = DesktopSession(backends, live=False).start()
+    try:
+        gate = SafetyGate(FakeDecider({"risk": 0.0}), platform="macos")
+        operator = Operator(
+            ScriptedProvider(['click 100 200\nmove 5 6\ndone "ok"\n']),
+            _SessionAdapter(session),
+            gate=gate,
+            config=OperatorConfig(max_turns=1, dry_run=True),
+        )
+        result = await operator.run("click something")
+        assert result.status == "done" and result.summary == "ok"
+        assert [e.kind for e in backends.input.posted] == [
+            "mouse_move",
+            "mouse_down",
+            "mouse_up",
+            "mouse_move",
+        ]
+    finally:
+        session.stop()
+
+
+class _SessionAdapter:
+    """The operator's DesktopBackend protocol over a DesktopSession."""
+
+    dry_run = True
+
+    def __init__(self, session: DesktopSession) -> None:
+        self.session = session
+
+    async def frame(self):
+        return await self.session.frame()
+
+    async def elements(self):
+        return None
+
+    async def execute(self, command, *, dry_run=False):
+        from leo.computer.loop import ExecResult
+
+        result = await self.session.execute(command, dry_run=dry_run)
+        return ExecResult(result.ok, result.detail)
+
+
+# -- registered tools ------------------------------------------------------
+
+
+async def test_desktop_tools_register_and_run_through_the_executor(policy_env):
+    from leo.contracts import ToolCall
+    from leo.events import EventBus
+    from leo.tools.desktop_tools import TOOL_NAMES, register
+    from leo.tools.executor import ToolExecutorImpl
+    from leo.tools.registry import ToolRegistry
+
+    registry = ToolRegistry()
+    assert register(registry) == list(TOOL_NAMES)
+    events = EventBus()
+    executor = ToolExecutorImpl(
+        registry, policy_env.permissions, events, policy_env.settings
+    )
+    call = ToolCall(
+        name="computer_move",
+        arguments={"x": 10, "y": 20},
+        actor="operator",
+        dry_run=False,
+    )
+    result = await executor.execute(call)
+    assert result.success
+    # No live opt-in: the session recorded the event instead of posting it.
+    assert result.output["executed"] is False
+    assert "1 event" in result.output["detail"]
+
+
+@pytest.fixture
+async def policy_env(tmp_path, monkeypatch):
+    from leo import db
+    from leo.config import Settings
+    from leo.events import EventBus
+    from leo.security.permissions import PermissionManagerImpl
+
+    monkeypatch.chdir(tmp_path)
+    db.set_db_path(tmp_path / "test.db")
+    await db.initialize()
+    settings = Settings()
+    settings.security.allowed_roots = [tmp_path]
+    monkeypatch.setenv("LEO_NO_NOTIFY", "1")
+    return SimpleNamespace(
+        settings=settings,
+        permissions=PermissionManagerImpl(settings, EventBus()),
+        tmp_path=tmp_path,
+    )
