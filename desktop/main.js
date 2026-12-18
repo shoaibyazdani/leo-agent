@@ -192,14 +192,14 @@ function shellUrl(base) {
 }
 
 async function loadShellPage(health) {
-  if (!mainWindow || mainWindow.isDestroyed()) return;
+  if (quitting || !mainWindow || mainWindow.isDestroyed()) return;
   if (health.mode !== 'online') {
     await mainWindow.loadURL(offlinePage(health)).catch(() => {});
     return;
   }
   const desktop = shellUrl(API_URL);
   const target = (await probeRoute(desktop, { token: API_TOKEN })) ? desktop : API_URL;
-  if (mainWindow && !mainWindow.isDestroyed()) await mainWindow.loadURL(target).catch(() => {});
+  if (!quitting && mainWindow && !mainWindow.isDestroyed()) await mainWindow.loadURL(target).catch(() => {});
 }
 
 // ---- Managed backend -------------------------------------------------------
@@ -253,6 +253,7 @@ function resolveBackendCommand() {
 }
 
 function handleUnexpectedExit({ reason }) {
+  if (quitting) return;
   const health = healthResult('offline', null, reason);
   startupState = health;
   if (mainWindow && !mainWindow.isDestroyed()) {
@@ -274,6 +275,7 @@ function presentStartupFailure(reason) {
 }
 
 async function startManagedBackend() {
+  if (quitting) return false;
   const home = resolveLeoHome();
   const homeResult = ensureDirectory(home);
   if (!homeResult.ok) {
@@ -306,9 +308,11 @@ async function startManagedBackend() {
   const starting = healthResult('starting', null, 'Starting the local LEO backend…');
   startupState = starting;
   if (mainWindow) await mainWindow.loadURL(offlinePage(starting)).catch(() => {});
+  if (quitting) return false;
   setStartupState(starting);
 
   const result = await managedBackend.start();
+  if (quitting) return false;
   if (!result.ok) {
     presentStartupFailure(result.reason || 'The local backend did not start.');
     return false;
@@ -318,6 +322,7 @@ async function startManagedBackend() {
   const health = healthResult('online', 200, null, { status: 'ok', version: result.version });
   startupState = health;
   await loadShellPage(health);
+  if (quitting) return false;
   setStartupState(health);
   return true;
 }
@@ -331,6 +336,7 @@ async function startExternalBackend() {
   installAuthHeaders();
   createWindow();
   const health = await waitForHealth();
+  if (quitting) return;
   startupState = health;
   void loadShellPage(health);
   setStartupState(health);
@@ -614,10 +620,6 @@ function createWindow() {
   // Show only once the first paint is ready, so the window never flashes empty.
   mainWindow.once('ready-to-show', () => { if (mainWindow && !mainWindow.isDestroyed()) mainWindow.show(); });
   installNavigationGuards(mainWindow);
-  mainWindow.webContents.on('crashed', () => {
-    // The renderer is gone; the dialog is the fallback for this event.
-    dialog.showErrorBox('LEO Agent renderer crashed', 'Reload LEO Agent from the menu to continue.');
-  });
   mainWindow.on('closed', () => { mainWindow = null; });
   return mainWindow;
 }
@@ -704,16 +706,19 @@ if (!hasSingleInstanceLock) {
   });
 
   app.whenReady().then(async () => {
+    if (quitting) return;
     installContentSecurityPolicy();
     buildApplicationMenu();
     if (process.env.LEO_EXTERNAL_API === '1') await startExternalBackend();
     else await startManagedBackend();
   }).catch((err) => {
+    if (quitting) return;
     dialog.showErrorBox('LEO failed to start', safeText(err && err.message ? err.message : err));
     app.quit();
   });
 
-  app.on('render-process-gone', () => {
+  app.on('render-process-gone', (_event, _contents, details) => {
+    if (quitting || details?.reason === 'clean-exit') return;
     dialog.showErrorBox('LEO Agent renderer stopped', 'Reload LEO Agent from the menu to continue.');
   });
 
