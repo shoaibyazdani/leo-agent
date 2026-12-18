@@ -10,7 +10,9 @@
     "main.js",
     "preload.js",
     "lib/**/*.js",
-    "package.json"
+    "package.json",
+    "build/icon.png",
+    "startup/**"
   ],
   "extraResources": [
     {

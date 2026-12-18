@@ -1440,9 +1440,30 @@ export default function ChatView() {
             </div>
           )}
 
-          <div className="cv-composer__row">
-            <button type="button" className="icon-btn cv-attach" aria-label="Attach files" title="Attach files" onClick={() => fileInputRef.current?.click()}>
+          <textarea
+            ref={textareaRef}
+            className="cv-composer__input"
+            rows={1}
+            placeholder="Message LEO…"
+            aria-label="Message"
+            aria-describedby="cv-composer-shortcuts"
+            aria-autocomplete="list"
+            aria-controls="cv-palette"
+            aria-expanded={palette.open}
+            aria-activedescendant={palette.open ? `cv-palette-${palette.index}` : undefined}
+            value={draft}
+            onChange={(event) => {
+              const value = event.target.value;
+              setDraft(value);
+              updatePalette(value);
+            }}
+            onKeyDown={onComposerKeyDown}
+          />
+
+          <div className="cv-composer__toolbar">
+            <button type="button" className="btn cv-attach" aria-label="Attach files" onClick={() => fileInputRef.current?.click()}>
               <IconSpan name="paperclip" />
+              Attach
             </button>
             <input
               ref={fileInputRef}
@@ -1456,44 +1477,21 @@ export default function ChatView() {
                 event.target.value = '';
               }}
             />
-            <textarea
-              ref={textareaRef}
-              className="cv-composer__input field"
-              rows={1}
-              placeholder="Message LEO…  (Enter to send, Shift+Enter for a new line)"
-              aria-label="Message"
-              aria-autocomplete="list"
-              aria-controls="cv-palette"
-              aria-expanded={palette.open}
-              aria-activedescendant={palette.open ? `cv-palette-${palette.index}` : undefined}
-              value={draft}
-              onChange={(event) => {
-                const value = event.target.value;
-                setDraft(value);
-                updatePalette(value);
-              }}
-              onKeyDown={onComposerKeyDown}
-            />
+            <p className="cv-composer__hint" id="cv-composer-shortcuts">
+              <span><kbd>/</kbd> commands</span>
+              <span><kbd>Shift+Enter</kbd> new line</span>
+            </p>
             <button
               type="button"
-              className={`btn btn--primary cv-send${streaming ? ' cv-send--stop' : ''}`}
+              className={`btn cv-send${streaming ? ' cv-send--stop' : ''}`}
               aria-label={streaming ? 'Stop' : 'Send message'}
+              title={streaming ? 'Stop response' : 'Send message (Enter)'}
               disabled={!streaming && !sendEnabled}
               onClick={() => (streaming ? void stop() : send())}
             >
-              <IconSpan name={streaming ? 'stop' : 'send'} />
-              <span className="cv-send__label">{streaming ? 'Stop' : 'Send'}</span>
+              {streaming ? 'Stop' : 'Send'}
+              <IconSpan name={streaming ? 'stop' : 'arrow-up'} />
             </button>
-          </div>
-
-          <div className="cv-composer__foot">
-            <p className="cv-composer__hint">
-              <span className="kbd">Enter</span> send
-              <span className="cv-hint-sep">·</span>
-              <span className="kbd">Shift+Enter</span> new line
-              <span className="cv-hint-sep">·</span>
-              <span className="kbd">/</span> commands
-            </p>
           </div>
 
           {palette.open && (

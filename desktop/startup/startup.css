@@ -1,0 +1,203 @@
+@font-face {
+  font-family: Inter;
+  src: url("400.woff2") format("woff2");
+  font-weight: 400;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: Inter;
+  src: url("800.woff2") format("woff2");
+  font-weight: 800;
+  font-display: swap;
+}
+
+:root {
+  color-scheme: dark;
+  --ink: #f8f2ff;
+  --lilac: #e6b1ff;
+  --muted: #c3b6cf;
+  font: 400 16px/1.5 Inter, system-ui, sans-serif;
+  color: var(--ink);
+  background: #0c0912;
+}
+
+* { box-sizing: border-box; }
+[hidden] { display: none; }
+
+body {
+  margin: 0;
+  min-height: 100vh;
+  display: grid;
+  place-items: center;
+  background:
+    radial-gradient(ellipse at 50% 33%, #2f1944 0, #150e21 39%, transparent 69%),
+    #0c0912;
+}
+
+.drag-region {
+  position: fixed;
+  inset: 0 0 auto;
+  height: 40px;
+  -webkit-app-region: drag;
+}
+
+.launch {
+  width: min(100%, 720px);
+  padding: 36px 24px 48px;
+  display: grid;
+  justify-items: center;
+  text-align: center;
+}
+
+.scene {
+  position: relative;
+  isolation: isolate;
+  width: clamp(180px, 44vh, 385px);
+  max-width: 85%;
+  aspect-ratio: 1;
+  margin-bottom: clamp(12px, 2vh, 26px);
+}
+
+.scene img {
+  position: relative;
+  z-index: 1;
+  display: block;
+  width: 92%;
+  height: auto;
+  margin: 0 auto;
+  filter: drop-shadow(0 15px 24px #0b0516a8);
+}
+
+.scene::before {
+  content: "";
+  position: absolute;
+  inset: 7% 2% 4%;
+  background: radial-gradient(ellipse, #9a4fde48 0, #7c3cb525 46%, transparent 72%);
+}
+
+.orbit {
+  position: absolute;
+  inset: 11% 5%;
+  border: 1px solid #d38eff62;
+  border-radius: 50%;
+  transform: rotate(-27deg) scaleY(.75);
+  box-shadow: 0 0 24px #b357ff24, inset 0 0 17px #b357ff12;
+}
+
+.orbit::before,
+.orbit::after {
+  content: "";
+  position: absolute;
+  left: 50%;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #f4c6ff;
+  box-shadow: 0 0 14px 3px #d28bff86;
+}
+
+.orbit::before { top: 0; transform: translate(-50%, -50%); }
+.orbit::after { bottom: 0; transform: translate(-50%, 50%) scale(.7); }
+
+.platform {
+  position: absolute;
+  inset: auto 8% 2%;
+  height: 19%;
+  border: 1px solid #cc9dfa67;
+  border-radius: 50%;
+  background: radial-gradient(ellipse, #bd70e64f, transparent 70%);
+  box-shadow: 0 0 24px #a964de36;
+}
+
+.platform::after {
+  content: "";
+  position: absolute;
+  inset: 20% 12%;
+  border-radius: inherit;
+  border: 1px solid #d39eff54;
+}
+
+h1 {
+  margin: 0;
+  font-size: clamp(38px, 5.8vw, 68px);
+  font-weight: 800;
+  letter-spacing: -.065em;
+  line-height: 1.05;
+}
+
+h1 span { color: var(--lilac); }
+
+#status {
+  margin: 12px auto 0;
+  max-width: 36ch;
+  color: var(--muted);
+  font-size: clamp(15px, 1.6vw, 17px);
+}
+
+.progress {
+  overflow: hidden;
+  width: 116px;
+  height: 3px;
+  margin: 21px auto 0;
+  border-radius: 8px;
+  background: #3c2a4d;
+}
+
+.progress::after {
+  content: "";
+  display: block;
+  width: 37%;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--lilac);
+}
+
+body:not([data-mode="starting"]) .progress { display: none; }
+
+#recovery { margin-top: 22px; }
+
+button {
+  min-height: 44px;
+  padding: 0 23px;
+  border: 0;
+  border-radius: 28px;
+  background: var(--lilac);
+  color: #190b22;
+  font: 800 14px/1 Inter, system-ui, sans-serif;
+  cursor: pointer;
+}
+
+button:hover { background: #f1cbff; }
+:focus-visible { outline: 2px solid var(--lilac); outline-offset: 5px; }
+
+details {
+  width: fit-content;
+  margin: 14px auto 0;
+  color: var(--muted);
+  font-size: 13px;
+}
+
+summary { cursor: pointer; }
+details p { margin: 6px 0 0; overflow-wrap: anywhere; }
+
+@media (prefers-reduced-motion: no-preference) {
+  body[data-mode="starting"] .scene img { animation: float 3.6s ease-in-out infinite alternate; }
+  body[data-mode="starting"] .orbit { animation: orbit 8s linear infinite; }
+  body[data-mode="starting"] .progress::after { animation: connect 1.3s ease-in-out infinite alternate; }
+
+  @keyframes float {
+    from { transform: translateY(5px) rotate(-2deg); }
+    to { transform: translateY(-12px) rotate(2deg); }
+  }
+
+  @keyframes orbit {
+    from { transform: rotate(-27deg) scaleY(.75) rotate(0); }
+    to { transform: rotate(-27deg) scaleY(.75) rotate(360deg); }
+  }
+
+  @keyframes connect {
+    from { transform: translateX(-12%); }
+    to { transform: translateX(185%); }
+  }
+}

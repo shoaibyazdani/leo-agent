@@ -15,7 +15,11 @@
 const { app, BrowserWindow, dialog, Menu, ipcMain, Notification, shell, session } = require('electron');
 const { spawn } = require('node:child_process');
 const path = require('node:path');
+const { pathToFileURL } = require('node:url');
 const fs = require('node:fs');
+const APP_ICON = path.join(__dirname, 'build', 'icon.png');
+const STARTUP_PAGE = path.join(__dirname, 'startup', 'index.html');
+const STARTUP_URL = pathToFileURL(STARTUP_PAGE).href;
 const { createUnsignedUpdates, MARKER, targetFor } = require('./lib/unsigned-updates');
 const { isUnsignedWindowsExecutable, markWindowsInstaller } = require('./lib/windows-unsigned-updates');
 const { markMacInstaller } = require('./lib/mac-unsigned-updates');
@@ -110,12 +114,6 @@ function safeText(value, limit = 300) {
   return text.length > limit ? `${text.slice(0, limit)}…` : text;
 }
 
-function escapeHtml(value) {
-  return String(value).replace(/[&<>"']/g, (char) => ({
-    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
-  })[char]);
-}
-
 function apiPort() {
   try { return Number(new URL(API_URL).port) || 80; } catch { return 8765; }
 }
@@ -137,10 +135,10 @@ async function waitForHealth(attempts = 60, intervalMs = 250) {
   let last = healthResult('offline', null, 'health check did not run');
   for (let attempt = 0; attempt < attempts; attempt += 1) {
     last = await probeHealth({ origin: API_ORIGIN, token: API_TOKEN });
-    if (last.mode !== 'offline') return last; // online, starting or degraded: an explicit answer
+    if (quitting || last.mode === 'online' || last.mode === 'degraded') return last;
     await delay(intervalMs);
   }
-  return last;
+  return last.mode === 'starting' ? healthResult('offline', null, 'LEO did not become ready in time.') : last;
 }
 
 async function refreshHealth() {
@@ -164,30 +162,23 @@ function notifyRenderer(type, payload = {}) {
 
 function setStartupState(next) {
   startupState = next;
+  const onSplash = mainWindow && !mainWindow.isDestroyed() && mainWindow.webContents.getURL() === STARTUP_URL;
   notifyRenderer('startup-state', {
-    mode: next.mode, healthy: next.healthy, version: next.version, reason: next.reason,
+    mode: next.mode,
+    healthy: next.healthy,
+    version: next.version,
+    message: onSplash && next.reason ? redactSecrets(next.reason, [API_TOKEN]) : null,
   });
-  if (mainWindow && !mainWindow.isDestroyed()) mainWindow.setTitle(`LEO — ${next.mode}`);
 }
 
-function offlinePage(state) {
-  const degraded = state.mode === 'degraded';
-  const starting = state.mode === 'starting';
-  const title = degraded ? 'LEO is degraded' : starting ? 'LEO is starting' : 'LEO is offline';
-  const detail = state.reason || 'The local API did not pass its health check.';
-  // A cold first launch can legitimately take minutes (OS scan of the app
-  // payload), so the starting page explains the wait instead of implying a
-  // failure. The readiness wait itself is bounded in managed-backend.js.
-  const hint = starting
-    ? '<p>This can take a minute or two on the first launch while the system scans the app. LEO keeps waiting while the backend process is alive.</p>'
-    : '<p>Use the LEO menu (Reload Backend) to retry. No remote service is contacted.</p>';
-  const html = '<!doctype html><html lang="en"><head><meta charset="utf-8"><title>' +
-    title + '</title><style>body{margin:0;min-height:100vh;display:grid;place-items:center;' +
-    'background:#101317;color:#e7e9ea;font:15px -apple-system,sans-serif}' +
-    'main{max-width:520px;padding:32px}h1{font-size:22px}p{line-height:1.6;color:#a8b0b8}' +
-    '</style></head><body><main><h1>' + title + '</h1><p>' + escapeHtml(safeText(detail, 400)) +
-    '</p>' + hint + '</main></body></html>';
-  return `data:text/html;charset=utf-8,${encodeURIComponent(html)}`;
+async function showSplash(state) {
+  const win = mainWindow;
+  if (quitting || !win || win.isDestroyed()) return;
+  setStartupState(state);
+  if (win.webContents.getURL() !== STARTUP_URL) {
+    await win.loadFile(STARTUP_PAGE).catch(() => {});
+    if (!quitting && startupState === state) setStartupState(state);
+  }
 }
 
 // The LEO Agent desktop renderer lives beside the legacy dashboard. If this
@@ -202,7 +193,7 @@ function shellUrl(base) {
 async function loadShellPage(health) {
   if (quitting || !mainWindow || mainWindow.isDestroyed()) return;
   if (health.mode !== 'online') {
-    await mainWindow.loadURL(offlinePage(health)).catch(() => {});
+    await showSplash(health);
     return;
   }
   const desktop = shellUrl(API_URL);
@@ -263,23 +254,13 @@ function resolveBackendCommand() {
 function handleUnexpectedExit({ reason }) {
   if (quitting) return;
   const health = healthResult('offline', null, reason);
-  startupState = health;
-  if (mainWindow && !mainWindow.isDestroyed()) {
-    void mainWindow.loadURL(offlinePage(health)).catch(() => {});
-  }
-  setStartupState(health);
-  dialog.showErrorBox('LEO backend stopped', `${reason}\n\nUse the LEO menu (Reload Backend) to restart it.`);
+  void showSplash(health);
 }
 
 function presentStartupFailure(reason) {
   const health = healthResult('offline', null, reason);
-  startupState = health;
-  if (!mainWindow || mainWindow.isDestroyed()) createWindow();
-  if (mainWindow && !mainWindow.isDestroyed()) {
-    void mainWindow.loadURL(offlinePage(health)).catch(() => {});
-  }
-  setStartupState(health);
-  dialog.showErrorBox('LEO backend unavailable', `${reason}\n\nUse the LEO menu (Reload Backend) to retry.`);
+  createWindow();
+  void showSplash(health);
 }
 
 async function startManagedBackend() {
@@ -313,11 +294,8 @@ async function startManagedBackend() {
   });
   installAuthHeaders();
   createWindow();
-  const starting = healthResult('starting', null, 'Starting the local LEO backend…');
-  startupState = starting;
-  if (mainWindow) await mainWindow.loadURL(offlinePage(starting)).catch(() => {});
+  await showSplash(healthResult('starting'));
   if (quitting) return false;
-  setStartupState(starting);
 
   const result = await managedBackend.start();
   if (quitting) return false;
@@ -343,19 +321,12 @@ async function startExternalBackend() {
   API_TOKEN_SOURCE = token.source;
   installAuthHeaders();
   createWindow();
+  await showSplash(healthResult('starting'));
   const health = await waitForHealth();
   if (quitting) return;
   startupState = health;
-  void loadShellPage(health);
+  await loadShellPage(health);
   setStartupState(health);
-  if (health.mode !== 'online') {
-    dialog.showMessageBox({
-      type: 'warning',
-      title: health.mode === 'degraded' ? 'LEO is degraded' : 'LEO is offline',
-      message: health.reason || 'The local backend did not pass its health check.',
-      buttons: ['OK'],
-    }).catch(() => {});
-  }
 }
 
 function healthSummary(health) {
@@ -371,9 +342,10 @@ function healthSummary(health) {
 async function reloadShell() {
   if (!managedBackend) {
     if (process.env.LEO_EXTERNAL_API === '1') {
+      await showSplash(healthResult('starting'));
       const health = await waitForHealth();
       startupState = health;
-      void loadShellPage(health);
+      await loadShellPage(health);
       setStartupState(health);
       return healthSummary(health);
     }
@@ -382,14 +354,12 @@ async function reloadShell() {
     await startManagedBackend();
     return healthSummary(startupState);
   }
+  await showSplash(healthResult('starting'));
+  if (quitting) return healthSummary(startupState);
   const result = await managedBackend.restart();
   if (!result.ok) {
     const health = healthResult('offline', null, result.reason || 'The local backend did not restart.');
-    startupState = health;
-    if (mainWindow && !mainWindow.isDestroyed()) {
-      void mainWindow.loadURL(offlinePage(health)).catch(() => {});
-    }
-    setStartupState(health);
+    await showSplash(health);
     notifyRenderer('backend-error', { message: 'Backend restart failed' });
     return healthSummary(health);
   }
@@ -468,16 +438,12 @@ async function importExistingHome() {
     if (confirmation.response !== 1) return;
 
     if (mainWindow && !mainWindow.isDestroyed()) {
-      await mainWindow.loadURL(offlinePage(healthResult('starting', null, 'Importing data; LEO will restart…'))).catch(() => {});
+      await showSplash(healthResult('starting', null, 'Importing your data…'));
     }
     const stopped = await managedBackend.stop();
     if (!stopped.stopped || stopped.orphan) {
       const health = healthResult('offline', null, 'Import refused: the backend could not be stopped safely.');
-      startupState = health;
-      if (mainWindow && !mainWindow.isDestroyed()) {
-        await mainWindow.loadURL(offlinePage(health)).catch(() => {});
-      }
-      setStartupState(health);
+      await showSplash(health);
       dialog.showErrorBox(
         'Import refused',
         'The LEO backend could not be stopped safely, so the database was not touched and no new backend was started. Quit LEO fully and try again.',
@@ -608,13 +574,14 @@ function createWindow() {
     height: 860,
     minWidth: 900,
     minHeight: 600,
+    icon: APP_ICON,
     // Liquid-glass titlebar: the renderer draws its own 40px drag region with
     // room for the macOS traffic lights (inset from the left in app.css).
     // Windows/Linux keep the native frame so window controls stay familiar.
     ...(process.platform === 'darwin'
       ? { titleBarStyle: 'hiddenInset', trafficLightPosition: { x: 16, y: 13 } }
       : {}),
-    backgroundColor: '#06070b', // matches --color-bg: no white flash before paint
+    backgroundColor: '#100d15',
     show: false,
     webPreferences: {
       nodeIntegration: false,
@@ -798,6 +765,7 @@ if (!hasSingleInstanceLock) {
 
   app.whenReady().then(async () => {
     if (quitting) return;
+    if (!app.isPackaged) app.dock?.setIcon(APP_ICON);
     installContentSecurityPolicy();
     buildApplicationMenu();
     if (process.env.LEO_EXTERNAL_API === '1') await startExternalBackend();

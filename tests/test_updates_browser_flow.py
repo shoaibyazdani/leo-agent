@@ -38,7 +38,10 @@ function fixture({ result, receipt, kind = 'git', available = kind === 'git' } =
   component.dialog = { open: false };
   component.trigger = { classList: { toggle() {} } };
   component.footer = { replaceChildren() { component.actions = []; } };
-  component.show = (message, actions = []) => { component.message = message; component.actions = actions; };
+  component.show = (message, { summary, details, actions = [], primary } = {}) => {
+    component.message = [message, summary, details].filter(Boolean).join(' ');
+    component.actions = primary ? [...actions, primary] : actions;
+  };
   component.request = async (path, body) => {
     calls.push([path, body]);
     if (path.startsWith('/updates/check')) {
@@ -120,7 +123,7 @@ const select = (component, label) => {
   await select(later.component, 'Check restart');
   assert.equal(canReload(later.component), true);
   await later.component.apply(target); // starting another update invalidates the old receipt
-  await select(later.component, 'Deny');
+  await select(later.component, 'Decline update');
   assert.ok(later.calls.some(([path, body]) => path.includes('/resolve') && body.approved === false));
   await later.component.status();
   assert.equal(canReload(later.component), false);
@@ -149,7 +152,7 @@ const select = (component, label) => {
   assert.ok(electron.component.actions.some(([name]) => name === 'Install update'));
   assert.ok(!electron.component.actions.some(([name]) => name === 'Restart to update'));
   await electron.component.watchRestart('x');
-  assert.ok(electron.component.actions.some(([name]) => name === 'Reload'));
+  assert.ok(electron.component.actions.some(([name]) => name === 'Reload app'));
 })().catch((error) => { console.error(error); process.exitCode = 1; });
 """, str(UPDATES_JS)],
         check=True,

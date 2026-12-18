@@ -225,7 +225,10 @@ export function Shell() {
           <button type="button" className="titlebar__button" aria-label={collapsed ? 'Expand sidebar' : 'Collapse sidebar'} aria-expanded={!collapsed} onClick={() => setCollapsed((c) => !c)}>
             <Icon name="sidebar" />
           </button>
-          <span className="titlebar__title">LEO Agent</span>
+          <span className="titlebar__title">
+            <img src="/assets/brand/leo.svg" alt="" />
+            LEO Agent
+          </span>
           {createElement('leo-updates')}
           <button type="button" className="titlebar__button" aria-label={`Theme: ${theme}. Switch theme`} onClick={cycleTheme}>
             <Icon name={THEME_ICON[theme]} />

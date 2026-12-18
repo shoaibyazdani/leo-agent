@@ -54,10 +54,11 @@ test('the shared dashboard uses checkout flow for Git and preserves controls on 
   ui.trigger = {};
   ui.badge = () => {};
   ui.request = async () => ({ install_kind: installKind, available: true });
-  ui.show = (message, actions) => {
+  ui.show = (title, { summary, actions = [], primary } = {}) => {
+    const labels = (primary ? [...actions, primary] : actions).map(([label]) => label);
     ui.nativeDialogKey = null;
-    ui.footer.childElementCount = actions?.length ?? 0;
-    rendered.push([message, actions?.map(([label]) => label)]);
+    ui.footer.childElementCount = labels.length;
+    rendered.push([[title, summary].filter(Boolean).join(' '), labels]);
   };
   await ui.check(true);
   assert.equal(bridgeReads, 0);
@@ -65,7 +66,7 @@ test('the shared dashboard uses checkout flow for Git and preserves controls on 
   installKind = 'standalone';
   await ui.check(true);
   assert.ok(rendered.at(-1)[1].includes('Restart to update'));
-  assert.match(rendered.at(-1)[0], /matches the official release inventory/);
+  assert.match(rendered.at(-1)[0], /ready to install/);
   assert.doesNotMatch(rendered.at(-1)[0], /downloaded and verified/);
   const count = rendered.length;
   await ui.refreshNativeUpdate();
@@ -79,6 +80,6 @@ test('the shared dashboard uses checkout flow for Git and preserves controls on 
   assert.ok(!rendered.at(-1)[1].includes('Restart to update'));
   phase = 'retry-wait';
   await ui.refreshNativeUpdate();
-  assert.match(rendered.at(-1)[0], /waiting before trying this installer again/);
+  assert.match(rendered.at(-1)[0], /LEO will try again/);
   assert.deepEqual(Array.from(rendered.at(-1)[1]), ['Download latest release']);
 });

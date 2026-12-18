@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self'; img-src 'self'; font-src 'self'; script-src 'self'; base-uri 'none'; form-action 'none'">
+  <title>LEO Agent</title>
+  <link rel="stylesheet" href="startup.css">
+  <script src="startup.js" defer></script>
+</head>
+<body data-mode="starting">
+  <div class="drag-region" aria-hidden="true"></div>
+  <main class="launch">
+    <div class="scene" aria-hidden="true">
+      <div class="orbit"></div>
+      <div class="platform"></div>
+      <img src="mascot.png" alt="" width="800" height="800">
+    </div>
+    <section class="copy" aria-labelledby="headline">
+      <h1 id="headline">Opening <span>LEO</span></h1>
+      <p id="status" role="status">Connecting to your workspace…</p>
+      <div class="progress" aria-hidden="true"></div>
+      <div id="recovery" hidden>
+        <button id="retry" type="button">Try again</button>
+        <details id="details" hidden>
+          <summary>Technical details</summary>
+          <p id="reason"></p>
+        </details>
+      </div>
+    </section>
+  </main>
+</body>
+</html>
