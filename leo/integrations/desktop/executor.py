@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 from collections.abc import Callable
 from copy import deepcopy
 from dataclasses import dataclass, field
@@ -71,6 +72,9 @@ class Executor:
         # button went down: release_all lets go there.
         self.pointer: tuple[float, float] | None = None
         self.pressed_at: tuple[float, float] | None = None
+        # The kill path runs release_all on the monitor thread while a command
+        # may be posting on the execute thread: one at a time.
+        self._state_lock = threading.Lock()
 
     async def execute(
         self, cmd: Command, frame: Frame | None, *, post: bool | None = None
@@ -170,28 +174,31 @@ class Executor:
             if posting:
                 # Held state is the host's state: a dry run must not change
                 # it, or a later release_all would let go of keys it never
-                # pressed.
-                if ev.kind == "key_down" and ev.key not in self.held.keys:
-                    self.held.keys.append(ev.key)
-                elif ev.kind == "key_up" and ev.key in self.held.keys:
-                    self.held.keys.remove(ev.key)
-                elif ev.kind == "mouse_down":
-                    self.held.button = ev.button
-                    # `hold mouse` goes down where the last move left the pointer.
-                    self.pressed_at = (
-                        (ev.x, ev.y)
-                        if ev.x is not None and ev.y is not None
-                        else self.pointer
-                    )
-                elif ev.kind == "mouse_up":
-                    self.held.button = None
-                    self.pressed_at = None
-                if ev.x is not None and ev.y is not None:
-                    self.pointer = (ev.x, ev.y)
+                # pressed. Under the lock: the kill path releases from the
+                # monitor thread.
+                with self._state_lock:
+                    self._track_held(ev)
             prev = ev
         if posting and res.error:
             # The CLI reports these events as posted. Omit the unsent tail.
             del res.events[posted:]
+
+    def _track_held(self, ev: OSEvent) -> None:
+        if ev.kind == "key_down" and ev.key not in self.held.keys:
+            self.held.keys.append(ev.key)
+        elif ev.kind == "key_up" and ev.key in self.held.keys:
+            self.held.keys.remove(ev.key)
+        elif ev.kind == "mouse_down":
+            self.held.button = ev.button
+            # `hold mouse` goes down where the last move left the pointer.
+            self.pressed_at = (
+                (ev.x, ev.y) if ev.x is not None and ev.y is not None else self.pointer
+            )
+        elif ev.kind == "mouse_up":
+            self.held.button = None
+            self.pressed_at = None
+        if ev.x is not None and ev.y is not None:
+            self.pointer = (ev.x, ev.y)
 
     def release_all(self) -> list[OSEvent]:
         """Let go of every held key and button: Esc twice, a stop, a failed
@@ -200,21 +207,22 @@ class Executor:
         fires where it is released. Posts even after the kill switch: it only
         lets go. A `release all` line from the planner is planned like any
         line and lets go where the pointer is."""
-        back = self.pressed_at if self.held.button else None
-        self.pressed_at = None
-        evs = release_all(self.held)
-        if back is not None:
-            x, y = back
-            evs = [OSEvent("mouse_drag", x, y, button=evs[0].button)] + [
-                OSEvent("mouse_up", x, y, button=e.button)
-                if e.kind == "mouse_up"
-                else e
-                for e in evs
-            ]
-            self.pointer = back
-        for ev in evs:
-            try:
-                self.backend.post(ev)
-            except Exception:
-                pass
-        return evs
+        with self._state_lock:
+            back = self.pressed_at if self.held.button else None
+            self.pressed_at = None
+            evs = release_all(self.held)
+            if back is not None:
+                x, y = back
+                evs = [OSEvent("mouse_drag", x, y, button=evs[0].button)] + [
+                    OSEvent("mouse_up", x, y, button=e.button)
+                    if e.kind == "mouse_up"
+                    else e
+                    for e in evs
+                ]
+                self.pointer = back
+            for ev in evs:
+                try:
+                    self.backend.post(ev)
+                except Exception:
+                    pass
+            return evs

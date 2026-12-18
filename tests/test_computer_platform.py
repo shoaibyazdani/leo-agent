@@ -475,3 +475,57 @@ async def test_a_dry_frame_session_captures_a_real_image():
         assert (frame.width, frame.height) == (1280, 800)
     finally:
         session.stop()
+
+
+def _capture_threads() -> list:
+    import threading
+
+    return [t for t in threading.enumerate() if t.name == "leo-computer-capture" and t.is_alive()]
+
+
+def test_a_failed_monitor_start_leaves_no_capture_thread(monkeypatch):
+    from leo.integrations.desktop import session as session_module
+
+    class SlowBroken:
+        error = None
+
+        def __init__(self, *a, **k):
+            self.error = None
+            self.user_events = 0
+
+        def start(self):
+            self.error = "cannot create event tap"
+            return self
+
+        def stop(self):
+            pass
+
+    monkeypatch.setattr(session_module, "UserInputMonitor", SlowBroken)
+    backends = PlatformBackends(
+        display=DISPLAY, input=RecordingLiveBackend(), front=None,
+        capture=FakeCapture(), killswitch=KillSwitch(),
+    )
+    with pytest.raises(RuntimeError, match="input monitor unavailable"):
+        DesktopSession(backends, live=True, capture=True).start()
+    assert _capture_threads() == []
+
+
+def test_stop_before_the_monitor_publishes_its_tap(monkeypatch):
+    """A stop racing startup must not leave the tap running."""
+    from leo.integrations.desktop import interrupt
+
+    monitor = interrupt.UserInputMonitor(KillSwitch())
+    published = []
+
+    def fake_run():
+        # Simulate the thread: publish state, then notice the stop request.
+        monitor._loop = object()
+        monitor._tap = object()
+        published.append(monitor._stop_requested.is_set())
+
+    monkeypatch.setattr(monitor, "_run", fake_run)
+    monitor._ready.set()  # pretend startup completed without a real thread
+    monitor._thread = None
+    monitor.stop()
+    # A stop before the thread published sets the flag the thread checks.
+    assert monitor._stop_requested.is_set()

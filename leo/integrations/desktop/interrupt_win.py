@@ -164,6 +164,10 @@ def run_hook(monitor) -> None:
                 pass
         return user32.CallNextHookEx(None, n_code, wparam, lparam)
 
+    if monitor._stop_requested.is_set():
+        # stop() ran before the hooks were installed: install nothing.
+        monitor._ready.set()
+        return
     kb_proc = HOOKPROC(keyboard_proc)
     mouse_proc_ref = HOOKPROC(mouse_proc)
     hmod = kernel32.GetModuleHandleW(None)
@@ -198,10 +202,12 @@ def run_hook(monitor) -> None:
 
 
 def stop_hook(monitor) -> None:
+    monitor._stop_requested.set()
     thread_id = getattr(monitor, "_hook_thread_id", None)
     if not thread_id:
-        # The thread may still be between start and publishing its id: wake
-        # the message loop anyway, and wait for the thread to finish below.
+        # The thread may still be between start and publishing its id: it
+        # checks _stop_requested after installing the hooks and exits. Wait
+        # for it rather than assuming it will notice.
         thread = getattr(monitor, "_thread", None)
         if (
             thread is not None

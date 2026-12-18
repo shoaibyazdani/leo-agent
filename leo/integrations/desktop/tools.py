@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import atexit
 import sys
+import threading
 import time
 from typing import Any
 
@@ -30,8 +31,11 @@ from .session import DesktopSession
 
 _SESSIONS: dict[str, tuple[DesktopSession, float]] = {}
 # A live session holds the capture thread and the input monitor, so it is
-# closed when it has been idle this long (checked on the next tool call).
+# closed when it has been idle this long: a background timer reaps it even if
+# no further tool call ever comes.
 SESSION_IDLE_SECONDS = 15 * 60
+_REAPER: threading.Timer | None = None
+_ATEXIT_REGISTERED = False
 
 
 def _live_enabled(settings: Any, ctx: dict[str, Any]) -> bool:
@@ -80,13 +84,39 @@ def _session(ctx: dict[str, Any], *, need_frame: bool = False) -> DesktopSession
         session = DesktopSession(backends, live=live, capture=capture).start()
         entry = (session, now)
     _SESSIONS[key] = (entry[0], now)
+    _arm_reaper()
     return entry[0]
 
 
 def close_sessions() -> None:
+    global _REAPER
+    if _REAPER is not None:
+        _REAPER.cancel()
+        _REAPER = None
     for session, _ in _SESSIONS.values():
         session.stop()
     _SESSIONS.clear()
+
+
+def _reap_idle() -> None:
+    """Close sessions idle for SESSION_IDLE_SECONDS, then re-arm the timer."""
+    global _REAPER
+    _REAPER = None
+    now = time.monotonic()
+    for key, (session, used) in list(_SESSIONS.items()):
+        if now - used >= SESSION_IDLE_SECONDS:
+            _SESSIONS.pop(key, None)
+            session.stop()
+    if _SESSIONS:
+        _arm_reaper()
+
+
+def _arm_reaper() -> None:
+    global _REAPER
+    if _REAPER is None:
+        _REAPER = threading.Timer(SESSION_IDLE_SECONDS, _reap_idle)
+        _REAPER.daemon = True
+        _REAPER.start()
 
 
 async def _screenshot(args: dict[str, Any], ctx: dict[str, Any]) -> Any:
@@ -238,7 +268,10 @@ def register_computer_tools(registry: Any) -> list[str]:
     # registering there would only fail on a Quartz import.
     if sys.platform not in ("darwin", "win32"):
         return []
-    atexit.register(close_sessions)
+    global _ATEXIT_REGISTERED
+    if not _ATEXIT_REGISTERED:
+        atexit.register(close_sessions)
+        _ATEXIT_REGISTERED = True
     names: list[str] = []
     for spec, invoke in COMPUTER_SPECS:
 

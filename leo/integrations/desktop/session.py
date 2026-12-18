@@ -105,9 +105,12 @@ class DesktopSession:
             if self.monitor is not None:
                 self.monitor.start()
                 if self.monitor.error:
-                    raise RuntimeError(
-                        f"input monitor unavailable: {self.monitor.error}"
-                    )
+                    # Do not leave the capture thread (or a late tap) running
+                    # with no owner: tear both down before raising.
+                    error = self.monitor.error
+                    self.monitor.stop()
+                    self.capturer.stop()
+                    raise RuntimeError(f"input monitor unavailable: {error}")
             self._started = True
         return self
 

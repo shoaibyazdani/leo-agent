@@ -38,6 +38,9 @@ class UserInputMonitor:
         self._source = None
         self._thread: threading.Thread | None = None
         self._ready = threading.Event()
+        # A stop requested before the thread published its tap/loop/id. The
+        # thread checks it right after publishing and tears itself down.
+        self._stop_requested = threading.Event()
 
     # Exposed for tests: feed a synthetic event description.
     def handle(
@@ -142,6 +145,10 @@ class UserInputMonitor:
         Q.CFRunLoopAddSource(self._loop, src, Q.kCFRunLoopCommonModes)
         Q.CGEventTapEnable(tap, True)
         self._ready.set()
+        if self._stop_requested.is_set():
+            # stop() ran while we were setting up: never enter the run loop.
+            Q.CGEventTapEnable(tap, False)
+            return
         Q.CFRunLoopRun()
 
     def start(self) -> "UserInputMonitor":
@@ -155,6 +162,7 @@ class UserInputMonitor:
             return self
         self.error = None
         self._ready.clear()
+        self._stop_requested.clear()
         self._thread = threading.Thread(
             target=self._run, name="leo-input-tap", daemon=True
         )
@@ -169,6 +177,7 @@ class UserInputMonitor:
 
             stop_hook(self)
             return
+        self._stop_requested.set()
         if self._loop is not None:
             import Quartz as Q
 
