@@ -1,3 +1,4 @@
+import { ChatImage } from '@/components/ChatImage';
 /* Chat view: conversation sidebar + streaming thread + composer.
  *
  * Data flow:
@@ -1478,7 +1479,7 @@ export default function ChatView() {
             <div className="cv-chips" aria-label="Attached files">
               {attached.map((file, index) => (
                 <span key={`${file.id}-${index}`} className="cv-chip">
-                  {file.mime?.startsWith("image/") ? <img className="cv-image-thumb" src={attachmentUrl(file)} alt={file.name} /> : <IconSpan name="paperclip" />}
+                  {file.mime?.startsWith("image/") ? <ChatImage className="cv-image-thumb" src={attachmentUrl(file)} alt={file.name} /> : <IconSpan name="paperclip" />}
                   <span className="cv-chip__name">{truncate(file.name || 'file', 28)}</span>
                   {Number.isFinite(Number(file.size)) && <span className="cv-chip__size">{formatBytes(file.size)}</span>}
                   <button
@@ -1615,7 +1616,7 @@ function ThreadEntry({ entry, onRetry }: { entry: Entry; onRetry: () => void }) 
           <div className={`cv-msg__content${entry.streaming ? ' is-streaming' : ''}`}>
             <MarkdownLite text={entry.content} />
             {Array.isArray(entry.files) && entry.files.filter(file => file?.id).map(file =>
-              file.mime?.startsWith('image/') ? <img key={file.id} className="cv-message-image" src={attachmentUrl(file)} alt={file.name || 'Attached image'} /> :
+              file.mime?.startsWith('image/') ? <ChatImage key={file.id} className="cv-message-image" src={attachmentUrl(file)} alt={file.name || 'Attached image'} /> :
                 <span key={file.id} className="cv-chip">{file.name || 'Attachment'}</span>
             )}
           </div>
