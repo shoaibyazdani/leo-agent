@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from leo import db
+from leo import __version__, db
 from leo.commands import (
     UNAVAILABLE,
     CommandSpec,
@@ -239,7 +239,7 @@ async def test_status_version_whoami_and_help_execute(registry, app):
     assert status.data["health"]["status"] == "ok"
     assert status.data["pending_approvals"] == 0
     version = await call(registry, app, "/version")
-    assert version.data["version"] == "0.1.0"
+    assert version.data["version"] == __version__
     identity = await call(registry, app, "/whoami", surface="chat", principal="web-user",
                           channel="telegram")
     assert identity.data["actor"] == "chat:telegram"
