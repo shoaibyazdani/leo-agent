@@ -44,5 +44,6 @@ export function pluginDetail(row: PluginRow): string {
   if (row.tools?.length) parts.push(`tools: ${row.tools.join(", ")}`);
   if (row.channels?.length) parts.push(`channels: ${row.channels.join(", ")}`);
   if (row.mcp_servers?.length) parts.push(`mcp: ${row.mcp_servers.join(", ")}`);
+  if (row.path) parts.push(`at: ${row.path}`);
   return parts.join(" · ");
 }

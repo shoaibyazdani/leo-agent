@@ -259,6 +259,8 @@ export function App({
     filter: string;
     rows: PluginRow[];
     problems: string[];
+    warnings: string[];
+    enabled: boolean;
   } | null>(null);
   const [trails, setTrails] = useState<TrailState>(DEFAULT_TRAILS);
 
@@ -615,12 +617,16 @@ export function App({
       const listed = await client.rpc<{
         plugins: PluginRow[];
         problems: string[];
+        warnings: string[];
+        enabled: boolean;
       }>("plugins.list");
       setPluginsHub({
         index: 0,
         filter: "",
         rows: listed.plugins || [],
         problems: listed.problems || [],
+        warnings: listed.warnings || [],
+        enabled: Boolean(listed.enabled),
       });
     } catch (error) {
       pushRow("system", String(error));
@@ -1279,6 +1285,7 @@ export function App({
         });
         return;
       }
+      if (key.return) return; // read-only: Enter is not filter text
       if (chunk && !key.ctrl && !key.meta && !key.tab) {
         setPluginsHub({
           ...pluginsHub,
@@ -1470,7 +1477,9 @@ export function App({
             {tr("ink.plugins.title")}
             {pluginsHub.filter ? ` · ${pluginsHub.filter}` : ""}
           </Text>
-          {pluginWindow.rows.length ? (
+          {!pluginsHub.enabled ? (
+            <Text color={palette.muted}>{tr("ink.plugins.disabled")}</Text>
+          ) : pluginWindow.rows.length ? (
             pluginWindow.rows.map((row, offset) => {
               const index = pluginWindow.offset + offset;
               const selected = index === pluginsHub.index;
@@ -1485,15 +1494,26 @@ export function App({
               );
             })
           ) : (
-            <Text color={palette.muted}>{tr("ink.plugins.empty")}</Text>
+            <Text color={palette.muted}>
+              {pluginsHub.filter
+                ? tr("ink.plugins.no_matches")
+                : tr("ink.plugins.empty")}
+            </Text>
           )}
           {selectedPlugin ? (
             <Text color={palette.muted} wrap="wrap">
               {oneLine(pluginDetail(selectedPlugin), 300)}
             </Text>
           ) : null}
-          {pluginsHub.problems.length ? (
+          {pluginsHub.warnings.length ? (
             <Text color={palette.warn}>
+              {tr("ink.plugins.warnings", {
+                count: pluginsHub.warnings.length,
+              })}
+            </Text>
+          ) : null}
+          {pluginsHub.problems.length ? (
+            <Text color={palette.error}>
               {tr("ink.plugins.problems", {
                 count: pluginsHub.problems.length,
               })}

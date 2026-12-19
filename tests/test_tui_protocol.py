@@ -144,7 +144,9 @@ async def test_connect_exposes_the_merged_ink_catalog(
     assert unknown["i18n"]["language"] == "en"
 
 
-async def test_rpc_discovery_ops(client: httpx.AsyncClient) -> None:
+async def test_rpc_discovery_ops(
+    client: httpx.AsyncClient, offline_app: LeoApp
+) -> None:
     ping = await rpc(client, "ping")
     assert ping["ok"] and ping["result"]["protocol"] == TUI_PROTOCOL_VERSION
 
@@ -167,10 +169,45 @@ async def test_rpc_discovery_ops(client: httpx.AsyncClient) -> None:
     assert {"name", "category", "description", "enabled", "status"} <= set(rows[0])
     assert all(isinstance(row["name"], str) and row["name"] for row in rows)
 
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    offline_app.settings.plugins.enabled = True
+    offline_app.plugins = [
+        SimpleNamespace(
+            name="demo",
+            version="1.0.0",
+            description="Demo plugin",
+            risk="low",
+            tools=(),
+            resolved_tools=("demo_tool",),
+            channels=("telegram",),
+            mcp_servers=("demo_mcp",),
+            path=Path("/tmp/demo-plugin"),
+        )
+    ]
+    offline_app.plugin_problems = [
+        "warning: older manifest",
+        "rejected: bad digest",
+    ]
     plugins = await rpc(client, "plugins.list")
     assert plugins["ok"]
-    assert isinstance(plugins["result"]["plugins"], list)
-    assert isinstance(plugins["result"]["problems"], list)
+    body = plugins["result"]
+    assert body["enabled"] is True
+    assert body["warnings"] == ["warning: older manifest"]
+    assert body["problems"] == ["rejected: bad digest"]
+    assert body["plugins"] == [
+        {
+            "name": "demo",
+            "version": "1.0.0",
+            "description": "Demo plugin",
+            "risk": "low",
+            "tools": ["demo_tool"],
+            "channels": ["telegram"],
+            "mcp_servers": ["demo_mcp"],
+            "path": "/tmp/demo-plugin",
+        }
+    ]
 
 
 async def test_complete_path_lists_names_only(

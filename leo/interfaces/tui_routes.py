@@ -519,7 +519,12 @@ async def _dispatch(
 
     if op is TuiOp.PLUGINS_LIST:
         plugins = list(getattr(app, "plugins", []) or [])
+        raw_problems = [str(item) for item in (getattr(app, "plugin_problems", []) or [])]
+        warnings = [item for item in raw_problems if item.startswith("warning: ")]
+        problems = [item for item in raw_problems if not item.startswith("warning: ")]
+        settings = getattr(app, "settings", None)
         return {
+            "enabled": bool(getattr(getattr(settings, "plugins", None), "enabled", False)),
             "plugins": [
                 {
                     "name": plugin.name,
@@ -533,7 +538,8 @@ async def _dispatch(
                 }
                 for plugin in plugins
             ],
-            "problems": list(getattr(app, "plugin_problems", []) or []),
+            "problems": problems,
+            "warnings": warnings,
         }
 
     if op is TuiOp.CHECKPOINT_LIST:
