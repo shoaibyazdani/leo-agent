@@ -458,6 +458,30 @@ async def _dispatch(
     if op is TuiOp.COMMANDS_CATALOG:
         return {"commands": await _catalog(app)}
 
+    if op is TuiOp.MODELS_CATALOG:
+        from .model_actions import model_catalog
+
+        return model_catalog(app)
+
+    if op is TuiOp.MODELS_SELECT:
+        from .model_actions import ModelActionError, select_model
+
+        try:
+            if "reasoning_effort" in params:
+                return select_model(
+                    app,
+                    str(params["provider"]),
+                    params.get("reasoning_effort"),
+                )
+            return select_model(app, str(params["provider"]))
+        except ModelActionError as exc:
+            raise TuiProtocolError(
+                "model_error",
+                str(exc.detail),
+                status=exc.status,
+                detail=exc.detail,
+            )
+
     if op is TuiOp.CHECKPOINT_LIST:
         return await _checkpoint_list(connection, params)
 

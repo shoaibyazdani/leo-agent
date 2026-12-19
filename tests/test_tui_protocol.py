@@ -427,6 +427,46 @@ async def test_session_resume_hydrates_a_bounded_feed(
     assert missing["error"]["code"] == "not_found"
 
 
+async def test_rpc_model_catalog_and_select(
+    client: httpx.AsyncClient,
+    offline_app: LeoApp,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    config = tmp_path / "leo.yaml"
+    config.write_text("models:\n  default: mock\n", encoding="utf-8")
+    monkeypatch.setenv("LEO_CONFIG", str(config))
+
+    catalog = await rpc(client, "models.catalog")
+    assert catalog["ok"], catalog
+    body = catalog["result"]
+    assert body["current"] == "mock"
+    assert body["providers"]["mock"]["model"] == "mock-1"
+    assert any(row["members"] == ["mock"] for row in body["rows"])
+    assert "medium" in body["efforts"]
+
+    chosen = await rpc(
+        client,
+        "models.select",
+        {"provider": "mock", "reasoning_effort": "high"},
+    )
+    assert chosen["ok"], chosen
+    assert chosen["result"]["default_provider"] == "mock"
+    assert chosen["result"]["persisted"] is True
+    assert offline_app.settings.models.reasoning_effort == "high"
+    assert "default: mock" in config.read_text(encoding="utf-8")
+
+    bad_effort = await rpc(
+        client, "models.select", {"provider": "mock", "reasoning_effort": "nope"}
+    )
+    assert bad_effort["ok"] is False
+    assert bad_effort["error"]["detail"]["status"] == 400
+
+    missing = await rpc(client, "models.select", {"provider": "no-such-model"})
+    assert missing["ok"] is False
+    assert missing["error"]["detail"]["status"] == 404
+
+
 async def test_rpc_checkpoints_save_list_and_fork(
     client: httpx.AsyncClient,
 ) -> None:

@@ -30,6 +30,17 @@ import { makeTranslator } from "./i18n";
 import { checkpointLine, pickCheckpoint } from "./checkpoints";
 import { moveSelection, pickAt, windowAround, clampIndex } from "./picker";
 import {
+  backFrom,
+  defaultEffortIndex,
+  endpointRows,
+  enterProvider,
+  effortOptions,
+  providerRows,
+  type ModelCatalog,
+  type ModelPickerState,
+  type ModelRow,
+} from "./modelPicker";
+import {
   DEFAULT_TRAILS,
   buildTrails,
   tailDisplay,
@@ -168,6 +179,8 @@ export function App({
   const [sessionPicker, setSessionPicker] = useState<{ index: number } | null>(
     null,
   );
+  const [modelPicker, setModelPicker] = useState<ModelPickerState | null>(null);
+  const [modelCatalog, setModelCatalog] = useState<ModelCatalog | null>(null);
   const [trails, setTrails] = useState<TrailState>(DEFAULT_TRAILS);
 
   const streamRow = useRef<string | null>(null);
@@ -494,6 +507,19 @@ export function App({
     }
   }, [client, pushRow, tr]);
 
+  const openModelPicker = useCallback(async () => {
+    try {
+      const catalog = await client.rpc<ModelCatalog>("models.catalog");
+      setModelCatalog(catalog);
+      const current = providerRows(catalog).findIndex((row) =>
+        row.members.includes(catalog.current),
+      );
+      setModelPicker({ stage: "provider", index: Math.max(0, current) });
+    } catch (error) {
+      pushRow("system", String(error));
+    }
+  }, [client, pushRow]);
+
   const submit = useCallback(async () => {
     const text = input.trim();
     if (!text) return;
@@ -797,6 +823,36 @@ export function App({
     [pending, resolveApproval, tr],
   );
 
+  const modelPickerRows = useMemo(() => {
+    if (!modelPicker || !modelCatalog) return [] as ModelRow[];
+    if (modelPicker.stage === "provider") return providerRows(modelCatalog);
+    if (modelPicker.stage === "endpoint") {
+      return endpointRows(modelCatalog, modelPicker.group || "");
+    }
+    return effortOptions(modelCatalog, modelPicker.provider || "").map(
+      (value) => ({
+        key: value,
+        label: value === "default" ? tr("ink.model.effort.default") : value,
+        description: "",
+        members: [] as string[],
+      }),
+    );
+  }, [modelPicker, modelCatalog, tr]);
+  const modelWindow = modelPicker
+    ? windowAround(
+        modelPickerRows,
+        modelPicker.index,
+        Math.min(8, Math.max(3, size.rows - 18)),
+      )
+    : { rows: [] as ModelRow[], offset: 0 };
+  const modelStageLabel = modelPicker
+    ? modelPicker.stage === "provider"
+      ? tr("ink.model.stage.provider")
+      : modelPicker.stage === "endpoint"
+        ? tr("ink.model.stage.endpoint")
+        : tr("ink.model.stage.effort")
+    : "";
+
   useInput((chunk, key) => {
     if (pending) {
       handleApprovalKey(chunk, key);
@@ -817,6 +873,7 @@ export function App({
       return;
     }
     if (key.ctrl && chunk.toLowerCase() === "x") {
+      if (modelPicker) return;
       if (sessionPicker) setSessionPicker(null);
       else if (busy) setStatus(tr("ink.picker.busy"));
       else void openSessionPicker();
@@ -858,6 +915,74 @@ export function App({
       }
       if (chunk === "d") {
         setStatus(tr("ink.picker.sessions.delete"));
+        return;
+      }
+      return;
+    }
+    if (key.ctrl && chunk.toLowerCase() === "o") {
+      if (sessionPicker) return;
+      if (modelPicker) setModelPicker(null);
+      else void openModelPicker();
+      return;
+    }
+    if (modelPicker) {
+      if (key.escape) {
+        setModelPicker(modelCatalog ? backFrom(modelPicker, modelCatalog) : null);
+        return;
+      }
+      if (key.upArrow || chunk === "k") {
+        setModelPicker({
+          ...modelPicker,
+          index: moveSelection(modelPicker.index, -1, modelPickerRows.length),
+        });
+        return;
+      }
+      if (key.downArrow || chunk === "j") {
+        setModelPicker({
+          ...modelPicker,
+          index: moveSelection(modelPicker.index, 1, modelPickerRows.length),
+        });
+        return;
+      }
+      if (key.return) {
+        const row = modelPickerRows[modelPicker.index];
+        if (!row || !modelCatalog) return;
+        if (modelPicker.stage === "provider") {
+          setModelPicker(enterProvider(modelCatalog, row as ModelRow));
+          return;
+        }
+        if (modelPicker.stage === "endpoint") {
+          setModelPicker({
+            stage: "effort",
+            index: defaultEffortIndex(modelCatalog, row.key),
+            provider: row.key,
+          });
+          return;
+        }
+        const provider = modelPicker.provider;
+        if (!provider) return;
+        const effort = row.key;
+        void (async () => {
+          try {
+            const selected = await client.rpc<{
+              default_provider: string;
+              model: string;
+            }>("models.select", {
+              provider,
+              reasoning_effort: effort,
+            });
+            setModel(selected.model);
+            setModelPicker(null);
+            setStatus(
+              tr("ink.model.selected", {
+                provider: selected.default_provider,
+                model: selected.model,
+              }),
+            );
+          } catch (error) {
+            pushRow("system", String(error));
+          }
+        })();
         return;
       }
       return;
@@ -964,7 +1089,8 @@ export function App({
     8 +
     (completions.length ? Math.min(8, completions.length) : 0) +
     (pending ? 10 : 0) +
-    (sessionPicker ? 12 : 0);
+    (sessionPicker ? 12 : 0) +
+    (modelPicker ? 12 : 0);
   const sessionWindow = sessionPicker
     ? windowAround(
         sessions,
@@ -1022,6 +1148,39 @@ export function App({
           ),
         )}
       </Box>
+
+      {modelPicker ? (
+        <Box
+          borderStyle="round"
+          borderColor={palette.border}
+          flexDirection="column"
+          paddingX={1}
+        >
+          <Text color={palette.primary} bold>
+            {tr("ink.model.title", { stage: modelStageLabel })}
+          </Text>
+          {modelWindow.rows.map((item, offset) => {
+            const index = modelWindow.offset + offset;
+            const selected = index === modelPicker.index;
+            return (
+              <Text
+                key={`${item.key}-${index}`}
+                inverse={selected}
+                color={selected ? palette.primary : undefined}
+              >
+                {item.label}
+                {item.description ? (
+                  <Text color={palette.muted}>
+                    {" "}
+                    {oneLine(item.description, 50)}
+                  </Text>
+                ) : null}
+              </Text>
+            );
+          })}
+          <Text color={palette.muted}>{tr("ink.model.hint")}</Text>
+        </Box>
+      ) : null}
 
       {sessionPicker ? (
         <Box

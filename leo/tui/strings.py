@@ -395,6 +395,13 @@ STRINGS: dict[str, str] = {
     "ink.picker.sessions.delete": "closing a session is not available on this surface",
     "ink.picker.sessions.stale": "could not refresh sessions; the list may be stale",
     "ink.picker.busy": "finish or cancel the running turn first",
+    "ink.model.title": "model · {stage}",
+    "ink.model.stage.provider": "provider",
+    "ink.model.stage.endpoint": "endpoint",
+    "ink.model.stage.effort": "reasoning effort",
+    "ink.model.hint": "↑/↓ or j/k move · enter select · esc back",
+    "ink.model.selected": "model: {provider} · {model}",
+    "ink.model.effort.default": "default (no override)",
     "ink.tool.running": "⚙ {name} …",
     "ink.tool.done": "{mark} {name}",
 }
