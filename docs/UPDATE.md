@@ -46,8 +46,10 @@ sources. Packaged Electron binaries use their own distribution channel.
 
 In the TUI, Telegram and other connected slash-command channels, send
 `/update` to check, `/update apply` to install and `/update status` to
-inspect the last attempt. Follow any approval prompt and retry with the
-provided approval ID.
+inspect the last attempt. The interactive TUI asks first: `/update` and
+`/update apply` open a confirmation card (Update Now / Cancel), while
+`check`, `status`, `history` and `channel` stay read-only and run immediately.
+Follow any approval prompt and retry with the provided approval ID.
 
 ## The update pipeline
 

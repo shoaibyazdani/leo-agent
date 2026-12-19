@@ -31,6 +31,7 @@ from typing import Any, Mapping
 
 from rich.text import Text
 
+from .cards import Card
 from .safety import clean
 from .strings import t
 from .theme import Theme
@@ -409,129 +410,58 @@ class ApprovalPanel:
         if now is None and self.deadline is not None:
             now = time.time()
 
-        border_style = theme.style("boxBorder")
-        rows: list[Text] = [self._border("╔", "═", "╗", width, border_style)]
-
-        title = self.title or t("approval.title")
-        rows.extend(self._content(title, width, theme.style("warn"), border_style))
+        card = Card(width, theme).top()
+        card.title(self.title or t("approval.title"), glyph="⚠", token="approvalTitle")
+        card.blank()
 
         lines = self._body_lines()
         total = self.page_count
         page = min(max(self.page, 0), total - 1)
         if total > 1:
-            marker = t("approval.page", page=page + 1, total=total)
-            rows.extend(self._content(marker, width, theme.style("muted"), border_style))
+            card.line(t("approval.page", page=page + 1, total=total), "muted")
         start = page * PAGE_LINES
         for line in lines[start:start + PAGE_LINES]:
-            rows.extend(
-                self._content(line, width, theme.style("approvalBody"), border_style)
-            )
+            card.line(line, "approvalBody")
 
         if self.jobs:
             for position, job in enumerate(self.jobs, start=1):
                 index = job.get("index", position)
                 name = job.get("name") or ""
                 status = job.get("status") or "pending"
-                rows.extend(
-                    self._content(
-                        t("approval.jobs", index=index, name=name, status=status),
-                        width,
-                        theme.style("text"),
-                        border_style,
-                    )
+                card.line(
+                    t("approval.jobs", index=index, name=name, status=status),
+                    "muted",
                 )
-            rows.extend(
-                self._content(
-                    t("approval.jobs_hint"), width, theme.style("muted"), border_style
-                )
-            )
+            card.line(t("approval.jobs_hint"), "muted")
 
+        card.blank()
         if self.mode == "tell":
-            rows.extend(
-                self._content(
-                    t("approval.tell_prompt"),
-                    width,
-                    theme.style("prompt"),
-                    border_style,
-                )
-            )
-            rows.extend(
-                self._cursor_rows(
-                    self.tell_text, width, theme, theme.style("text"), border_style
-                )
-            )
-            rows.extend(
-                self._content(
-                    f"{t('steer.sent')} · {t('approval.tell_sent')} · "
-                    f"{t('approval.hint')}",
-                    width,
-                    theme.style("muted"),
-                    border_style,
-                )
-            )
+            card.line(t("approval.tell_prompt"), "prompt")
+            card.cursor(self.tell_text)
+            card.hint(f"{t('steer.sent')} · {t('approval.tell_sent')}")
+            card.hint(t("approval.tell_empty"))
         elif self.mode == "deny_reason":
-            rows.extend(
-                self._content(
-                    t("approval.deny_reason_prompt"),
-                    width,
-                    theme.style("prompt"),
-                    border_style,
-                )
-            )
-            rows.extend(
-                self._cursor_rows(
-                    self.deny_reason, width, theme, theme.style("text"), border_style
-                )
-            )
-            rows.extend(
-                self._content(
-                    t("approval.hint"), width, theme.style("muted"), border_style
-                )
-            )
+            card.line(t("approval.deny_reason_prompt"), "prompt")
+            card.cursor(self.deny_reason)
+            card.hint(t("approval.deny_reason_hint"))
         else:
             for position, choice in enumerate(self.choices):
-                marker = "▸" if position == self.selected else " "
                 label = choice.label or choice.value
-                style = (
-                    theme.style_on("selectionFg", "selectionBg")
-                    if position == self.selected
-                    else theme.style("text")
-                )
-                rows.extend(
-                    self._content(
-                        f"{marker} {position + 1}) {label}",
-                        width,
-                        style,
-                        border_style,
-                    )
+                card.choice(
+                    position + 1, label, selected=position == self.selected
                 )
             # Every deny path can add a freetext instruction instead.
-            rows.extend(
-                self._content(
-                    f"  i) {t('approval.tell_label')}",
-                    width,
-                    theme.style("muted"),
-                    border_style,
-                )
-            )
+            card.extra_choice("i", t("approval.tell_label"))
+            card.blank()
+            card.hint(t("approval.hint"))
 
         if self.deadline is not None and now is not None:
             countdown = self.countdown(now)
             if countdown:
-                style = (
-                    theme.style("error")
-                    if self.expired(now)
-                    else theme.style("warn")
-                )
-                rows.extend(self._content(countdown, width, style, border_style))
+                card.countdown(countdown, expired=self.expired(now))
 
-        if self.mode == "choice":
-            hint = t("approval.hint")
-            rows.extend(
-                self._content(hint, width, theme.style("muted"), border_style)
-            )
-
-        rows.append(self._border("╚", "═", "╝", width, border_style))
+        card.bottom()
+        rows = card.rows
         # The caller paints this inside a bounded bottom region. Without a
         # height the panel is unbounded (a batch card can list many jobs),
         # which would push the composer off-screen and break row accounting.
@@ -546,109 +476,6 @@ class ApprovalPanel:
     # ------------------------------------------------------------------ #
     def _body_lines(self) -> list[str]:
         return str(self.body or "").split("\n")
-
-    @staticmethod
-    def _border(left: str, fill: str, right: str, width: int, style: str) -> Text:
-        if width <= 0:
-            return Text("")
-        if width == 1:
-            return Text(left, style=style)
-        return Text(left + fill * (width - 2) + right, style=style)
-
-    def _content(self, text: str, width: int, style: str, border_style: str) -> list[Text]:
-        if width < 3:
-            return [Text("║" * width, style=border_style)]
-        inner = width - 2
-        rows: list[Text] = []
-        for chunk in _wrap(str(text), inner):
-            padding = " " * max(0, inner - _cells(chunk))
-            row = Text()
-            row.append("║", style=border_style)
-            row.append(chunk + padding, style=style)
-            row.append("║", style=border_style)
-            rows.append(row)
-        return rows
-
-    def _cursor_rows(
-        self, text: str, width: int, theme: Theme, style: str, border_style: str
-    ) -> list[Text]:
-        if width < 3:
-            return [Text("║" * width, style=border_style)]
-        inner = width - 2
-        rows: list[Text] = []
-        segments = str(text).split("\n")
-        for segment in segments[:-1]:
-            rows.extend(self._content(segment, width, style, border_style))
-        for chunk, cursor in _cursor_chunks(segments[-1], inner):
-            row = Text()
-            row.append("║", style=border_style)
-            row.append(chunk, style=style)
-            if cursor:
-                row.append(" ", style=theme.style("cursor"))
-            row.append(" " * max(0, inner - row.cell_len + 1), style=style)
-            row.append("║", style=border_style)
-            rows.append(row)
-        return rows
-
-
-def _cells(text: str) -> int:
-    """Terminal cell width of a plain string."""
-    return Text(text).cell_len
-
-
-def _wrap(text: str, limit: int) -> list[str]:
-    """Split one logical line into chunks no wider than ``limit`` cells."""
-    if limit <= 0:
-        return [""]
-    text = str(text).expandtabs(4)
-    if text == "":
-        return [""]
-    chunks: list[str] = []
-    current: list[str] = []
-    used = 0
-    for char in text:
-        cells = _cells(char)
-        if cells > limit:
-            # A wide glyph that cannot fit on this row: keep the row bounded.
-            char = "?"
-            cells = 1
-        if used + cells > limit and current:
-            chunks.append("".join(current))
-            current = []
-            used = 0
-        current.append(char)
-        used += cells
-    chunks.append("".join(current))
-    return chunks or [""]
-
-
-def _cursor_chunks(text: str, limit: int) -> list[tuple[str, bool]]:
-    """Chunks for a freetext row with a cursor cell after the last character."""
-    if limit <= 0:
-        return [("", True)]
-    text = str(text).expandtabs(4)
-    if text == "":
-        return [("", True)]
-    chunks: list[tuple[str, bool]] = []
-    current: list[str] = []
-    used = 0
-    for char in text:
-        cells = _cells(char)
-        if cells > limit:
-            char = "?"
-            cells = 1
-        if used + cells > limit and current:
-            chunks.append(("".join(current), False))
-            current = []
-            used = 0
-        current.append(char)
-        used += cells
-    if used + 1 <= limit:
-        chunks.append(("".join(current), True))
-    else:
-        chunks.append(("".join(current), False))
-        chunks.append(("", True))
-    return chunks
 
 
 __all__ = ["ApprovalPanel", "Choice", "Decision", "PAGE_LINES"]
