@@ -87,6 +87,12 @@ const configs = [
     entryPoints: ["src/scroll.ts"],
     outfile: "dist/scroll.mjs",
   },
+  {
+    // Subagent tree rollups, tested without Ink.
+    ...base,
+    entryPoints: ["src/agents.ts"],
+    outfile: "dist/agents.mjs",
+  },
 ];
 
 if (watch) {

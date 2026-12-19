@@ -57,6 +57,7 @@ Client operations:
 | `models.select` | `provider`, optional `reasoning_effort` | switches the live default (and effort), persisting the provider |
 | `skills.list` | — | registered skills with category, description and enabled state |
 | `plugins.list` | — | loaded declarative plugin manifests and manifest problems |
+| `agents.tree` | optional `limit` | recent agent runs with task lineage for the rollup tree |
 | `complete.slash` | `query` | ranked command completions |
 | `complete.path` | `query` | filesystem names only (no content) |
 | `checkpoint.list` | conversation bound, optional `limit` | saved message boundaries, newest first |
@@ -99,11 +100,15 @@ Tier-1 fork service through the protocol. The 3-stage model picker
 service as `POST /models/default`. `/skills` opens a filterable skills hub that
 inserts the chosen slash command into the composer (it never runs a skill by
 itself), and `/plugins` opens a read-only manifest hub with the selected
-plugin's grants and any load problems.
+plugin's grants and any load problems. `/agents` rolls recent agent runs into
+a tree with descendant and running counts, derived from the durable task
+lineage.
 `/resume N` rehydrates a session through the protocol; a launch-time
 `LEO_TUI_CONVERSATION` hydrates the same way.
 
-Not yet: subagent rollups. That remains tracked on the Tier-2 issue.
+Not yet: server→client `clarify`/`sudo`/`secret` requests and the per-turn
+todo panel (the turn stream carries no plan events yet). Those remain tracked
+on the Tier-2 issue.
 Markdown rendering is block-level by design: inline emphasis/code/links and
 tables still render literally.
 
