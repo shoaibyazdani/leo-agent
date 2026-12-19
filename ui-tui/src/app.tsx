@@ -127,14 +127,33 @@ function toolRowText(content: string): string {
   }
 }
 
+const blockCache = new Map<string, ReturnType<typeof parseMarkdown>>();
+
+function blocksFor(text: string, live: boolean): ReturnType<typeof parseMarkdown> {
+  const key = `${live ? "1" : "0"}:${text}`;
+  const hit = blockCache.get(key);
+  if (hit) return hit;
+  const blocks = parseMarkdown(text, { live });
+  blockCache.set(key, blocks);
+  if (blockCache.size > 200) {
+    const oldest = blockCache.keys().next().value;
+    if (oldest !== undefined) blockCache.delete(oldest);
+  }
+  return blocks;
+}
+
 /** Render one assistant message as styled Markdown blocks. */
 function markdownSpans(
   text: string,
   palette: Palette,
   live: boolean,
+  width: number,
 ): React.ReactNode[] {
-  return parseMarkdown(text, { live }).map((block, index) => {
-    const body = block.kind === "rule" ? "─".repeat(24) : block.text;
+  return blocksFor(text, live).map((block, index) => {
+    let body = block.kind === "rule" ? "─".repeat(Math.max(8, width - 2)) : block.text;
+    if (block.kind === "heading") {
+      body = `${"#".repeat(block.level ?? 1)} ${body}`;
+    }
     const rendered =
       block.kind === "code"
         ? "  " + body.split("\n").join("\n  ")
@@ -153,6 +172,7 @@ function markdownSpans(
       <Text key={block.id} bold={block.kind === "heading"} color={color}>
         {index > 0 ? "\n" : ""}
         {rendered}
+        {block.live ? <Text color={palette.accent}>▌</Text> : null}
       </Text>
     );
   });
@@ -1202,7 +1222,7 @@ export function App({
             >
               {rowPrefix(entry.row.kind)}
               {entry.row.kind === "assistant"
-                ? markdownSpans(entry.row.text, palette, !entry.row.done)
+                ? markdownSpans(entry.row.text, palette, !entry.row.done, width)
                 : entry.row.text}
             </Text>
           ),

@@ -24,7 +24,7 @@ export interface MarkdownBlock {
   live: boolean;
 }
 
-const FENCE = /^\s*(`{3,}|~{3,})\s*([\w.+-]*)\s*$/;
+const FENCE = /^\s*(`{3,}|~{3,})\s*([\w.+-]*)(?:\s+.*)?$/;
 const HEADING = /^(#{1,6})\s+(.*)$/;
 const LIST = /^\s*(?:[-*+]|\d+[.)])\s+/;
 const QUOTE = /^\s*>\s?/;
@@ -123,13 +123,23 @@ export function parseMarkdown(
 
     if (LIST.test(line)) {
       const body: string[] = [];
-      while (
-        index < lines.length &&
-        lines[index].trim() &&
-        (LIST.test(lines[index]) || /^\s+/.test(lines[index]))
-      ) {
-        body.push(lines[index]);
-        index += 1;
+      while (index < lines.length) {
+        if (lines[index].trim() && (LIST.test(lines[index]) || /^\s+/.test(lines[index]))) {
+          body.push(lines[index]);
+          index += 1;
+          continue;
+        }
+        // A loose list keeps one blank line between items in the same block.
+        if (
+          !lines[index].trim() &&
+          index + 1 < lines.length &&
+          LIST.test(lines[index + 1])
+        ) {
+          body.push("");
+          index += 1;
+          continue;
+        }
+        break;
       }
       blocks.push({ kind: "list", text: body.join("\n"), live: false });
       continue;
@@ -147,8 +157,13 @@ export function parseMarkdown(
     blocks.push({ kind: "paragraph", text: paragraph.join("\n"), live: false });
   }
 
-  if (live && blocks.length) {
-    blocks[blocks.length - 1] = { ...blocks[blocks.length - 1], live: true };
-  }
-  return blocks.map((block, position) => ({ ...block, id: `b${position}` }));
+  const last = blocks.length - 1;
+  return blocks.map((block, position) => ({
+    ...block,
+    // One contract for both modes: only the final block can be live, and a
+    // completed message has none -- an unclosed fence in frozen text is not
+    // still growing just because its fence never closed.
+    live: Boolean(live) && position === last,
+    id: `b${position}`,
+  }));
 }

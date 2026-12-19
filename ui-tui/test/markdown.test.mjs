@@ -55,9 +55,30 @@ test("an unclosed fence stays live and is not mistaken for a paragraph", () => {
   assert.equal(blocks[0].text, "echo hi");
 });
 
-test("a completed message has no live block", () => {
-  const blocks = parseMarkdown("done", { live: false });
+test("a completed message has no live block, even an unclosed fence", () => {
+  const blocks = parseMarkdown("```sh\necho hi", { live: false });
+  assert.equal(blocks.length, 1);
   assert.equal(blocks[0].live, false);
+  assert.equal(parseMarkdown("done", { live: false })[0].live, false);
+});
+
+test("only the final block is live while streaming", () => {
+  const blocks = parseMarkdown("hello\n\nworld");
+  assert.deepEqual(blocks.map((block) => block.live), [false, true]);
+});
+
+test("fence info strings with attributes still open a code block", () => {
+  const blocks = parseMarkdown("```python title=x\nprint(1)\n```\nafter");
+  assert.equal(blocks[0].kind, "code");
+  assert.equal(blocks[0].language, "python");
+  assert.equal(blocks[1].kind, "paragraph");
+});
+
+test("a loose list stays one block", () => {
+  const blocks = parseMarkdown("- a\n\n- b");
+  assert.equal(blocks.length, 1);
+  assert.equal(blocks[0].kind, "list");
+  assert.equal(blocks[0].text, "- a\n\n- b");
 });
 
 test("an empty buffer has no blocks", () => {

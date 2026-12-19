@@ -95,6 +95,8 @@ service as `POST /models/default`.
 `LEO_TUI_CONVERSATION` hydrates the same way.
 
 Not yet: subagent rollups. That remains tracked on the Tier-2 issue.
+Markdown rendering is block-level by design: inline emphasis/code/links and
+tables still render literally.
 
 The connection registry is in-process, so the local API must run as one
 worker (the default). Scaling the API across workers would need a shared
