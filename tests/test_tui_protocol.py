@@ -167,6 +167,11 @@ async def test_rpc_discovery_ops(client: httpx.AsyncClient) -> None:
     assert {"name", "category", "description", "enabled", "status"} <= set(rows[0])
     assert all(isinstance(row["name"], str) and row["name"] for row in rows)
 
+    plugins = await rpc(client, "plugins.list")
+    assert plugins["ok"]
+    assert isinstance(plugins["result"]["plugins"], list)
+    assert isinstance(plugins["result"]["problems"], list)
+
 
 async def test_complete_path_lists_names_only(
     client: httpx.AsyncClient, tmp_path: Path
