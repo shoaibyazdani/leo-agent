@@ -1197,6 +1197,12 @@ class DisplayConfig(BaseModel):
 
     #: Palette name from ``leo/tui/theme.py`` (leo, mono, contrast).
     skin: str = "leo"
+    #: Seed-derived palette (Tier 2, T4). Setting either hex derives every
+    #: token from the seed instead of using ``skin``; empty keeps the named
+    #: skin. ``seed_mode`` pins light/dark, ``auto`` reads the background.
+    seed_primary: str = Field(default="", pattern=r"^$|^#[0-9a-fA-F]{6}$")
+    seed_background: str = Field(default="", pattern=r"^$|^#[0-9a-fA-F]{6}$")
+    seed_mode: Literal["auto", "dark", "light"] = "auto"
     #: Show ``HH:MM`` in the answer-box header and timed thinking summaries.
     timestamps: bool = True
     #: off | top | bottom — where the persistent status bar is painted.

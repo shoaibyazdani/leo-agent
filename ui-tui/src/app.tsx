@@ -16,6 +16,7 @@ import React, {
 import { Box, Text, useApp, useInput, useStdout } from "ink";
 
 import { TuiClient } from "./client";
+import { paletteFrom, type Palette } from "./theme";
 import {
   formatElapsed,
   oneLine,
@@ -54,8 +55,6 @@ interface PendingApproval {
 
 const FACES = ["◐", "◓", "◑", "◒"];
 const VERBS = ["thinking", "composing", "working", "checking"];
-const ACCENT = "cyan";
-const MUTED = "gray";
 
 function rowPrefix(kind: RowKind): string {
   switch (kind) {
@@ -72,16 +71,16 @@ function rowPrefix(kind: RowKind): string {
   }
 }
 
-function rowColor(kind: RowKind): string | undefined {
+function rowColor(kind: RowKind, palette: Palette): string | undefined {
   switch (kind) {
     case "user":
-      return ACCENT;
+      return palette.userEcho;
     case "thinking":
-      return MUTED;
+      return palette.thinking;
     case "tool":
-      return "yellow";
+      return palette.tool;
     case "system":
-      return "red";
+      return palette.error;
     default:
       return undefined;
   }
@@ -636,6 +635,10 @@ export function App({
     }
   });
 
+  const palette = useMemo(
+    () => paletteFrom(bootstrap.theme?.styles, bootstrap.theme?.dark),
+    [bootstrap.theme],
+  );
   const width = size.columns;
   const elapsed = busy && startedAt ? formatElapsed(now - startedAt) : "";
   const face = FACES[Math.floor(now / 120) % FACES.length];
@@ -664,18 +667,18 @@ export function App({
   return (
     <Box flexDirection="column" height={size.rows} width={size.columns}>
       <Box justifyContent="space-between">
-        <Text color={ACCENT} bold>
+        <Text color={palette.primary} bold>
           LEO
         </Text>
-        <Text color={MUTED}>
+        <Text color={palette.muted}>
           {bootstrap.principal} · {bootstrap.cwd}
         </Text>
       </Box>
-      <Text color={MUTED}>{"─".repeat(Math.max(0, width))}</Text>
+      <Text color={palette.muted}>{"─".repeat(Math.max(0, width))}</Text>
 
       <Box flexDirection="column" flexGrow={1} overflow="hidden">
         {visibleRows.map((row) => (
-          <Text key={row.id} color={rowColor(row.kind)} wrap="wrap">
+          <Text key={row.id} color={rowColor(row.kind, palette)} wrap="wrap">
             {rowPrefix(row.kind)}
             {row.text}
           </Text>
@@ -685,11 +688,11 @@ export function App({
       {pending ? (
         <Box
           borderStyle="double"
-          borderColor="yellow"
+          borderColor={palette.warn}
           flexDirection="column"
           paddingX={1}
         >
-          <Text color="yellow" bold>
+          <Text color={palette.warn} bold>
             approval · {pending.card?.title || pending.approvalId}
           </Text>
           {pending.card?.body ? (
@@ -699,7 +702,7 @@ export function App({
             pending.card.choices.map((choice, index) => (
               <Text
                 key={choice.value}
-                color={index === pending.selected ? ACCENT : undefined}
+                color={index === pending.selected ? palette.primary : undefined}
                 inverse={index === pending.selected}
               >
                 {index + 1}. {choice.label || choice.value}
@@ -711,11 +714,11 @@ export function App({
             </Text>
           )}
           {pending.card?.proposal_digest ? (
-            <Text color={MUTED}>
+            <Text color={palette.muted}>
               number selects · enter confirms · esc defers
             </Text>
           ) : null}
-          {pending.note ? <Text color="red">{pending.note}</Text> : null}
+          {pending.note ? <Text color={palette.error}>{pending.note}</Text> : null}
         </Box>
       ) : null}
 
@@ -724,30 +727,33 @@ export function App({
           {completions.slice(0, 8).map((item, index) => (
             <Text
               key={`${item.name}-${index}`}
-              color={index === completionIndex ? ACCENT : undefined}
+              color={index === completionIndex ? palette.primary : undefined}
               inverse={index === completionIndex}
             >
               {completionMode === "slash" ? `/${item.name}` : item.name}{" "}
-              <Text color={MUTED}>{oneLine(item.description, 80)}</Text>
+              <Text color={palette.muted}>{oneLine(item.description, 80)}</Text>
             </Text>
           ))}
         </Box>
       ) : null}
 
-      <Text color={MUTED}>{"─".repeat(Math.max(0, width))}</Text>
+      <Text color={palette.muted}>{"─".repeat(Math.max(0, width))}</Text>
       <Box>
-        <Text color={ACCENT}>{busy ? "… " : "› "}</Text>
+        <Text color={palette.primary}>{busy ? "… " : "› "}</Text>
         <Text wrap="wrap">
           {input}
-          <Text color={ACCENT}>▌</Text>
+          <Text color={palette.accent}>▌</Text>
         </Text>
         {!input ? (
-          <Text color={MUTED}> ask LEO · / for commands · ! for shell</Text>
+          <Text color={palette.muted}> ask LEO · / for commands · ! for shell</Text>
         ) : null}
       </Box>
       <Text>
         {statusSegments.map((segment, index) => (
-          <Text key={`${segment}-${index}`} color={index === 0 ? ACCENT : MUTED}>
+          <Text
+            key={`${segment}-${index}`}
+            color={index === 0 ? palette.primary : palette.muted}
+          >
             {index > 0 ? " │ " : ""}
             {segment}
           </Text>

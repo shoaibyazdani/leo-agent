@@ -74,6 +74,9 @@ untrusted data, stripped of terminal control sequences and capped.
 ```yaml
 display:
   skin: leo                 # leo | mono | contrast
+  seed_primary: ""          # Tier 2: derive every token from this hex…
+  seed_background: ""       # …and this background (either one is enough)
+  seed_mode: auto           # auto | dark | light
   timestamps: true
   tui_statusbar: top        # off | top | bottom
   history_file: ""          # empty => $XDG_CONFIG_HOME/leo/history
@@ -137,6 +140,7 @@ restart.
 leo/interfaces/tui.py             line-mode REPL, shared turn/event plumbing
 leo/interfaces/tui_interactive.py key loop, drawing, panels, turn rendering
 leo/tui/theme.py                  tokens and skins (only colour literals)
+leo/tui/theme_seeds.py            seed-derived palette, WCAG contrast floors
 leo/tui/strings.py                the string catalog
 leo/tui/safety.py                 strips terminal controls from untrusted text
 leo/tui/keys.py                   incremental key/escape/paste parser

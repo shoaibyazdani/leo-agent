@@ -59,6 +59,11 @@ export interface Bootstrap {
     approvals: Array<Record<string, unknown> & { id: string; kind?: string; action?: string }>;
     cards: CardView[];
   };
+  theme?: {
+    name: string;
+    dark: boolean;
+    styles: Record<string, string>;
+  };
 }
 
 export interface CardChoice {
