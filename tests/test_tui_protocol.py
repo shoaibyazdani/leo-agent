@@ -715,6 +715,12 @@ async def test_ask_operator_tool_uses_the_turn_requester() -> None:
     assert seen == {"question": "which?", "options": ["a", "b"]}
 
 
+def test_operator_request_deadline_exceeds_the_request_timeout() -> None:
+    from leo.tools.operator_request_tools import REQUEST_TIMEOUT_SECONDS, SPEC
+
+    assert SPEC.timeout_seconds > REQUEST_TIMEOUT_SECONDS
+
+
 async def test_operator_requester_publishes_cancellation() -> None:
     import asyncio
 

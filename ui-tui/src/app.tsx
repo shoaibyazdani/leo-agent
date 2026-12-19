@@ -28,6 +28,7 @@ import {
 import { paletteFrom, type Palette } from "./theme";
 import { makeTranslator } from "./i18n";
 import { checkpointLine, pickCheckpoint } from "./checkpoints";
+import { clarifyReserve } from "./clarify";
 import {
   filterSkills,
   isSelectableSkill,
@@ -1121,6 +1122,17 @@ export function App({
   const clarifyWindow = clarify
     ? windowAround(clarify.options, clarify.selected, 8)
     : { rows: [] as string[], offset: 0 };
+  const clarifyHeight = clarifyReserve(
+    clarify
+      ? {
+          question: clarify.question,
+          options: clarifyWindow.rows,
+          text: clarify.text,
+          note: clarify.note,
+        }
+      : null,
+    width,
+  );
   const skillRows = useMemo(
     () => (skillsHub ? filterSkills(skillsHub.rows, skillsHub.filter) : []),
     [skillsHub],
@@ -1167,11 +1179,7 @@ export function App({
     (skillsHub ? 12 : 0) +
     (pluginsHub ? 12 : 0) +
     (agentsHub ? 12 : 0) +
-    (clarify
-      ? 4 +
-        (clarify.options.length ? Math.min(8, clarify.options.length) : 1) +
-        (clarify.note ? 1 : 0)
-      : 0) +
+    clarifyHeight +
     (todo.length ? todo.length + 1 : 0) +
     (busy && lastPrompt ? 1 : 0);
   const viewHeight = Math.max(3, size.rows - reserved);
@@ -1193,6 +1201,12 @@ export function App({
   const bar = scrollbar(totalLines, viewHeight, effectiveOffset);
 
   useInput((chunk, key) => {
+    // Approval owns input while a gate is open: it is the decision the turn
+    // is actually blocked on, and a clarify must not make it unreachable.
+    if (pending) {
+      handleApprovalKey(chunk, key);
+      return;
+    }
     if (clarify) {
       if (key.ctrl && chunk.toLowerCase() === "c") {
         handleCtrlC();
@@ -1235,10 +1249,6 @@ export function App({
       if (chunk && !key.ctrl && !key.meta && !key.tab) {
         setClarify({ ...clarify, text: clarify.text + chunk });
       }
-      return;
-    }
-    if (pending) {
-      handleApprovalKey(chunk, key);
       return;
     }
     if (key.ctrl && chunk.toLowerCase() === "c") {
