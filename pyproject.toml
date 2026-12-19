@@ -1,6 +1,6 @@
 [project]
 name = "leo-agent-os"
-version = "0.1.0"
+version = "0.1.1"
 description = "LEO — a modular, provider-independent autonomous agent platform"
 license = "MIT"
 license-files = ["LICENSE", "NOTICE", "THIRD_PARTY_NOTICES.md"]
