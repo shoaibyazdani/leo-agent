@@ -42,6 +42,31 @@ const { createManagedBackend } = require('./lib/managed-backend');
 const { detectSourceDatabase, migrateDatabase } = require('./lib/home-import');
 
 const DEFAULT_API_URL = 'http://127.0.0.1:8765';
+const sharedProfileFile = path.join(app.getPath('userData'), 'use-installed-service');
+const allowProfileChoice = !process.env.LEO_HOME && !process.env.LEO_EXTERNAL_API
+  && !process.env.LEO_API_URL && !process.env.LEO_API_TOKEN;
+if (allowProfileChoice && fs.existsSync(sharedProfileFile)) {
+  process.env.LEO_EXTERNAL_API = '1';
+  process.env.LEO_API_URL = DEFAULT_API_URL;
+}
+
+async function chooseInstalledService(item) {
+  try {
+    if (item.checked) {
+      const health = await probeHealth({ origin: DEFAULT_API_URL });
+      if (!health.healthy) throw new Error('Start your installed LEO service on port 8765 first.');
+      fs.writeFileSync(sharedProfileFile, '1', { mode: 0o600, flag: 'wx' });
+    } else {
+      fs.rmSync(sharedProfileFile, { force: true });
+    }
+    await dialog.showMessageBox({ message: 'Quit and reopen LEO to switch profiles.',
+      detail: 'Your conversations and credentials stay in their original profiles.' });
+  } catch (error) {
+    item.checked = fs.existsSync(sharedProfileFile);
+    dialog.showErrorBox('Could not switch LEO profiles', error.message);
+  }
+}
+
 // Mutable: the managed backend may land on a different loopback port when the
 // preferred one is busy. Everything reads these at request time.
 let API_URL = process.env.LEO_API_URL || DEFAULT_API_URL;
@@ -646,6 +671,9 @@ function buildApplicationMenu() {
       { label: 'Settings…', accelerator: 'CmdOrCtrl+,', click: () => menuSettings() },
       { label: 'Check Health', accelerator: 'CmdOrCtrl+Shift+H', click: () => { void refreshHealth(); } },
       { label: 'Reload Backend', accelerator: 'CmdOrCtrl+R', click: () => { void reloadShell(); } },
+      { label: 'Use Installed LEO Service (localhost:8765)', type: 'checkbox',
+        checked: process.env.LEO_EXTERNAL_API === '1', enabled: allowProfileChoice,
+        click: chooseInstalledService },
       { label: 'Import Existing LEO Data…', click: () => { void importExistingHome(); } },
       { type: 'separator' },
       { role: 'quit', accelerator: 'CmdOrCtrl+Q' },
