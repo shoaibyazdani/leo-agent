@@ -19,8 +19,10 @@ import { TuiClient } from "./client";
 import {
   allIncluded,
   canConfirmSelection,
+  isPendingJob,
   jobNumbers as batchNumbers,
   needsJobSelection,
+  pendingJobNumbers,
   toggleIncluded,
 } from "./approval";
 import { paletteFrom, type Palette } from "./theme";
@@ -567,7 +569,8 @@ export function App({
         }
         if (chunk === " ") {
           const value = numbers[cursor];
-          if (value !== undefined) {
+          const job = card?.jobs?.[cursor];
+          if (value !== undefined && job && isPendingJob(job)) {
             setPending({
               ...pending,
               included: toggleIncluded(pending.included || [], value),
@@ -577,7 +580,10 @@ export function App({
           return;
         }
         if (chunk.toLowerCase() === "a") {
-          setPending({ ...pending, included: allIncluded(numbers, true) });
+          setPending({
+            ...pending,
+            included: allIncluded(pendingJobNumbers(card?.jobs), true),
+          });
           return;
         }
         if (chunk.toLowerCase() === "n") {
@@ -611,7 +617,7 @@ export function App({
               ...pending,
               stage: "jobs",
               batchNumbers: batchNumbers(card.jobs),
-              included: [],
+              included: pendingJobNumbers(card.jobs),
               jobCursor: 0,
             });
             return;
@@ -783,17 +789,21 @@ export function App({
               {(pending.batchNumbers || []).map((number, position) => {
                 const job = pending.card?.jobs?.[position] || {};
                 const checked = (pending.included || []).includes(number);
-                const cursor = position === (pending.jobCursor || 0);
+                const pendingJob = isPendingJob(job);
+                const cursor =
+                  pendingJob && position === (pending.jobCursor || 0);
                 const status = String(job.status ?? "");
                 return (
                   <Text
                     key={`${number}-${position}`}
                     inverse={cursor}
                     color={cursor ? palette.primary : undefined}
+                    dimColor={!pendingJob}
                   >
                     [{checked ? "x" : " "}] {number}.{" "}
                     {oneLine(job.name || "job", 60)}
                     {status ? ` (${oneLine(status, 20)})` : ""}
+                    {pendingJob ? "" : " · fixed"}
                   </Text>
                 );
               })}

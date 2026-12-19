@@ -2,20 +2,51 @@
  * Pure decision helpers for the approval overlay.
  *
  * The Ink screen owns layout; this module owns the rules that must be tested
- * without a terminal: which choice needs an explicit job list, how the
- * include set toggles, and when a batched approve may be confirmed. The
- * 1-based numbers are the protocol's `include` contract.
+ * without a terminal: which choice needs an explicit job list, which jobs are
+ * still selectable, how the include set toggles, and when a batched approve
+ * may be confirmed. The 1-based numbers are the protocol's `include` contract.
  */
 
-export function jobNumbers(
-  jobs: Array<Record<string, unknown>> = [],
-): number[] {
-  return jobs.map((job, position) => {
-    const raw = job.index;
-    return typeof raw === "number" && Number.isInteger(raw) && raw > 0
-      ? raw
-      : position + 1;
+type Job = Record<string, unknown>;
+
+function explicitIndex(value: unknown): number | null {
+  return typeof value === "number" && Number.isInteger(value) && value > 0
+    ? value
+    : null;
+}
+
+/**
+ * The 1-based number of every row.
+ *
+ * Server indices are trusted only when the whole list carries valid ones;
+ * mixing them with positional fallbacks could make two rows share a number.
+ */
+export function jobNumbers(jobs: Job[] = []): number[] {
+  const explicit = jobs.length > 0 && jobs.every((job) => explicitIndex(job.index) !== null);
+  const numbers = jobs.map((job, position) =>
+    explicit ? (explicitIndex(job.index) as number) : position + 1,
+  );
+  return [...new Set(numbers)];
+}
+
+/** A resolved proposal is shown but never toggled (the server refuses it). */
+export function isPendingJob(job: Job): boolean {
+  const status = String(job.status ?? "pending").trim().toLowerCase();
+  return status === "pending";
+}
+
+/** The subset of rows an allow may actually keep, sorted. */
+export function pendingJobNumbers(jobs: Job[] = []): number[] {
+  const explicit = jobs.length > 0 && jobs.every((job) => explicitIndex(job.index) !== null);
+  const seen = new Set<number>();
+  const pending: number[] = [];
+  jobs.forEach((job, position) => {
+    const value = explicit ? (explicitIndex(job.index) as number) : position + 1;
+    if (seen.has(value) || !isPendingJob(job)) return;
+    seen.add(value);
+    pending.push(value);
   });
+  return pending.sort((a, b) => a - b);
 }
 
 /** A deny-like choice never needs an include list; everything else does. */
@@ -25,11 +56,9 @@ export function isAllowChoice(value: string): boolean {
   return !/(deny|reject|cancel|^no\b)/.test(choice);
 }
 
-export function needsJobSelection(
-  jobs: Array<Record<string, unknown>> | undefined,
-  choiceValue: string,
-): boolean {
-  return (jobs?.length || 0) > 1 && isAllowChoice(choiceValue);
+/** Any card with jobs needs an include on an allow, even a one-job card. */
+export function needsJobSelection(jobs: Job[] | undefined, choiceValue: string): boolean {
+  return (jobs?.length || 0) >= 1 && isAllowChoice(choiceValue);
 }
 
 export function toggleIncluded(included: number[], value: number): number[] {
