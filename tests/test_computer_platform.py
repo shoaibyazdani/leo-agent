@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import asyncio
 import sys
-
 from types import SimpleNamespace
 
 import pytest
@@ -356,7 +355,9 @@ async def test_a_dry_run_on_a_live_session_posts_nothing():
     )
     # A live session without an interrupt monitor (injected: no real event tap
     # in tests) and without capture.
-    session = DesktopSession(backends, live=True, capture=False, interrupt=False).start()
+    session = DesktopSession(
+        backends, live=True, capture=False, interrupt=False
+    ).start()
     try:
         result = await session.execute(cmd("click 10 10"), dry_run=True)
         assert result.ok
@@ -503,7 +504,11 @@ async def test_a_dry_frame_session_captures_a_real_image():
 def _capture_threads() -> list:
     import threading
 
-    return [t for t in threading.enumerate() if t.name == "leo-computer-capture" and t.is_alive()]
+    return [
+        t
+        for t in threading.enumerate()
+        if t.name == "leo-computer-capture" and t.is_alive()
+    ]
 
 
 def test_a_failed_monitor_start_leaves_no_capture_thread(monkeypatch):
@@ -525,8 +530,11 @@ def test_a_failed_monitor_start_leaves_no_capture_thread(monkeypatch):
 
     monkeypatch.setattr(session_module, "UserInputMonitor", SlowBroken)
     backends = PlatformBackends(
-        display=DISPLAY, input=RecordingLiveBackend(), front=None,
-        capture=FakeCapture(), killswitch=KillSwitch(),
+        display=DISPLAY,
+        input=RecordingLiveBackend(),
+        front=None,
+        capture=FakeCapture(),
+        killswitch=KillSwitch(),
     )
     with pytest.raises(RuntimeError, match="input monitor unavailable"):
         DesktopSession(backends, live=True, capture=True).start()
@@ -557,7 +565,6 @@ def test_stop_before_the_monitor_publishes_its_tap(monkeypatch):
 def test_a_stop_after_the_windows_hooks_install_unhooks(monkeypatch):
     """stop_hook racing run_hook between the first check and publishing the id
     must end with no hooks installed and no thread id."""
-    import ctypes as _ctypes
 
     from leo.integrations.desktop import interrupt_win
 
@@ -593,7 +600,7 @@ def test_a_stop_after_the_windows_hooks_install_unhooks(monkeypatch):
 
     user32, kernel32 = FakeUser32(), FakeKernel()
     monkeypatch.setattr(interrupt_win, "_api", lambda: (user32, kernel32))
-    monkeypatch.setattr(interrupt_win, "_hookproc_type", lambda: (lambda fn: fn))
+    monkeypatch.setattr(interrupt_win, "_hookproc_type", lambda: lambda fn: fn)
     # WINFUNCTYPE is Windows-only; the structures are not needed here.
     for name in ("KBDLLHOOKSTRUCT", "MSLLHOOKSTRUCT"):
         monkeypatch.setattr(
@@ -627,7 +634,6 @@ def test_a_stop_after_the_windows_hooks_install_unhooks(monkeypatch):
     interrupt_win.run_hook(monitor)
     assert user32.unhooked == [1234, 1234]
     assert monitor._hook_thread_id is None
-
 
 
 def test_the_refresh_and_reaper_arm_happen_under_the_sessions_lock(monkeypatch):
@@ -668,12 +674,17 @@ async def test_a_stop_mid_execute_halts_the_remaining_events():
     import threading
 
     backends = PlatformBackends(
-        display=DISPLAY, input=RecordingLiveBackend(), front=None,
-        capture=FakeCapture(), killswitch=KillSwitch(),
+        display=DISPLAY,
+        input=RecordingLiveBackend(),
+        front=None,
+        capture=FakeCapture(),
+        killswitch=KillSwitch(),
     )
     session = DesktopSession(backends, live=False, capture=False).start()
     try:
-        task = asyncio.create_task(session.execute(cmd("drag 0 0 100 100"), dry_run=True))
+        task = asyncio.create_task(
+            session.execute(cmd("drag 0 0 100 100"), dry_run=True)
+        )
         # Stop from another thread while the drag's sleeps are in flight.
         await asyncio.sleep(0)
         threading.Thread(target=session.stop).start()
@@ -693,8 +704,11 @@ async def test_no_event_posts_once_the_session_is_stopped():
     """The last check before a post is inside the lock: a stopped session
     posts nothing, not even a single-event `hold`."""
     backends = PlatformBackends(
-        display=DISPLAY, input=RecordingLiveBackend(), front=None,
-        capture=FakeCapture(), killswitch=KillSwitch(),
+        display=DISPLAY,
+        input=RecordingLiveBackend(),
+        front=None,
+        capture=FakeCapture(),
+        killswitch=KillSwitch(),
     )
     session = DesktopSession(backends, live=False, capture=False).start()
     session.stop()
@@ -703,3 +717,105 @@ async def test_no_event_posts_once_the_session_is_stopped():
     result = await session.execute(cmd("hold cmd"), dry_run=True)
     assert len(backends.input.posted) == before
     assert result.ok is False and "kill switch" in result.detail
+
+
+# -- the macOS screencapture path -------------------------------------------
+
+
+def _fake_png(path):
+    from PIL import Image
+
+    Image.new("RGB", (64, 40), (1, 2, 3)).save(path, "PNG")
+
+
+def test_screencapture_uses_a_fixed_argv_and_the_display_rect(monkeypatch):
+    from leo.integrations.desktop.capture_backends import MSSBackend
+
+    calls = []
+
+    class Done:
+        returncode = 0
+        stderr = b""
+
+    def fake_run(argv, **kw):
+        calls.append((argv, kw))
+        _fake_png(argv[-1])
+        return Done()
+
+    monkeypatch.setattr("subprocess.run", fake_run)
+    img = MSSBackend._grab_screencapture(DISPLAY, 1280)
+    assert img.size == (64, 40)
+    argv, kw = calls[0]
+    assert argv[0] == "/usr/sbin/screencapture"
+    assert argv[1:4] == ["-x", "-R", "0,0,1280,800"]
+    assert kw["timeout"] == 15 and kw.get("check") is False
+
+
+def test_screencapture_failures_are_capture_errors(monkeypatch):
+    import subprocess
+
+    from leo.integrations.desktop.capture_backends import CaptureError, MSSBackend
+
+    class Bad:
+        returncode = 1
+        stderr = b"could not create image"
+
+    monkeypatch.setattr("subprocess.run", lambda argv, **kw: Bad())
+    with pytest.raises(CaptureError, match="screencapture failed"):
+        MSSBackend._grab_screencapture(DISPLAY, 1280)
+
+    def timeout(argv, **kw):
+        raise subprocess.TimeoutExpired(argv, 15)
+
+    monkeypatch.setattr("subprocess.run", timeout)
+    with pytest.raises(CaptureError, match="timed out"):
+        MSSBackend._grab_screencapture(DISPLAY, 1280)
+
+    def missing(argv, **kw):
+        raise FileNotFoundError("no tool")
+
+    monkeypatch.setattr("subprocess.run", missing)
+    with pytest.raises(CaptureError, match="could not run"):
+        MSSBackend._grab_screencapture(DISPLAY, 1280)
+
+
+def test_screencapture_refuses_a_missing_tool(monkeypatch):
+    from pathlib import Path
+
+    from leo.integrations.desktop.capture_backends import CaptureError, MSSBackend
+
+    real_exists = Path.exists
+    monkeypatch.setattr(
+        Path,
+        "exists",
+        lambda self: (
+            False if str(self) == "/usr/sbin/screencapture" else real_exists(self)
+        ),
+    )
+    with pytest.raises(CaptureError, match="tool missing"):
+        MSSBackend._grab_screencapture(DISPLAY, 1280)
+
+
+def test_the_capture_thread_counts_every_attempt(monkeypatch):
+    from leo.integrations.desktop.capturer import Capturer
+
+    class Failing:
+        def __init__(self):
+            self.calls = 0
+
+        def grab(self, display, max_edge):
+            self.calls += 1
+            raise RuntimeError("grab failed")
+
+    cap = Capturer(Failing(), DISPLAY, SimpleNamespace(now=lambda: 0.0), fps=50)
+    cap.start()
+    import time
+
+    for _ in range(50):
+        time.sleep(0.01)
+        if cap.stats.get("attempts", 0) >= 2:
+            break
+    cap.stop()
+    assert cap.stats["attempts"] >= 2
+    assert cap.stats["errors"] >= 2
+    assert cap.last_error == "grab failed"

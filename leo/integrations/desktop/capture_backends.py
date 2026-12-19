@@ -175,21 +175,30 @@ class MSSBackend:
 
         from PIL import Image
 
-        tool = "/usr/sbin/screencapture"
-        if not Path(tool).exists():
-            tool = "screencapture"
+        # The fixed system path only: a PATH lookup would be a weaker
+        # guarantee than the one this backend claims.
+        tool = Path("/usr/sbin/screencapture")
+        if not tool.exists():
+            raise CaptureError(f"screen capture tool missing: {tool}")
         rect = (
             f"{int(display.x)},{int(display.y)},"
             f"{max(1, int(display.width_pt))},{max(1, int(display.height_pt))}"
         )
         with tempfile.TemporaryDirectory(prefix="leo-shot-") as tmp:
             path = Path(tmp) / "grab.png"
-            done = subprocess.run(
-                [tool, "-x", "-R", rect, str(path)],
-                capture_output=True,
-                timeout=15,
-                check=False,
-            )
+            try:
+                done = subprocess.run(
+                    [str(tool), "-x", "-R", rect, str(path)],
+                    capture_output=True,
+                    timeout=15,
+                    check=False,
+                )
+            except subprocess.TimeoutExpired as exc:
+                raise CaptureError(
+                    "screencapture timed out after 15 s; no frame captured"
+                ) from exc
+            except OSError as exc:
+                raise CaptureError(f"screencapture could not run: {exc}") from exc
             if done.returncode != 0 or not path.exists():
                 raise CaptureError(
                     f"screencapture failed ({done.returncode}): "

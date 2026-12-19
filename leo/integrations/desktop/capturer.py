@@ -105,9 +105,11 @@ class Capturer:
                 ):
                     self.on_capture_lost()
                     break
-            # Count the attempt whatever its outcome: a loop that only
-            # increments on a successful grab looks dead when it is failing.
-            self.stats["attempts"] = self.stats.get("attempts", 0) + 1
+            finally:
+                # Count the attempt whatever its outcome (including the one
+                # that gives up): a loop that only increments on a successful
+                # grab looks dead when it is failing.
+                self.stats["attempts"] = self.stats.get("attempts", 0) + 1
             elapsed = time.monotonic() - start
             self._stop.wait(max(0.0, period - elapsed))
 
