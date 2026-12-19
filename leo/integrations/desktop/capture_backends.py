@@ -143,6 +143,8 @@ class MSSBackend:
     def grab(self, display: DisplayGeometry, max_edge: int):
         from PIL import Image
 
+        if sys.platform == "darwin":
+            return self._grab_screencapture(display, max_edge)
         region = {
             "left": int(display.x),
             "top": int(display.y),
@@ -157,6 +159,44 @@ class MSSBackend:
         if pixels is None:
             pixels = shot.bgra
         img = Image.frombytes("RGB", shot.size, pixels, "raw", "BGRX")
+        return downscale(img, max_edge)
+
+    @staticmethod
+    def _grab_screencapture(display: DisplayGeometry, max_edge: int):
+        """Grab one display with /usr/sbin/screencapture on macOS.
+
+        The in-process Quartz API (CGWindowListCreateImage) blocks about 30
+        seconds per grab on an Intel Mac running macOS 26, while the system
+        tool answers in about 0.3 s. Fixed argv, no shell, bounded time.
+        """
+        import subprocess
+        import tempfile
+        from pathlib import Path
+
+        from PIL import Image
+
+        tool = "/usr/sbin/screencapture"
+        if not Path(tool).exists():
+            tool = "screencapture"
+        rect = (
+            f"{int(display.x)},{int(display.y)},"
+            f"{max(1, int(display.width_pt))},{max(1, int(display.height_pt))}"
+        )
+        with tempfile.TemporaryDirectory(prefix="leo-shot-") as tmp:
+            path = Path(tmp) / "grab.png"
+            done = subprocess.run(
+                [tool, "-x", "-R", rect, str(path)],
+                capture_output=True,
+                timeout=15,
+                check=False,
+            )
+            if done.returncode != 0 or not path.exists():
+                raise CaptureError(
+                    f"screencapture failed ({done.returncode}): "
+                    f"{done.stderr.decode('utf-8', 'replace').strip()[:200]}"
+                )
+            with Image.open(path) as raw:
+                img = raw.convert("RGB")
         return downscale(img, max_edge)
 
 
