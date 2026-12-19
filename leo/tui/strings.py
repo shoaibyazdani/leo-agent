@@ -361,19 +361,53 @@ STRINGS: dict[str, str] = {
         "  /voice [on|off|tts|status]           toggle spoken replies (text-to-speech)\n"
         "  /quit or /exit     leave the chat\n"
     ),
+    # -- Ink frontend (T8) ------------------------------------------------
+    # The full-screen client asks the protocol for these keys; the Python
+    # catalog stays the single source of prose for both terminal surfaces.
+    "ink.approval.title": "approval · {title}",
+    "ink.approval.hint.command": "[y] approve  [n] deny  [esc] later",
+    "ink.approval.hint.card": "number selects · enter confirms · esc defers",
+    "ink.approval.jobs.hint": (
+        "jobs to keep · space toggle · a pending · n none · enter approve · esc back"
+    ),
+    "ink.approval.jobs.selected": "selected {selected} / {total}",
+    "ink.approval.jobs.fixed": " · fixed",
+    "ink.approval.jobs.none": "select at least one job",
+    "ink.composer.placeholder": "ask LEO · / for commands · ! for shell",
+    "ink.status.ready": "ready",
+    "ink.status.hint": "^Y fold · ^T tools · ^C exit",
+    "ink.status.press_again": "press Ctrl+C again to exit",
+    "ink.status.new_conversation": "new conversation",
+    "ink.status.resumed": "resumed {id}",
+    "ink.status.cancelling": "cancelling…",
+    "ink.error.prefix": "error: {message}",
+    "ink.error.stream": "stream disconnected: {error}",
+    "ink.resume.none": "no recent conversations",
+    "ink.resume.unknown": "no session {index}",
+    "ink.tool.running": "⚙ {name} …",
+    "ink.tool.done": "{mark} {name}",
 }
 
 
 class Strings:
-    """A catalog lookup with safe formatting."""
+    """A catalog lookup with safe formatting and an English fallback."""
 
-    def __init__(self, catalog: Mapping[str, str] | None = None, language: str = "en") -> None:
-        self.catalog = dict(STRINGS if catalog is None else catalog)
+    def __init__(
+        self,
+        catalog: Mapping[str, str] | None = None,
+        language: str = "en",
+        fallback: Mapping[str, str] | None = None,
+    ) -> None:
+        self.fallback = dict(STRINGS if fallback is None else fallback)
+        self.catalog = dict(self.fallback if catalog is None else catalog)
         self.language = language
 
     def get(self, key: str, default: str | None = None) -> str:
         if key in self.catalog:
             return self.catalog[key]
+        # A partial translation must never surface a raw key.
+        if key in self.fallback:
+            return self.fallback[key]
         return key if default is None else default
 
     def __call__(self, key: str, /, **values: Any) -> str:
@@ -383,6 +417,40 @@ class Strings:
         except (KeyError, IndexError, ValueError):
             # Never let a catalog typo take down a turn: show the raw template.
             return template
+
+
+#: The fallback every catalog is merged over.
+LANGUAGE_FALLBACK = "en"
+
+#: Shipped catalogs. A language only needs the keys it translates; the rest
+#: resolve from English, so a partial catalog is safe by construction.
+CATALOGS: dict[str, Mapping[str, str]] = {LANGUAGE_FALLBACK: STRINGS}
+
+
+def normalize_language(language: str | None) -> str:
+    """``en-US`` / ``EN_us`` -> a shipped short code, else the fallback."""
+    raw = str(language or "").strip().lower().replace("_", "-")
+    short = raw.split("-", 1)[0]
+    return short if short in CATALOGS else LANGUAGE_FALLBACK
+
+
+def available_languages() -> list[str]:
+    return sorted(CATALOGS)
+
+
+def catalog_for(language: str | None) -> tuple[str, dict[str, str]]:
+    """Return ``(resolved_language, merged_catalog)`` for a request."""
+    resolved = normalize_language(language)
+    merged = dict(STRINGS)
+    if resolved != LANGUAGE_FALLBACK:
+        merged.update(
+            {
+                key: value
+                for key, value in CATALOGS[resolved].items()
+                if key in STRINGS
+            }
+        )
+    return resolved, merged
 
 
 DEFAULT = Strings()

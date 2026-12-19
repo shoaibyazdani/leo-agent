@@ -39,6 +39,12 @@ const configs = [
     entryPoints: ["src/transcript.ts"],
     outfile: "dist/transcript.mjs",
   },
+  {
+    // Catalog lookup is pure formatting, tested without Ink.
+    ...base,
+    entryPoints: ["src/i18n.ts"],
+    outfile: "dist/i18n.mjs",
+  },
 ];
 
 if (watch) {

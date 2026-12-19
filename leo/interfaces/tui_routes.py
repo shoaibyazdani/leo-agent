@@ -258,9 +258,12 @@ async def connect(request: Request) -> dict[str, Any]:
     sessions = await _sessions()
     approvals = await _approvals(app)
     principal = str(getattr(request.state, "principal", "local") or "local")
+    from ..tui.strings import available_languages, catalog_for
     from ..tui.theme import theme_for
 
     theme = theme_for(getattr(app, "settings", None))
+    display = getattr(getattr(app, "settings", None), "display", None)
+    language, string_catalog = catalog_for(getattr(display, "language", "en"))
     hello = {
         "protocol": TUI_PROTOCOL_VERSION,
         "connection_id": connection.id,
@@ -276,6 +279,16 @@ async def connect(request: Request) -> dict[str, Any]:
             "name": theme.name,
             "dark": theme.skin.dark,
             "styles": dict(theme.skin.styles),
+        },
+        "i18n": {
+            "language": language,
+            "fallback": "en",
+            "languages": available_languages(),
+            "strings": {
+                key: value
+                for key, value in string_catalog.items()
+                if key.startswith("ink.")
+            },
         },
     }
     connection.publish(TuiEventOp.HELLO.value, hello)

@@ -1203,6 +1203,8 @@ class DisplayConfig(BaseModel):
     seed_primary: str = Field(default="", pattern=r"^$|^#[0-9a-fA-F]{6}$")
     seed_background: str = Field(default="", pattern=r"^$|^#[0-9a-fA-F]{6}$")
     seed_mode: Literal["auto", "dark", "light"] = "auto"
+    #: UI language for both terminal surfaces. Unknown codes fall back to en.
+    language: str = "en"
     #: Show ``HH:MM`` in the answer-box header and timed thinking summaries.
     timestamps: bool = True
     #: off | top | bottom — where the persistent status bar is painted.
