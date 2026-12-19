@@ -360,8 +360,8 @@ function ReasoningPanel({ text, state }: { text: string; state: string }) {
 function ToolRow({ entry }: { entry: Extract<Entry, { kind: 'tool' }> }) {
   const tone = entry.state === 'done' ? 'success' : entry.state === 'blocked' ? 'warning' : entry.state === 'failed' ? 'danger' : 'info';
   return (
-    <details className="cv-tool" data-tool-call-id={entry.toolCallId} data-state={entry.state} open={entry.open}>
-      <summary className="cv-tool__summary">
+    <details className="cv-tool" data-tool-call-id={entry.toolCallId} data-state={entry.state}>
+      <summary className="cv-tool__summary" title={entry.name + " · " + entry.state}>
         <IconSpan name="tools" />
         <span className="cv-tool__name">{entry.name}</span>
         {entry.risk && <span className={`badge ${badgeModifier(statusTone(entry.risk))}`}>{entry.risk}</span>}
@@ -596,6 +596,28 @@ export default function ChatView() {
     conversationIdRef.current = activeId;
   }, [activeId]);
 
+  type Pending = { id: string; action: string; reason: string; resource?: string; risk: string; conversation_id?: string; metadata?: string | Record<string,string> };
+  const [pending, setPending] = useState<Pending[]>([]);
+  useEffect(() => {
+    let closed = false;
+    let timer: ReturnType<typeof setTimeout>;
+    async function refresh() {
+      try {
+        const response = await get<{ approvals: Pending[] }>('/approvals');
+        if (!closed) setPending(response.approvals.filter(row => {
+          let meta = row.metadata;
+          try { if (typeof meta === 'string') meta = JSON.parse(meta); } catch { meta = undefined; }
+          const m = typeof meta === 'object' ? meta : {};
+          return !!activeId && (row.conversation_id || m.origin_conversation_id || m.conversation_id || m.task_id?.replace(/^task:/, '')) === activeId;
+        }));
+      } catch { /* Retry transient failures while the chat is open. */ }
+      if (!closed) timer = setTimeout(refresh, 3000);
+    }
+    setPending([]);
+    if (activeId) void refresh();
+    return () => { closed = true; clearTimeout(timer); };
+  }, [activeId]);
+
   const key = () => nextKey.current++;
 
   // ---- entry-list helpers -------------------------------------------------
@@ -619,7 +641,7 @@ export default function ChatView() {
   // After every thread change, follow the bottom while the operator is there.
   useLayoutEffect(() => {
     scrollToBottom();
-  }, [entries, scrollToBottom]);
+  }, [entries, pending.length, scrollToBottom]);
 
   function onThreadScroll() {
     const node = threadRef.current;
@@ -964,6 +986,11 @@ export default function ChatView() {
   }
 
   function applyEvent(event: Record<string, any>) {
+    if (event.conversation_id && !conversationIdRef.current) {
+      conversationIdRef.current = String(event.conversation_id);
+      setActiveId(String(event.conversation_id));
+      scheduleConversationSave(String(event.conversation_id));
+    }
     const type = String(event?.type || '');
     if (!type) return;
     const runId = String(event?.run_id ?? '');
@@ -1013,7 +1040,7 @@ export default function ChatView() {
           kind: 'approval',
           approvalId: String(event?.approval_id || ''),
           name: String(event?.name || ''),
-          reason: String(event?.reason || ''),
+          reason: [event.risk, event.reason].filter(Boolean).join(' · '),
         });
         break;
       case 'message.finished':
@@ -1396,8 +1423,12 @@ export default function ChatView() {
               </button>
             </div>
           ) : (
-            entries.map((entry) => <ThreadEntry key={entry.key} entry={entry} onRetry={retryLastTurn} />)
+            entries.map((entry) => {
+              const row = entry.kind === 'approval' && pending.find(item => item.id === entry.approvalId);
+              return <ThreadEntry key={entry.key} entry={row && entry.kind === 'approval' ? { ...entry, name: row.action, reason: [row.risk, row.reason, row.resource].filter(Boolean).join(' · ') } : entry} onRetry={retryLastTurn} />;
+            })
           )}
+        {pending.filter(row => !entries.some(e => e.kind === "approval" && e.approvalId === row.id)).map(row => <ApprovalCard key={row.id} approvalId={row.id} name={row.action} reason={[row.risk, row.reason, row.resource].filter(Boolean).join(" · ")} />)}
         </div>
 
         {runStatus && (

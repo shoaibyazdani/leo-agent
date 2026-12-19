@@ -484,6 +484,7 @@
     // aria-expanded/aria-label keep the collapsed state legible to screen readers.
     const head = document.createElement('button');
     head.type = 'button';
+    head.title = toolName;
     head.className = 'chat-tool__head chat-tool__toggle';
     const nameEl = document.createElement('span');
     nameEl.className = 'chat-tool__name';
@@ -713,11 +714,11 @@
         continue;
       }
       let meta = {};
-      try { meta = JSON.parse(record.metadata || '{}') || {}; } catch { meta = {}; }
-      const owner = meta.origin_conversation_id || meta.conversation_id;
+      try { meta = typeof record.metadata === 'string' ? JSON.parse(record.metadata) : record.metadata || {}; } catch { meta = {}; }
+      const owner = record.conversation_id || meta.origin_conversation_id || meta.conversation_id;
       const linked = tools.has(id) || state.approvalCalls.has(id);
       if (!conversation || (owner ? String(owner) !== String(conversation)
-        : !linked && String(meta.task_id || '') !== String(conversation))) continue;
+        : !linked && String(meta.task_id || '').replace(/^task:/, '') !== String(conversation))) continue;
       const card = approvalNode({
         approval_id: id,
         name: record.action,
@@ -2188,6 +2189,7 @@
       else { renderEmpty(); await syncPendingApprovals(); }
     });
     setInterval(refreshSessions, SESSION_REFRESH_MS);
+    setInterval(() => { if (state.running && !document.hidden) void syncPendingApprovals(); }, 3000);
     connectEventStream();
     autosize();
     $('message').focus();

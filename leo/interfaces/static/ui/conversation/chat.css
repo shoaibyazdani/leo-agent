@@ -369,3 +369,6 @@
   .chat-tool--running .chat-tool__head, .md-caret { animation: none; }
   .chat-reasoning[open] .chat-reasoning__icon { transform: none; }
 }
+
+.chat-tool .chat-tool__toggle { min-height: 22px; padding: 2px 6px; font-size: 12px; }
+.chat-tool__toggle[aria-expanded="false"] .chat-tool__excerpt { display: none; }
