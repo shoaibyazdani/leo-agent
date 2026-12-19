@@ -44,8 +44,10 @@ function isTrailKind(kind: RowKind): kind is TrailKind {
 /**
  * Collapse each run of adjacent same-kind rows into one trail.
  *
- * A single row is not a trail: it renders exactly as before, so a one-shot
- * tool call never hides behind a disclosure. A run is broken only by a row of
+ * Thinking is special: a finished single thinking row is still a trail (the
+ * live flow streams a whole block into one row), while a live row stays plain
+ * so the operator sees it arrive. Tool rows keep the singleton passthrough --
+ * one call already renders as one row. A run is broken only by a row of
  * another kind, which keeps the transcript's real order.
  */
 export function buildTrails(rows: Row[], state: TrailState): DisplayRow[] {
@@ -61,7 +63,9 @@ export function buildTrails(rows: Row[], state: TrailState): DisplayRow[] {
     let end = position;
     while (end < rows.length && rows[end].kind === row.kind) end += 1;
     const group = rows.slice(position, end);
-    if (group.length === 1) {
+    const foldableThinking =
+      row.kind === "thinking" && Boolean(group[0].done);
+    if (group.length === 1 && !foldableThinking) {
       out.push({ type: "row", row: group[0] });
     } else {
       out.push({
@@ -76,6 +80,44 @@ export function buildTrails(rows: Row[], state: TrailState): DisplayRow[] {
     position = end;
   }
   return out;
+}
+
+/** Rendered lines for one entry (a row is one line; a trail has a header). */
+export function displayHeight(entry: DisplayRow): number {
+  if (entry.type === "row") return 1;
+  return 1 + (entry.collapsed ? 0 : entry.rows.length);
+}
+
+/**
+ * Tail the display by rendered lines, not entries.
+ *
+ * An expanded trail is many lines but one entry. Tailing entries alone lets a
+ * long expanded tool run overflow the transcript box and clip the newest rows
+ * after it. When an expanded trail cannot fit in the remaining budget, keep
+ * its header and only its newest rows: the tail is what must stay visible.
+ */
+export function tailDisplay(entries: DisplayRow[], limit: number): DisplayRow[] {
+  if (limit <= 0) return [];
+  const kept: DisplayRow[] = [];
+  let used = 0;
+  for (let index = entries.length - 1; index >= 0; index -= 1) {
+    const entry = entries[index];
+    const height = displayHeight(entry);
+    if (used + height <= limit) {
+      kept.push(entry);
+      used += height;
+      continue;
+    }
+    if (entry.type === "trail" && !entry.collapsed) {
+      const room = limit - used - 1;
+      if (room > 0) {
+        kept.push({ ...entry, rows: entry.rows.slice(-room) });
+        used = limit;
+      }
+    }
+    break;
+  }
+  return kept.reverse();
 }
 
 export function toggleTrails(state: TrailState, kind: TrailKind): TrailState {
