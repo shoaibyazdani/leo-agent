@@ -464,7 +464,7 @@ async def test_update_check_is_not_gated_by_the_confirmation(tmp_path, monkeypat
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "command",
-    ["/update check yes", "/update status apply", "/update channel apply"],
+    ["/update check yes", "/update status apply", "/update channel apply", "/update history apply"],
 )
 async def test_update_confirmation_catches_an_apply_token_after_a_read_only_verb(
     tmp_path, monkeypatch, command
@@ -486,6 +486,29 @@ async def test_update_confirmation_catches_an_apply_token_after_a_read_only_verb
     assert calls == []
     driver.send(Key(name="esc"))
     await _until(lambda: tui._panel is None)
+    await _run(tui, driver, task)
+
+
+@pytest.mark.asyncio
+async def test_update_confirmation_cancel_by_number_never_runs_the_command(tmp_path, monkeypatch) -> None:
+    # Issue #372: the card is the only gate before an install. Choosing Cancel
+    # (number 2) must close it without dispatching /update.
+    app = _FakeApp(_settings(tmp_path))
+    tui, terminal, driver = _tui(tmp_path, app)
+    calls: list[tuple[str, list[str]]] = []
+
+    async def fake_run(name: str, args: list[str]) -> None:
+        calls.append((name, list(args)))
+
+    monkeypatch.setattr(tui, "_run_command_captured", fake_run)
+    task = asyncio.create_task(tui.run())
+    await _until(lambda: tui._keys is not None)
+    driver.send(*_text("/update apply"), Key(name="enter"))
+    await _until(lambda: tui._panel is not None)
+    driver.send(*_text("2"))  # Cancel
+    await _until(lambda: tui._panel is None)
+    assert calls == []
+    assert "update cancelled" in terminal.output()
     await _run(tui, driver, task)
 
 

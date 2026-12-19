@@ -1,0 +1,106 @@
+name: Desktop upgrade QA
+
+# Upgrade, reinstall and rollback QA for the desktop installers. It installs an
+# older "Desktop release" artifact set, seeds a conversation marker, then
+# installs the newer build over it, reinstalls the newer build and rolls back
+# to the older one - asserting the backend is healthy and the seeded data
+# survives every step.
+#
+# Both artifact sets come from pinned "Desktop release" runs so the check runs
+# against the exact private CI artifacts, not a rebuilt copy:
+#   old (comparison): 50456487162 -> 7db063318260fa4229aec59c3d1c24cc16c74864
+#   new (candidate):  50459316945 -> a80022191c1d9318d4f71a24a0fb7716d7698017
+# workflow_dispatch can override the run ids; on pull_request it uses the
+# pinned defaults below.
+
+on:
+  pull_request:
+    paths: &paths
+      - "scripts/desktop-release/**"
+      - ".github/workflows/desktop-upgrade-qa.yml"
+  workflow_dispatch:
+    inputs:
+      old_run_id:
+        description: "Desktop release run id for the old/comparison build"
+        required: false
+        default: "50456487162"
+      new_run_id:
+        description: "Desktop release run id for the new/candidate build"
+        required: false
+        default: "50459316945"
+
+permissions:
+  contents: read
+  actions: read  # download the private installer artifacts from the pinned runs
+
+concurrency:
+  group: desktop-upgrade-qa-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  OLD_RUN_ID: ${{ inputs.old_run_id || '50456487162' }}
+  NEW_RUN_ID: ${{ inputs.new_run_id || '50459316945' }}
+
+jobs:
+  upgrade-qa:
+    name: ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: windows-x64
+            platform: win
+            arch: x64
+            artifact: leo-desktop-windows-x64
+          - os: macos-15
+            target: macos-arm64
+            platform: mac
+            arch: arm64
+            artifact: leo-desktop-macos-arm64
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Download old and new installer artifacts
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          echo "old run $OLD_RUN_ID, new run $NEW_RUN_ID"
+          gh run download "$OLD_RUN_ID" --repo "$GITHUB_REPOSITORY" --name "${{ matrix.artifact }}" --dir old
+          gh run download "$NEW_RUN_ID" --repo "$GITHUB_REPOSITORY" --name "${{ matrix.artifact }}" --dir new
+          find old new -type f \( -name '*.dmg' -o -name '*-setup.exe' \) -print
+
+      - name: Upgrade, reinstall and rollback QA
+        shell: bash
+        run: |
+          set -euo pipefail
+          old=$(find old -type f \( -name '*.dmg' -o -name '*-setup.exe' \) | head -1)
+          new=$(find new -type f \( -name '*.dmg' -o -name '*-setup.exe' \) | head -1)
+          echo "old artifact: $old"
+          echo "new artifact: $new"
+          mkdir -p qa-reports
+          python scripts/desktop-release/qa_upgrade.py \
+            --old-artifact "$old" \
+            --new-artifact "$new" \
+            --platform ${{ matrix.platform }} \
+            --arch ${{ matrix.arch }} \
+            --work-dir "$RUNNER_TEMP/qa-upgrade-work" \
+            --json-out "qa-reports/upgrade-${{ matrix.target }}.json" \
+            --md-out "qa-reports/upgrade-${{ matrix.target }}.md"
+
+      - name: Upload QA evidence
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: desktop-upgrade-qa-${{ matrix.target }}
+          path: qa-reports
+          if-no-files-found: warn
+          retention-days: 14
