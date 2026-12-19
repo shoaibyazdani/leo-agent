@@ -25,6 +25,7 @@ export interface TrailState {
 
 export type DisplayRow =
   | { type: "row"; row: Row }
+  | { type: "separator"; id: string }
   | {
       type: "trail";
       id: string;
@@ -82,10 +83,30 @@ export function buildTrails(rows: Row[], state: TrailState): DisplayRow[] {
   return out;
 }
 
-/** Rendered lines for one entry (a row is one line; a trail has a header). */
+/** Rendered lines for one entry (a row or separator is one line). */
 export function displayHeight(entry: DisplayRow): number {
-  if (entry.type === "row") return 1;
+  if (entry.type === "row" || entry.type === "separator") return 1;
   return 1 + (entry.collapsed ? 0 : entry.rows.length);
+}
+
+/**
+ * Insert a separator before every user turn after the first.
+ *
+ * Making it a display entry (rather than a line drawn during rendering) means
+ * the tail budget counts it: the transcript box can no longer clip the newest
+ * rows to make room for rules it did not budget.
+ */
+export function withTurnSeparators(entries: DisplayRow[]): DisplayRow[] {
+  const out: DisplayRow[] = [];
+  let seenUser = false;
+  for (const entry of entries) {
+    if (entry.type === "row" && entry.row.kind === "user") {
+      if (seenUser) out.push({ type: "separator", id: `sep-${entry.row.id}` });
+      seenUser = true;
+    }
+    out.push(entry);
+  }
+  return out;
 }
 
 /**

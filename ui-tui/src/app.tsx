@@ -62,6 +62,7 @@ import {
   tailDisplay,
   toggleTrails,
   trailSummary,
+  withTurnSeparators,
   type Row,
   type RowKind,
   type TrailState,
@@ -1394,6 +1395,7 @@ export function App({
     return [all[0]];
   }, [busyText, model, shortId, status, tr, width]);
 
+  const lastPrompt = lastUserPrompt(rows);
   const reserved =
     8 +
     (completions.length ? Math.min(8, completions.length) : 0) +
@@ -1401,7 +1403,8 @@ export function App({
     (sessionPicker ? 12 : 0) +
     (modelPicker ? 12 : 0) +
     (skillsHub ? 12 : 0) +
-    (pluginsHub ? 12 : 0);
+    (pluginsHub ? 12 : 0) +
+    (busy && lastPrompt ? 1 : 0);
   const sessionWindow = sessionPicker
     ? windowAround(
         sessions,
@@ -1409,14 +1412,13 @@ export function App({
         Math.min(8, Math.max(3, size.rows - 16)),
       )
     : { rows: [] as SessionRow[], offset: 0 };
-  const displayRows = buildTrails(rows, trails);
+  const displayRows = withTurnSeparators(buildTrails(rows, trails));
   const visibleRows = tailDisplay(displayRows, Math.max(3, size.rows - reserved));
   const selectedPlugin = pluginsHub
     ? pluginWindow.rows.find(
         (_row, offset) => pluginWindow.offset + offset === pluginsHub.index,
       )
     : undefined;
-  const lastPrompt = lastUserPrompt(rows);
 
   return (
     <Box flexDirection="column" height={size.rows} width={size.columns}>
@@ -1431,7 +1433,7 @@ export function App({
       <Text color={palette.muted}>{"─".repeat(Math.max(0, width))}</Text>
 
       <Box flexDirection="column" flexGrow={1} overflow="hidden">
-        {visibleRows.map((entry, position) =>
+        {visibleRows.map((entry) =>
           entry.type === "trail" ? (
             <React.Fragment key={`trail-${entry.id}`}>
               <Text
@@ -1453,18 +1455,17 @@ export function App({
                     </Text>
                   ))}
             </React.Fragment>
+          ) : entry.type === "separator" ? (
+            <Text key={entry.id} color={palette.muted}>
+              {"─".repeat(Math.max(0, width))}
+            </Text>
           ) : (
-            <React.Fragment key={entry.row.id}>
-              {entry.row.kind === "user" && position > 0 ? (
-                <Text color={palette.muted}>{"─".repeat(Math.max(0, width))}</Text>
-              ) : null}
-              <Text color={rowColor(entry.row.kind, palette)} wrap="wrap">
-                {rowPrefix(entry.row.kind)}
-                {entry.row.kind === "assistant"
-                  ? markdownSpans(entry.row.text, palette, !entry.row.done, width)
-                  : entry.row.text}
-              </Text>
-            </React.Fragment>
+            <Text key={entry.row.id} color={rowColor(entry.row.kind, palette)} wrap="wrap">
+              {rowPrefix(entry.row.kind)}
+              {entry.row.kind === "assistant"
+                ? markdownSpans(entry.row.text, palette, !entry.row.done, width)
+                : entry.row.text}
+            </Text>
           ),
         )}
       </Box>
@@ -1738,9 +1739,9 @@ export function App({
       ) : null}
 
       <Text color={palette.muted}>{"─".repeat(Math.max(0, width))}</Text>
-      {lastPrompt ? (
+      {busy && lastPrompt && width > 8 ? (
         <Text color={palette.muted}>
-          ↳ {oneLine(lastPrompt, Math.max(10, width - 4))}
+          ↳ {oneLine(lastPrompt, width - 4)}
         </Text>
       ) : null}
       <Box>

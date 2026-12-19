@@ -4,10 +4,12 @@ import assert from "node:assert/strict";
 import {
   DEFAULT_TRAILS,
   buildTrails,
+  displayHeight,
   lastUserPrompt,
   tailDisplay,
   toggleTrails,
   trailSummary,
+  withTurnSeparators,
 } from "../dist/transcript.mjs";
 
 const row = (id, kind, text = id) => ({ id, kind, text });
@@ -132,6 +134,25 @@ test("lastUserPrompt anchors the sticky line to the newest user turn", () => {
     ]),
     "second",
   );
+});
+
+test("turn separators are display entries counted by the tail budget", () => {
+  const entries = [
+    { type: "row", row: row("u1", "user") },
+    { type: "row", row: row("a1", "assistant") },
+    { type: "row", row: row("u2", "user") },
+  ];
+  const withSeparators = withTurnSeparators(entries);
+  assert.deepEqual(
+    withSeparators.map((entry) => entry.type),
+    ["row", "row", "separator", "row"],
+  );
+  assert.equal(withTurnSeparators([entries[0]]).length, 1);
+
+  const tail = tailDisplay(withSeparators, 2);
+  const height = tail.reduce((total, entry) => total + displayHeight(entry), 0);
+  assert.equal(height, 2);
+  assert.equal(tail[tail.length - 1].row.id, "u2");
 });
 
 test("trail summary shows marker, label and count", () => {
