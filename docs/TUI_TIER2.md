@@ -84,7 +84,8 @@ the rich TUI and the Ink frontend), and a minimal Ink screen with transcript,
 composer, completion popup, session switcher overlay (`ctrl+x`), approval
 overlay (including explicit per-job
 `include` selection on batched cards and `t` to tell LEO what to do instead
-before denying), collapsible thinking/tool trails with
+before denying), turn separators with a sticky `↳` prompt line, collapsible
+thinking/tool trails with
 counts (`ctrl+y` / `ctrl+t`), width-aware status rule, and an i18n catalog
 bridge: the Python catalog is the single source of prose, shipped to Ink over
 the protocol with per-key English fallback. Assistant replies render as

@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import {
   DEFAULT_TRAILS,
   buildTrails,
+  lastUserPrompt,
   tailDisplay,
   toggleTrails,
   trailSummary,
@@ -118,6 +119,19 @@ test("toggleTrails flips one kind only", () => {
   assert.equal(once.tool, DEFAULT_TRAILS.tool);
   const twice = toggleTrails(once, "thinking");
   assert.equal(twice.thinking, true);
+});
+
+test("lastUserPrompt anchors the sticky line to the newest user turn", () => {
+  assert.equal(lastUserPrompt([]), "");
+  assert.equal(
+    lastUserPrompt([
+      row("a", "assistant"),
+      row("u1", "user", "first"),
+      row("t", "tool"),
+      row("u2", "user", "second"),
+    ]),
+    "second",
+  );
 });
 
 test("trail summary shows marker, label and count", () => {

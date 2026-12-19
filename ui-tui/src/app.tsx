@@ -58,6 +58,7 @@ import {
 import {
   DEFAULT_TRAILS,
   buildTrails,
+  lastUserPrompt,
   tailDisplay,
   toggleTrails,
   trailSummary,
@@ -1415,6 +1416,7 @@ export function App({
         (_row, offset) => pluginWindow.offset + offset === pluginsHub.index,
       )
     : undefined;
+  const lastPrompt = lastUserPrompt(rows);
 
   return (
     <Box flexDirection="column" height={size.rows} width={size.columns}>
@@ -1429,7 +1431,7 @@ export function App({
       <Text color={palette.muted}>{"─".repeat(Math.max(0, width))}</Text>
 
       <Box flexDirection="column" flexGrow={1} overflow="hidden">
-        {visibleRows.map((entry) =>
+        {visibleRows.map((entry, position) =>
           entry.type === "trail" ? (
             <React.Fragment key={`trail-${entry.id}`}>
               <Text
@@ -1452,16 +1454,17 @@ export function App({
                   ))}
             </React.Fragment>
           ) : (
-            <Text
-              key={entry.row.id}
-              color={rowColor(entry.row.kind, palette)}
-              wrap="wrap"
-            >
-              {rowPrefix(entry.row.kind)}
-              {entry.row.kind === "assistant"
-                ? markdownSpans(entry.row.text, palette, !entry.row.done, width)
-                : entry.row.text}
-            </Text>
+            <React.Fragment key={entry.row.id}>
+              {entry.row.kind === "user" && position > 0 ? (
+                <Text color={palette.muted}>{"─".repeat(Math.max(0, width))}</Text>
+              ) : null}
+              <Text color={rowColor(entry.row.kind, palette)} wrap="wrap">
+                {rowPrefix(entry.row.kind)}
+                {entry.row.kind === "assistant"
+                  ? markdownSpans(entry.row.text, palette, !entry.row.done, width)
+                  : entry.row.text}
+              </Text>
+            </React.Fragment>
           ),
         )}
       </Box>
@@ -1735,6 +1738,11 @@ export function App({
       ) : null}
 
       <Text color={palette.muted}>{"─".repeat(Math.max(0, width))}</Text>
+      {lastPrompt ? (
+        <Text color={palette.muted}>
+          ↳ {oneLine(lastPrompt, Math.max(10, width - 4))}
+        </Text>
+      ) : null}
       <Box>
         <Text color={palette.primary}>{busy ? "… " : "› "}</Text>
         <Text wrap="wrap">

@@ -138,3 +138,16 @@ export function trailSummary(entry: {
         : "tool calls";
   return `${marker} ${label} · ${entry.count}`;
 }
+
+/**
+ * The newest user message, for the sticky prompt above the composer.
+ *
+ * It is the turn's anchor while tools and thinking scroll past, so the screen
+ * keeps showing what the operator actually asked.
+ */
+export function lastUserPrompt(rows: Row[]): string {
+  for (let index = rows.length - 1; index >= 0; index -= 1) {
+    if (rows[index].kind === "user") return rows[index].text;
+  }
+  return "";
+}
