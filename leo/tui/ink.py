@@ -78,10 +78,9 @@ def launch_ink(
 ) -> int | None:
     """Run the Ink frontend; ``None`` means unavailable (use the rich TUI).
 
-    The child inherits the terminal, so Ink owns alternate-screen entry and
-    exit. Only non-secret launch facts cross the boundary as environment; the
-    API token, when configured, is forwarded because the frontend is the same
-    authenticated local operator.
+    The child inherits the parent environment, so provider credentials and
+    the local API token keep working exactly as they do for the Python TUI;
+    only the ``LEO_TUI_*`` launch facts are added.
     """
     bundle_path = bundle or ink_bundle_path()
     node_path = node or node_executable()

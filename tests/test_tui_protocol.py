@@ -193,6 +193,146 @@ async def test_prompt_submit_requires_a_connection(client: httpx.AsyncClient) ->
     assert reply["error"]["code"] == "connection_required"
 
 
+async def test_connect_and_mutating_rpc_reject_cross_site(
+    client: httpx.AsyncClient,
+) -> None:
+    """A drive-by browser cannot allocate connections or start turns.
+
+    CORS only hides the response from another origin; loopback POSTs still
+    have their side effect, so the same origin guard as /approvals/.../resolve
+    must front the mutating TUI routes.
+    """
+    evil_origin = await client.post(
+        "/tui/connect", headers={"origin": "http://evil.example"}
+    )
+    assert evil_origin.status_code == 403
+    cross_site = await client.post(
+        "/tui/connect", headers={"sec-fetch-site": "cross-site"}
+    )
+    assert cross_site.status_code == 403
+
+    connected = await client.post(
+        "/tui/connect", headers={"origin": "http://test"}
+    )
+    assert connected.status_code == 200
+    connection = connected.json()["connection_id"]
+    blocked_turn = await client.post(
+        "/tui/rpc",
+        json={
+            "id": "guard-1",
+            "op": "prompt.submit",
+            "params": {"message": "drive by"},
+        },
+        headers={
+            "x-tui-connection": connection,
+            "origin": "http://evil.example",
+        },
+    )
+    assert blocked_turn.status_code == 403
+
+
+async def test_rpc_resolves_command_approval_with_binding(
+    client: httpx.AsyncClient, offline_app: LeoApp
+) -> None:
+    from leo import db
+    from leo.contracts import RiskLevel
+
+    decision = await offline_app.permissions.authorize(
+        "learning:engine", "learning.note", None, RiskLevel.HIGH
+    )
+    approval_id = decision.approval_id
+    assert approval_id
+
+    blind = await rpc(
+        client,
+        "approval.resolve",
+        {"approval_id": approval_id, "approved": True},
+    )
+    assert blind["ok"] is False
+    assert blind["error"]["detail"]["status"] == 409
+
+    wrong = await rpc(
+        client,
+        "approval.resolve",
+        {
+            "approval_id": approval_id,
+            "approved": True,
+            "confirm_action": "not-the-action",
+        },
+    )
+    assert wrong["ok"] is False
+    assert wrong["error"]["detail"]["status"] == 409
+    row = await db.fetchone("SELECT status FROM approvals WHERE id=?", (approval_id,))
+    assert row["status"] == "pending"
+
+    approved = await rpc(
+        client,
+        "approval.resolve",
+        {
+            "approval_id": approval_id,
+            "approved": True,
+            "confirm_action": "learning.note",
+        },
+    )
+    assert approved["ok"] is True
+    assert approved["result"]["allowed"] is True
+
+
+async def test_rpc_schedule_choice_requires_shown_digest(
+    client: httpx.AsyncClient, offline_app: LeoApp
+) -> None:
+    card = await offline_app.permissions.create_schedule_card(
+        kind="schedule_create",
+        body='Schedule "Water" (every day at 8am): Drink water.',
+        proposal_digest="tui-digest",
+        requested_by="chat:web",
+        conversation_id="conv-tui",
+    )
+    no_digest = await rpc(
+        client,
+        "approval.resolve",
+        {"approval_id": card.approval_id, "choice": "once"},
+    )
+    assert no_digest["ok"] is False
+    assert no_digest["error"]["detail"]["status"] == 409
+    assert "choice and confirm_proposal_digest" in no_digest["error"]["message"]
+
+
+async def test_rpc_cancels_a_live_run(
+    client: httpx.AsyncClient,
+    offline_app: LeoApp,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+
+    async def hanging(*args, **kwargs):  # noqa: ANN002, ANN003 - engine-shaped
+        yield {"type": "run.started", "run_id": "run_engine", "seq": 0}
+        await asyncio.sleep(3600)
+
+    monkeypatch.setattr(offline_app, "ask_stream", hanging)
+    connection = (await client.post("/tui/connect")).json()["connection_id"]
+    submitted = await rpc(
+        client,
+        "prompt.submit",
+        {"message": "slow turn"},
+        connection=connection,
+    )
+    assert submitted["ok"], submitted
+    run_id = submitted["result"]["run_id"]
+
+    cancelled = await rpc(
+        client, "prompt.cancel", {"run_id": run_id}, connection=connection
+    )
+    assert cancelled["ok"] is True
+    assert cancelled["result"]["status"] == "cancelling"
+
+    for _ in range(5):
+        await asyncio.sleep(0)
+    live = tui_routes._HUB.get(connection)
+    assert live is not None
+    assert run_id not in live.tasks
+
+
 def test_ink_launcher_reports_missing_pieces(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

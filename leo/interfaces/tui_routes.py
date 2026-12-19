@@ -58,6 +58,17 @@ MAX_QUEUED_EVENTS = 512
 #: SSE keep-alive cadence while no turn event is flowing.
 KEEPALIVE_SECONDS = 15.0
 
+#: Ops that change durable or live state and therefore share the HTTP
+#: approval route's cross-origin guard. Discovery and completion stay open
+#: to any same-machine reader; they are read-only.
+_MUTATING_OPS = frozenset(
+    {
+        TuiOp.PROMPT_SUBMIT.value,
+        TuiOp.PROMPT_CANCEL.value,
+        TuiOp.APPROVAL_RESOLVE.value,
+    }
+)
+
 
 class _Connection:
     """Per-frontend push queue plus the runs it started."""
@@ -233,6 +244,11 @@ def _model_label(app: Any) -> tuple[str, str]:
 @router.post("/connect")
 async def connect(request: Request) -> dict[str, Any]:
     """Allocate a connection and return everything the first frame needs."""
+    from .api import _require_decision_origin
+
+    # Allocating a connection is a mutation: the hub evicts the oldest one at
+    # its cap, so an unguarded loopback POST could displace the operator's.
+    _require_decision_origin(request)
     app = _get_app()
     await app.initialize()
     connection = _HUB.open()
@@ -341,6 +357,12 @@ async def rpc(request: Request) -> JSONResponse:
         )
 
     app = _get_app()
+    if parsed.op in _MUTATING_OPS:
+        from .api import _require_decision_origin
+
+        # Same drive-by-browser rule as the approval route: CORS hides the
+        # response from another origin, not the side effect.
+        _require_decision_origin(request)
     connection = _connection(request, parsed.params)
     try:
         result = await _dispatch(app, connection, parsed, request)
