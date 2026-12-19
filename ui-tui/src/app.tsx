@@ -921,6 +921,10 @@ export function App({
     }
     if (key.ctrl && chunk.toLowerCase() === "o") {
       if (sessionPicker) return;
+      if (busy) {
+        setStatus(tr("ink.picker.busy"));
+        return;
+      }
       if (modelPicker) setModelPicker(null);
       else void openModelPicker();
       return;
@@ -967,17 +971,25 @@ export function App({
             const selected = await client.rpc<{
               default_provider: string;
               model: string;
+              warning?: string | null;
             }>("models.select", {
               provider,
               reasoning_effort: effort,
+              conversation_id: conversationId,
             });
             setModel(selected.model);
             setModelPicker(null);
             setStatus(
-              tr("ink.model.selected", {
-                provider: selected.default_provider,
-                model: selected.model,
-              }),
+              selected.warning
+                ? tr("ink.model.warning", {
+                    provider: selected.default_provider,
+                    model: selected.model,
+                    warning: selected.warning,
+                  })
+                : tr("ink.model.selected", {
+                    provider: selected.default_provider,
+                    model: selected.model,
+                  }),
             );
           } catch (error) {
             pushRow("system", String(error));

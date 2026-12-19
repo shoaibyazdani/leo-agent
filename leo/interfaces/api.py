@@ -1994,7 +1994,7 @@ async def select_default_model(request: Request, req: ModelSelectRequest) -> dic
 
     _require_decision_origin(request)
     try:
-        return select_model(get_app(), req.provider)
+        return await select_model(get_app(), req.provider)
     except ModelActionError as exc:
         raise HTTPException(exc.status, exc.detail)
 

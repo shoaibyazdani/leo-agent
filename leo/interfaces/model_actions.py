@@ -80,7 +80,11 @@ def model_catalog(app: Any) -> dict[str, Any]:
     from ..models.reasoning import EFFORT_LADDER
 
     settings = app.settings
-    providers = settings.models.providers
+    providers = {
+        name: provider
+        for name, provider in settings.models.providers.items()
+        if getattr(provider, "enabled", True) and getattr(provider, "model", "")
+    }
     current = str(settings.models.default or "")
     group_of = {member: group for group, _label, _desc, members in PROVIDER_GROUPS for member in members}
     group_info = {group: (label, desc, members) for group, label, desc, members in PROVIDER_GROUPS}
@@ -139,16 +143,19 @@ def model_catalog(app: Any) -> dict[str, Any]:
     }
 
 
-def select_model(
+async def select_model(
     app: Any,
     provider: str,
     reasoning_effort: Any = _UNSET,
+    conversation_id: str | None = None,
 ) -> dict[str, Any]:
     """Make ``provider`` the live default and optionally set the effort.
 
     The routers read ``settings.models.default`` per turn, so the switch applies
     to the next message without a restart; the choice is also written back to
-    leo.yaml. Effort follows the same live-settings rule.
+    leo.yaml. Effort goes through ``reasoning_state`` -- the same session/global
+    override the ``/reasoning`` menu writes and every turn request reads -- so a
+    per-provider config effort cannot silently outrank the picker.
     """
     from ..models.reasoning import parse_effort
 
@@ -175,14 +182,27 @@ def select_model(
             effort_update = parsed
 
     app.settings.models.default = name
+    reasoning: dict[str, Any] | None = None
     if effort_update is not _UNSET:
-        app.settings.models.reasoning_effort = effort_update
+        state = getattr(app, "reasoning_state", None)
+        if state is not None:
+            if conversation_id:
+                await state.set_effort(conversation_id, effort_update)
+            else:
+                await state.set_global(effort_update)
+            reasoning = await state.resolve(
+                conversation_id,
+                default_effort=getattr(app.settings.models, "reasoning_effort", None),
+                default_show=bool(
+                    getattr(app.settings.models, "reasoning_show", False)
+                ),
+            )
 
     persisted, warning = persist_default_provider(name)
     return {
         "default_provider": name,
         "model": entry.model,
-        "reasoning_effort": getattr(app.settings.models, "reasoning_effort", None),
+        "reasoning": reasoning,
         "persisted": persisted,
         "warning": warning,
     }

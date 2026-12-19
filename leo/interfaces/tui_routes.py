@@ -67,6 +67,7 @@ _MUTATING_OPS = frozenset(
         TuiOp.PROMPT_SUBMIT.value,
         TuiOp.PROMPT_CANCEL.value,
         TuiOp.APPROVAL_RESOLVE.value,
+        TuiOp.MODELS_SELECT.value,
     }
 )
 
@@ -466,14 +467,22 @@ async def _dispatch(
     if op is TuiOp.MODELS_SELECT:
         from .model_actions import ModelActionError, select_model
 
+        conversation_id = str(
+            params.get("conversation_id")
+            or (connection.conversation_id if connection is not None else "")
+            or ""
+        ) or None
         try:
             if "reasoning_effort" in params:
-                return select_model(
+                return await select_model(
                     app,
                     str(params["provider"]),
                     params.get("reasoning_effort"),
+                    conversation_id=conversation_id,
                 )
-            return select_model(app, str(params["provider"]))
+            return await select_model(
+                app, str(params["provider"]), conversation_id=conversation_id
+            )
         except ModelActionError as exc:
             raise TuiProtocolError(
                 "model_error",

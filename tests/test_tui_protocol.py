@@ -263,6 +263,26 @@ async def test_connect_and_mutating_rpc_reject_cross_site(
     )
     assert blocked_turn.status_code == 403
 
+    blocked_select = await client.post(
+        "/tui/rpc",
+        json={
+            "id": "guard-2",
+            "op": "models.select",
+            "params": {"provider": "mock"},
+        },
+        headers={
+            "x-tui-connection": connection,
+            "origin": "http://evil.example",
+        },
+    )
+    assert blocked_select.status_code == 403
+    open_catalog = await client.post(
+        "/tui/rpc",
+        json={"id": "guard-3", "op": "models.catalog", "params": {}},
+        headers={"origin": "http://evil.example"},
+    )
+    assert open_catalog.status_code == 200
+
 
 async def test_rpc_resolves_command_approval_with_binding(
     client: httpx.AsyncClient, offline_app: LeoApp
@@ -453,8 +473,40 @@ async def test_rpc_model_catalog_and_select(
     assert chosen["ok"], chosen
     assert chosen["result"]["default_provider"] == "mock"
     assert chosen["result"]["persisted"] is True
-    assert offline_app.settings.models.reasoning_effort == "high"
+    selection = await offline_app.reasoning_selection(None)
+    assert selection["effort"] == "high"
+    assert selection["effort_source"] == "global"
     assert "default: mock" in config.read_text(encoding="utf-8")
+
+    # A per-provider config effort must not silently outrank the picker: the
+    # session override is what the turn request actually carries.
+    offline_app.settings.models.providers["mock"].reasoning_effort = "low"
+    session_pick = await rpc(
+        client,
+        "models.select",
+        {
+            "provider": "mock",
+            "reasoning_effort": "high",
+            "conversation_id": "conv_picker",
+        },
+    )
+    assert session_pick["ok"], session_pick
+    session = await offline_app.reasoning_selection("conv_picker")
+    assert session["effort"] == "high"
+    assert session["effort_source"] == "session"
+
+    cleared = await rpc(
+        client,
+        "models.select",
+        {
+            "provider": "mock",
+            "reasoning_effort": "default",
+            "conversation_id": "conv_picker",
+        },
+    )
+    assert cleared["ok"], cleared
+    after = await offline_app.reasoning_selection("conv_picker")
+    assert after["effort_source"] != "session"
 
     bad_effort = await rpc(
         client, "models.select", {"provider": "mock", "reasoning_effort": "nope"}
