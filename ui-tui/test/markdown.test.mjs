@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
-import { parseMarkdown } from "../dist/markdown.mjs";
+import { parseMarkdown, parseMarkdownMemo } from "../dist/markdown.mjs";
 
 test("paragraphs split on blank lines and the last block is live", () => {
   const blocks = parseMarkdown("hello\n\nworld");
@@ -83,4 +83,12 @@ test("a loose list stays one block", () => {
 
 test("an empty buffer has no blocks", () => {
   assert.deepEqual(parseMarkdown("   \n\n"), []);
+});
+
+test("the memo reuses a parse for the same text and liveness", () => {
+  assert.equal(parseMarkdownMemo("hello"), parseMarkdownMemo("hello"));
+  assert.notEqual(
+    parseMarkdownMemo("hello"),
+    parseMarkdownMemo("hello", { live: false }),
+  );
 });

@@ -5,12 +5,14 @@ import {
   DEFAULT_TRAILS,
   buildTrails,
   displayHeight,
+  flattenDisplay,
   lastUserPrompt,
   tailDisplay,
   toggleTrails,
   trailSummary,
   withTurnSeparators,
 } from "../dist/transcript.mjs";
+import { sliceLines } from "../dist/scroll.mjs";
 
 const row = (id, kind, text = id) => ({ id, kind, text });
 
@@ -153,6 +155,89 @@ test("turn separators are display entries counted by the tail budget", () => {
   const height = tail.reduce((total, entry) => total + displayHeight(entry), 0);
   assert.equal(height, 2);
   assert.equal(tail[tail.length - 1].row.id, "u2");
+});
+
+test("flattenDisplay expands trails into exactly the painted lines", () => {
+  const entries = withTurnSeparators([
+    { type: "row", row: row("u1", "user") },
+    { type: "row", row: row("a1", "assistant") },
+    { type: "row", row: row("u2", "user") },
+  ]);
+  const flat = flattenDisplay(entries);
+  assert.equal(
+    flat.length,
+    entries.reduce((total, entry) => total + displayHeight(entry), 0),
+  );
+
+  const open = {
+    type: "trail",
+    id: "t1",
+    kind: "tool",
+    rows: [row("x1", "tool"), row("x2", "tool")],
+    count: 2,
+    collapsed: false,
+  };
+  const folded = {
+    type: "trail",
+    id: "t2",
+    kind: "thinking",
+    rows: [row("y1", "thinking")],
+    count: 1,
+    collapsed: true,
+  };
+  assert.deepEqual(
+    flattenDisplay([open, folded]).map((line) => line.type),
+    ["trailHeader", "text", "text", "trailHeader"],
+  );
+  assert.deepEqual(
+    flattenDisplay([{ ...open, collapsed: true }]).map((line) => line.type),
+    ["trailHeader"],
+  );
+});
+
+test("a multiline row becomes many height-aware lines", () => {
+  const lines = flattenDisplay(
+    [
+      {
+        type: "row",
+        row: { id: "long", kind: "assistant", text: "one\ntwo\nthree\nfour", done: true },
+      },
+    ],
+    20,
+  );
+  assert.equal(lines.length, 4);
+  assert.equal(
+    lines.reduce((total, line) => total + line.height, 0),
+    4,
+  );
+  const wrapped = flattenDisplay(
+    [{ type: "row", row: { id: "wide", kind: "user", text: "x".repeat(45) } }],
+    10,
+  );
+  assert.ok(wrapped.length >= 5, wrapped.length);
+});
+
+test("a paragraph taller than the viewport is fully reachable", () => {
+  const lines = flattenDisplay(
+    [
+      {
+        type: "row",
+        row: {
+          id: "p",
+          kind: "assistant",
+          text: "word ".repeat(60),
+          done: true,
+        },
+      },
+    ],
+    12,
+  );
+  assert.ok(lines.length > 20, lines.length);
+  assert.ok(lines.every((line) => line.height === 1));
+  const height = 10;
+  const maxOffset = Math.max(0, lines.length - height);
+  const window = sliceLines(lines, maxOffset, height);
+  assert.equal(window[window.length - 1].id, lines[lines.length - 1].id);
 });
 
 test("trail summary shows marker, label and count", () => {

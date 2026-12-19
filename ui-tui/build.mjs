@@ -81,6 +81,12 @@ const configs = [
     entryPoints: ["src/plugins.ts"],
     outfile: "dist/plugins.mjs",
   },
+  {
+    // Viewport/scrollbar math, tested without Ink.
+    ...base,
+    entryPoints: ["src/scroll.ts"],
+    outfile: "dist/scroll.mjs",
+  },
 ];
 
 if (watch) {
