@@ -742,6 +742,7 @@ def _tool_exists(monkeypatch):
 
 
 def test_screencapture_uses_a_fixed_argv_and_the_display_rect(monkeypatch):
+    _pil()
     from leo.integrations.desktop.capture_backends import MSSBackend
 
     _tool_exists(monkeypatch)
@@ -766,6 +767,7 @@ def test_screencapture_uses_a_fixed_argv_and_the_display_rect(monkeypatch):
 
 
 def test_screencapture_failures_are_capture_errors(monkeypatch):
+    _pil()
     import subprocess
 
     from leo.integrations.desktop.capture_backends import CaptureError, MSSBackend
@@ -816,6 +818,8 @@ def test_the_capture_thread_counts_the_give_up_attempt(monkeypatch):
     """After a first kept frame, a capture failure calls on_capture_lost and
     exits: that attempt must be counted too (it used to be missed)."""
     from leo.integrations.desktop.capturer import Capturer
+
+    _pil()
 
     class Flaky:
         name = "flaky"

@@ -173,13 +173,15 @@ class MSSBackend:
         import tempfile
         from pathlib import Path
 
-        from PIL import Image
-
         # The fixed system path only: a PATH lookup would be a weaker
-        # guarantee than the one this backend claims.
+        # guarantee than the one this backend claims. Checked before the
+        # optional Pillow import, so a missing tool is always a CaptureError.
         tool = Path("/usr/sbin/screencapture")
         if not tool.exists():
             raise CaptureError(f"screen capture tool missing: {tool}")
+
+        from PIL import Image
+
         rect = (
             f"{int(display.x)},{int(display.y)},"
             f"{max(1, int(display.width_pt))},{max(1, int(display.height_pt))}"
