@@ -2104,11 +2104,15 @@ async def test_update_controls_use_approved_commit_and_respect_auto_check(
     async with httpx.AsyncClient(transport=transport, base_url="http://localhost") as client:
         assert (await client.post("/updates/check")).status_code == 403
         client.headers["X-Leo-Update"] = "1"
-        assert (await client.post("/updates/check")).json()["available"] is False
+        disabled_check = (await client.post("/updates/check")).json()
+        assert disabled_check["available"] is False
+        assert disabled_check["state"] == "automatic_check_off"
         assert (await client.post("/updates/check", headers={"Origin": "https://other.example"})).status_code == 403
         report = (await client.post("/updates/check?manual=true")).json()
         assert report["available"] and report["target"] == git("rev-parse", "HEAD")
         assert report["install_kind"] == "git"
+        assert report["state"] == "available"
+        assert [change.split(" ", 1)[1] for change in report["changes"]] == ["First update"]
         assert (await client.post("/updates/check")).json() == report
         for channel, surface in [("cli", "cli"), ("telegram", "chat"), ("discord", "chat")]:
             checked = await offline_app.commands.dispatch(

@@ -38,14 +38,21 @@ function fixture({ result, receipt, kind = 'git', available = kind === 'git' } =
   component.dialog = { open: false };
   component.trigger = { classList: { toggle() {} } };
   component.footer = { replaceChildren() { component.actions = []; } };
-  component.show = (message, actions = []) => { component.message = message; component.actions = actions; };
+  component.show = (message, { summary, details, highlights, actions = [], primary } = {}) => {
+    component.message = [message, summary, details].filter(Boolean).join(' ');
+    component.actions = primary ? [...actions, primary] : actions;
+    component.highlights = highlights;
+  };
   component.request = async (path, body) => {
     calls.push([path, body]);
     if (path.startsWith('/updates/check')) {
-      return { available, install_kind: kind, target, message: 'Checked origin' };
+      return {
+        available, install_kind: kind, target, message: 'Checked origin',
+        changes: ['9a2b8f2 Merge pull request #362'],
+      };
     }
     if (path === '/updates/apply' && !body.approval_id) return { approval_id: 'approval-1' };
-    if (path === '/updates/apply') return result;
+    if (path === '/updates/apply') return typeof result === 'function' ? result() : result;
     if (path === '/updates/status') return typeof receipt === 'function' ? receipt() : receipt;
     return {};
   };
@@ -68,7 +75,10 @@ const select = (component, label) => {
   assert.equal(component.actions.length, 0);
   component.dialog.open = true;
   await component.check(true);
+  assert.equal(component.highlights[0][0], 'Refreshed web controls');
   await select(component, 'Restart to update');
+  assert.ok(component.message.includes(target.slice(0, 12)));
+  assert.equal(component.highlights[0][0], 'Refreshed web controls');
   assert.equal(calls.at(-1)[0], '/updates/apply');
   assert.equal(calls.at(-1)[1].target, target);
   assert.equal(calls.at(-1)[1].approval_id, undefined);
@@ -82,6 +92,14 @@ const select = (component, label) => {
   assert.equal(reloads, 0);
   await select(component, 'Reload updated page');
   assert.equal(reloads, 1);
+
+  const repeated = fixture({ result: { approval_id: 'approval-2' } });
+  repeated.component.dialog.open = true;
+  await repeated.component.check(true);
+  await select(repeated.component, 'Restart to update');
+  await select(repeated.component, 'Approve and install');
+  assert.ok(repeated.component.message.includes(target.slice(0, 12)));
+  assert.equal(repeated.component.highlights[0][0], 'Refreshed web controls');
 
   const canReload = (component) => component.actions.some(([name]) => name.startsWith('Reload'));
   const good = { id: 'x', outcome: 'success', verified: true, rolled_back: false, message: 'Verified' };
@@ -120,7 +138,7 @@ const select = (component, label) => {
   await select(later.component, 'Check restart');
   assert.equal(canReload(later.component), true);
   await later.component.apply(target); // starting another update invalidates the old receipt
-  await select(later.component, 'Deny');
+  await select(later.component, 'Decline update');
   assert.ok(later.calls.some(([path, body]) => path.includes('/resolve') && body.approved === false));
   await later.component.status();
   assert.equal(canReload(later.component), false);
@@ -149,7 +167,7 @@ const select = (component, label) => {
   assert.ok(electron.component.actions.some(([name]) => name === 'Install update'));
   assert.ok(!electron.component.actions.some(([name]) => name === 'Restart to update'));
   await electron.component.watchRestart('x');
-  assert.ok(electron.component.actions.some(([name]) => name === 'Reload'));
+  assert.ok(electron.component.actions.some(([name]) => name === 'Reload app'));
 })().catch((error) => { console.error(error); process.exitCode = 1; });
 """, str(UPDATES_JS)],
         check=True,

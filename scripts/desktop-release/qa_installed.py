@@ -272,30 +272,49 @@ class InstalledApp:
         self.startup_seconds = round(time.monotonic() - started, 2)
         return health
 
+    def _request_windows_close(self) -> bool:
+        if self.proc.poll() is not None:
+            return True
+        script = (
+            f"$app = Get-Process -Id {self.proc.pid} -ErrorAction SilentlyContinue; "
+            "if ($null -eq $app) { 'True' } else { $app.CloseMainWindow() }"
+        )
+        result = run_checked(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", script], timeout=5,
+        )
+        return result.stdout.strip() == "True"
+
     def quit(self, timeout: float = 60.0) -> None:
         expect(self.proc is not None, "app was not launched")
-        if self.platform == "mac":
-            for script in (
-                f'tell application id "{BUNDLE_ID}" to quit',
-                f'tell application "{APP_NAME}" to quit',
-            ):
-                result = subprocess.run(
-                    ["osascript", "-e", script],
-                    capture_output=True, text=True, timeout=60,
-                )
-                if result.returncode == 0:
-                    break
-        else:
-            subprocess.run(
-                ["taskkill", "/PID", str(self.proc.pid)],
-                check=False, capture_output=True, text=True, timeout=60,
-            )
+        deadline = time.monotonic() + timeout
         try:
-            self.proc.wait(timeout=timeout)
+            if self.platform == "mac":
+                for script in (
+                    f'tell application id "{BUNDLE_ID}" to quit',
+                    f'tell application "{APP_NAME}" to quit',
+                ):
+                    result = subprocess.run(
+                        ["osascript", "-e", script],
+                        capture_output=True, text=True, timeout=60,
+                    )
+                    if result.returncode == 0:
+                        break
+                self.proc.wait(timeout=timeout)
+            else:
+                # Backend health can precede the first native window paint.
+                # Wait until Windows accepts a normal close of the main window.
+                wait_until(
+                    self._request_windows_close, timeout=timeout,
+                    description="LEO's main window to accept a close request",
+                )
+                self.proc.wait(timeout=max(0.0, deadline - time.monotonic()))
+        except TimeoutError:
+            self.force_kill()
+            raise
         except subprocess.TimeoutExpired:
             self.force_kill()
             raise TimeoutError(
-                f"app did not quit within {timeout:.0f}s\n{tail(self.log, 40)}"
+                f"app did not quit within {timeout:.0f}s after the close request\n{tail(self.log, 40)}"
             ) from None
         finally:
             if self._log_handle is not None:

@@ -43,7 +43,7 @@ PUPPY = (
     "vpppvvpppppppppppppvvvv.",
     ".vvvd.pppkkpppppkkpvvpvv",
     "..dd..pppkkpppkkppppvppv",
-    "......pppkkpppppkkppvppv",
+    "......pppkkpppppppppvppv",
     "......ppssppwwwppsspvppv",
     "......pppwwkkkwwppp.vvv.",
     "......vppwwwkwwwppv.....",
@@ -58,12 +58,11 @@ STRINGS: dict[str, str] = {
     "banner.wordmark": "LEO",
     "banner.title": "terminal chat",
     # Brand mark: the puppy. Every line is 12 cells wide; keep it that way
-    # so the banner stays aligned. The art is plain ASCII/Unicode, no rich
-    # markup, and the only letters are the two ``o`` eyes.
+    # so the banner stays aligned. The open eye and wink echo the site logo.
     "banner.logo": (
         "  __    __  \n"
         " /  \\__/  \\ \n"
-        "(  o    o  )\n"
+        "(  o    <  )\n"
         "(    ▽     )\n"
         " \\   ‿   /  \n"
         "  \\_____/   "

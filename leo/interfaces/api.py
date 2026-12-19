@@ -1908,7 +1908,10 @@ async def check_updates(request: Request, manual: bool = False) -> dict[str, Any
     root = builtins._install_root()
     if not (root / ".git").exists():
         source = builtins.detect_install_source(install_root=root)
-        return {"available": False, "message": source.update_hint, "install_kind": source.kind}
+        return {
+            "available": False, "state": "manual_install",
+            "message": source.update_hint, "install_kind": source.kind,
+        }
 
     # Coalesce checks across tabs and the Electron shell for this server.
     if not hasattr(app, "_update_check_lock"):
@@ -1919,15 +1922,25 @@ async def check_updates(request: Request, manual: bool = False) -> dict[str, Any
             if cached and cached[0] == settings.channel and time.monotonic() < cached[1]:
                 return cached[2]
             if not settings.auto_check:
-                return {"available": False, "message": "Automatic checks are off.", "install_kind": "git"}
+                return {"available": False, "state": "automatic_check_off", "message": "Automatic checks are off.", "install_kind": "git"}
         result = await asyncio.to_thread(
             builtins.check_for_update, settings=app.settings, git=builtins._update_git(root),
         )
         message, _ = builtins._update_check_report(settings.channel, result)
+        if result.error:
+            state = "check_failed"
+        elif result.ahead:
+            state = "local_changes"
+        elif result.behind:
+            state = "available"
+        else:
+            state = "up_to_date"
         response = {
-            "available": bool(result.behind and not result.ahead and not result.error),
+            "available": state == "available",
+            "state": state,
             "target": result.target,
             "install_kind": "git",
+            "changes": [app._redact(commit) for commit in result.commits] if not result.error else [],
             "message": "Could not check for updates. Check the configured channel and connection."
             if result.error else app._redact(message),
         }

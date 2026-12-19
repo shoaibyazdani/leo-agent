@@ -71,7 +71,7 @@ test('a backend startup cancelled by ordinary quit does not create a new failure
     pidFilePath: () => '/leo/desktop-backend.json',
     portFromUrl: () => null,
     healthResult: () => ({}),
-    offlinePage: () => 'data:text/plain,starting',
+    showSplash: async () => {},
     handleUnexpectedExit() {},
     spawn() {},
     process: { env: {} },

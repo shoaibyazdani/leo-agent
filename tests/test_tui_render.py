@@ -92,7 +92,9 @@ def test_banner_compact_puppy(skin: str) -> None:
 
     assert all(cell_len(line) == 12 for line in logo)
     # The logo wears the same accent as the wordmark.
-    assert all(row.style == theme.style("primary", bold=True) for row in rows[: len(logo)])
+    accent = "puppyFur" if skin == "leo" else "primary"
+    assert all(row.style == theme.style(accent, bold=True) for row in rows[: len(logo)])
+    assert _header_row(rows).spans[0].style == theme.style(accent, bold=True)
 
 
 def test_banner_shows_identity_environment_and_capabilities() -> None:
@@ -153,11 +155,11 @@ def test_banner_timestamps_toggle() -> None:
 @pytest.mark.parametrize(
     ("status", "token"),
     [
-        ("live", "primary"),
+        ("live", "puppyFur"),
         ("simulated", "warn"),
         ("blocked", "error"),
-        ("unknown", "primary"),
-        ("", "primary"),
+        ("unknown", "puppyFur"),
+        ("", "puppyFur"),
     ],
 )
 def test_banner_status_selects_a_theme_token(status: str, token: str) -> None:

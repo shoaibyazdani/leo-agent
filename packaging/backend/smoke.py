@@ -35,6 +35,7 @@ import sys
 import tempfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -113,8 +114,9 @@ def check_renderer(base: str, token: str) -> None:
     html = payload.decode("utf-8", errors="replace")
     refs = sorted(set(re.findall(r'(?:src|href)="(/desktop/assets/[^"]+)"', html)))
     log(f"GET /desktop -> 200 (asset refs: {', '.join(refs) or 'none'})")
+    paths = {urllib.parse.urlsplit(ref).path for ref in refs}
     for expected in ("/desktop/assets/app/main.js", "/desktop/assets/app/styles.css"):
-        if expected not in refs:
+        if expected not in paths:
             raise RuntimeError(f"index.html does not reference {expected}")
     for ref in refs:
         status, _ctype, asset = request(f"{base}{ref}", token)

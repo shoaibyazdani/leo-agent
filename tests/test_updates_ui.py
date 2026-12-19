@@ -49,7 +49,7 @@ def test_installed_version_prefers_shell_status_and_falls_back_to_health() -> No
 def test_packaged_desktop_offers_release_download_and_no_git_install() -> None:
     assert f"const RELEASE_URL = '{RELEASE_URL}';" in SOURCE
     packaged = block("async showPackagedInstall() {", "check(manual) {")
-    assert "LEO Desktop is updated by installing a new official release" in packaged
+    assert "Download the latest official release and run its installer" in packaged
     assert "['Download latest release', () => this.openRelease()]" in packaged
     assert "Install update" not in packaged
     assert "apply(" not in packaged
@@ -59,9 +59,9 @@ def test_packaged_desktop_offers_release_download_and_no_git_install() -> None:
 
 
 def test_packaged_branch_returns_before_any_checkout_action() -> None:
-    check = block("check(manual) {", "apply(target, approvalId) {")
-    packaged_at = check.index("if (this.isPackagedDesktop(data))")
-    actions_at = check.index("const actions =")
+    check = block("check(manual) {", "apply(target, approvalId, highlights) {")
+    packaged_at = check.index("if (this.nativeUpdateEnabled) {")
+    actions_at = check.index("const [title, summary] =")
     assert packaged_at < actions_at
     assert "await this.showPackagedInstall();" in check[packaged_at:actions_at]
     assert "return;" in check[packaged_at:actions_at]
@@ -106,7 +106,7 @@ vm.runInNewContext(fs.readFileSync(process.argv[1], 'utf8'), {
     const ui = Object.create(Updates.prototype);
     ui.trigger = { classList: { toggle() {} } };
     ui.dialog = { open: true };
-    ui.show = (_message, actions = []) => { ui.actions = new Map(actions); };
+    ui.show = (_message, { actions = [], primary } = {}) => { ui.actions = new Map(primary ? [...actions, primary] : actions); };
     ui.request = async (path, body) => {
       wire.push([path, body]);
       switch (path) {

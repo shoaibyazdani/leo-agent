@@ -127,12 +127,14 @@ def startup_banner(
     """The launch banner: identity, environment, capabilities and hint."""
     lines: list[Text] = []
     accent = _status_token(info.status)
+    mark_token = "puppyFur" if theme.name == "leo" and accent == "primary" else accent
+    mark_style = theme.style(mark_token, bold=True)
 
     if pixel_logo and theme.name == "leo":
         lines.extend(_pixel_puppy(theme))
     else:
         for art_line in t("banner.logo").split("\n"):
-            lines.append(Text(art_line, style=theme.style(accent, bold=True)))
+            lines.append(Text(art_line, style=mark_style))
 
     header = Text()
     mark = (
@@ -140,7 +142,7 @@ def startup_banner(
         if timestamps
         else t("banner.wordmark")
     )
-    header.append(mark, style=theme.style(accent, bold=True))
+    header.append(mark, style=mark_style)
     header.append("  " + t("banner.title"), style=theme.style("muted"))
     lines.append(header)
 
