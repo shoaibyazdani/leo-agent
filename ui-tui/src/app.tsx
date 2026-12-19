@@ -23,6 +23,7 @@ import {
   type Bootstrap,
   type CardView,
   type CompletionItem,
+  type ConversationFeed,
   type SessionRow,
   type TuiEvent,
 } from "./protocol";
@@ -86,12 +87,44 @@ function rowColor(kind: RowKind): string | undefined {
   }
 }
 
+function toolRowText(content: string): string {
+  try {
+    const parsed = JSON.parse(content) as Record<string, unknown>;
+    const name = String(parsed.name || parsed.tool || "tool");
+    const mark =
+      parsed.success === false || parsed.error ? "✗" : "✓";
+    return `${mark} ${name}`;
+  } catch {
+    return oneLine(content, 200);
+  }
+}
+
+/** Hydrate transcript rows from the protocol feed (resume / paging). */
+function feedRows(feed?: ConversationFeed | null): Row[] {
+  if (!feed?.messages?.length) return [];
+  const rows: Row[] = [];
+  for (const [index, message] of feed.messages.entries()) {
+    const id = `feed-${message.id}-${index}`;
+    const content = String(message.content ?? "");
+    if (message.role === "user") {
+      rows.push({ id, kind: "user", text: content });
+    } else if (message.role === "assistant") {
+      rows.push({ id, kind: "assistant", text: content, done: true });
+    } else if (message.role === "tool") {
+      rows.push({ id, kind: "tool", text: toolRowText(content) });
+    }
+  }
+  return rows;
+}
+
 export function App({
   client,
   bootstrap,
+  initialFeed,
 }: {
   client: TuiClient;
   bootstrap: Bootstrap;
+  initialFeed?: ConversationFeed | null;
 }): React.ReactElement {
   const { exit } = useApp();
   const { stdout } = useStdout();
@@ -99,7 +132,7 @@ export function App({
     columns: stdout.columns || 100,
     rows: stdout.rows || 30,
   });
-  const [rows, setRows] = useState<Row[]>([]);
+  const [rows, setRows] = useState<Row[]>(() => feedRows(initialFeed));
   const [input, setInput] = useState("");
   const [busy, setBusy] = useState(false);
   const [startedAt, setStartedAt] = useState(0);
@@ -107,9 +140,9 @@ export function App({
   const [status, setStatus] = useState("");
   const [model, setModel] = useState(bootstrap.model);
   const [conversationId, setConversationId] = useState<string | null>(
-    bootstrap.conversation_id,
+    initialFeed?.conversation_id ?? bootstrap.conversation_id,
   );
-  const [sessions] = useState<SessionRow[]>(bootstrap.sessions);
+  const [sessions, setSessions] = useState<SessionRow[]>(bootstrap.sessions);
   const [completions, setCompletions] = useState<CompletionItem[]>([]);
   const [completionIndex, setCompletionIndex] = useState(0);
   const [completionMode, setCompletionMode] = useState<"slash" | "path" | null>(
@@ -389,12 +422,36 @@ export function App({
       setStatus("new conversation");
       return;
     }
-    if (text === "/resume") {
-      const lines = sessions
-        .slice(0, 10)
-        .map((item, index) => `${index + 1}. ${item.preview || item.id}`)
-        .join("   ");
-      pushRow("system", lines || "no recent conversations");
+    const resumeMatch = text.match(/^\/resume(?:\s+(\d+))?$/);
+    if (resumeMatch) {
+      if (!resumeMatch[1]) {
+        const lines = sessions
+          .slice(0, 10)
+          .map((item, index) => `${index + 1}. ${item.preview || item.id}`)
+          .join("   ");
+        pushRow("system", lines || "no recent conversations");
+        return;
+      }
+      const target = sessions[Number(resumeMatch[1]) - 1];
+      if (!target) {
+        pushRow("system", `no session ${resumeMatch[1]}`);
+        return;
+      }
+      try {
+        const resumed = await client.rpc<{
+          conversation: { id: string };
+          feed: ConversationFeed;
+        }>("session.resume", { conversation_id: target.id });
+        setConversationId(target.id);
+        setRows(feedRows(resumed.feed));
+        setSessions((current) => [
+          target,
+          ...current.filter((item) => item.id !== target.id),
+        ]);
+        setStatus(`resumed ${target.id.slice(0, 12)}`);
+      } catch (error) {
+        pushRow("system", String(error));
+      }
       return;
     }
 

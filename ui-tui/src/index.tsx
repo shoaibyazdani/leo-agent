@@ -11,7 +11,7 @@ import { render } from "ink";
 
 import { App } from "./app";
 import { TuiClient } from "./client";
-import type { Bootstrap } from "./protocol";
+import type { Bootstrap, ConversationFeed } from "./protocol";
 
 async function main(): Promise<void> {
   const baseUrl = process.env.LEO_TUI_API_URL || "http://127.0.0.1:8765";
@@ -28,21 +28,24 @@ async function main(): Promise<void> {
   }
 
   const resumeId = process.env.LEO_TUI_CONVERSATION;
+  let initialFeed: ConversationFeed | null = null;
   if (resumeId) {
     try {
-      const resumed = await client.rpc<{ conversation: { id: string } }>(
-        "session.resume",
-        { conversation_id: resumeId },
-      );
+      const resumed = await client.rpc<{
+        conversation: { id: string };
+        feed: ConversationFeed;
+      }>("session.resume", { conversation_id: resumeId });
       bootstrap.conversation_id = resumed.conversation.id;
+      initialFeed = resumed.feed;
     } catch (error) {
       console.error(`LEO TUI: could not resume ${resumeId}: ${String(error)}`);
     }
   }
 
-  const instance = render(<App client={client} bootstrap={bootstrap} />, {
-    exitOnCtrlC: false,
-  });
+  const instance = render(
+    <App client={client} bootstrap={bootstrap} initialFeed={initialFeed} />,
+    { exitOnCtrlC: false },
+  );
   await instance.waitUntilExit();
 }
 

@@ -333,6 +333,67 @@ async def test_rpc_cancels_a_live_run(
     assert run_id not in live.tasks
 
 
+async def test_session_resume_hydrates_a_bounded_feed(
+    client: httpx.AsyncClient,
+) -> None:
+    """Resume carries the transcript tail; tool rows stay bounded and paged."""
+    from leo import db
+    from leo.contracts import utcnow
+
+    conversation_id = "conv_tui_feed"
+    stamp = utcnow()
+    await db.execute(
+        "INSERT INTO conversations(id, channel, subject, created_at, updated_at) "
+        "VALUES(?,?,?,?,?)",
+        (conversation_id, "cli", "feed test", stamp, stamp),
+    )
+    for role, content in (
+        ("user", "read the big file"),
+        ("assistant", "on it"),
+        (
+            "tool",
+            json.dumps({
+                "name": "read_file",
+                "success": True,
+                "output": {"text": "x" * 500_000},
+            }),
+        ),
+    ):
+        await db.execute(
+            "INSERT INTO messages(conversation_id, role, content, metadata, created_at) "
+            "VALUES(?,?,?,?,?)",
+            (conversation_id, role, content, "{}", stamp),
+        )
+
+    resumed = await rpc(client, "session.resume", {"conversation_id": conversation_id})
+    assert resumed["ok"], resumed
+    feed = resumed["result"]["feed"]
+    assert feed["conversation_id"] == conversation_id
+    assert [message["role"] for message in feed["messages"]] == [
+        "user",
+        "assistant",
+        "tool",
+    ]
+    tool_content = feed["messages"][2]["content"]
+    assert "truncated" in tool_content
+    assert len(tool_content) < 100_000
+    latest_id = feed["latest_id"]
+
+    incremental = await rpc(
+        client,
+        "session.feed",
+        {"conversation_id": conversation_id, "after_id": latest_id},
+    )
+    assert incremental["ok"]
+    assert incremental["result"]["feed"]["messages"] == []
+
+    missing = await rpc(
+        client, "session.resume", {"conversation_id": "conv_does_not_exist"}
+    )
+    assert missing["ok"] is False
+    assert missing["error"]["code"] == "not_found"
+
+
 def test_ink_launcher_reports_missing_pieces(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

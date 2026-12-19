@@ -49,7 +49,8 @@ Client operations:
 | `approval.list` | — | raw approval rows plus projected cards |
 | `approval.resolve` | `approval_id` plus the card's binding fields | the same decision body as the HTTP route |
 | `session.list` | optional `limit` | recent conversations |
-| `session.resume` | `conversation_id` | conversation row; binds the connection |
+| `session.resume` | `conversation_id` | conversation row plus a bounded transcript tail (200 newest messages); binds the connection |
+| `session.feed` | `conversation_id`, optional `after_id`, `limit` | bounded transcript page, oldest-first, for live paging |
 | `commands.catalog` | — | slash catalog for this surface |
 | `complete.slash` | `query` | ranked command completions |
 | `complete.path` | `query` | filesystem names only (no content) |
@@ -68,16 +69,17 @@ authenticated principal (`local` on loopback, `api-token` when
 
 Implemented: protocol envelope and validation, the three endpoints, prompt
 streaming/cancel, approval listing and resolution (shared binding rules with
-the HTTP route), session discovery, command catalog, slash and path
-completion, the launcher and `leo --tui`, and a minimal Ink screen with
-transcript, composer, completion popup, approval overlay and width-aware
-status rule.
+the HTTP route), session discovery plus protocol-native transcript
+hydration/paging, command catalog, slash and path completion, the launcher
+and `leo --tui`, and a minimal Ink screen with transcript, composer,
+completion popup, approval overlay and width-aware status rule. `/resume N`
+rehydrates a session through the protocol; a launch-time
+`LEO_TUI_CONVERSATION` hydrates the same way.
 
 Not yet: per-job `include` selection on batched schedule cards in the Ink
-overlay, transcript hydration on resume inside the protocol (the screen uses
-the existing `/conversations/{id}` feed), the seed-derived theme engine,
-thinking/tool trail collapsing and subagent rollups, i18n catalogs, and
-rewind browsing. Those remain tracked on the Tier-2 issue.
+overlay, the seed-derived theme engine, thinking/tool trail collapsing and
+subagent rollups, i18n catalogs, and rewind browsing. Those remain tracked on
+the Tier-2 issue.
 
 The connection registry is in-process, so the local API must run as one
 worker (the default). Scaling the API across workers would need a shared
