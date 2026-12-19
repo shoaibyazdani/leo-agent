@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any, AsyncIterator
 
 from .tool_phases import ToolPhases
+from leo import __version__
 from .. import db
 from ..commands import create_registry
 from ..config import Settings, upstream_provider
@@ -1160,7 +1161,7 @@ class LeoApp:
         # This only creates incidents/proposals; no remediation is applied.
         await self.evolution_catchup()
         self._evolution_last_catchup = asyncio.get_running_loop().time()
-        await self.events.emit("app.initialized", version="0.1.0")
+        await self.events.emit("app.initialized", version=__version__)
         self.initialized = True
         # A requested restart answers for itself: /restart replies before it
         # dies, so the boot that comes back is the only proof it worked. Adapters
@@ -8490,7 +8491,7 @@ class LeoApp:
         default_cfg = slots.get(default_slot)
         report: dict[str, Any] = {
             "status": "ok" if self.initialized else "not-initialized",
-            "version": "0.1.0",
+            "version": __version__,
             "db": str(self.settings.db_path),
             "disk": disk_sample(self.settings.db_path),
             "process_sample": latest.as_dict() if latest else None,
