@@ -56,6 +56,7 @@ Client operations:
 | `models.catalog` | — | provider rows, live default, effort vocabulary |
 | `models.select` | `provider`, optional `reasoning_effort` | switches the live default (and effort), persisting the provider |
 | `skills.list` | — | registered skills with category, description and enabled state |
+| `plugins.list` | — | loaded declarative plugin manifests and manifest problems |
 | `complete.slash` | `query` | ranked command completions |
 | `complete.path` | `query` | filesystem names only (no content) |
 | `checkpoint.list` | conversation bound, optional `limit` | saved message boundaries, newest first |
@@ -95,7 +96,8 @@ Tier-1 fork service through the protocol. The 3-stage model picker
 (`ctrl+o`: provider → endpoint → reasoning effort) selects through the same
 service as `POST /models/default`. `/skills` opens a filterable skills hub that
 inserts the chosen slash command into the composer (it never runs a skill by
-itself).
+itself), and `/plugins` opens a read-only manifest hub with the selected
+plugin's grants and any load problems.
 `/resume N` rehydrates a session through the protocol; a launch-time
 `LEO_TUI_CONVERSATION` hydrates the same way.
 
