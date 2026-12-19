@@ -27,6 +27,12 @@ const configs = [
     entryPoints: ["src/theme.ts"],
     outfile: "dist/theme.mjs",
   },
+  {
+    // Pure decision helpers, tested with `node --test` like the theme bridge.
+    ...base,
+    entryPoints: ["src/approval.ts"],
+    outfile: "dist/approval.mjs",
+  },
 ];
 
 if (watch) {

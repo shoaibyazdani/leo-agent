@@ -16,6 +16,13 @@ import React, {
 import { Box, Text, useApp, useInput, useStdout } from "ink";
 
 import { TuiClient } from "./client";
+import {
+  allIncluded,
+  canConfirmSelection,
+  jobNumbers as batchNumbers,
+  needsJobSelection,
+  toggleIncluded,
+} from "./approval";
 import { paletteFrom, type Palette } from "./theme";
 import {
   formatElapsed,
@@ -51,6 +58,10 @@ interface PendingApproval {
   kind?: string;
   selected: number;
   note?: string;
+  stage?: "choice" | "jobs";
+  batchNumbers?: number[];
+  included?: number[];
+  jobCursor?: number;
 }
 
 const FACES = ["◐", "◓", "◑", "◒"];
@@ -217,6 +228,10 @@ export function App({
                 action: row?.action,
                 kind: row?.kind,
                 selected: 0,
+                stage: "choice",
+                batchNumbers: batchNumbers(card?.jobs),
+                included: [],
+                jobCursor: 0,
               }
             : current,
         );
@@ -491,21 +506,16 @@ export function App({
       decision: { approved?: boolean; choice?: string },
       card?: CardView,
       action?: string,
+      include?: number[],
     ) => {
       if (!pending) return;
       const params: Record<string, unknown> = {
         approval_id: pending.approvalId,
       };
       if (card?.proposal_digest && decision.choice) {
-        if ((card.jobs?.length || 0) > 1 && !/deny/i.test(decision.choice)) {
-          setPending({
-            ...pending,
-            note: "batched card: resolve from the dashboard for per-job include",
-          });
-          return;
-        }
         params.choice = decision.choice;
         params.confirm_proposal_digest = card.proposal_digest;
+        if (include !== undefined) params.include = include;
       } else {
         params.approved = Boolean(decision.approved);
         params.confirm_action = action;
@@ -521,13 +531,73 @@ export function App({
   );
 
   const handleApprovalKey = useCallback(
-    (chunk: string, key: { escape?: boolean; return?: boolean }) => {
+    (
+      chunk: string,
+      key: {
+        escape?: boolean;
+        return?: boolean;
+        upArrow?: boolean;
+        downArrow?: boolean;
+      },
+    ) => {
       if (!pending) return;
       const card = pending.card;
       if (key.escape) {
-        setPending(null);
+        if (pending.stage === "jobs") {
+          setPending({ ...pending, stage: "choice", note: undefined });
+        } else {
+          setPending(null);
+        }
         return;
       }
+
+      if (pending.stage === "jobs") {
+        const numbers = pending.batchNumbers || [];
+        const cursor = pending.jobCursor || 0;
+        if (key.upArrow) {
+          setPending({ ...pending, jobCursor: Math.max(0, cursor - 1) });
+          return;
+        }
+        if (key.downArrow) {
+          setPending({
+            ...pending,
+            jobCursor: Math.min(numbers.length - 1, cursor + 1),
+          });
+          return;
+        }
+        if (chunk === " ") {
+          const value = numbers[cursor];
+          if (value !== undefined) {
+            setPending({
+              ...pending,
+              included: toggleIncluded(pending.included || [], value),
+              note: undefined,
+            });
+          }
+          return;
+        }
+        if (chunk.toLowerCase() === "a") {
+          setPending({ ...pending, included: allIncluded(numbers, true) });
+          return;
+        }
+        if (chunk.toLowerCase() === "n") {
+          setPending({ ...pending, included: allIncluded(numbers, false) });
+          return;
+        }
+        if (key.return) {
+          const included = pending.included || [];
+          if (!canConfirmSelection(included)) {
+            setPending({ ...pending, note: "select at least one job" });
+            return;
+          }
+          const choice = card?.choices[pending.selected]?.value;
+          if (choice) {
+            void resolveApproval({ choice }, card, pending.action, included);
+          }
+        }
+        return;
+      }
+
       const digit = Number.parseInt(chunk, 10);
       if (card && Number.isInteger(digit) && digit >= 1 && digit <= card.choices.length) {
         setPending({ ...pending, selected: digit - 1, note: undefined });
@@ -535,11 +605,18 @@ export function App({
       }
       if (card?.proposal_digest) {
         if (key.return && card.choices[pending.selected]) {
-          void resolveApproval(
-            { choice: card.choices[pending.selected].value },
-            card,
-            pending.action,
-          );
+          const choice = card.choices[pending.selected].value;
+          if (needsJobSelection(card.jobs, choice)) {
+            setPending({
+              ...pending,
+              stage: "jobs",
+              batchNumbers: batchNumbers(card.jobs),
+              included: [],
+              jobCursor: 0,
+            });
+            return;
+          }
+          void resolveApproval({ choice }, card, pending.action);
         }
         return;
       }
@@ -698,7 +775,34 @@ export function App({
           {pending.card?.body ? (
             <Text wrap="wrap">{oneLine(pending.card.body, 1000)}</Text>
           ) : null}
-          {pending.card?.choices?.length ? (
+          {pending.stage === "jobs" ? (
+            <>
+              <Text color={palette.muted}>
+                jobs to keep · space toggle · a all · n none · enter approve · esc back
+              </Text>
+              {(pending.batchNumbers || []).map((number, position) => {
+                const job = pending.card?.jobs?.[position] || {};
+                const checked = (pending.included || []).includes(number);
+                const cursor = position === (pending.jobCursor || 0);
+                const status = String(job.status ?? "");
+                return (
+                  <Text
+                    key={`${number}-${position}`}
+                    inverse={cursor}
+                    color={cursor ? palette.primary : undefined}
+                  >
+                    [{checked ? "x" : " "}] {number}.{" "}
+                    {oneLine(job.name || "job", 60)}
+                    {status ? ` (${oneLine(status, 20)})` : ""}
+                  </Text>
+                );
+              })}
+              <Text color={palette.muted}>
+                selected {(pending.included || []).length} /{" "}
+                {(pending.batchNumbers || []).length}
+              </Text>
+            </>
+          ) : pending.card?.choices?.length ? (
             pending.card.choices.map((choice, index) => (
               <Text
                 key={choice.value}
@@ -713,7 +817,7 @@ export function App({
               [y] approve  [n] deny  [esc] later
             </Text>
           )}
-          {pending.card?.proposal_digest ? (
+          {pending.card?.proposal_digest && pending.stage !== "jobs" ? (
             <Text color={palette.muted}>
               number selects · enter confirms · esc defers
             </Text>
