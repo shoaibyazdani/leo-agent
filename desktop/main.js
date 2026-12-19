@@ -651,6 +651,7 @@ function buildApplicationMenu() {
       { role: 'quit', accelerator: 'CmdOrCtrl+Q' },
     ],
   });
+  template.push({ role: 'editMenu' });
   template.push({ label: 'Window', submenu: [{ role: 'minimize' }, { role: 'close' }] });
   Menu.setApplicationMenu(Menu.buildFromTemplate(template));
 }

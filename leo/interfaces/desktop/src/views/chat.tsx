@@ -1166,12 +1166,12 @@ export default function ChatView() {
     autoGrow();
   }, [draft, autoGrow]);
 
-  const sendEnabled = streaming || draft.trim().length > 0;
+  const sendEnabled = streaming || draft.trim().length > 0 || attached.length > 0;
 
   function send() {
     if (streamingRef.current || disposed.current) return;
     const text = draft.trim();
-    if (!text) return;
+    if (!text && !attached.length) return;
     replayTurn({ text, attachmentIds: attached.map((a) => a.id).filter(Boolean) });
   }
 
@@ -1449,6 +1449,20 @@ export default function ChatView() {
 
         <div
           className={`cv-composer glass${dragging ? ' is-dragover' : ''}`}
+          onPaste={(event) => {
+            const clipboard = event.clipboardData;
+            const files = Array.from(clipboard.files);
+            if (!files.length) {
+              for (const item of Array.from(clipboard.items)) {
+                const file = item.kind === 'file' && item.getAsFile();
+                if (file) files.push(file);
+              }
+            }
+            if (!files.length) return;
+            // Keep native text insertion when the clipboard offers text too.
+            if (!clipboard.getData('text/plain')) event.preventDefault();
+            void handleFiles(files);
+          }}
           onDragOver={(event) => {
             event.preventDefault();
             setDragging(true);
