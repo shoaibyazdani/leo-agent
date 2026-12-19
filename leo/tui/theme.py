@@ -289,6 +289,10 @@ def theme_for(settings: object | None = None) -> Theme:
     ``display.seed_background`` is set (Tier 2, T4). Otherwise ``display.skin``
     wins; the ``LEO_TUI_SKIN`` environment variable is the escape hatch for a
     one-off session. Unknown values fall back to the default skin.
+
+    Mapping input is not schema-validated: an invalid seed hex falls back to
+    its default colour here rather than raising (the ``Settings`` model rejects
+    it on the config path).
     """
     import os
 

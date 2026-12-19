@@ -20,8 +20,17 @@ const HEX = /^#[0-9a-fA-F]{6}$/;
 
 export function parseStyle(style?: string): ParsedStyle {
   const parsed: ParsedStyle = {};
-  for (const part of String(style || "").split(/\s+/)) {
-    if (!part) continue;
+  const parts = String(style || "").split(/\s+/).filter(Boolean);
+  for (let index = 0; index < parts.length; index += 1) {
+    const part = parts[index];
+    if (part === "on") {
+      const next = parts[index + 1];
+      if (next && HEX.test(next)) {
+        parsed.backgroundColor = next;
+        index += 1;
+      }
+      continue;
+    }
     if (HEX.test(part)) {
       if (!parsed.color) parsed.color = part;
       continue;
@@ -30,9 +39,6 @@ export function parseStyle(style?: string): ParsedStyle {
     else if (part === "dim") parsed.dim = true;
     else if (part === "italic") parsed.italic = true;
     else if (part === "reverse") parsed.inverse = true;
-    else if (part.startsWith("on ") && HEX.test(part.slice(3))) {
-      parsed.backgroundColor = part.slice(3);
-    }
   }
   return parsed;
 }

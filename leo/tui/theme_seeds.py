@@ -3,8 +3,8 @@
 A skin used to be a hand-written table: adding an identity meant filling in
 every token. Here a skin is *derived* from two seeds (a primary and a
 background) by a fixed color-mix ladder, with WCAG contrast floors applied to
-every foreground/background pair that carries text. Light/dark is detected
-from the background's relative luminance unless the operator pins it.
+every text-bearing foreground/background pair. Light/dark is detected from the
+background's relative luminance unless the operator pins it.
 
 The result is a regular :class:`~leo.tui.theme.Skin`, so every renderer and the
 ``leo``/``mono``/``contrast`` skins keep working unchanged. The Ink frontend
@@ -30,6 +30,12 @@ DECORATIVE_FLOOR = 2.0
 
 DEFAULT_PRIMARY = "#22d3ee"
 DEFAULT_BACKGROUND = "#0a0e12"
+LIGHT_DEFAULT_BACKGROUND = "#f8fafc"
+
+#: Relative-luminance crossover for light/dark. Black text overtakes white at
+#: ~0.18 (contrast against the background), so greys like #aaaaaa (0.40) are
+#: light, not dark, even though they are far from white.
+DARK_LUMINANCE_THRESHOLD = 0.18
 
 
 def normalize_hex(value: Any, fallback: str = DEFAULT_PRIMARY) -> str:
@@ -122,7 +128,7 @@ class ThemeSeed:
             return True
         if choice == "light":
             return False
-        return relative_luminance(self.background) < 0.5
+        return relative_luminance(self.background) < DARK_LUMINANCE_THRESHOLD
 
 
 def seed_from_display(display: Any) -> ThemeSeed | None:
@@ -138,10 +144,19 @@ def seed_from_display(display: Any) -> ThemeSeed | None:
     background = str(get("seed_background") or "").strip()
     if not primary and not background:
         return None
+    mode = str(get("seed_mode") or "auto").strip().lower()
+    if background:
+        resolved_background = normalize_hex(background)
+    else:
+        # Pinning light without a background must not derive a light theme on
+        # a near-black canvas; pick the mode-appropriate default instead.
+        resolved_background = (
+            LIGHT_DEFAULT_BACKGROUND if mode == "light" else DEFAULT_BACKGROUND
+        )
     return ThemeSeed(
         primary=normalize_hex(primary or DEFAULT_PRIMARY),
-        background=normalize_hex(background or DEFAULT_BACKGROUND),
-        mode=str(get("seed_mode") or "auto"),
+        background=resolved_background,
+        mode=mode,
     )
 
 
@@ -180,7 +195,7 @@ def derive_skin(seed: ThemeSeed) -> Skin:
         "border": border,
         "boxBorder": border,
         "busy": primary,
-        "chip": mix(primary, text, 0.35),
+        "chip": ensure_contrast(mix(primary, text, 0.35), background, TEXT_FLOOR),
         "contextBad": error,
         "contextCritical": f"{error} bold",
         "contextGood": ok,
