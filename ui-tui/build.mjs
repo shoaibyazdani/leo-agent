@@ -57,6 +57,12 @@ const configs = [
     entryPoints: ["src/picker.ts"],
     outfile: "dist/picker.mjs",
   },
+  {
+    // 3-stage model picker rows/defaults, tested without Ink.
+    ...base,
+    entryPoints: ["src/modelPicker.ts"],
+    outfile: "dist/modelPicker.mjs",
+  },
 ];
 
 if (watch) {

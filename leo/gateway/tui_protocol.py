@@ -49,6 +49,8 @@ class TuiOp(str, Enum):
     CHECKPOINT_SAVE = "checkpoint.save"
     CHECKPOINT_REWIND = "checkpoint.rewind"
     COMMANDS_CATALOG = "commands.catalog"
+    MODELS_CATALOG = "models.catalog"
+    MODELS_SELECT = "models.select"
     COMPLETE_SLASH = "complete.slash"
     COMPLETE_PATH = "complete.path"
 
@@ -81,6 +83,7 @@ REQUIRED_PARAMS: dict[str, tuple[str, ...]] = {
     TuiOp.SESSION_RESUME.value: ("conversation_id",),
     TuiOp.SESSION_FEED.value: ("conversation_id",),
     TuiOp.CHECKPOINT_REWIND.value: ("checkpoint_id",),
+    TuiOp.MODELS_SELECT.value: ("provider",),
     TuiOp.COMPLETE_SLASH.value: ("query",),
     TuiOp.COMPLETE_PATH.value: ("query",),
 }

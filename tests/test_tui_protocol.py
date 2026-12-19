@@ -263,6 +263,26 @@ async def test_connect_and_mutating_rpc_reject_cross_site(
     )
     assert blocked_turn.status_code == 403
 
+    blocked_select = await client.post(
+        "/tui/rpc",
+        json={
+            "id": "guard-2",
+            "op": "models.select",
+            "params": {"provider": "mock"},
+        },
+        headers={
+            "x-tui-connection": connection,
+            "origin": "http://evil.example",
+        },
+    )
+    assert blocked_select.status_code == 403
+    open_catalog = await client.post(
+        "/tui/rpc",
+        json={"id": "guard-3", "op": "models.catalog", "params": {}},
+        headers={"origin": "http://evil.example"},
+    )
+    assert open_catalog.status_code == 200
+
 
 async def test_rpc_resolves_command_approval_with_binding(
     client: httpx.AsyncClient, offline_app: LeoApp
@@ -425,6 +445,92 @@ async def test_session_resume_hydrates_a_bounded_feed(
     )
     assert missing["ok"] is False
     assert missing["error"]["code"] == "not_found"
+
+
+async def test_rpc_model_catalog_and_select(
+    client: httpx.AsyncClient,
+    offline_app: LeoApp,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    config = tmp_path / "leo.yaml"
+    config.write_text("models:\n  default: mock\n", encoding="utf-8")
+    monkeypatch.setenv("LEO_CONFIG", str(config))
+
+    catalog = await rpc(client, "models.catalog")
+    assert catalog["ok"], catalog
+    body = catalog["result"]
+    assert body["current"] == "mock"
+    assert body["providers"]["mock"]["model"] == "mock-1"
+    assert any(row["members"] == ["mock"] for row in body["rows"])
+    assert "medium" in body["efforts"]
+
+    chosen = await rpc(
+        client,
+        "models.select",
+        {"provider": "mock", "reasoning_effort": "high"},
+    )
+    assert chosen["ok"], chosen
+    assert chosen["result"]["default_provider"] == "mock"
+    assert chosen["result"]["persisted"] is True
+    selection = await offline_app.reasoning_selection(None)
+    assert selection["effort"] == "high"
+    assert selection["effort_source"] == "global"
+    assert "default: mock" in config.read_text(encoding="utf-8")
+
+    # A per-provider config effort must not silently outrank the picker: the
+    # session override is what the turn request actually carries.
+    offline_app.settings.models.providers["mock"].reasoning_effort = "low"
+    session_pick = await rpc(
+        client,
+        "models.select",
+        {
+            "provider": "mock",
+            "reasoning_effort": "high",
+            "conversation_id": "conv_picker",
+        },
+    )
+    assert session_pick["ok"], session_pick
+    session = await offline_app.reasoning_selection("conv_picker")
+    assert session["effort"] == "high"
+    assert session["effort_source"] == "session"
+    reopened = await rpc(
+        client, "models.catalog", {"conversation_id": "conv_picker"}
+    )
+    entry = reopened["result"]["providers"]["mock"]
+    assert entry["effective_effort"] == "high"
+    assert entry["effective_source"] == "session"
+
+    cleared = await rpc(
+        client,
+        "models.select",
+        {
+            "provider": "mock",
+            "reasoning_effort": "default",
+            "conversation_id": "conv_picker",
+        },
+    )
+    assert cleared["ok"], cleared
+    after = await offline_app.reasoning_selection("conv_picker")
+    assert after["effort_source"] != "session"
+    reopened_after = await rpc(
+        client, "models.catalog", {"conversation_id": "conv_picker"}
+    )
+    # "default (inherit)" clears only the session scope; the status line now
+    # reports what remains, and the reopened catalog highlights it.
+    remaining = reopened_after["result"]["providers"]["mock"]
+    assert remaining["effective_effort"] == "high"
+    assert remaining["effective_source"] == "global"
+
+    bad_effort = await rpc(
+        client, "models.select", {"provider": "mock", "reasoning_effort": "nope"}
+    )
+    assert bad_effort["ok"] is False
+    assert bad_effort["error"]["detail"]["status"] == 400
+
+    missing = await rpc(client, "models.select", {"provider": "no-such-model"})
+    assert missing["ok"] is False
+    assert missing["error"]["detail"]["status"] == 404
 
 
 async def test_rpc_checkpoints_save_list_and_fork(

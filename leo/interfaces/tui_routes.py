@@ -67,6 +67,7 @@ _MUTATING_OPS = frozenset(
         TuiOp.PROMPT_SUBMIT.value,
         TuiOp.PROMPT_CANCEL.value,
         TuiOp.APPROVAL_RESOLVE.value,
+        TuiOp.MODELS_SELECT.value,
     }
 )
 
@@ -457,6 +458,43 @@ async def _dispatch(
 
     if op is TuiOp.COMMANDS_CATALOG:
         return {"commands": await _catalog(app)}
+
+    if op is TuiOp.MODELS_CATALOG:
+        from .model_actions import model_catalog
+
+        conversation_id = str(
+            params.get("conversation_id")
+            or (connection.conversation_id if connection is not None else "")
+            or ""
+        ) or None
+        return await model_catalog(app, conversation_id)
+
+    if op is TuiOp.MODELS_SELECT:
+        from .model_actions import ModelActionError, select_model
+
+        conversation_id = str(
+            params.get("conversation_id")
+            or (connection.conversation_id if connection is not None else "")
+            or ""
+        ) or None
+        try:
+            if "reasoning_effort" in params:
+                return await select_model(
+                    app,
+                    str(params["provider"]),
+                    params.get("reasoning_effort"),
+                    conversation_id=conversation_id,
+                )
+            return await select_model(
+                app, str(params["provider"]), conversation_id=conversation_id
+            )
+        except ModelActionError as exc:
+            raise TuiProtocolError(
+                "model_error",
+                str(exc.detail),
+                status=exc.status,
+                detail=exc.detail,
+            )
 
     if op is TuiOp.CHECKPOINT_LIST:
         return await _checkpoint_list(connection, params)
