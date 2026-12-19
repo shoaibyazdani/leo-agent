@@ -24,7 +24,7 @@ def block(source: str, start: str, end: str) -> str:
 
 
 def test_tool_cards_are_collapsed_by_default_with_a_button_summary() -> None:
-    node = block(CHAT_JS, "function toolNode(", "function turnToolRow(")
+    node = block(CHAT_JS, "function toolNode(", "function appendTool(")
     assert "head.type = 'button'" in node
     assert "head.className = 'chat-tool__head chat-tool__toggle'" in node
     assert "head.setAttribute('aria-controls', body.id)" in node
@@ -64,7 +64,7 @@ def test_banner_icons_are_real_elements_not_raw_markup_text() -> None:
     for needle in (
         "el.append(iconNode(kind === 'danger' ? 'alert' : 'approvals', 'icon icon--sm'), body)",
         "head.append(iconNode('tools', 'icon icon--sm'), nameEl, riskEl, statusEl, excerpt)",
-        "row.append(iconNode('tools', 'icon icon--sm'), label, status)",
+        "summary.append(iconNode('alert', 'icon icon--sm'), count)",
     ):
         assert needle in CHAT_JS
     assert "el.append(ico(" not in CHAT_JS
