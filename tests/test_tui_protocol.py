@@ -333,6 +333,140 @@ async def test_rpc_cancels_a_live_run(
     assert run_id not in live.tasks
 
 
+async def test_session_resume_hydrates_a_bounded_feed(
+    client: httpx.AsyncClient,
+) -> None:
+    """Resume carries the transcript tail; tool rows stay bounded and paged."""
+    from leo import db
+    from leo.contracts import utcnow
+
+    conversation_id = "conv_tui_feed"
+    stamp = utcnow()
+    await db.execute(
+        "INSERT INTO conversations(id, channel, subject, created_at, updated_at) "
+        "VALUES(?,?,?,?,?)",
+        (conversation_id, "cli", "feed test", stamp, stamp),
+    )
+    for role, content in (
+        ("user", "read the big file"),
+        ("assistant", "on it"),
+        (
+            "tool",
+            json.dumps({
+                "name": "read_file",
+                "success": True,
+                "output": {"text": "x" * 500_000},
+            }),
+        ),
+    ):
+        await db.execute(
+            "INSERT INTO messages(conversation_id, role, content, metadata, created_at) "
+            "VALUES(?,?,?,?,?)",
+            (conversation_id, role, content, "{}", stamp),
+        )
+
+    resumed = await rpc(client, "session.resume", {"conversation_id": conversation_id})
+    assert resumed["ok"], resumed
+    feed = resumed["result"]["feed"]
+    assert feed["conversation_id"] == conversation_id
+    assert [message["role"] for message in feed["messages"]] == [
+        "user",
+        "assistant",
+        "tool",
+    ]
+    tool_content = feed["messages"][2]["content"]
+    assert "truncated" in tool_content
+    assert len(tool_content) < 100_000
+    latest_id = feed["latest_id"]
+
+    incremental = await rpc(
+        client,
+        "session.feed",
+        {"conversation_id": conversation_id, "after_id": latest_id},
+    )
+    assert incremental["ok"]
+    assert incremental["result"]["feed"]["messages"] == []
+
+    missing = await rpc(
+        client, "session.resume", {"conversation_id": "conv_does_not_exist"}
+    )
+    assert missing["ok"] is False
+    assert missing["error"]["code"] == "not_found"
+
+
+async def _seed_conversation(conversation_id: str, contents: list[tuple[str, str]]) -> None:
+    from leo import db
+    from leo.contracts import utcnow
+
+    stamp = utcnow()
+    await db.execute(
+        "INSERT INTO conversations(id, channel, subject, created_at, updated_at) "
+        "VALUES(?,?,?,?,?)",
+        (conversation_id, "cli", "feed test", stamp, stamp),
+    )
+    for role, content in contents:
+        await db.execute(
+            "INSERT INTO messages(conversation_id, role, content, metadata, created_at) "
+            "VALUES(?,?,?,?,?)",
+            (conversation_id, role, content, "{}", stamp),
+        )
+
+
+async def test_session_feed_pages_forward_oldest_first(
+    client: httpx.AsyncClient,
+) -> None:
+    conversation_id = "conv_tui_pages"
+    await _seed_conversation(
+        conversation_id, [("user", f"m{index}") for index in range(1, 6)]
+    )
+
+    first = await rpc(
+        client, "session.feed", {"conversation_id": conversation_id, "limit": 2}
+    )
+    assert first["ok"], first
+    page = first["result"]["feed"]
+    assert [message["content"] for message in page["messages"]] == ["m1", "m2"]
+    assert page["has_more"] is True
+
+    second = await rpc(
+        client,
+        "session.feed",
+        {"conversation_id": conversation_id, "after_id": page["next_cursor"], "limit": 2},
+    )
+    page = second["result"]["feed"]
+    assert [message["content"] for message in page["messages"]] == ["m3", "m4"]
+    assert page["has_more"] is True
+
+    third = await rpc(
+        client,
+        "session.feed",
+        {"conversation_id": conversation_id, "after_id": page["next_cursor"], "limit": 2},
+    )
+    page = third["result"]["feed"]
+    assert [message["content"] for message in page["messages"]] == ["m5"]
+    assert page["has_more"] is False
+
+
+async def test_session_feed_unknown_conversation(client: httpx.AsyncClient) -> None:
+    reply = await rpc(client, "session.feed", {"conversation_id": "conv_missing"})
+    assert reply["ok"] is False
+    assert reply["error"]["code"] == "not_found"
+
+
+async def test_session_feed_redacts_credentials_for_local_principal(
+    client: httpx.AsyncClient,
+) -> None:
+    conversation_id = "conv_tui_redact"
+    await _seed_conversation(
+        conversation_id, [("assistant", "here is a key ghp_ABCDEFGHIJ")]
+    )
+    reply = await rpc(client, "session.feed", {"conversation_id": conversation_id})
+    assert reply["ok"], reply
+    content = reply["result"]["feed"]["messages"][0]["content"]
+    assert "ghp_ABCDEFGHIJ" not in content
+    assert "[REDACTED]" in content
+
+
 def test_ink_launcher_reports_missing_pieces(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

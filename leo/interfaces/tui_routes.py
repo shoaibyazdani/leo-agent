@@ -29,6 +29,7 @@ from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from ..contracts import TurnContext, surface_capabilities
+from .conversation_feed import load_conversation_feed, sanitize_conversation_feed
 from ..gateway.tui_protocol import (
     TUI_PROTOCOL_VERSION,
     TuiError,
@@ -416,7 +417,22 @@ async def _dispatch(
             raise TuiProtocolError("not_found", "conversation not found")
         if connection is not None:
             connection.conversation_id = conversation_id
-        return {"conversation": row}
+        feed = await load_conversation_feed(conversation_id, limit=200, newest=True)
+        return {
+            "conversation": row,
+            "feed": _sanitized_feed(http_request, feed),
+        }
+
+    if op is TuiOp.SESSION_FEED:
+        conversation_id = str(params["conversation_id"])
+        feed = await load_conversation_feed(
+            conversation_id,
+            after_id=_int_param(params.get("after_id")),
+            limit=_int_param(params.get("limit"), 500) or 500,
+        )
+        if feed is None:
+            raise TuiProtocolError("not_found", "conversation not found")
+        return {"feed": _sanitized_feed(http_request, feed)}
 
     if op is TuiOp.COMMANDS_CATALOG:
         return {"commands": await _catalog(app)}
@@ -594,6 +610,22 @@ async def _resolve_approval(
             conversation_id=connection.conversation_id,
         )
     return result
+
+
+def _int_param(value: Any, default: int = 0) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _sanitized_feed(
+    http_request: Request, feed: dict[str, Any] | None
+) -> dict[str, Any] | None:
+    if feed is None:
+        return None
+    principal = str(getattr(http_request.state, "principal", "") or "")
+    return sanitize_conversation_feed(feed, principal)
 
 
 async def _conversation_row(conversation_id: str) -> dict[str, Any] | None:

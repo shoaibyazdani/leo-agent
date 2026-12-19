@@ -40,6 +40,11 @@ from ..security.approval_cards import project_cards
 from ..schedules.compiler import ScheduleCompileError
 from ..schedules.service import ScheduleServiceError
 from ..tools import conversation_tools
+from .conversation_feed import (
+    MAX_FEED_TOOL_RESULT_CHARS,  # noqa: F401 - re-exported for callers and tests
+    load_conversation_feed,
+    sanitize_conversation_feed,
+)
 from ..tools.conversation_tools import (
     ExportStorageError,
     redact_message_content,
@@ -204,37 +209,6 @@ def sanitize_message_payload(value: Any, request: Request) -> Any:
     if principal == "api-token":
         return value
     return redact_preview_content(value)
-
-
-def sanitize_conversation_feed(payload: dict[str, Any], request: Request) -> dict[str, Any]:
-    """Redact a chat feed one message at a time.
-
-    The redactor collects candidate credentials per call and scrubs every
-    candidate from every string it is given. Handing it a whole conversation
-    made that quadratic: a 2,688-message session accumulated hundreds of
-    candidates and the request took over a minute. Each message is
-    self-contained for credential purposes (a token surfaced in one turn is
-    detected, and scrubbed, within that turn's strings; live preview tokens
-    are registered process-wide), so redacting per message keeps the
-    guarantee and the cost linear.
-    """
-    principal = str(getattr(getattr(request, "state", None), "principal", "") or "")
-    if principal == "api-token":
-        return payload
-    messages = payload.get("messages")
-    if isinstance(messages, list):
-        payload = {
-            **payload,
-            "messages": [
-                redact_preview_content(message) if isinstance(message, dict) else message
-                for message in messages
-            ],
-        }
-    meta = {key: value for key, value in payload.items() if key != "messages"}
-    cleaned = redact_preview_content(meta)
-    if isinstance(messages, list):
-        cleaned = {**cleaned, "messages": payload["messages"]}
-    return cleaned
 
 
 def _disable_inbound() -> bool:
@@ -1031,62 +1005,6 @@ async def list_conversations(request: Request, limit: int = 50) -> dict[str, Any
     return sanitize_message_payload({"conversations": conversations}, request)
 
 
-# The chat feed only renders a short excerpt per tool card, but a long
-# session stores multi-hundred-KB tool payloads -- a 2,688-message
-# conversation carried 8.8 MB of tool output, which made the endpoint (and
-# the redaction pass over it) take minutes. Tool rows are bounded here,
-# keeping the JSON shape the UI parses; the database and the export
-# endpoints retain the full result.
-MAX_FEED_TOOL_RESULT_CHARS = 16_000
-_BOUNDED_TOOL_FIELDS = ("result", "output", "text", "content", "data")
-
-
-def _bound_tool_feed_content(raw: Any) -> Any:
-    text = raw if isinstance(raw, str) else json.dumps(raw, ensure_ascii=False, default=str)
-    if isinstance(raw, str) and len(text) <= MAX_FEED_TOOL_RESULT_CHARS:
-        return raw  # small rows ship verbatim; no parse/serialize round-trip
-    try:
-        parsed = json.loads(text)
-    except (TypeError, ValueError):
-        return text[:MAX_FEED_TOOL_RESULT_CHARS] + "… [truncated]" if len(text) > MAX_FEED_TOOL_RESULT_CHARS else raw
-    if not isinstance(parsed, dict):
-        if len(text) <= MAX_FEED_TOOL_RESULT_CHARS:
-            return raw
-        return json.dumps({
-            "truncated": True,
-            "preview": text[:MAX_FEED_TOOL_RESULT_CHARS] + "… [truncated]",
-        }, ensure_ascii=False)
-    changed = False
-    for key in _BOUNDED_TOOL_FIELDS:
-        value = parsed.get(key)
-        if isinstance(value, str):
-            if len(value) > MAX_FEED_TOOL_RESULT_CHARS:
-                parsed[key] = value[:MAX_FEED_TOOL_RESULT_CHARS] + "… [truncated]"
-                changed = True
-            continue
-        if isinstance(value, (dict, list)):
-            serialized = json.dumps(value, ensure_ascii=False, default=str)
-            if len(serialized) > MAX_FEED_TOOL_RESULT_CHARS:
-                parsed[key] = {
-                    "truncated": True,
-                    "preview": serialized[:MAX_FEED_TOOL_RESULT_CHARS] + "… [truncated]",
-                }
-                changed = True
-    if not changed:
-        return raw
-    parsed["truncated"] = True
-    bounded = json.dumps(parsed, ensure_ascii=False)
-    if len(bounded) > MAX_FEED_TOOL_RESULT_CHARS * 4:
-        # Unknown shapes (lists of records, nested dumps) still must not
-        # ship unbounded data to the feed.
-        return json.dumps({
-            "name": parsed.get("name") or parsed.get("tool"),
-            "truncated": True,
-            "preview": bounded[:MAX_FEED_TOOL_RESULT_CHARS] + "… [truncated]",
-        }, ensure_ascii=False)
-    return bounded
-
-
 @api.get("/conversations/{conversation_id}")
 async def conversation(
     request: Request, conversation_id: str, after_id: int = 0
@@ -1103,42 +1021,11 @@ async def conversation(
     assistant text is returned in full. Use the export endpoints when the
     complete tool payloads are needed.
     """
-    from .. import db
-
-    meta = await db.fetchone(
-        "SELECT id, channel, subject, created_at, updated_at FROM conversations WHERE id=?",
-        (conversation_id,),
-    )
-    if not meta:
+    feed = await load_conversation_feed(conversation_id, after_id)
+    if feed is None:
         raise HTTPException(404, "conversation not found")
-    rows = await db.fetchall(
-        "SELECT id, role, content, created_at, metadata FROM messages "
-        "WHERE conversation_id=? AND id>? ORDER BY id",
-        (conversation_id, max(0, int(after_id))),
-    )
-    latest = await db.fetchone(
-        "SELECT COALESCE(MAX(id), 0) AS latest_id FROM messages WHERE conversation_id=?",
-        (conversation_id,),
-    )
-    messages = []
-    for row in rows:
-        record = dict(row)
-        try:
-            record["metadata"] = json.loads(record.get("metadata") or "{}")
-        except (TypeError, ValueError):
-            record["metadata"] = {}
-        if record.get("role") == "tool":
-            record["content"] = _bound_tool_feed_content(record.get("content"))
-        messages.append(record)
-    return sanitize_conversation_feed({
-        "conversation_id": conversation_id,
-        "channel": meta["channel"],
-        "subject": meta["subject"],
-        "created_at": meta["created_at"],
-        "updated_at": meta["updated_at"],
-        "latest_id": int(latest["latest_id"] if latest else 0),
-        "messages": messages,
-    }, request)
+    principal = str(getattr(request.state, "principal", "") or "")
+    return sanitize_conversation_feed(feed, principal)
 
 
 @api.get("/conversations/{conversation_id}/export")

@@ -44,6 +44,7 @@ class TuiOp(str, Enum):
     APPROVAL_RESOLVE = "approval.resolve"
     SESSION_LIST = "session.list"
     SESSION_RESUME = "session.resume"
+    SESSION_FEED = "session.feed"
     COMMANDS_CATALOG = "commands.catalog"
     COMPLETE_SLASH = "complete.slash"
     COMPLETE_PATH = "complete.path"
@@ -75,6 +76,7 @@ REQUIRED_PARAMS: dict[str, tuple[str, ...]] = {
     TuiOp.PROMPT_CANCEL.value: ("run_id",),
     TuiOp.APPROVAL_RESOLVE.value: ("approval_id",),
     TuiOp.SESSION_RESUME.value: ("conversation_id",),
+    TuiOp.SESSION_FEED.value: ("conversation_id",),
     TuiOp.COMPLETE_SLASH.value: ("query",),
     TuiOp.COMPLETE_PATH.value: ("query",),
 }

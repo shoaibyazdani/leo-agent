@@ -86,6 +86,24 @@ export interface CompletionItem {
   group?: string;
 }
 
+export interface FeedMessage {
+  id: number;
+  role: string;
+  content: string;
+  created_at?: string;
+  metadata?: Record<string, unknown>;
+}
+
+export interface ConversationFeed {
+  conversation_id: string;
+  channel?: string | null;
+  subject?: string | null;
+  created_at?: string;
+  updated_at?: string;
+  latest_id?: number;
+  messages: FeedMessage[];
+}
+
 /**
  * Split complete SSE blocks off a growing buffer.
  *
