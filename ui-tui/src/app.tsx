@@ -27,6 +27,15 @@ import {
 } from "./approval";
 import { paletteFrom, type Palette } from "./theme";
 import {
+  DEFAULT_TRAILS,
+  buildTrails,
+  toggleTrails,
+  trailSummary,
+  type Row,
+  type RowKind,
+  type TrailState,
+} from "./transcript";
+import {
   formatElapsed,
   oneLine,
   tailRows,
@@ -37,15 +46,6 @@ import {
   type SessionRow,
   type TuiEvent,
 } from "./protocol";
-
-type RowKind = "user" | "assistant" | "thinking" | "tool" | "system";
-
-interface Row {
-  id: string;
-  kind: RowKind;
-  text: string;
-  done?: boolean;
-}
 
 interface RawApproval {
   id: string;
@@ -161,6 +161,7 @@ export function App({
     null,
   );
   const [pending, setPending] = useState<PendingApproval | null>(null);
+  const [trails, setTrails] = useState<TrailState>(DEFAULT_TRAILS);
 
   const streamRow = useRef<string | null>(null);
   const runId = useRef<string | null>(null);
@@ -640,6 +641,14 @@ export function App({
       handleApprovalKey(chunk, key);
       return;
     }
+    if (key.ctrl && chunk.toLowerCase() === "y") {
+      setTrails((state) => toggleTrails(state, "thinking"));
+      return;
+    }
+    if (key.ctrl && chunk.toLowerCase() === "t") {
+      setTrails((state) => toggleTrails(state, "tool"));
+      return;
+    }
     if (key.ctrl && chunk.toLowerCase() === "c") {
       if (busy) {
         void cancel();
@@ -745,7 +754,8 @@ export function App({
   }, [busyText, model, shortId, status, width]);
 
   const reserved = 8 + (completions.length ? Math.min(8, completions.length) : 0) + (pending ? 10 : 0);
-  const visibleRows = tailRows(rows, Math.max(3, size.rows - reserved));
+  const displayRows = buildTrails(rows, trails);
+  const visibleRows = tailRows(displayRows, Math.max(3, size.rows - reserved));
 
   return (
     <Box flexDirection="column" height={size.rows} width={size.columns}>
@@ -760,12 +770,39 @@ export function App({
       <Text color={palette.muted}>{"─".repeat(Math.max(0, width))}</Text>
 
       <Box flexDirection="column" flexGrow={1} overflow="hidden">
-        {visibleRows.map((row) => (
-          <Text key={row.id} color={rowColor(row.kind, palette)} wrap="wrap">
-            {rowPrefix(row.kind)}
-            {row.text}
-          </Text>
-        ))}
+        {visibleRows.map((entry) =>
+          entry.type === "trail" ? (
+            <React.Fragment key={`trail-${entry.id}`}>
+              <Text
+                color={entry.kind === "thinking" ? palette.thinking : palette.tool}
+                dimColor
+              >
+                {trailSummary(entry)}
+              </Text>
+              {entry.collapsed
+                ? null
+                : entry.rows.map((row) => (
+                    <Text
+                      key={row.id}
+                      color={rowColor(row.kind, palette)}
+                      wrap="wrap"
+                    >
+                      {rowPrefix(row.kind)}
+                      {row.text}
+                    </Text>
+                  ))}
+            </React.Fragment>
+          ) : (
+            <Text
+              key={entry.row.id}
+              color={rowColor(entry.row.kind, palette)}
+              wrap="wrap"
+            >
+              {rowPrefix(entry.row.kind)}
+              {entry.row.text}
+            </Text>
+          ),
+        )}
       </Box>
 
       {pending ? (
