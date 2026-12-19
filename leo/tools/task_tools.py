@@ -136,18 +136,19 @@ def _engine(ctx: dict[str, Any], registered_services: Any = None) -> Any:
 async def _create(args: dict[str, Any], ctx: dict[str, Any], services: Any = None) -> Any:
     engine = _engine(ctx, services)
     metadata = dict(args.get("metadata") or {})
-    # The chat that asked is where progress belongs, foreground or background.
-    # The executor injects the live conversation/channel under
-    # ``origin_context``; writing it into metadata gives the progress hub, the
-    # delivery path, post-restart recovery and the TUI todo panel the same
-    # origin fact.
+    # The chat that asked is where progress belongs. ``origin`` is the
+    # progress-hub opt-in, so it stays reserved for background work; a
+    # foreground task only records the conversation binding (the TUI todo
+    # panel and recovery read that) and reports inside its own turn.
     origin = dict(ctx.get("origin_context") or {})
-    if origin:
+    if origin and args.get("background"):
         metadata.setdefault("origin", {
             "channel": str(origin.get("channel") or ""),
             "target": str(origin.get("target") or ""),
             "conversation_id": str(origin.get("conversation_id") or ""),
         })
+    elif origin.get("conversation_id"):
+        metadata.setdefault("conversation_id", str(origin["conversation_id"]))
     task = await engine.create(
         objective=args["objective"],
         plan=list(args.get("plan") or []),
