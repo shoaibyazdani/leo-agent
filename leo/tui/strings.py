@@ -421,6 +421,7 @@ STRINGS: dict[str, str] = {
     "ink.agents.title": "agents",
     "ink.agents.hint": "type to filter · ↑/↓ move · esc close",
     "ink.agents.empty": "no agent runs yet",
+    "ink.agents.no_matches": "no matching agent runs",
     "ink.skills.disabled": "disabled",
     "ink.skills.archived": "archived",
     "ink.skills.unavailable": "{name} is not enabled",

@@ -895,9 +895,8 @@ async def _checkpoint_rewind(
 async def _agents_tree(params: Mapping[str, Any]) -> dict[str, Any]:
     """Recent agent runs with the task lineage the engine records.
 
-    ``agent_runs.metadata.root_task_id`` and the owning task's
-    ``metadata.parent_task_id`` are the durable parent links; the frontend
-    folds them into a tree with descendant/running counts.
+    The owning task's ``metadata.parent_task_id`` is the durable parent link;
+    the frontend folds runs by task and computes descendant/running counts.
     """
     import json
 

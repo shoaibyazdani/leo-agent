@@ -27,12 +27,24 @@ test("the tree rolls up descendants and running counts", () => {
   assert.equal(byId.get("r4").depth, 0);
 });
 
+test("multiple runs of one task fold into the newest row", () => {
+  const rows = buildAgentTree([
+    { id: "new", task_id: "t1", agent_id: "planner", status: "running", started_at: "2" },
+    { id: "old", task_id: "t1", agent_id: "planner", status: "completed", started_at: "1" },
+    { id: "child", task_id: "t2", parent_task_id: "t1", agent_id: "coder", status: "running", started_at: "0" },
+  ]);
+  assert.deepEqual(rows.map((row) => row.id), ["new", "child"]);
+  assert.equal(rows[0].run_count, 2);
+  assert.equal(rows[0].descendants, 1);
+});
+
 test("a cycle is shown once instead of looping or vanishing", () => {
   const rows = buildAgentTree([
     { id: "a", task_id: "ta", parent_task_id: "tb", agent_id: "a", status: "running" },
     { id: "b", task_id: "tb", parent_task_id: "ta", agent_id: "b", status: "running" },
   ]);
   assert.deepEqual(rows.map((row) => row.id).sort(), ["a", "b"]);
+  assert.ok(rows.every((row) => row.descendants <= rows.length - 1));
 });
 
 test("filter matches agent, label and status", () => {
@@ -52,4 +64,8 @@ test("agentLine indents and names the rollup", () => {
   assert.match(agentLine(root), /^planner \[completed\] · ⧉2 · 2 running$/);
   const child = rows.find((row) => row.id === "r2");
   assert.match(agentLine(child), /^  reviewer \[running\] · ⧉1 · 2 running$/);
+  assert.match(
+    agentLine({ ...root, label: "job t1", run_count: 2 }),
+    /^planner \[completed\] · job t1 · ×2 · ⧉2 · 2 running$/,
+  );
 });

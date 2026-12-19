@@ -1622,7 +1622,11 @@ export function App({
               );
             })
           ) : (
-            <Text color={palette.muted}>{tr("ink.agents.empty")}</Text>
+            <Text color={palette.muted}>
+              {agentsHub.filter
+                ? tr("ink.agents.no_matches")
+                : tr("ink.agents.empty")}
+            </Text>
           )}
           <Text color={palette.muted}>{tr("ink.agents.hint")}</Text>
         </Box>
