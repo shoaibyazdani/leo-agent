@@ -446,10 +446,7 @@
       const chip = document.createElement('span');
       chip.className = 'attach-chip';
       if (String(att.mime || '').startsWith('image/')) {
-        const img = document.createElement('img');
-        img.alt = '';
-        img.src = `/attachments/${encodeURIComponent(att.id)}/content`;
-        chip.appendChild(img);
+        chip.append(window.LEOMarkdown.imageButton(`/attachments/${encodeURIComponent(att.id)}/content`, att.name || 'Attached image'));
       } else {
         chip.insertAdjacentHTML('afterbegin', ico('file', 'icon icon--sm'));
       }
@@ -1674,9 +1671,7 @@
       const chip = document.createElement('span');
       chip.className = 'attach-chip';
       if (record.mime && record.mime.startsWith('image/') && record.objectUrl) {
-        const img = document.createElement('img');
-        img.src = record.objectUrl; img.alt = '';
-        chip.appendChild(img);
+        chip.append(window.LEOMarkdown.imageButton(record.objectUrl, record.name || 'Attached image'));
       } else {
         chip.insertAdjacentHTML('afterbegin', ico('file', 'icon icon--sm'));
       }
