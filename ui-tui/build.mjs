@@ -70,6 +70,12 @@ const configs = [
     outfile: "dist/markdown.mjs",
   },
   {
+    // Clarify overlay height, tested without Ink.
+    ...base,
+    entryPoints: ["src/clarify.ts"],
+    outfile: "dist/clarify.mjs",
+  },
+  {
     // Skills hub filtering, tested without Ink.
     ...base,
     entryPoints: ["src/skills.ts"],

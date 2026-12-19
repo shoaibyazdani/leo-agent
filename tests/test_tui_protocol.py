@@ -644,6 +644,116 @@ async def test_session_resume_hydrates_a_bounded_feed(
     assert missing["error"]["code"] == "not_found"
 
 
+async def test_clarify_respond_resolves_a_pending_request(
+    client: httpx.AsyncClient,
+) -> None:
+    import asyncio
+
+    from leo.interfaces import tui_routes
+
+    connection_id = (await client.post("/tui/connect")).json()["connection_id"]
+    connection = tui_routes._HUB.get(connection_id)
+    assert connection is not None
+    future = asyncio.get_running_loop().create_future()
+    connection.requests["req_1"] = future
+    reply = await rpc(
+        client,
+        "clarify.respond",
+        {"request_id": "req_1", "answer": "yes"},
+        connection=connection_id,
+    )
+    assert reply["ok"], reply
+    assert await future == "yes"
+
+    long_future = asyncio.get_running_loop().create_future()
+    connection.requests["req_long"] = long_future
+    too_long = await rpc(
+        client,
+        "clarify.respond",
+        {"request_id": "req_long", "answer": "x" * 4001},
+        connection=connection_id,
+    )
+    assert too_long["ok"] is False
+    assert too_long["error"]["code"] == "answer_too_long"
+    assert long_future.done() is False
+    connection.requests.pop("req_long", None)
+
+    missing = await rpc(
+        client,
+        "clarify.respond",
+        {"request_id": "req_1"},
+        connection=connection_id,
+    )
+    assert missing["ok"] is False
+    assert missing["error"]["code"] == "not_found"
+
+
+async def test_ask_operator_tool_uses_the_turn_requester() -> None:
+    from leo.tools.operator_request_tools import (
+        ask_operator,
+        reset_operator_requester,
+        set_operator_requester,
+    )
+
+    unavailable = await ask_operator({"question": "which?"})
+    assert unavailable["success"] is False
+
+    seen: dict = {}
+
+    async def requester(*, question: str, options: list[str]) -> str:
+        seen.update(question=question, options=options)
+        return "the answer"
+
+    token = set_operator_requester(requester)
+    try:
+        result = await ask_operator(
+            {"question": "which?", "options": ["a", "b"]}
+        )
+    finally:
+        reset_operator_requester(token)
+    assert result == {"success": True, "answer": "the answer"}
+    assert seen == {"question": "which?", "options": ["a", "b"]}
+
+
+def test_operator_request_deadline_exceeds_the_request_timeout() -> None:
+    from leo.tools.operator_request_tools import REQUEST_TIMEOUT_SECONDS, SPEC
+
+    assert SPEC.timeout_seconds > REQUEST_TIMEOUT_SECONDS
+
+
+async def test_operator_requester_publishes_cancellation() -> None:
+    import asyncio
+
+    from leo.interfaces import tui_routes
+
+    class FakeConnection:
+        def __init__(self) -> None:
+            self.requests: dict = {}
+            self.conversation_id = "conv_tell"
+            self.closed = False
+            self.published: list[tuple[str, dict]] = []
+
+        def publish(self, op, data=None, **kwargs):  # noqa: ANN001
+            self.published.append((op, dict(data or {})))
+
+    connection = FakeConnection()
+    requester = tui_routes._operator_requester(connection, "run_1")
+    task = asyncio.create_task(requester(question="pick one", options=[]))
+    await asyncio.sleep(0)
+    assert connection.published[0][0] == "clarify.request"
+    request_id = connection.published[0][1]["request_id"]
+    assert request_id in connection.requests
+
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert (
+        "clarify.cancelled",
+        {"request_id": request_id, "reason": "turn_cancelled"},
+    ) in connection.published
+    assert request_id not in connection.requests
+
+
 async def test_rpc_model_catalog_and_select(
     client: httpx.AsyncClient,
     offline_app: LeoApp,

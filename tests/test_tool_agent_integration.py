@@ -61,7 +61,7 @@ async def app(monkeypatch: pytest.MonkeyPatch) -> LeoApp:
 async def test_full_tool_roster_is_registered_once(app: LeoApp) -> None:
     names = [spec.name for spec in app.registry.list_specs()]
     assert names and len(names) == len(set(names)), "duplicate tool names"
-    # 35 non-operator registrar modules advertise 102 specs. transcript_search_tools
+    # 36 non-operator registrar modules advertise 103 specs. transcript_search_tools
     # adds the FTS5 conversation_search primitive over the durable transcript.
     # json_query stays withdrawn from the model-callable catalogue because its
     # caller-supplied data/default arguments let a model feed invented numbers
@@ -73,28 +73,30 @@ async def test_full_tool_roster_is_registered_once(app: LeoApp) -> None:
     # desktop_tools has a backend on macOS and Windows only; elsewhere it
     # registers nothing and is not part of the roster.
     desktop_tools = 1 if sys.platform in ("darwin", "win32") else 0
-    assert len(app.tool_roster) == 38 + desktop_tools, (
-        "expected the live 38-module tool roster including preview_tools, "
+    assert len(app.tool_roster) == 39 + desktop_tools, (
+        "expected the live 39-module tool roster including preview_tools, "
         f"http_tools, conversation_tools, edit_tools, vision_tools, "
         f"skill_manage_tools, web_search_tools, transcript_search_tools, "
         f"goal_tools, speech_tools, policy_tools, service_tools and process_tools "
         f"(and desktop_tools on macOS/Windows); got {sorted(app.tool_roster)}"
     )
     registrars = {key: value for key, value in app.tool_roster.items() if key != "operator_tools"}
-    assert len(registrars) == 37 + desktop_tools, sorted(registrars)
+    assert len(registrars) == 38 + desktop_tools, sorted(registrars)
     assert {
         "preview_tools", "http_tools", "conversation_tools", "edit_tools",
         "vision_tools", "memory_propose_tools", "skill_manage_tools",
         "web_search_tools", "goal_tools", "speech_tools", "policy_tools",
         "artifact_tools", "idea_tools", "service_tools", "process_tools",
+        "operator_request_tools",
     } <= set(registrars)
+    assert "ask_operator" in names
     # Intentional roster update: 92 advertised non-operator specs -> 96 with
     # the FTS5 transcript search primitive, the three standing-goal tools and
     # speech_tools' text_to_speech, -> 98 with policy_tools' two,
     # -> 102 with artifact_tools and idea_tools, -> 111 with service_tools'
     # owner trio, process_tools' bounded process tools and the durable-counter
     # and config additions.
-    assert sum(len(value) for value in registrars.values()) == 112 + 5 * desktop_tools
+    assert sum(len(value) for value in registrars.values()) == 113 + 5 * desktop_tools
     # The operator registrar declares 9 specs, but four of them drive the macOS
     # desktop through osascript/screencapture/pbcopy and are only registered on
     # darwin - on any other platform they would be advertised and then fail at
@@ -103,7 +105,7 @@ async def test_full_tool_roster_is_registered_once(app: LeoApp) -> None:
     # computer tools can actually run.
     operator_specs = 9 if sys.platform == "darwin" else 5
     assert len(app.tool_roster["operator_tools"]) == operator_specs
-    assert len(names) == 121 + operator_specs + 5 * desktop_tools
+    assert len(names) == 122 + operator_specs + 5 * desktop_tools
     assert "json_query" not in names  # operator/offline only, never model-callable
     assert all(app.tool_roster.values())
     for roster_names in app.tool_roster.values():
@@ -266,6 +268,15 @@ async def test_every_toolset_executes_through_real_executor(
     monkeypatch.setenv("BRAVE_SEARCH_API_KEY", "integration-probe")
     monkeypatch.delenv("LEO_WEB_SEARCH_PRIVATE_TERMS", raising=False)
 
+    from leo.tools.operator_request_tools import set_operator_requester
+
+    async def _probe_request(*, question: str, options: list[str]) -> str:
+        return "probe answer"
+
+    set_operator_requester(_probe_request)
+    # Reset without a Token: pytest finalizers can run in a different context.
+    request.addfinalizer(lambda: set_operator_requester(None))
+
     calls: list[tuple[str, dict]] = [
         ("agent_tools", "agent_list", {}),
         ("approval_tools", "approval_list", {}),
@@ -327,6 +338,7 @@ async def test_every_toolset_executes_through_real_executor(
         ("idea_tools", "idea_list", {}),
         ("service_tools", "service_status", {}),
         ("process_tools", "process_status", {}),
+        ("operator_request_tools", "ask_operator", {"question": "integration probe?"}),
     ]
     assert {module for module, _, _ in calls} == set(app.tool_roster)
     # model_add is HIGH risk: exercise its real write path with the gate
@@ -349,7 +361,7 @@ async def test_every_toolset_executes_through_real_executor(
         outputs[module] = result.output
         seen_modules.add(module)
     app.settings.security.high_risk_requires_approval = high_risk_backup
-    assert len(seen_modules) == 38 + (1 if sys.platform in ("darwin", "win32") else 0)
+    assert len(seen_modules) == 39 + (1 if sys.platform in ("darwin", "win32") else 0)
     # The added toolsets really ran: a value decoded from the fetched HTTP
     # response, the process-local preview table's close handler, and a real
     # page read from the seeded durable conversation.

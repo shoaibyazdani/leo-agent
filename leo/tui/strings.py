@@ -427,6 +427,10 @@ STRINGS: dict[str, str] = {
     "ink.skills.unavailable": "{name} is not enabled",
     "ink.tool.running": "⚙ {name} …",
     "ink.tool.done": "{mark} {name}",
+    "ink.clarify.title": "operator input",
+    "ink.clarify.hint": "enter answers · esc declines",
+    "ink.clarify.options_hint": "↑/↓ choose · enter answers · esc declines",
+    "ink.clarify.cancelled": "operator input cancelled: {reason}",
 }
 
 

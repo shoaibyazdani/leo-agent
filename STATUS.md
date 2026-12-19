@@ -18,9 +18,9 @@ narrative changelog.
   colours come from one theme module (skins) and all copy from one string
   catalog. Pipes and Windows keep the line-mode fallback. See
   [docs/TUI.md](docs/TUI.md).
-- Measured from the live `LeoApp.initialize()` composition root: 126
-  registered tools on Linux (131 on Windows, which adds the five `computer_*`
-  desktop tools, and 135 on macOS, which also adds the four legacy
+- Measured from the live `LeoApp.initialize()` composition root: 127
+  registered tools on Linux (132 on Windows, which adds the five `computer_*`
+  desktop tools, and 136 on macOS, which also adds the four legacy
   `computer_*` operator tools), 53 available slash commands (131 registered
   slash commands in total) and 24 specialist agents.
 - Agent-managed skills: `skill_manage` creates documentation-only skills

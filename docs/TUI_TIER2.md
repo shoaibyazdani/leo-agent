@@ -49,6 +49,7 @@ Client operations:
 | `approval.list` | — | raw approval rows plus projected cards |
 | `approval.resolve` | `approval_id` plus the card's binding fields | the same decision body as the HTTP route |
 | `approval.tell` | `approval_id`, `instruction`, bound conversation | steers the held turn, then denies the card |
+| `clarify.respond` | `request_id`, optional `answer` | answers the pending operator question |
 | `session.list` | optional `limit` | recent conversations |
 | `session.resume` | `conversation_id` | conversation row plus a bounded transcript tail (200 newest messages); binds the connection |
 | `session.feed` | `conversation_id`, optional `after_id`, `limit` | oldest-first transcript page with `next_cursor` and `has_more`, for live paging |
@@ -105,11 +106,17 @@ plugin's grants and any load problems. `/agents` rolls recent agent runs into
 a tree with descendant and running counts, derived from the durable task
 lineage. The todo panel rides above the composer with the active task's plan
 window (`✓` done, `▸` active, `○` pending), refreshed when a turn finishes.
+The `ask_operator` tool raises a server→client `clarify.request` (short
+question, optional choice list) and the turn resumes with the operator's
+`clarify.respond` answer; unattended surfaces simply report the tool as
+unavailable.
 `/resume N` rehydrates a session through the protocol; a launch-time
 `LEO_TUI_CONVERSATION` hydrates the same way.
 
-Not yet: server→client `clarify`/`sudo`/`secret` requests. That remains
-tracked on the Tier-2 issue.
+Not yet: `sudo` elevation. It needs a real PTY and a privilege boundary, not a
+text prompt. `secret` requests are deferred too: there is no protected channel
+yet that keeps a credential out of the transcript and tool records, so the
+clarify tool does not solicit credentials.
 Markdown rendering is block-level by design: inline emphasis/code/links and
 tables still render literally.
 

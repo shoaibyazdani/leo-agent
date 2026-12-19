@@ -28,6 +28,7 @@ import {
 import { paletteFrom, type Palette } from "./theme";
 import { makeTranslator } from "./i18n";
 import { checkpointLine, pickCheckpoint } from "./checkpoints";
+import { clarifyReserve } from "./clarify";
 import {
   filterSkills,
   isSelectableSkill,
@@ -191,6 +192,15 @@ export function App({
     null,
   );
   const [pending, setPending] = useState<PendingApproval | null>(null);
+  const [clarify, setClarify] = useState<{
+    requestId: string;
+    question: string;
+    options: string[];
+    text: string;
+    selected: number;
+    sending?: boolean;
+    note?: string;
+  } | null>(null);
   const [sessionPicker, setSessionPicker] = useState<{ index: number } | null>(
     null,
   );
@@ -385,6 +395,30 @@ export function App({
         case "approval.request":
           if (data.approval_id) void openApproval(String(data.approval_id));
           break;
+        case "clarify.request":
+          setClarify({
+            requestId: String(data.request_id ?? ""),
+            question: String(data.question ?? ""),
+            options: Array.isArray(data.options)
+              ? data.options.map((item) => String(item))
+              : [],
+            text: "",
+            selected: 0,
+          });
+          break;
+        case "clarify.cancelled":
+          setClarify((current) =>
+            current && current.requestId === String(data.request_id)
+              ? null
+              : current,
+          );
+          pushRow(
+            "system",
+            tr("ink.clarify.cancelled", {
+              reason: oneLine(data.reason ?? "cancelled", 80),
+            }),
+          );
+          break;
         case "message.complete":
           finishStream();
           break;
@@ -392,6 +426,7 @@ export function App({
           finishStream();
           setBusy(false);
           runId.current = null;
+          setClarify(null);
           void refreshTodo();
           break;
         case "error":
@@ -834,6 +869,41 @@ export function App({
     }
   }, [client, tr]);
 
+  const handleCtrlC = useCallback(() => {
+    if (busy) {
+      void cancel();
+      lastCtrlC.current = Date.now();
+      return;
+    }
+    if (Date.now() - lastCtrlC.current < 2000) {
+      exit();
+      return;
+    }
+    lastCtrlC.current = Date.now();
+    setStatus(tr("ink.status.press_again"));
+  }, [busy, cancel, exit, tr]);
+
+  const answerClarify = useCallback(
+    async (value: string) => {
+      const current = clarify;
+      if (!current || current.sending) return;
+      setClarify({ ...current, sending: true, note: undefined });
+      try {
+        await client.rpc("clarify.respond", {
+          request_id: current.requestId,
+          answer: value,
+        });
+        setClarify(null);
+      } catch (error) {
+        // A failed answer is normally a stale request (turn gone, request
+        // cancelled); keeping the overlay open would leave no way out.
+        setClarify(null);
+        pushRow("system", String(error));
+      }
+    },
+    [clarify, client, pushRow],
+  );
+
   const resolveApproval = useCallback(
     async (
       decision: { approved?: boolean; choice?: string },
@@ -1049,6 +1119,20 @@ export function App({
         ? tr("ink.model.stage.endpoint")
         : tr("ink.model.stage.effort")
     : "";
+  const clarifyWindow = clarify
+    ? windowAround(clarify.options, clarify.selected, 8)
+    : { rows: [] as string[], offset: 0 };
+  const clarifyHeight = clarifyReserve(
+    clarify
+      ? {
+          question: clarify.question,
+          options: clarifyWindow.rows,
+          text: clarify.text,
+          note: clarify.note,
+        }
+      : null,
+    width,
+  );
   const skillRows = useMemo(
     () => (skillsHub ? filterSkills(skillsHub.rows, skillsHub.filter) : []),
     [skillsHub],
@@ -1095,6 +1179,7 @@ export function App({
     (skillsHub ? 12 : 0) +
     (pluginsHub ? 12 : 0) +
     (agentsHub ? 12 : 0) +
+    clarifyHeight +
     (todo.length ? todo.length + 1 : 0) +
     (busy && lastPrompt ? 1 : 0);
   const viewHeight = Math.max(3, size.rows - reserved);
@@ -1116,22 +1201,58 @@ export function App({
   const bar = scrollbar(totalLines, viewHeight, effectiveOffset);
 
   useInput((chunk, key) => {
+    // Approval owns input while a gate is open: it is the decision the turn
+    // is actually blocked on, and a clarify must not make it unreachable.
     if (pending) {
       handleApprovalKey(chunk, key);
       return;
     }
+    if (clarify) {
+      if (key.ctrl && chunk.toLowerCase() === "c") {
+        handleCtrlC();
+        return;
+      }
+      if (clarify.sending) return;
+      if (key.escape) {
+        void answerClarify("");
+        return;
+      }
+      if (clarify.options.length) {
+        if (key.upArrow) {
+          setClarify({
+            ...clarify,
+            selected: moveSelection(clarify.selected, -1, clarify.options.length),
+          });
+          return;
+        }
+        if (key.downArrow) {
+          setClarify({
+            ...clarify,
+            selected: moveSelection(clarify.selected, 1, clarify.options.length),
+          });
+          return;
+        }
+        if (key.return) {
+          void answerClarify(clarify.options[clarify.selected] ?? "");
+          return;
+        }
+        return;
+      }
+      if (key.return) {
+        void answerClarify(clarify.text);
+        return;
+      }
+      if (key.backspace || key.delete) {
+        setClarify({ ...clarify, text: clarify.text.slice(0, -1) });
+        return;
+      }
+      if (chunk && !key.ctrl && !key.meta && !key.tab) {
+        setClarify({ ...clarify, text: clarify.text + chunk });
+      }
+      return;
+    }
     if (key.ctrl && chunk.toLowerCase() === "c") {
-      if (busy) {
-        void cancel();
-        lastCtrlC.current = Date.now();
-        return;
-      }
-      if (Date.now() - lastCtrlC.current < 2000) {
-        exit();
-        return;
-      }
-      lastCtrlC.current = Date.now();
-      setStatus(tr("ink.status.press_again"));
+      handleCtrlC();
       return;
     }
     if (key.ctrl && chunk.toLowerCase() === "x") {
@@ -1627,6 +1748,47 @@ export function App({
           </Box>
         ) : null}
       </Box>
+
+      {clarify ? (
+        <Box
+          borderStyle="round"
+          borderColor={palette.warn}
+          flexDirection="column"
+          paddingX={1}
+        >
+          <Text color={palette.warn} bold>
+            {tr("ink.clarify.title")}
+          </Text>
+          <Text wrap="wrap">{oneLine(clarify.question, 1000)}</Text>
+          {clarify.options.length ? (
+            clarifyWindow.rows.map((option, position) => {
+              const index = clarifyWindow.offset + position;
+              return (
+                <Text
+                  key={`${option}-${index}`}
+                  inverse={index === clarify.selected}
+                  color={index === clarify.selected ? palette.primary : undefined}
+                >
+                  {index + 1}. {oneLine(option, 80)}
+                </Text>
+              );
+            })
+          ) : (
+            <Text>
+              {clarify.text}
+              <Text color={palette.accent}>▌</Text>
+            </Text>
+          )}
+          {clarify.note ? (
+            <Text color={palette.error}>{clarify.note}</Text>
+          ) : null}
+          <Text color={palette.muted}>
+            {clarify.options.length
+              ? tr("ink.clarify.options_hint")
+              : tr("ink.clarify.hint")}
+          </Text>
+        </Box>
+      ) : null}
 
       {agentsHub ? (
         <Box
