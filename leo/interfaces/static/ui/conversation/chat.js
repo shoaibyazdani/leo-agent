@@ -232,6 +232,7 @@
     const model = health.model
       || (typeof fromMap === 'string' ? fromMap : (fromMap?.model || ''))
       || slot;
+    $('chat-picker-label').textContent = model === '—' ? 'Choose model' : model;
     $('chat-model-name').textContent = upstream ? `${upstream} / ${model}` : model;
     const ok = health.status === 'ok';
     const badge = $('chat-live-badge');
@@ -397,7 +398,7 @@
     });
   }
 
-  function roleHead(role, meta) {
+  function roleHead(role, time, meta) {
     const head = document.createElement('div');
     head.className = 'chat-msg__head';
     const tag = document.createElement('span');
@@ -405,7 +406,8 @@
     tag.textContent = role === 'user' ? 'YOU' : 'LEO';
     const metaEl = document.createElement('span');
     metaEl.className = 'chat-msg__meta';
-    metaEl.textContent = meta || '';
+    metaEl.textContent = time || (role === 'user' ? 'just now' : '');
+    head.title = meta || '';
     head.append(tag, metaEl);
     return head;
   }
@@ -413,7 +415,7 @@
   function messageNode({ role, content, meta, time }) {
     const article = document.createElement('article');
     article.className = `chat-msg chat-msg--${role === 'user' ? 'user' : 'assistant'}`;
-    article.append(roleHead(role, [time, meta].filter(Boolean).join(' · ')));
+    article.append(roleHead(role, time, meta));
     const body = document.createElement('div');
     body.className = 'chat-msg__content';
     if (role === 'user') body.textContent = content;
@@ -554,7 +556,11 @@
     group.firstElementChild.textContent = 'Tool activity · ' + count + (count === 1 ? ' call' : ' calls');
     for (const state of ['blocked', 'failed']) {
       const total = group.querySelectorAll('.chat-tool[data-state="' + state + '"]').length;
-      if (total) group.firstElementChild.textContent += ' · ' + total + ' ' + state;
+      if (!total) continue;
+      const status = document.createElement('span');
+      if (state === 'failed') status.className = 'tool-failures';
+      status.textContent = ' · ' + total + ' ' + state;
+      group.firstElementChild.appendChild(status);
     }
   }
 
@@ -600,23 +606,25 @@
   // only the digest the human saw.
   const SCHEDULE_CARD_KINDS = new Set(['schedule_create', 'schedule_edit']);
 
-  function scheduleCardNode(card, host) {
+  function scheduleCardNode(card, host, metadata) {
     if (!card || !window.LEO_APPROVALS) return null;
     const node = document.createElement('div');
     node.className = 'chat-approval-card';
     node.dataset.approvalId = card.approval_id || '';
-    const onChoice = async (view, choice, include) => {
-      try {
-        const result = await window.LEO_APPROVALS.acknowledgeThenResolve(view, choice, include);
-        if (result?.card) window.LEO_APPROVALS.renderTerminal(node, result.card, result.status || 'approved');
+    const options = {
+      chat: true, metadata,
+      post: (url, body) => api(url, { method: 'POST', body: JSON.stringify(body) }),
+      onResolved: () => {
+        state.scheduleCards.delete(String(card.approval_id));
+        state.scheduleCards.delete(card.approval_id + ':card');
         window.LEO.refreshApprovals();
-      } catch (error) { toast(`Approval failed: ${error.message}`, 'danger'); }
+      },
     };
-    window.LEO_APPROVALS.renderCard(node, card, { onChoice });
+    window.LEO_APPROVALS.renderCard(node, card, options);
     state.scheduleCards.set(String(card.approval_id || ''), node);
     if (host) { host.appendChild(node); maybeScroll(); }
     // Receipt of a live card is an acknowledgement, never a decision.
-    window.LEO_APPROVALS.acknowledge(card).catch(() => {});
+    options.receipt = window.LEO_APPROVALS.acknowledge(card).then(() => true, () => false);
     return node;
   }
 
@@ -634,6 +642,8 @@
         decision: payload.decision || card.decision,
       }, payload.status || 'denied');
     }
+    state.scheduleCards.delete(id);
+    state.scheduleCards.delete(id + ':card');
     state.pendingApprovals.delete(id);
   }
 
@@ -713,7 +723,9 @@
       if (SCHEDULE_CARD_KINDS.has(String(record.kind || ''))) {
         const view = views.find((item) => String(item?.approval_id || '') === id);
         if (view && (!state.activeId || !view.conversation_id || view.conversation_id === state.activeId)) {
-          scheduleCardNode(view, thread);
+          let metadata = record.metadata;
+          try { if (typeof metadata === 'string') metadata = JSON.parse(metadata); } catch { metadata = {}; }
+          scheduleCardNode(view, thread, metadata);
           state.scheduleCards.set(`${id}:card`, view);
           shown.add(id);
         }
@@ -852,19 +864,8 @@
       if (!id || !thread || state.scheduleCards.has(id)) return;
       if (payload.conversation_id && state.activeId && payload.conversation_id !== state.activeId) return;
       if (!SCHEDULE_CARD_KINDS.has(String(payload.kind || ''))) return;
-      const card = {
-        approval_id: id, proposal_id: payload.proposal_id, kind: payload.kind,
-        status: payload.status || 'pending', title: payload.title, body: payload.body,
-        choices: (payload.choices || []).map((value, index) => ({
-          value: String(value),
-          label: String((payload.choice_labels || [])[index] || value),
-        })),
-        deny_only: Boolean(payload.deny_only), deadline: payload.deadline,
-        proposal_digest: payload.proposal_digest, deny_reason: payload.deny_reason,
-        conversation_id: payload.conversation_id,
-      };
-      scheduleCardNode(card, thread);
-      state.scheduleCards.set(`${id}:card`, card);
+      // The event can omit job selections and risk metadata. Fetch the full card.
+      void syncPendingApprovals();
       return;
     }
     if (event.topic === 'approval.resolved') {
@@ -1415,7 +1416,8 @@
         if (event.content) { target.buffer = event.content; window.LEOMarkdown.renderInto(target.contentEl, target.buffer); }
         const head = target.node.querySelector('.chat-msg__head');
         const meta = head.querySelector('.chat-msg__meta');
-        meta.textContent = [
+        meta.textContent = 'just now';
+        head.title = [
           [event.provider, event.model].filter(Boolean).join('/'),
           event.usage ? `${event.usage.input_tokens || 0} in · ${event.usage.output_tokens || 0} out` : '',
         ].filter(Boolean).join(' · ');
@@ -1930,113 +1932,24 @@
   /* ---- model dialog (ModelInfoCard port) ------------------------------------------ */
 
   function openModelDialog(health) {
-    document.querySelectorAll('.chat-model-backdrop').forEach((n) => n.remove());
-    const backdrop = document.createElement('div');
-    backdrop.className = 'modal-backdrop chat-model-backdrop';
-    const dialog = document.createElement('div');
-    dialog.className = 'modal chat-model-dialog';
-    dialog.setAttribute('role', 'dialog');
-    dialog.setAttribute('aria-modal', 'true');
-    dialog.innerHTML = `
-      <div class="modal__head">
-        <div><h3 class="modal__title">Model &amp; providers</h3>
-        <p class="modal__text">Choose the default model. The change applies to the next turn and is written to leo.yaml.</p></div>
-        <button type="button" class="icon-btn" aria-label="Close dialog">${ico('x')}</button>
-      </div>
-      <div class="chat-provider-list"></div>
-      <div class="modal__actions"><button type="button" class="btn btn--secondary" data-close>Close</button></div>`;
-    const list = dialog.querySelector('.chat-provider-list');
-    const providers = health.providers || {};
-    // A catalog can be long. Make the scrollport keyboard-reachable and let a
-    // wheel anywhere over the dialog drive it, not just over the rows.
-    list.tabIndex = 0;
-    list.setAttribute('aria-label', 'Configured providers');
-    dialog.addEventListener('wheel', (e) => {
-      if (e.target.closest('.chat-provider-list')) return;
-      if (list.scrollHeight <= list.clientHeight) return;
-      list.scrollTop += e.deltaY;
-      e.preventDefault();
-    }, { passive: false });
-    const count = Object.keys(providers).length;
-    const textEl = dialog.querySelector('.modal__text');
-    if (textEl) {
-      const upstream = health.provider ? ` on ${health.provider}` : '';
-      textEl.textContent = `${count} model${count === 1 ? '' : 's'}${upstream} configured · click one to switch. The choice is saved to leo.yaml.`;
-    }
-
-    let selecting = false;
-    const rows = [];
-
-    async function chooseProvider(name) {
-      if (selecting) return;
-      selecting = true;
-      list.setAttribute('aria-busy', 'true');
-      rows.forEach((button) => { button.disabled = true; });
-      try {
-        const result = await api('/models/default', {
-          method: 'POST',
-          body: JSON.stringify({ provider: name }),
-        });
-        if (state.health) state.health.default_provider = name;
-        updateModelCard(state.health || {});
-        rows.forEach((button) => {
-          const active = button.dataset.provider === name;
-          button.classList.toggle('is-active', active);
-          button.setAttribute('aria-pressed', String(active));
-          const badge = button.querySelector('.badge--accent');
-          if (active && !badge) {
-            button.insertAdjacentHTML('beforeend', '<span class="badge badge--accent">default</span>');
-          } else if (!active && badge) {
-            badge.remove();
-          }
-        });
-        toast(result.persisted ? `Default model: ${name}` : `Using ${name} for this session`, result.persisted ? 'success' : 'warn');
-        if (!result.persisted && result.warning) toast(result.warning, 'warn');
-        // Keep the dashboard header status in sync without waiting for the poll.
-        leo().refresh?.();
-      } catch (err) {
-        toast(`Could not switch model: ${err.message}`, 'danger');
-      } finally {
-        selecting = false;
-        list.removeAttribute('aria-busy');
-        rows.forEach((button) => { button.disabled = false; });
-      }
-    }
-
-    Object.entries(providers).forEach(([name, info]) => {
-      const row = document.createElement('button');
-      row.type = 'button';
-      row.className = 'chat-provider chat-provider--select';
-      row.dataset.provider = name;
-      row.title = `Use ${name}`;
-      const active = name === health.default_provider;
-      row.classList.toggle('is-active', active);
-      row.setAttribute('aria-pressed', String(active));
-      const label = document.createElement('span');
-      label.className = 'chat-provider__name';
-      label.textContent = name;
-      const model = document.createElement('span');
-      model.className = 'chat-provider__model';
-      model.textContent = typeof info === 'string' ? info : (info?.model || '—');
-      row.append(label, model);
-      if (active) {
-        row.insertAdjacentHTML('beforeend', '<span class="badge badge--accent">default</span>');
-      }
-      row.addEventListener('click', () => chooseProvider(name));
-      rows.push(row);
-      list.appendChild(row);
+    const catalog = Array.isArray(health.catalog) ? health.catalog :
+      Object.entries(health.providers || {}).map(([name, info]) =>
+        ({ name, model: typeof info === 'string' ? info : info?.model, provider: info?.provider }));
+    window.openLeoModelPicker(catalog, health.default_provider, async (name) => {
+      const result = await api('/models/default', {
+        method: 'POST',
+        body: JSON.stringify({ provider: name }),
+      });
+      Object.assign(state.health, {
+        default_provider: name,
+        model: result.model || name,
+        provider: catalog.find(m => m.name === name)?.provider || '',
+      });
+      updateModelCard(state.health);
+      toast(result.persisted ? `Default model: ${name}` : `Using ${name} until LEO restarts`, result.persisted ? 'success' : 'warn');
+      if (!result.persisted && result.warning) toast(result.warning, 'warn');
+      leo().refresh?.();
     });
-    if (!Object.keys(providers).length) {
-      list.innerHTML = '<p class="hint">No providers configured yet.</p>';
-    }
-    backdrop.appendChild(dialog);
-    document.body.appendChild(backdrop);
-    const close = () => { backdrop.remove(); document.removeEventListener('keydown', onKey); };
-    const onKey = (e) => { if (e.key === 'Escape') close(); };
-    document.addEventListener('keydown', onKey);
-    dialog.querySelector('.icon-btn').addEventListener('click', close);
-    dialog.querySelector('[data-close]').addEventListener('click', close);
-    backdrop.addEventListener('click', (e) => { if (e.target === backdrop) close(); });
   }
 
   /* ---- wiring ---------------------------------------------------------------------- */
@@ -2137,6 +2050,7 @@
     $('chat-history-toggle').addEventListener('click', () => {
       shell.classList.toggle('chat-history-open');
     });
+    $('chat-picker').addEventListener('click', () => openModelDialog(state.health || {}));
     $('chat-model-btn').addEventListener('click', () => openModelDialog(state.health || {}));
 
     window.addEventListener('leo:command-decided', ({ detail }) => {

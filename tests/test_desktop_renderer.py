@@ -361,7 +361,8 @@ def test_chat_navigation_approvals_tools_and_images():
         composer.fill("draft")
         composer.evaluate("e => window.originalComposer = e")
         page.get_by_role("button", name="Settings", exact=True).first.click()
-        assert composer.evaluate("e => !!e.closest('[inert]')")
+        # Inert elements leave the accessibility tree until Chat is active again.
+        page.wait_for_function("!!window.originalComposer.closest('[inert]')")
         page.get_by_role("button", name="Chat", exact=True).first.click()
         assert composer.evaluate("e => e === window.originalComposer && e.value === 'draft'")
         composer.fill("")

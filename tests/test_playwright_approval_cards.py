@@ -290,3 +290,41 @@ def test_approval_badge_and_notification_from_another_chat() -> None:
         other.locator('.chat-approval[data-approval-id="three"]').wait_for(timeout=5000)
         assert page.locator("#stop-btn").is_visible()
         assert page.locator("#chat-title").inner_text() == "Current chat"
+
+
+def test_chat_schedule_consent_scopes_and_receipt() -> None:
+    with _browser() as browser:
+        page = browser.new_page()
+        page.set_content(f"<div id='host'></div><script>{JS}</script>")
+        page.evaluate("""() => {
+          window.calls = [];
+          window.showCard = (metadata, overrides = {}) => window.LEO_APPROVALS.renderCard(
+            document.getElementById('host'), {
+              approval_id: 'a', kind: 'schedule_create', title: 'Interview',
+              body: 'Runs: 6:20 PM (Asia/Karachi)\\nResult: This chat',
+              choices: ['once', 'session', 'always', 'deny'],
+              proposal_digest: 'shown', ...overrides
+            }, {chat: true, metadata, post: async (url, body) => {
+              window.calls.push([url, body]);
+              return {status: 'approved'};
+            }});
+          window.showCard({tier:'T2'});
+        }""")
+        assert "6:20 PM" in page.locator("#host").inner_text()
+        assert page.locator(".schedule-review").count() == 0
+        assert not page.locator("[data-choice=always]").is_visible()
+        assert not page.locator(".approval-card__meta").is_visible()
+        page.get_by_text("Schedule it", exact=True).click()
+        assert page.evaluate("window.calls") == [
+            ["/approvals/a/ack", {}],
+            ["/approvals/a/resolve", {"choice": "once", "confirm_proposal_digest": "shown"}],
+        ]
+        page.evaluate("showCard({tier:'T3',tier_reason:'runs a script'}, {deny_only:true})")
+        assert "runs a script" in page.locator(".schedule-review").inner_text()
+        assert page.locator("[data-choice=once]").is_disabled()
+        page.get_by_text("No thanks", exact=True).click()
+        assert page.evaluate("window.calls.at(-1)[1].choice") == "deny"
+        page.evaluate("showCard({}, {jobs:[{index:1,name:'One'},{index:2,name:'Two'}]})")
+        page.locator("[data-job-index='1']").uncheck()
+        page.get_by_text("Schedule selected", exact=True).click()
+        assert page.evaluate("window.calls.at(-1)[1].include") == [2]
