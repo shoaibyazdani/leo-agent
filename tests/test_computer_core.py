@@ -17,6 +17,7 @@ from leo import db
 from leo.computer import (
     Command,
     DryRunBackend,
+    Frame,
     LineParser,
     Operator,
     OperatorConfig,
@@ -530,3 +531,278 @@ def test_a_failed_command_is_reported_not_counted_as_done():
     result = asyncio.run(op.run("t"))
     assert result.status == "done"
     assert any(e.kind == "failed" and e.detail == "stale target" for e in result.events)
+
+
+# -- model decider and screen reader ----------------------------------------
+
+
+class JsonProvider:
+    """LEO ModelProvider shape that streams one canned JSON reply."""
+
+    name = "json"
+
+    def __init__(self, reply: str) -> None:
+        self.reply = reply
+        self.requests = []
+
+    async def complete(self, request):  # pragma: no cover - the decider streams
+        raise NotImplementedError
+
+    async def stream(self, request):
+        self.requests.append(request)
+        for i in range(0, len(self.reply), 11):
+            yield self.reply[i : i + 11]
+
+
+async def test_the_model_decider_validates_a_reply():
+    from leo.computer.decide.base import MalformedDecision, Question
+    from leo.computer.decide.model import ModelDecider
+
+    reply = '{"answers": [{"name": "risk", "type": "score", "score": 3}]}'
+    decider = ModelDecider(JsonProvider(reply))
+    answers = await decider.decide([Question("risk", "score", "how risky?", levels=5)])
+    assert answers[0].score == 3.0
+
+    bad = ModelDecider(
+        JsonProvider('{"answers": [{"name": "risk", "type": "score", "score": 9}]}')
+    )
+    with pytest.raises(MalformedDecision):
+        await bad.decide([Question("risk", "score", "how risky?", levels=5)])
+    with pytest.raises(MalformedDecision):
+        await ModelDecider(JsonProvider("not json")).decide(
+            [Question("risk", "score", "how risky?", levels=5)]
+        )
+
+
+async def test_the_model_decider_sends_the_frame_as_an_image():
+    from leo.computer.decide.base import Question
+    from leo.computer.decide.model import ModelDecider
+
+    reply = '{"answers": [{"name": "risk", "type": "score", "score": 0}]}'
+    provider = JsonProvider(reply)
+    frame = Frame(jpeg=b"jpeg", width=10, height=10, t=0.0)
+    await ModelDecider(provider).decide(
+        [Question("risk", "score", "?", levels=5)], images=[frame]
+    )
+    image = provider.requests[0].messages[1].images[0]
+    assert image["type"] == "image" and image["source"]["media_type"] == "image/jpeg"
+
+
+async def test_the_screen_reader_drops_off_frame_rows_and_clamps_overflow():
+    from leo.computer.reader import ModelScreenReader
+
+    reply = (
+        '{"elements": ['
+        '{"role": "AXButton", "title": "Save", "x": 10, "y": 20, "w": 80, "h": 24},'
+        '{"role": "AXButton", "title": "Off", "x": 9000, "y": -5, "w": 100, "h": 20},'
+        '{"role": "AXButton", "title": "Overflow", "x": 80, "y": 30, "w": 100, "h": 100},'
+        '{"role": "AXButton", "title": "Bool", "x": true, "y": 1, "w": 10, "h": 10},'
+        '{"role": "AXButton", "title": "Missing", "y": 1, "w": 10, "h": 10},'
+        '{"role": "AXButton", "title": "Inf", "x": 1e999, "y": 1, "w": 10, "h": 10},'
+        '{"role": "", "title": "bad", "x": 1, "y": 1, "w": 20, "h": 20}'
+        "]}"
+    )
+    frame = Frame(jpeg=b"", width=100, height=50, t=0.0)
+    table = await ModelScreenReader(JsonProvider(reply)).read(frame)
+    assert table is not None
+    assert table.width == 100 and table.height == 50
+    # "Off" (fully outside), "Bool" (bool coordinate) and "Inf" (infinite) are
+    # dropped; the rest fit the frame.
+    titles = [el.get("title") for el in table.elements.values()]
+    assert titles == ["Save", "Overflow"]
+    for el in table.elements.values():
+        assert 0 <= el["x"] < 100 and 0 <= el["y"] < 50
+        assert el["w"] <= 100 - el["x"] and el["h"] <= 50 - el["y"]
+
+
+async def test_the_screen_reader_returns_no_table_for_a_malformed_reply():
+    from leo.computer.reader import ModelScreenReader
+
+    frame = Frame(jpeg=b"", width=100, height=50, t=0.0)
+    assert (
+        await ModelScreenReader(JsonProvider("I clicked the button")).read(frame)
+        is None
+    )
+    assert await ModelScreenReader(JsonProvider('{"elements": []}')).read(frame) is None
+
+
+def test_the_operator_uses_the_reader_when_the_backend_has_no_table():
+
+    class Backend(DryRunBackend):
+        async def elements(self):
+            return None
+
+    class Reader:
+        called = 0
+
+        async def read(self, frame):
+            self.called += 1
+            return parse_table(
+                {
+                    "table": "lm",
+                    "frame_seq": 0,
+                    "frame": [1280, 800],
+                    "elements": [
+                        {
+                            "n": 1,
+                            "role": "AXButton",
+                            "title": "Delete selected",
+                            "x": 60,
+                            "y": 60,
+                            "w": 40,
+                            "h": 40,
+                        }
+                    ],
+                }
+            )
+
+    reader = Reader()
+    gate = SafetyGate(FakeDecider({"risk": 0.0}), platform="macos")
+    op = Operator(
+        ScriptedProvider(['press #1\ndone "ok"\n']),
+        Backend(),
+        gate=gate,
+        config=OperatorConfig(max_turns=1),
+        reader=reader,
+    )
+    result = asyncio.run(op.run("delete it"))
+    assert reader.called == 1
+    # The gate's name floor saw the element the reader produced: it asked,
+    # and with no approval channel the press was denied.
+    assert result.status == "done"
+    assert any(e.kind == "denied" for e in result.events)
+
+
+async def test_a_malformed_value_field_is_malformed_not_a_crash():
+    """A missing or mistyped value must be MalformedDecision (the gate asks),
+    never a KeyError (which the gate reads as a failed decider and falls back
+    to the offline heuristic, which can allow)."""
+    from leo.computer.decide.base import MalformedDecision, Question
+    from leo.computer.decide.model import ModelDecider
+
+    cases = [
+        '{"answers": [{"name": "risk", "type": "score"}]}',
+        '{"answers": [{"name": "risk", "type": "score", "score": "high"}]}',
+        '{"answers": [{"name": "risk", "type": "score", "score": 1e999}]}',
+        '{"answers": [{"name": "p", "type": "predicate"}]}',
+        '{"answers": [{"name": "c", "type": "choice"}]}',
+        '{"answers": [{"name": "c", "type": "choice", "choice": "x", "probabilities": [{"value": "x"}]}]}',
+        '{"answers": [{"name": "c", "type": "choice", "choice": "x", "probabilities": [1, 2]}]}',
+    ]
+    questions = [
+        Question("risk", "score", "?", levels=5),
+        Question("p", "predicate", "?"),
+        Question("c", "choice", "?", options=["x", "y"]),
+    ]
+    for reply in cases:
+        with pytest.raises(MalformedDecision):
+            await ModelDecider(JsonProvider(reply)).decide(questions)
+
+
+async def test_the_gate_asks_when_the_decider_reply_is_malformed():
+    from leo.computer.decide.model import ModelDecider
+
+    reply = '{"answers": [{"name": "risk", "type": "score"}]}'
+    gate = SafetyGate(ModelDecider(JsonProvider(reply)), platform="macos")
+    verdict = await gate.check(cmd("click 10 10"))
+    # Not an allow from the heuristic fallback: the gate asks.
+    assert verdict.action == "confirm"
+
+
+def test_a_denied_line_is_reported_to_the_planner():
+    gate = SafetyGate(FakeDecider({"risk": 0.0}), platform="macos")
+    backend = DryRunBackend(elements=FORM)
+    op, _, _ = make_operator(['press #15\ndone "ok"\n'], gate=gate, backend=backend)
+    asyncio.run(op.run("delete it"))
+    assert any("(denied:" in line for line in op.confirmed)
+
+
+def test_the_cli_never_goes_live_without_the_setting():
+    from types import SimpleNamespace
+
+    from leo.computer.cli import resolve_live
+
+    settings = SimpleNamespace(computer=SimpleNamespace(live_actions=False))
+    assert resolve_live(settings, True) is False
+    assert resolve_live(settings, False) is False
+    settings.computer.live_actions = True
+    assert resolve_live(settings, True) is True
+    assert resolve_live(settings, False) is False
+
+
+async def test_the_cli_dry_run_uses_capture_capable_backends(monkeypatch, tmp_path):
+    """A dry run needs frames for the reader, so it takes the read-only capture
+    seam (recording input), not the null-capture dry backends. Backends and the
+    session are fakes: this checks the selection, not the OS."""
+    from types import SimpleNamespace
+
+    from leo.computer import cli as computer_cli
+    from leo.computer.types import DisplayGeometry, Frame
+    from leo.integrations.desktop import registry, session as session_module
+
+    picked: list[str] = []
+
+    def spy_capture(display):
+        picked.append("capture")
+        return "capture-backends"
+
+    def spy_live(display):
+        picked.append("live")
+        return "live-backends"
+
+    monkeypatch.setattr(registry, "capture_backends", spy_capture)
+    monkeypatch.setattr(registry, "live_backends", spy_live)
+    monkeypatch.setattr(
+        "leo.integrations.desktop.displays.pick_display",
+        lambda i: DisplayGeometry(1, 0.0, 0.0, 100.0, 100.0, 1.0),
+    )
+
+    class FakeSession:
+        def __init__(self, backends, **kw):
+            self.backends = backends
+            self.live = kw.get("live", False)
+
+        def start(self):
+            return self
+
+        def stop(self):
+            pass
+
+        async def frame(self):
+            return Frame(jpeg=b"", width=100, height=100, t=0.0)
+
+        async def elements(self):
+            return None
+
+        async def execute(self, cmd, *, dry_run=False):
+            from leo.computer.loop import ExecResult
+
+            return ExecResult(True, "ok")
+
+    monkeypatch.setattr(session_module, "DesktopSession", FakeSession)
+
+    class Provider:
+        name = "p"
+
+        async def complete(self, request):
+            raise NotImplementedError
+
+        async def stream(self, request):
+            yield 'done "ok"\n'
+
+    from leo.config import Settings
+    from leo.events import EventBus
+    from leo.security.permissions import PermissionManagerImpl
+
+    settings = Settings()
+    settings.security.allowed_roots = [tmp_path]
+    app = SimpleNamespace(
+        settings=settings,
+        router=Provider(),
+        permissions=PermissionManagerImpl(settings, EventBus()),
+    )
+    result = await computer_cli._run(
+        app, "t", live=False, decider_spec="local", max_turns=1, read_screen=False
+    )
+    assert picked == ["capture"]
+    assert result.status == "done"

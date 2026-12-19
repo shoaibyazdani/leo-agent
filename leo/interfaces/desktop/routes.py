@@ -15,6 +15,8 @@ from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 from starlette.types import Scope
 
+from .operator_routes import router as operator_router
+
 # Absolute, derived from this file so the router works from any cwd.
 _DESKTOP_DIR = Path(__file__).resolve().parent
 _ASSETS = _DESKTOP_DIR / "assets"
@@ -44,6 +46,9 @@ class DesktopAssets(StaticFiles):
         response = await super().get_response(path, scope)
         response.headers["Cache-Control"] = "no-cache"
         return response
+
+
+router.include_router(operator_router, prefix="/operator")
 
 
 if _ASSETS.is_dir():

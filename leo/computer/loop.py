@@ -156,6 +156,7 @@ class Operator:
         config: OperatorConfig | None = None,
         on_event: Callable[[TurnEvent], Any] | None = None,
         model: str | None = None,
+        reader: Any = None,
     ) -> None:
         self.provider = provider
         self.backend = backend
@@ -163,6 +164,9 @@ class Operator:
         self.config = config or OperatorConfig()
         self.on_event = on_event
         self.model = model
+        # Optional element-table source (a ModelScreenReader): used when the
+        # backend has no accessibility table of its own.
+        self.reader = reader
         self.held: set[str] = set()
         self.confirmed: list[str] = []
         self.notes: list[str] = []
@@ -236,6 +240,14 @@ class Operator:
                     break
                 frame = await self.backend.frame()
                 elements = await self.backend.elements()
+                if elements is None and self.reader is not None:
+                    # No accessibility table: read the screenshot instead, so
+                    # element commands and the gate's name floor still work.
+                    try:
+                        elements = await self.reader.read(frame)
+                    except Exception:  # noqa: BLE001 - a reader failure is not fatal
+                        log.debug("screen reader failed", exc_info=True)
+                        elements = None
                 parser = LineParser(
                     width=frame.width,
                     height=frame.height,
@@ -421,6 +433,9 @@ class Operator:
         verdict = await self._gate(cmd, frame)
         if verdict.action == "deny":
             self._emit(TurnEvent("denied", cmd.raw, verdict.reason, verdict.risk))
+            # A denied line is reported back like a refused one: the model must
+            # not repeat it (and must not believe it ran).
+            self.confirmed.append(f"{cmd.as_written} (denied: {verdict.reason})")
             return _LineOutcome(denied=True)
         if cmd.verb == "done":
             text = str(cmd.args.get("text") or "")
@@ -443,6 +458,7 @@ class Operator:
         outcome = await self.backend.execute(cmd, dry_run=self.config.dry_run)
         if not outcome.ok:
             self._emit(TurnEvent("failed", cmd.raw, outcome.detail, verdict.risk))
+            self.confirmed.append(f"{cmd.as_written} (failed: {outcome.detail})")
             return _LineOutcome(ran=True)
         self.confirmed.append(cmd.raw)
         self._emit(TurnEvent("command", cmd.raw, outcome.detail, verdict.risk))

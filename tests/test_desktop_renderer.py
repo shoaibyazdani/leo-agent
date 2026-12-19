@@ -23,7 +23,7 @@ ASSETS = DESKTOP / "assets"
 node = shutil.which("node")
 needs_node = pytest.mark.skipif(node is None, reason="node is not installed")
 
-VIEWS = ("chat", "tasks", "agents", "skills", "memory", "models", "tools", "approvals", "integrations", "events", "settings")
+VIEWS = ("chat", "tasks", "agents", "skills", "memory", "models", "tools", "computer", "approvals", "integrations", "events", "settings")
 
 
 def read(path: Path) -> str:

@@ -34,6 +34,7 @@
 @import "../assets/views/integrations.css";
 @import "../assets/views/events.css";
 @import "../assets/views/settings.css";
+@import "../assets/views/computer.css";
 
 @theme {
   --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Inter, system-ui, sans-serif;
