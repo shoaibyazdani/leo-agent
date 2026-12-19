@@ -37,6 +37,12 @@ import {
   skillState,
   type SkillRow,
 } from "./skills";
+import {
+  filterPlugins,
+  pluginDetail,
+  pluginLine,
+  type PluginRow,
+} from "./plugins";
 import { moveSelection, pickAt, windowAround, clampIndex } from "./picker";
 import {
   backFrom,
@@ -52,9 +58,11 @@ import {
 import {
   DEFAULT_TRAILS,
   buildTrails,
+  lastUserPrompt,
   tailDisplay,
   toggleTrails,
   trailSummary,
+  withTurnSeparators,
   type Row,
   type RowKind,
   type TrailState,
@@ -247,6 +255,14 @@ export function App({
     index: number;
     filter: string;
     rows: SkillRow[];
+  } | null>(null);
+  const [pluginsHub, setPluginsHub] = useState<{
+    index: number;
+    filter: string;
+    rows: PluginRow[];
+    problems: string[];
+    warnings: string[];
+    enabled: boolean;
   } | null>(null);
   const [trails, setTrails] = useState<TrailState>(DEFAULT_TRAILS);
 
@@ -598,6 +614,27 @@ export function App({
     }
   }, [client, pushRow]);
 
+  const openPluginsHub = useCallback(async () => {
+    try {
+      const listed = await client.rpc<{
+        plugins: PluginRow[];
+        problems: string[];
+        warnings: string[];
+        enabled: boolean;
+      }>("plugins.list");
+      setPluginsHub({
+        index: 0,
+        filter: "",
+        rows: listed.plugins || [],
+        problems: listed.problems || [],
+        warnings: listed.warnings || [],
+        enabled: Boolean(listed.enabled),
+      });
+    } catch (error) {
+      pushRow("system", String(error));
+    }
+  }, [client, pushRow]);
+
   const submit = useCallback(async () => {
     const text = input.trim();
     if (!text) return;
@@ -742,6 +779,11 @@ export function App({
       return;
     }
 
+    if (text === "/plugins") {
+      await openPluginsHub();
+      return;
+    }
+
     pushRow("user", text);
     setBusy(true);
     setStartedAt(Date.now());
@@ -761,7 +803,7 @@ export function App({
       setBusy(false);
       runId.current = null;
     }
-  }, [client, conversationId, exit, input, openSkillsHub, pushRow, resumeSession, sessions, tr]);
+  }, [client, conversationId, exit, input, openPluginsHub, openSkillsHub, pushRow, resumeSession, sessions, tr]);
 
   const cancel = useCallback(async () => {
     const id = runId.current;
@@ -1000,6 +1042,18 @@ export function App({
         Math.min(8, Math.max(3, size.rows - 18)),
       )
     : { rows: [] as SkillRow[], offset: 0 };
+  const pluginRows = useMemo(
+    () =>
+      pluginsHub ? filterPlugins(pluginsHub.rows, pluginsHub.filter) : [],
+    [pluginsHub],
+  );
+  const pluginWindow = pluginsHub
+    ? windowAround(
+        pluginRows,
+        pluginsHub.index,
+        Math.min(8, Math.max(3, size.rows - 18)),
+      )
+    : { rows: [] as PluginRow[], offset: 0 };
 
   useInput((chunk, key) => {
     if (pending) {
@@ -1021,7 +1075,7 @@ export function App({
       return;
     }
     if (key.ctrl && chunk.toLowerCase() === "x") {
-      if (modelPicker || skillsHub) return;
+      if (modelPicker || skillsHub || pluginsHub) return;
       if (sessionPicker) setSessionPicker(null);
       else if (busy) setStatus(tr("ink.picker.busy"));
       else void openSessionPicker();
@@ -1068,7 +1122,7 @@ export function App({
       return;
     }
     if (key.ctrl && chunk.toLowerCase() === "o") {
-      if (sessionPicker || skillsHub) return;
+      if (sessionPicker || skillsHub || pluginsHub) return;
       if (busy) {
         setStatus(tr("ink.picker.busy"));
         return;
@@ -1206,6 +1260,43 @@ export function App({
       }
       return;
     }
+    if (pluginsHub) {
+      if (key.escape) {
+        setPluginsHub(null);
+        return;
+      }
+      if (key.upArrow) {
+        setPluginsHub({
+          ...pluginsHub,
+          index: moveSelection(pluginsHub.index, -1, pluginRows.length),
+        });
+        return;
+      }
+      if (key.downArrow) {
+        setPluginsHub({
+          ...pluginsHub,
+          index: moveSelection(pluginsHub.index, 1, pluginRows.length),
+        });
+        return;
+      }
+      if (key.backspace || key.delete) {
+        setPluginsHub({
+          ...pluginsHub,
+          filter: pluginsHub.filter.slice(0, -1),
+          index: 0,
+        });
+        return;
+      }
+      if (key.return) return; // read-only: Enter is not filter text
+      if (chunk && !key.ctrl && !key.meta && !key.tab) {
+        setPluginsHub({
+          ...pluginsHub,
+          filter: pluginsHub.filter + chunk,
+          index: 0,
+        });
+      }
+      return;
+    }
     if (key.ctrl && chunk.toLowerCase() === "y") {
       setTrails((state) => toggleTrails(state, "thinking"));
       return;
@@ -1304,13 +1395,16 @@ export function App({
     return [all[0]];
   }, [busyText, model, shortId, status, tr, width]);
 
+  const lastPrompt = lastUserPrompt(rows);
   const reserved =
     8 +
     (completions.length ? Math.min(8, completions.length) : 0) +
     (pending ? 10 : 0) +
     (sessionPicker ? 12 : 0) +
     (modelPicker ? 12 : 0) +
-    (skillsHub ? 12 : 0);
+    (skillsHub ? 12 : 0) +
+    (pluginsHub ? 12 : 0) +
+    (busy && lastPrompt ? 1 : 0);
   const sessionWindow = sessionPicker
     ? windowAround(
         sessions,
@@ -1318,8 +1412,13 @@ export function App({
         Math.min(8, Math.max(3, size.rows - 16)),
       )
     : { rows: [] as SessionRow[], offset: 0 };
-  const displayRows = buildTrails(rows, trails);
+  const displayRows = withTurnSeparators(buildTrails(rows, trails));
   const visibleRows = tailDisplay(displayRows, Math.max(3, size.rows - reserved));
+  const selectedPlugin = pluginsHub
+    ? pluginWindow.rows.find(
+        (_row, offset) => pluginWindow.offset + offset === pluginsHub.index,
+      )
+    : undefined;
 
   return (
     <Box flexDirection="column" height={size.rows} width={size.columns}>
@@ -1356,12 +1455,12 @@ export function App({
                     </Text>
                   ))}
             </React.Fragment>
+          ) : entry.type === "separator" ? (
+            <Text key={entry.id} color={palette.muted}>
+              {"─".repeat(Math.max(0, width))}
+            </Text>
           ) : (
-            <Text
-              key={entry.row.id}
-              color={rowColor(entry.row.kind, palette)}
-              wrap="wrap"
-            >
+            <Text key={entry.row.id} color={rowColor(entry.row.kind, palette)} wrap="wrap">
               {rowPrefix(entry.row.kind)}
               {entry.row.kind === "assistant"
                 ? markdownSpans(entry.row.text, palette, !entry.row.done, width)
@@ -1370,6 +1469,63 @@ export function App({
           ),
         )}
       </Box>
+
+      {pluginsHub ? (
+        <Box
+          borderStyle="round"
+          borderColor={palette.border}
+          flexDirection="column"
+          paddingX={1}
+        >
+          <Text color={palette.primary} bold>
+            {tr("ink.plugins.title")}
+            {pluginsHub.filter ? ` · ${pluginsHub.filter}` : ""}
+          </Text>
+          {!pluginsHub.enabled ? (
+            <Text color={palette.muted}>{tr("ink.plugins.disabled")}</Text>
+          ) : pluginWindow.rows.length ? (
+            pluginWindow.rows.map((row, offset) => {
+              const index = pluginWindow.offset + offset;
+              const selected = index === pluginsHub.index;
+              return (
+                <Text
+                  key={row.name}
+                  inverse={selected}
+                  color={selected ? palette.primary : undefined}
+                >
+                  {pluginLine(row)}
+                </Text>
+              );
+            })
+          ) : (
+            <Text color={palette.muted}>
+              {pluginsHub.filter
+                ? tr("ink.plugins.no_matches")
+                : tr("ink.plugins.empty")}
+            </Text>
+          )}
+          {selectedPlugin ? (
+            <Text color={palette.muted} wrap="wrap">
+              {oneLine(pluginDetail(selectedPlugin), 300)}
+            </Text>
+          ) : null}
+          {pluginsHub.warnings.length ? (
+            <Text color={palette.warn}>
+              {tr("ink.plugins.warnings", {
+                count: pluginsHub.warnings.length,
+              })}
+            </Text>
+          ) : null}
+          {pluginsHub.problems.length ? (
+            <Text color={palette.error}>
+              {tr("ink.plugins.problems", {
+                count: pluginsHub.problems.length,
+              })}
+            </Text>
+          ) : null}
+          <Text color={palette.muted}>{tr("ink.plugins.hint")}</Text>
+        </Box>
+      ) : null}
 
       {skillsHub ? (
         <Box
@@ -1583,6 +1739,11 @@ export function App({
       ) : null}
 
       <Text color={palette.muted}>{"─".repeat(Math.max(0, width))}</Text>
+      {busy && lastPrompt && width > 8 ? (
+        <Text color={palette.muted}>
+          ↳ {oneLine(lastPrompt, width - 4)}
+        </Text>
+      ) : null}
       <Box>
         <Text color={palette.primary}>{busy ? "… " : "› "}</Text>
         <Text wrap="wrap">

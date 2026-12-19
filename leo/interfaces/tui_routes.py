@@ -517,6 +517,31 @@ async def _dispatch(
             ]
         }
 
+    if op is TuiOp.PLUGINS_LIST:
+        plugins = list(getattr(app, "plugins", []) or [])
+        raw_problems = [str(item) for item in (getattr(app, "plugin_problems", []) or [])]
+        warnings = [item for item in raw_problems if item.startswith("warning: ")]
+        problems = [item for item in raw_problems if not item.startswith("warning: ")]
+        settings = getattr(app, "settings", None)
+        return {
+            "enabled": bool(getattr(getattr(settings, "plugins", None), "enabled", False)),
+            "plugins": [
+                {
+                    "name": plugin.name,
+                    "version": plugin.version,
+                    "description": plugin.description,
+                    "risk": plugin.risk,
+                    "tools": list(plugin.resolved_tools or plugin.tools),
+                    "channels": list(plugin.channels),
+                    "mcp_servers": list(plugin.mcp_servers),
+                    "path": str(plugin.path),
+                }
+                for plugin in plugins
+            ],
+            "problems": problems,
+            "warnings": warnings,
+        }
+
     if op is TuiOp.CHECKPOINT_LIST:
         return await _checkpoint_list(connection, params)
 

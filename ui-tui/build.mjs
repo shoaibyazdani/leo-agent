@@ -75,6 +75,12 @@ const configs = [
     entryPoints: ["src/skills.ts"],
     outfile: "dist/skills.mjs",
   },
+  {
+    // Plugins hub filtering, tested without Ink.
+    ...base,
+    entryPoints: ["src/plugins.ts"],
+    outfile: "dist/plugins.mjs",
+  },
 ];
 
 if (watch) {

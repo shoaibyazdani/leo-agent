@@ -56,6 +56,7 @@ Client operations:
 | `models.catalog` | — | provider rows, live default, effort vocabulary |
 | `models.select` | `provider`, optional `reasoning_effort` | switches the live default (and effort), persisting the provider |
 | `skills.list` | — | registered skills with category, description and enabled state |
+| `plugins.list` | — | loaded declarative plugin manifests and manifest problems |
 | `complete.slash` | `query` | ranked command completions |
 | `complete.path` | `query` | filesystem names only (no content) |
 | `checkpoint.list` | conversation bound, optional `limit` | saved message boundaries, newest first |
@@ -83,7 +84,8 @@ the rich TUI and the Ink frontend), and a minimal Ink screen with transcript,
 composer, completion popup, session switcher overlay (`ctrl+x`), approval
 overlay (including explicit per-job
 `include` selection on batched cards and `t` to tell LEO what to do instead
-before denying), collapsible thinking/tool trails with
+before denying), turn separators with a sticky `↳` prompt line, collapsible
+thinking/tool trails with
 counts (`ctrl+y` / `ctrl+t`), width-aware status rule, and an i18n catalog
 bridge: the Python catalog is the single source of prose, shipped to Ink over
 the protocol with per-key English fallback. Assistant replies render as
@@ -95,7 +97,8 @@ Tier-1 fork service through the protocol. The 3-stage model picker
 (`ctrl+o`: provider → endpoint → reasoning effort) selects through the same
 service as `POST /models/default`. `/skills` opens a filterable skills hub that
 inserts the chosen slash command into the composer (it never runs a skill by
-itself).
+itself), and `/plugins` opens a read-only manifest hub with the selected
+plugin's grants and any load problems.
 `/resume N` rehydrates a session through the protocol; a launch-time
 `LEO_TUI_CONVERSATION` hydrates the same way.
 
