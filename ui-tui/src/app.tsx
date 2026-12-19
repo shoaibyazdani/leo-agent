@@ -27,6 +27,7 @@ import {
 } from "./approval";
 import { paletteFrom, type Palette } from "./theme";
 import { makeTranslator } from "./i18n";
+import { checkpointLine, pickCheckpoint } from "./checkpoints";
 import {
   DEFAULT_TRAILS,
   buildTrails,
@@ -157,7 +158,6 @@ export function App({
     initialFeed?.conversation_id ?? bootstrap.conversation_id,
   );
   const [sessions, setSessions] = useState<SessionRow[]>(bootstrap.sessions);
-  const [checkpoints, setCheckpoints] = useState<CheckpointRow[]>([]);
   const [completions, setCompletions] = useState<CompletionItem[]>([]);
   const [completionIndex, setCompletionIndex] = useState(0);
   const [completionMode, setCompletionMode] = useState<"slash" | "path" | null>(
@@ -507,31 +507,28 @@ export function App({
       return;
     }
 
-    const listCheckpoints = async (): Promise<CheckpointRow[]> => {
+    // No checkpoint cache: the list is re-read for every command, so a save,
+    // a resume or a new conversation can never leave a stale 1-based target.
+    const fetchCheckpoints = async (): Promise<CheckpointRow[]> => {
       if (!conversationId) {
         pushRow("system", tr("ink.checkpoint.no_conversation"));
         return [];
       }
       const listed = await client.rpc<{ checkpoints: CheckpointRow[] }>(
         "checkpoint.list",
-        { conversation_id: conversationId },
+        { conversation_id: conversationId, limit: 10 },
       );
-      const found = listed.checkpoints || [];
-      setCheckpoints(found);
-      const lines = found
-        .slice(0, 10)
-        .map(
-          (item, index) =>
-            `${index + 1}. ${item.label || item.created_at} (#${item.upto_message_id})`,
-        )
-        .join("   ");
+      return listed.checkpoints || [];
+    };
+
+    const showCheckpoints = (found: CheckpointRow[]) => {
+      const lines = found.map(checkpointLine).join("   ");
       pushRow("system", lines || tr("ink.checkpoint.none"));
-      return found;
     };
 
     if (text === "/checkpoints") {
       try {
-        await listCheckpoints();
+        showCheckpoints(await fetchCheckpoints());
       } catch (error) {
         pushRow("system", String(error));
       }
@@ -567,10 +564,12 @@ export function App({
     const rewindMatch = text.match(/^\/(?:rewind|rollback)(?:\s+(\d+))?$/);
     if (rewindMatch) {
       try {
-        let found = checkpoints;
-        if (!found.length) found = await listCheckpoints();
-        if (!rewindMatch[1]) return;
-        const target = found[Number(rewindMatch[1]) - 1];
+        const found = await fetchCheckpoints();
+        if (!rewindMatch[1]) {
+          showCheckpoints(found);
+          return;
+        }
+        const target = pickCheckpoint(found, rewindMatch[1]);
         if (!target) {
           pushRow("system", tr("ink.checkpoint.list_first"));
           return;
@@ -590,7 +589,6 @@ export function App({
         });
         setConversationId(rewound.conversation_id);
         setRows(feedRows(resumed.feed));
-        setCheckpoints([]);
         setStatus(
           tr("ink.checkpoint.rewound", {
             label: target.label || target.id,
@@ -621,7 +619,7 @@ export function App({
       setBusy(false);
       runId.current = null;
     }
-  }, [checkpoints, client, conversationId, exit, input, pushRow, sessions, tr]);
+  }, [client, conversationId, exit, input, pushRow, sessions, tr]);
 
   const cancel = useCallback(async () => {
     const id = runId.current;

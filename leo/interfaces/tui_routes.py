@@ -734,6 +734,8 @@ async def _checkpoint_rewind(
     )
 
     conversation_id = _conversation_param(connection, params)
+    if await _conversation_row(conversation_id) is None:
+        raise TuiProtocolError("not_found", "conversation not found")
     wanted = _int_param(params.get("checkpoint_id"))
     rows = await list_checkpoints(conversation_id, limit=MAX_LIST_LIMIT)
     target = next((row for row in rows if row.id == wanted), None)

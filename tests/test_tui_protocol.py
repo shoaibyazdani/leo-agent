@@ -509,6 +509,14 @@ async def test_rpc_checkpoint_errors_are_truthful(
     assert bad_rewind["ok"] is False
     assert bad_rewind["error"]["code"] == "not_found"
 
+    missing_rewind = await rpc(
+        client,
+        "checkpoint.rewind",
+        {"conversation_id": "conv_missing", "checkpoint_id": 1},
+    )
+    assert missing_rewind["ok"] is False
+    assert missing_rewind["error"]["message"] == "conversation not found"
+
     no_binding = await rpc(client, "checkpoint.list")
     assert no_binding["ok"] is False
     assert no_binding["error"]["code"] == "conversation_required"

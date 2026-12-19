@@ -45,6 +45,12 @@ const configs = [
     entryPoints: ["src/i18n.ts"],
     outfile: "dist/i18n.mjs",
   },
+  {
+    // 1-based checkpoint picking, tested without Ink.
+    ...base,
+    entryPoints: ["src/checkpoints.ts"],
+    outfile: "dist/checkpoints.mjs",
+  },
 ];
 
 if (watch) {
