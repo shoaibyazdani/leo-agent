@@ -496,6 +496,10 @@ async def _dispatch(
                 detail=exc.detail,
             )
 
+    if op is TuiOp.SKILLS_LIST:
+        skills = await app.skills.list()
+        return {"skills": [skill.model_dump(mode="json") for skill in skills]}
+
     if op is TuiOp.CHECKPOINT_LIST:
         return await _checkpoint_list(connection, params)
 

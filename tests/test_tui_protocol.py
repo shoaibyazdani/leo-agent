@@ -160,6 +160,11 @@ async def test_rpc_discovery_ops(client: httpx.AsyncClient) -> None:
     assert completions["ok"]
     assert any(item["name"] == "help" for item in completions["result"]["items"])
 
+    skills = await rpc(client, "skills.list")
+    assert skills["ok"]
+    assert isinstance(skills["result"]["skills"], list)
+    assert all("name" in item for item in skills["result"]["skills"])
+
 
 async def test_complete_path_lists_names_only(
     client: httpx.AsyncClient, tmp_path: Path

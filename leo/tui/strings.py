@@ -404,6 +404,9 @@ STRINGS: dict[str, str] = {
     "ink.model.selected_effort": "model: {provider} · {model} · effort {effort} ({source})",
     "ink.model.warning": "model: {provider} · {model} · {warning}",
     "ink.model.effort.default": "default (inherit)",
+    "ink.skills.title": "skills",
+    "ink.skills.hint": "type to filter · ↑/↓ move · enter inserts · esc close",
+    "ink.skills.empty": "no matching skills",
     "ink.tool.running": "⚙ {name} …",
     "ink.tool.done": "{mark} {name}",
 }

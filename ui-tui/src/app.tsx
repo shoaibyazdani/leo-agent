@@ -29,6 +29,12 @@ import { paletteFrom, type Palette } from "./theme";
 import { makeTranslator } from "./i18n";
 import { checkpointLine, pickCheckpoint } from "./checkpoints";
 import { parseMarkdown } from "./markdown";
+import {
+  filterSkills,
+  skillInsertText,
+  skillLine,
+  type SkillRow,
+} from "./skills";
 import { moveSelection, pickAt, windowAround, clampIndex } from "./picker";
 import {
   backFrom,
@@ -233,6 +239,11 @@ export function App({
   );
   const [modelPicker, setModelPicker] = useState<ModelPickerState | null>(null);
   const [modelCatalog, setModelCatalog] = useState<ModelCatalog | null>(null);
+  const [skillsHub, setSkillsHub] = useState<{
+    index: number;
+    filter: string;
+    rows: SkillRow[];
+  } | null>(null);
   const [trails, setTrails] = useState<TrailState>(DEFAULT_TRAILS);
 
   const streamRow = useRef<string | null>(null);
@@ -572,6 +583,15 @@ export function App({
     } catch (error) {
       pushRow("system", String(error));
     }
+  }, [client, conversationId, pushRow]);
+
+  const openSkillsHub = useCallback(async () => {
+    try {
+      const listed = await client.rpc<{ skills: SkillRow[] }>("skills.list");
+      setSkillsHub({ index: 0, filter: "", rows: listed.skills || [] });
+    } catch (error) {
+      pushRow("system", String(error));
+    }
   }, [client, pushRow]);
 
   const submit = useCallback(async () => {
@@ -713,6 +733,11 @@ export function App({
       return;
     }
 
+    if (text === "/skills") {
+      await openSkillsHub();
+      return;
+    }
+
     pushRow("user", text);
     setBusy(true);
     setStartedAt(Date.now());
@@ -732,7 +757,7 @@ export function App({
       setBusy(false);
       runId.current = null;
     }
-  }, [client, conversationId, exit, input, pushRow, resumeSession, sessions, tr]);
+  }, [client, conversationId, exit, input, openSkillsHub, pushRow, resumeSession, sessions, tr]);
 
   const cancel = useCallback(async () => {
     const id = runId.current;
@@ -906,6 +931,17 @@ export function App({
         ? tr("ink.model.stage.endpoint")
         : tr("ink.model.stage.effort")
     : "";
+  const skillRows = useMemo(
+    () => (skillsHub ? filterSkills(skillsHub.rows, skillsHub.filter) : []),
+    [skillsHub],
+  );
+  const skillWindow = skillsHub
+    ? windowAround(
+        skillRows,
+        skillsHub.index,
+        Math.min(8, Math.max(3, size.rows - 18)),
+      )
+    : { rows: [] as SkillRow[], offset: 0 };
 
   useInput((chunk, key) => {
     if (pending) {
@@ -927,7 +963,7 @@ export function App({
       return;
     }
     if (key.ctrl && chunk.toLowerCase() === "x") {
-      if (modelPicker) return;
+      if (modelPicker || skillsHub) return;
       if (sessionPicker) setSessionPicker(null);
       else if (busy) setStatus(tr("ink.picker.busy"));
       else void openSessionPicker();
@@ -974,7 +1010,7 @@ export function App({
       return;
     }
     if (key.ctrl && chunk.toLowerCase() === "o") {
-      if (sessionPicker) return;
+      if (sessionPicker || skillsHub) return;
       if (busy) {
         setStatus(tr("ink.picker.busy"));
         return;
@@ -1062,6 +1098,48 @@ export function App({
           }
         })();
         return;
+      }
+      return;
+    }
+    if (skillsHub) {
+      if (key.escape) {
+        setSkillsHub(null);
+        return;
+      }
+      if (key.upArrow) {
+        setSkillsHub({
+          ...skillsHub,
+          index: moveSelection(skillsHub.index, -1, skillRows.length),
+        });
+        return;
+      }
+      if (key.downArrow) {
+        setSkillsHub({
+          ...skillsHub,
+          index: moveSelection(skillsHub.index, 1, skillRows.length),
+        });
+        return;
+      }
+      if (key.backspace || key.delete) {
+        setSkillsHub({
+          ...skillsHub,
+          filter: skillsHub.filter.slice(0, -1),
+          index: 0,
+        });
+        return;
+      }
+      if (key.return) {
+        const target = pickAt(skillRows, skillsHub.index);
+        setSkillsHub(null);
+        if (target) setInput(skillInsertText(target));
+        return;
+      }
+      if (chunk && !key.ctrl && !key.meta) {
+        setSkillsHub({
+          ...skillsHub,
+          filter: skillsHub.filter + chunk,
+          index: 0,
+        });
       }
       return;
     }
@@ -1168,7 +1246,8 @@ export function App({
     (completions.length ? Math.min(8, completions.length) : 0) +
     (pending ? 10 : 0) +
     (sessionPicker ? 12 : 0) +
-    (modelPicker ? 12 : 0);
+    (modelPicker ? 12 : 0) +
+    (skillsHub ? 12 : 0);
   const sessionWindow = sessionPicker
     ? windowAround(
         sessions,
@@ -1228,6 +1307,44 @@ export function App({
           ),
         )}
       </Box>
+
+      {skillsHub ? (
+        <Box
+          borderStyle="round"
+          borderColor={palette.border}
+          flexDirection="column"
+          paddingX={1}
+        >
+          <Text color={palette.primary} bold>
+            {tr("ink.skills.title")}
+            {skillsHub.filter ? ` · ${skillsHub.filter}` : ""}
+          </Text>
+          {skillWindow.rows.length ? (
+            skillWindow.rows.map((row, offset) => {
+              const index = skillWindow.offset + offset;
+              const selected = index === skillsHub.index;
+              return (
+                <Text
+                  key={row.name}
+                  inverse={selected}
+                  color={selected ? palette.primary : undefined}
+                >
+                  {skillLine(row)}
+                  {row.description ? (
+                    <Text color={palette.muted}>
+                      {" "}
+                      {oneLine(row.description, 50)}
+                    </Text>
+                  ) : null}
+                </Text>
+              );
+            })
+          ) : (
+            <Text color={palette.muted}>{tr("ink.skills.empty")}</Text>
+          )}
+          <Text color={palette.muted}>{tr("ink.skills.hint")}</Text>
+        </Box>
+      ) : null}
 
       {modelPicker ? (
         <Box

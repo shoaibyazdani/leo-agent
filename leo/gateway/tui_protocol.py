@@ -51,6 +51,7 @@ class TuiOp(str, Enum):
     COMMANDS_CATALOG = "commands.catalog"
     MODELS_CATALOG = "models.catalog"
     MODELS_SELECT = "models.select"
+    SKILLS_LIST = "skills.list"
     COMPLETE_SLASH = "complete.slash"
     COMPLETE_PATH = "complete.path"
 
