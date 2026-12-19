@@ -728,9 +728,23 @@ def _fake_png(path):
     Image.new("RGB", (64, 40), (1, 2, 3)).save(path, "PNG")
 
 
+def _tool_exists(monkeypatch):
+    from pathlib import Path
+
+    real_exists = Path.exists
+    monkeypatch.setattr(
+        Path,
+        "exists",
+        lambda self: (
+            True if str(self) == "/usr/sbin/screencapture" else real_exists(self)
+        ),
+    )
+
+
 def test_screencapture_uses_a_fixed_argv_and_the_display_rect(monkeypatch):
     from leo.integrations.desktop.capture_backends import MSSBackend
 
+    _tool_exists(monkeypatch)
     calls = []
 
     class Done:
@@ -755,6 +769,8 @@ def test_screencapture_failures_are_capture_errors(monkeypatch):
     import subprocess
 
     from leo.integrations.desktop.capture_backends import CaptureError, MSSBackend
+
+    _tool_exists(monkeypatch)
 
     class Bad:
         returncode = 1
@@ -796,26 +812,42 @@ def test_screencapture_refuses_a_missing_tool(monkeypatch):
         MSSBackend._grab_screencapture(DISPLAY, 1280)
 
 
-def test_the_capture_thread_counts_every_attempt(monkeypatch):
+def test_the_capture_thread_counts_the_give_up_attempt(monkeypatch):
+    """After a first kept frame, a capture failure calls on_capture_lost and
+    exits: that attempt must be counted too (it used to be missed)."""
     from leo.integrations.desktop.capturer import Capturer
 
-    class Failing:
+    class Flaky:
+        name = "flaky"
+
         def __init__(self):
             self.calls = 0
 
         def grab(self, display, max_edge):
             self.calls += 1
+            if self.calls == 1:
+                from PIL import Image
+
+                return Image.new("RGB", (100, 80), (5, 5, 5))
             raise RuntimeError("grab failed")
 
-    cap = Capturer(Failing(), DISPLAY, SimpleNamespace(now=lambda: 0.0), fps=50)
+    lost = []
+    cap = Capturer(
+        Flaky(),
+        DISPLAY,
+        SimpleNamespace(now=lambda: 0.0),
+        fps=50,
+        on_capture_lost=lambda: lost.append(True),
+    )
     cap.start()
     import time
 
-    for _ in range(50):
+    for _ in range(100):
         time.sleep(0.01)
-        if cap.stats.get("attempts", 0) >= 2:
+        if lost:
             break
     cap.stop()
-    assert cap.stats["attempts"] >= 2
-    assert cap.stats["errors"] >= 2
+    assert lost == [True]
+    assert cap.stats["attempts"] == 2  # the kept grab and the give-up one
+    assert cap.stats["errors"] == 1
     assert cap.last_error == "grab failed"
