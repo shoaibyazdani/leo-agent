@@ -617,7 +617,23 @@ def ask(
     ))
 
 
-def _start_chat(conversation: str | None) -> None:
+def _start_chat(
+    conversation: str | None, *, ink: bool = False, url: str | None = None
+) -> None:
+    if ink:
+        from ..tui.ink import launch_ink
+
+        settings = _settings()
+        code = launch_ink(
+            conversation,
+            url=url,
+            model=str(getattr(settings.models, "default", "") or ""),
+            provider=str(getattr(settings.models, "provider", "") or ""),
+        )
+        if code is not None:
+            raise typer.Exit(code)
+        # Unavailable: keep the Tier-1 surface as the documented fallback.
+
     from .tui import run_tui
 
     # Set before ready(): configure_logging runs during app init and mutes
@@ -638,11 +654,16 @@ def chat(conversation: str | None = typer.Option(
 
 
 @cli.command("tui")
-def tui(conversation: str | None = typer.Option(
-    None, "--conversation", "-c", help="resume this conversation id (default: new)")
+def tui(
+    conversation: str | None = typer.Option(
+        None, "--conversation", "-c", help="resume this conversation id (default: new)"),
+    ink: bool = typer.Option(
+        False, "--ink", help="launch the full-screen Node/Ink frontend when built"),
+    url: str | None = typer.Option(
+        None, "--url", help="LEO API base URL for the Ink frontend"),
 ) -> None:
-    """Alias for `leo chat`."""
-    _start_chat(conversation)
+    """Terminal chat; ``--ink`` opens the Tier-2 full-screen frontend."""
+    _start_chat(conversation, ink=ink, url=url)
 
 
 @contextmanager
@@ -1747,10 +1768,16 @@ def _should_open_tui() -> bool:
 
 
 @cli.callback(invoke_without_command=True)
-def _root(ctx: typer.Context) -> None:
+def _root(
+    ctx: typer.Context,
+    tui: bool = typer.Option(
+        False, "--tui", help="Launch the full-screen TUI (falls back to the rich REPL)"),
+) -> None:
     """Bare invocation: open the terminal chat, or print help when piped."""
     if ctx.invoked_subcommand is not None:
         return
+    if tui:
+        _start_chat(None, ink=True)
     if _should_open_tui():
         _start_chat(None)
     typer.echo(ctx.get_help())

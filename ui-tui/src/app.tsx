@@ -1,0 +1,701 @@
+/**
+ * Tier-2 full-screen frontend: transcript, composer, status rule and the
+ * approval overlay, all driven by the gateway protocol.
+ *
+ * Rendering is deliberately plain Ink. The screen owns no session state:
+ * every turn fact arrives as a TuiEvent, and every action leaves as an RPC.
+ */
+
+import React, {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
+import { Box, Text, useApp, useInput, useStdout } from "ink";
+
+import { TuiClient } from "./client";
+import {
+  formatElapsed,
+  oneLine,
+  tailRows,
+  type Bootstrap,
+  type CardView,
+  type CompletionItem,
+  type SessionRow,
+  type TuiEvent,
+} from "./protocol";
+
+type RowKind = "user" | "assistant" | "thinking" | "tool" | "system";
+
+interface Row {
+  id: string;
+  kind: RowKind;
+  text: string;
+  done?: boolean;
+}
+
+interface RawApproval {
+  id: string;
+  kind?: string;
+  action?: string;
+}
+
+interface PendingApproval {
+  approvalId: string;
+  card?: CardView;
+  action?: string;
+  kind?: string;
+  selected: number;
+  note?: string;
+}
+
+const FACES = ["◐", "◓", "◑", "◒"];
+const VERBS = ["thinking", "composing", "working", "checking"];
+const ACCENT = "cyan";
+const MUTED = "gray";
+
+function rowPrefix(kind: RowKind): string {
+  switch (kind) {
+    case "user":
+      return "● ";
+    case "assistant":
+      return "LEO ";
+    case "thinking":
+      return "· ";
+    case "tool":
+      return "  ";
+    default:
+      return "  ";
+  }
+}
+
+function rowColor(kind: RowKind): string | undefined {
+  switch (kind) {
+    case "user":
+      return ACCENT;
+    case "thinking":
+      return MUTED;
+    case "tool":
+      return "yellow";
+    case "system":
+      return "red";
+    default:
+      return undefined;
+  }
+}
+
+export function App({
+  client,
+  bootstrap,
+}: {
+  client: TuiClient;
+  bootstrap: Bootstrap;
+}): React.ReactElement {
+  const { exit } = useApp();
+  const { stdout } = useStdout();
+  const [size, setSize] = useState({
+    columns: stdout.columns || 100,
+    rows: stdout.rows || 30,
+  });
+  const [rows, setRows] = useState<Row[]>([]);
+  const [input, setInput] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [startedAt, setStartedAt] = useState(0);
+  const [now, setNow] = useState(Date.now());
+  const [status, setStatus] = useState("");
+  const [model, setModel] = useState(bootstrap.model);
+  const [conversationId, setConversationId] = useState<string | null>(
+    bootstrap.conversation_id,
+  );
+  const [sessions] = useState<SessionRow[]>(bootstrap.sessions);
+  const [completions, setCompletions] = useState<CompletionItem[]>([]);
+  const [completionIndex, setCompletionIndex] = useState(0);
+  const [completionMode, setCompletionMode] = useState<"slash" | "path" | null>(
+    null,
+  );
+  const [pending, setPending] = useState<PendingApproval | null>(null);
+
+  const streamRow = useRef<string | null>(null);
+  const runId = useRef<string | null>(null);
+  const history = useRef<string[]>([]);
+  const historyIndex = useRef(-1);
+  const lastCtrlC = useRef(0);
+  const rowSeq = useRef(0);
+
+  const nextRowId = useCallback((prefix: string) => {
+    rowSeq.current += 1;
+    return `${prefix}-${rowSeq.current}`;
+  }, []);
+
+  const pushRow = useCallback((kind: RowKind, text: string) => {
+    setRows((previous) => [
+      ...previous,
+      { id: nextRowId(kind), kind, text },
+    ]);
+  }, [nextRowId]);
+
+  const appendStream = useCallback(
+    (kind: "assistant" | "thinking", delta: string) => {
+      if (!delta) return;
+      setRows((previous) => {
+        const id = streamRow.current;
+        if (id && previous.some((row) => row.id === id)) {
+          return previous.map((row) =>
+            row.id === id ? { ...row, text: row.text + delta } : row,
+          );
+        }
+        const fresh = nextRowId(kind);
+        streamRow.current = fresh;
+        return [...previous, { id: fresh, kind, text: delta }];
+      });
+    },
+    [nextRowId],
+  );
+
+  const finishStream = useCallback(() => {
+    const id = streamRow.current;
+    streamRow.current = null;
+    if (!id) return;
+    setRows((previous) =>
+      previous.map((row) => (row.id === id ? { ...row, done: true } : row)),
+    );
+  }, []);
+
+  const openApproval = useCallback(
+    async (approvalId: string) => {
+      setPending({ approvalId, selected: 0 });
+      try {
+        const listed = await client.rpc<{
+          cards: CardView[];
+          approvals: RawApproval[];
+        }>("approval.list");
+        const card = listed.cards.find(
+          (item) => item.approval_id === approvalId,
+        );
+        const row = listed.approvals.find(
+          (item) => String(item.id) === approvalId,
+        );
+        setPending((current) =>
+          current && current.approvalId === approvalId
+            ? {
+                ...current,
+                card,
+                action: row?.action,
+                kind: row?.kind,
+                selected: 0,
+              }
+            : current,
+        );
+      } catch (error) {
+        setPending((current) =>
+          current && current.approvalId === approvalId
+            ? { ...current, note: String(error) }
+            : current,
+        );
+      }
+    },
+    [client],
+  );
+
+  const handleEvent = useCallback(
+    (event: TuiEvent) => {
+      const data = event.data || {};
+      switch (event.op) {
+        case "run.started":
+          setBusy(true);
+          setStartedAt((value) => value || Date.now());
+          break;
+        case "message.delta":
+          appendStream("assistant", String(data.delta ?? ""));
+          break;
+        case "thinking.delta":
+          appendStream("thinking", String(data.delta ?? ""));
+          break;
+        case "tool.start": {
+          const name = oneLine(data.name ?? "tool", 80);
+          pushRow("tool", `⚙ ${name} …`);
+          break;
+        }
+        case "tool.complete": {
+          const name = oneLine(data.name ?? "tool", 80);
+          const mark = data.success === false || data.is_error ? "✗" : "✓";
+          pushRow("tool", `${mark} ${name}`);
+          break;
+        }
+        case "approval.request":
+          if (data.approval_id) void openApproval(String(data.approval_id));
+          break;
+        case "message.complete":
+          finishStream();
+          break;
+        case "run.finished":
+          finishStream();
+          setBusy(false);
+          runId.current = null;
+          break;
+        case "error":
+          pushRow(
+            "system",
+            `error: ${oneLine(data.message ?? data.code ?? "turn failed", 300)}`,
+          );
+          setBusy(false);
+          break;
+        case "status":
+          setStatus(oneLine(data.message ?? data.status ?? "", 120));
+          break;
+        case "event": {
+          const kind = String(data.type ?? "");
+          if (kind === "message.finished") finishStream();
+          if (kind === "schedule.approval_required" && data.approval_id) {
+            void openApproval(String(data.approval_id));
+          }
+          break;
+        }
+        default:
+          break;
+      }
+      if (event.conversation_id) setConversationId(event.conversation_id);
+    },
+    [appendStream, finishStream, openApproval, pushRow],
+  );
+
+  // Full-screen alternate buffer: Ink keeps drawing as usual, but into the
+  // alternate screen, and the operator's scrollback is restored on exit.
+  useEffect(() => {
+    stdout.write("\u001b[?1049h\u001b[H");
+    return () => {
+      stdout.write("\u001b[?1049l");
+    };
+  }, [stdout]);
+
+  useEffect(() => {
+    const onResize = () =>
+      setSize({ columns: stdout.columns || 100, rows: stdout.rows || 30 });
+    stdout.on("resize", onResize);
+    return () => {
+      stdout.off("resize", onResize);
+    };
+  }, [stdout]);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    void (async () => {
+      try {
+        for await (const event of client.stream(controller.signal)) {
+          handleEvent(event);
+        }
+      } catch (error) {
+        if (!controller.signal.aborted) {
+          pushRow("system", `stream disconnected: ${String(error)}`);
+        }
+      }
+    })();
+    return () => controller.abort();
+  }, [client, handleEvent, pushRow]);
+
+  useEffect(() => {
+    if (!busy) return;
+    const timer = setInterval(() => setNow(Date.now()), 250);
+    return () => clearInterval(timer);
+  }, [busy]);
+
+  // Slash completion is server-ranked; path completion covers shell mode and
+  // any token that looks like a filesystem path.
+  useEffect(() => {
+    if (pending || !input.trim()) {
+      setCompletions([]);
+      setCompletionMode(null);
+      return;
+    }
+    const wantSlash = input.startsWith("/") && !input.includes(" ");
+    const lastToken = input.split(/\s+/).pop() || "";
+    const wantPath =
+      !wantSlash &&
+      (lastToken.startsWith("~") ||
+        lastToken.startsWith("/") ||
+        lastToken.startsWith("./") ||
+        lastToken.startsWith("../"));
+    if (!wantSlash && !wantPath) {
+      setCompletions([]);
+      setCompletionMode(null);
+      return;
+    }
+    const timer = setTimeout(() => {
+      const op = wantSlash ? "complete.slash" : "complete.path";
+      client
+        .rpc<{ items: Array<CompletionItem & { path?: string; kind?: string }> }>(
+          op,
+          { query: wantSlash ? input : lastToken },
+        )
+        .then((result) => {
+          const items = (result.items || []).map((item) =>
+            wantSlash
+              ? item
+              : {
+                  name: item.name,
+                  description: item.kind || "path",
+                  insert: item.path || item.name,
+                  group: "path",
+                },
+          );
+          setCompletions(items);
+          setCompletionIndex(0);
+          setCompletionMode(wantSlash ? "slash" : "path");
+        })
+        .catch(() => {
+          setCompletions([]);
+          setCompletionMode(null);
+        });
+    }, 120);
+    return () => clearTimeout(timer);
+  }, [client, input, pending]);
+
+  const acceptCompletion = useCallback(() => {
+    const item = completions[completionIndex];
+    if (!item) return;
+    if (completionMode === "path") {
+      const lastToken = input.split(/\s+/).pop() || "";
+      const cut = input.lastIndexOf(lastToken);
+      setInput(input.slice(0, cut) + (item.insert || item.name));
+    } else {
+      setInput(item.insert || `/${item.name} `);
+    }
+    setCompletions([]);
+    setCompletionMode(null);
+  }, [completionIndex, completions, completionMode, input]);
+
+  const submit = useCallback(async () => {
+    const text = input.trim();
+    if (!text) return;
+    history.current = [...history.current, text].slice(-100);
+    historyIndex.current = -1;
+    setInput("");
+    setCompletions([]);
+    setCompletionMode(null);
+
+    if (text === "/quit" || text === "/exit") {
+      exit();
+      return;
+    }
+    if (text === "/clear") {
+      setRows([]);
+      return;
+    }
+    if (text === "/new") {
+      setConversationId(null);
+      setRows([]);
+      setStatus("new conversation");
+      return;
+    }
+    if (text === "/resume") {
+      const lines = sessions
+        .slice(0, 10)
+        .map((item, index) => `${index + 1}. ${item.preview || item.id}`)
+        .join("   ");
+      pushRow("system", lines || "no recent conversations");
+      return;
+    }
+
+    pushRow("user", text);
+    setBusy(true);
+    setStartedAt(Date.now());
+    setStatus("");
+    try {
+      const result = await client.rpc<{
+        run_id: string;
+        conversation_id?: string | null;
+      }>("prompt.submit", {
+        message: text,
+        conversation_id: conversationId,
+      });
+      runId.current = result.run_id;
+      if (result.conversation_id) setConversationId(result.conversation_id);
+    } catch (error) {
+      pushRow("system", String(error));
+      setBusy(false);
+      runId.current = null;
+    }
+  }, [client, conversationId, exit, input, pushRow, sessions]);
+
+  const cancel = useCallback(async () => {
+    const id = runId.current;
+    if (!id) return;
+    setStatus("cancelling…");
+    try {
+      await client.rpc("prompt.cancel", { run_id: id });
+    } catch (error) {
+      setStatus(String(error));
+    }
+  }, [client]);
+
+  const resolveApproval = useCallback(
+    async (
+      decision: { approved?: boolean; choice?: string },
+      card?: CardView,
+      action?: string,
+    ) => {
+      if (!pending) return;
+      const params: Record<string, unknown> = {
+        approval_id: pending.approvalId,
+      };
+      if (card?.proposal_digest && decision.choice) {
+        if ((card.jobs?.length || 0) > 1 && !/deny/i.test(decision.choice)) {
+          setPending({
+            ...pending,
+            note: "batched card: resolve from the dashboard for per-job include",
+          });
+          return;
+        }
+        params.choice = decision.choice;
+        params.confirm_proposal_digest = card.proposal_digest;
+      } else {
+        params.approved = Boolean(decision.approved);
+        params.confirm_action = action;
+      }
+      try {
+        await client.rpc("approval.resolve", params);
+        setPending(null);
+      } catch (error) {
+        setPending({ ...pending, note: String(error) });
+      }
+    },
+    [client, pending],
+  );
+
+  const handleApprovalKey = useCallback(
+    (chunk: string, key: { escape?: boolean; return?: boolean }) => {
+      if (!pending) return;
+      const card = pending.card;
+      if (key.escape) {
+        setPending(null);
+        return;
+      }
+      const digit = Number.parseInt(chunk, 10);
+      if (card && Number.isInteger(digit) && digit >= 1 && digit <= card.choices.length) {
+        setPending({ ...pending, selected: digit - 1, note: undefined });
+        return;
+      }
+      if (card?.proposal_digest) {
+        if (key.return && card.choices[pending.selected]) {
+          void resolveApproval(
+            { choice: card.choices[pending.selected].value },
+            card,
+            pending.action,
+          );
+        }
+        return;
+      }
+      if (chunk === "y" || chunk === "Y") {
+        void resolveApproval({ approved: true }, card, pending.action);
+      } else if (chunk === "n" || chunk === "N") {
+        void resolveApproval({ approved: false }, card, pending.action);
+      }
+    },
+    [pending, resolveApproval],
+  );
+
+  useInput((chunk, key) => {
+    if (pending) {
+      handleApprovalKey(chunk, key);
+      return;
+    }
+    if (key.ctrl && chunk.toLowerCase() === "c") {
+      if (busy) {
+        void cancel();
+        lastCtrlC.current = Date.now();
+        return;
+      }
+      if (Date.now() - lastCtrlC.current < 2000) {
+        exit();
+        return;
+      }
+      lastCtrlC.current = Date.now();
+      setStatus("press Ctrl+C again to exit");
+      return;
+    }
+    if (key.return) {
+      if (key.shift) {
+        setInput((value) => `${value}\n`);
+        return;
+      }
+      void submit();
+      return;
+    }
+    if (key.tab) {
+      acceptCompletion();
+      return;
+    }
+    if (key.escape) {
+      setCompletions([]);
+      setCompletionMode(null);
+      return;
+    }
+    if (key.upArrow) {
+      if (completions.length) {
+        setCompletionIndex((index) => Math.max(0, index - 1));
+      } else if (history.current.length) {
+        const next =
+          historyIndex.current < 0
+            ? history.current.length - 1
+            : Math.max(0, historyIndex.current - 1);
+        historyIndex.current = next;
+        setInput(history.current[next]);
+      }
+      return;
+    }
+    if (key.downArrow) {
+      if (completions.length) {
+        setCompletionIndex((index) =>
+          Math.min(completions.length - 1, index + 1),
+        );
+      } else if (historyIndex.current >= 0) {
+        const next = historyIndex.current + 1;
+        if (next >= history.current.length) {
+          historyIndex.current = -1;
+          setInput("");
+        } else {
+          historyIndex.current = next;
+          setInput(history.current[next]);
+        }
+      }
+      return;
+    }
+    if (key.backspace || key.delete) {
+      setInput((value) => value.slice(0, -1));
+      return;
+    }
+    if (key.ctrl && chunk.toLowerCase() === "u") {
+      setInput("");
+      return;
+    }
+    if (key.ctrl && chunk.toLowerCase() === "w") {
+      setInput((value) => value.replace(/\s*\S+\s*$/, ""));
+      return;
+    }
+    if (chunk && !key.ctrl && !key.meta) {
+      setInput((value) => value + chunk);
+    }
+  });
+
+  const width = size.columns;
+  const elapsed = busy && startedAt ? formatElapsed(now - startedAt) : "";
+  const face = FACES[Math.floor(now / 120) % FACES.length];
+  const verb = busy
+    ? VERBS[Math.floor((now - startedAt) / 4000) % VERBS.length]
+    : "ready";
+  const busyText = busy ? `${face} ${verb} ${elapsed}` : "ready";
+  const shortId = conversationId ? conversationId.replace(/^conv_/, "").slice(0, 8) : "new";
+
+  const statusSegments = useMemo(() => {
+    const all = [
+      busyText,
+      model || "model",
+      `conv ${shortId}`,
+      status || "ctrl+c twice to exit",
+    ];
+    if (width >= 100) return all;
+    if (width >= 72) return [all[0], all[1], all[2]];
+    if (width >= 48) return [all[0], all[1]];
+    return [all[0]];
+  }, [busyText, model, shortId, status, width]);
+
+  const reserved = 8 + (completions.length ? Math.min(8, completions.length) : 0) + (pending ? 10 : 0);
+  const visibleRows = tailRows(rows, Math.max(3, size.rows - reserved));
+
+  return (
+    <Box flexDirection="column" height={size.rows} width={size.columns}>
+      <Box justifyContent="space-between">
+        <Text color={ACCENT} bold>
+          LEO
+        </Text>
+        <Text color={MUTED}>
+          {bootstrap.principal} · {bootstrap.cwd}
+        </Text>
+      </Box>
+      <Text color={MUTED}>{"─".repeat(Math.max(0, width))}</Text>
+
+      <Box flexDirection="column" flexGrow={1} overflow="hidden">
+        {visibleRows.map((row) => (
+          <Text key={row.id} color={rowColor(row.kind)} wrap="wrap">
+            {rowPrefix(row.kind)}
+            {row.text}
+          </Text>
+        ))}
+      </Box>
+
+      {pending ? (
+        <Box
+          borderStyle="double"
+          borderColor="yellow"
+          flexDirection="column"
+          paddingX={1}
+        >
+          <Text color="yellow" bold>
+            approval · {pending.card?.title || pending.approvalId}
+          </Text>
+          {pending.card?.body ? (
+            <Text wrap="wrap">{oneLine(pending.card.body, 1000)}</Text>
+          ) : null}
+          {pending.card?.choices?.length ? (
+            pending.card.choices.map((choice, index) => (
+              <Text
+                key={choice.value}
+                color={index === pending.selected ? ACCENT : undefined}
+                inverse={index === pending.selected}
+              >
+                {index + 1}. {choice.label || choice.value}
+              </Text>
+            ))
+          ) : (
+            <Text>
+              [y] approve  [n] deny  [esc] later
+            </Text>
+          )}
+          {pending.card?.proposal_digest ? (
+            <Text color={MUTED}>
+              number selects · enter confirms · esc defers
+            </Text>
+          ) : null}
+          {pending.note ? <Text color="red">{pending.note}</Text> : null}
+        </Box>
+      ) : null}
+
+      {completions.length ? (
+        <Box flexDirection="column">
+          {completions.slice(0, 8).map((item, index) => (
+            <Text
+              key={`${item.name}-${index}`}
+              color={index === completionIndex ? ACCENT : undefined}
+              inverse={index === completionIndex}
+            >
+              {completionMode === "slash" ? `/${item.name}` : item.name}{" "}
+              <Text color={MUTED}>{oneLine(item.description, 80)}</Text>
+            </Text>
+          ))}
+        </Box>
+      ) : null}
+
+      <Text color={MUTED}>{"─".repeat(Math.max(0, width))}</Text>
+      <Box>
+        <Text color={ACCENT}>{busy ? "… " : "› "}</Text>
+        <Text wrap="wrap">
+          {input}
+          <Text color={ACCENT}>▌</Text>
+        </Text>
+        {!input ? (
+          <Text color={MUTED}> ask LEO · / for commands · ! for shell</Text>
+        ) : null}
+      </Box>
+      <Text>
+        {statusSegments.map((segment, index) => (
+          <Text key={`${segment}-${index}`} color={index === 0 ? ACCENT : MUTED}>
+            {index > 0 ? " │ " : ""}
+            {segment}
+          </Text>
+        ))}
+      </Text>
+    </Box>
+  );
+}

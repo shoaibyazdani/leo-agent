@@ -36,7 +36,7 @@ from ..contracts import (
 from ..core import LeoApp
 from ..integrations.attachments import AttachmentError
 from ..integrations.gateway import GatewayAdmissionError
-from ..security.approval_cards import is_schedule_kind, project_cards
+from ..security.approval_cards import project_cards
 from ..schedules.compiler import ScheduleCompileError
 from ..schedules.service import ScheduleServiceError
 from ..tools import conversation_tools
@@ -286,6 +286,12 @@ api.include_router(openai_router)
 from .desktop.routes import router as _desktop_router  # noqa: E402
 
 api.include_router(_desktop_router, prefix="/desktop")
+
+# Tier-2 TUI gateway protocol: the Ink frontend is a separate process and
+# talks to the local API through /tui/connect, /tui/stream and /tui/rpc.
+from .tui_routes import router as _tui_router  # noqa: E402
+
+api.include_router(_tui_router)
 
 
 # Export writes a file, so it is a POST (GET only lists existing files) with
@@ -1583,73 +1589,24 @@ async def acknowledge_approval(
 
 @api.post("/approvals/{approval_id}/resolve")
 async def resolve_approval(approval_id: str, req: ApprovalRequest, request: Request) -> dict[str, Any]:
-    from .. import db
+    from .approval_actions import ApprovalActionError, resolve_approval_decision
 
     _require_decision_origin(request)
-    row = await db.fetchone("SELECT * FROM approvals WHERE id=?", (approval_id,))
-    if not row:
-        raise HTTPException(404, "approval not found")
     principal = str(getattr(request.state, "principal", "local") or "local")
-
-    if is_schedule_kind(row["kind"]):
-        # A schedule decision is a frozen choice bound to the proposal digest
-        # the client displayed. ``approved``/``confirm_action`` are not enough.
-        if not req.choice or not req.confirm_proposal_digest:
-            raise HTTPException(
-                409,
-                "schedule approval requires choice and confirm_proposal_digest",
-            )
-        try:
-            resolution = await get_app().permissions.resolve_schedule_card(
-                approval_id,
-                choice=req.choice,
-                resolver=f"operator:{principal}",
-                confirm_proposal_digest=req.confirm_proposal_digest,
-                deny_reason=req.deny_reason,
-                include=req.include,
-            )
-        except KeyError:
-            raise HTTPException(404, "approval not found")
-        except PermissionError as exc:
-            raise HTTPException(403, str(exc))
-        except ValueError as exc:
-            raise HTTPException(409, str(exc))
-        if resolution.status == "expired":
-            raise HTTPException(
-                409,
-                {
-                    "status": resolution.status,
-                    "outcome": resolution.outcome,
-                    "decline_message": resolution.decline_message,
-                    "approval_id": approval_id,
-                },
-            )
-        card = await get_app().permissions.get_schedule_card(approval_id)
-        return {
-            **resolution.as_dict(),
-            "protocol_version": row["protocol_version"],
-            "card": card.model_dump(mode="json") if card is not None else None,
-        }
-
-    # Legacy command-kind compatibility wrapper: unchanged wording, binding and
-    # resolver identity except that a missing boolean is now explicit.
-    if req.approved is None:
-        raise HTTPException(409, "command approval requires approved: true/false")
-    if not req.confirm_action or str(req.confirm_action) != str(row["action"]):
-        raise HTTPException(
-            409,
-            f"approval confirmation required: resend with confirm_action={row['action']!r}",
-        )
-    # The requester does not get to choose the identity recorded as resolver.
     try:
-        decision = await get_app().permissions.resolve_approval(
-            approval_id, req.approved, principal
+        return await resolve_approval_decision(
+            get_app(),
+            approval_id,
+            principal=principal,
+            approved=req.approved,
+            confirm_action=req.confirm_action,
+            choice=req.choice,
+            confirm_proposal_digest=req.confirm_proposal_digest,
+            deny_reason=req.deny_reason,
+            include=req.include,
         )
-    except KeyError:
-        raise HTTPException(404, "approval not found")
-    except ValueError as exc:
-        raise HTTPException(409, str(exc))
-    return decision.model_dump(mode="json")
+    except ApprovalActionError as exc:
+        raise HTTPException(exc.status, exc.detail)
 
 
 # -- operator action policy ------------------------------------------------
