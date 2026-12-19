@@ -48,12 +48,14 @@ Client operations:
 | `prompt.cancel` | `run_id` | `status: cancelling` |
 | `approval.list` | — | raw approval rows plus projected cards |
 | `approval.resolve` | `approval_id` plus the card's binding fields | the same decision body as the HTTP route |
+| `approval.tell` | `approval_id`, `instruction`, bound conversation | steers the held turn, then denies the card |
 | `session.list` | optional `limit` | recent conversations |
 | `session.resume` | `conversation_id` | conversation row plus a bounded transcript tail (200 newest messages); binds the connection |
 | `session.feed` | `conversation_id`, optional `after_id`, `limit` | oldest-first transcript page with `next_cursor` and `has_more`, for live paging |
 | `commands.catalog` | — | slash catalog for this surface |
 | `models.catalog` | — | provider rows, live default, effort vocabulary |
 | `models.select` | `provider`, optional `reasoning_effort` | switches the live default (and effort), persisting the provider |
+| `skills.list` | — | registered skills with category, description and enabled state |
 | `complete.slash` | `query` | ranked command completions |
 | `complete.path` | `query` | filesystem names only (no content) |
 | `checkpoint.list` | conversation bound, optional `limit` | saved message boundaries, newest first |
@@ -80,7 +82,8 @@ and `leo --tui`, a seed-derived theme engine (WCAG-checked tokens shared by
 the rich TUI and the Ink frontend), and a minimal Ink screen with transcript,
 composer, completion popup, session switcher overlay (`ctrl+x`), approval
 overlay (including explicit per-job
-`include` selection on batched cards), collapsible thinking/tool trails with
+`include` selection on batched cards and `t` to tell LEO what to do instead
+before denying), collapsible thinking/tool trails with
 counts (`ctrl+y` / `ctrl+t`), width-aware status rule, and an i18n catalog
 bridge: the Python catalog is the single source of prose, shipped to Ink over
 the protocol with per-key English fallback. Assistant replies render as
@@ -90,7 +93,9 @@ browsing and
 non-destructive rewind (`/checkpoints`, `/checkpoint`, `/rewind N`) reuse the
 Tier-1 fork service through the protocol. The 3-stage model picker
 (`ctrl+o`: provider → endpoint → reasoning effort) selects through the same
-service as `POST /models/default`.
+service as `POST /models/default`. `/skills` opens a filterable skills hub that
+inserts the chosen slash command into the composer (it never runs a skill by
+itself).
 `/resume N` rehydrates a session through the protocol; a launch-time
 `LEO_TUI_CONVERSATION` hydrates the same way.
 

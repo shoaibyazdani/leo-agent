@@ -365,8 +365,12 @@ STRINGS: dict[str, str] = {
     # The full-screen client asks the protocol for these keys; the Python
     # catalog stays the single source of prose for both terminal surfaces.
     "ink.approval.title": "approval · {title}",
-    "ink.approval.hint.command": "[y] approve  [n] deny  [esc] later",
-    "ink.approval.hint.card": "number selects · enter confirms · esc defers",
+    "ink.approval.hint.command": "[y] approve  [n] deny  [t] tell  [esc] later",
+    "ink.approval.hint.card": "number selects · enter confirms · t tells · esc defers",
+    "ink.approval.tell.prompt": "tell LEO what to do instead:",
+    "ink.approval.tell.hint": "enter steers the turn and denies · esc back",
+    "ink.approval.tell.empty": "write an instruction first",
+    "ink.approval.tell.sent": "instruction steered · approval denied",
     "ink.approval.jobs.hint": (
         "jobs to keep · space toggle · a pending · n none · enter approve · esc back"
     ),
@@ -404,6 +408,12 @@ STRINGS: dict[str, str] = {
     "ink.model.selected_effort": "model: {provider} · {model} · effort {effort} ({source})",
     "ink.model.warning": "model: {provider} · {model} · {warning}",
     "ink.model.effort.default": "default (inherit)",
+    "ink.skills.title": "skills",
+    "ink.skills.hint": "type to filter · ↑/↓ move · enter inserts · esc close",
+    "ink.skills.empty": "no matching skills",
+    "ink.skills.disabled": "disabled",
+    "ink.skills.archived": "archived",
+    "ink.skills.unavailable": "{name} is not enabled",
     "ink.tool.running": "⚙ {name} …",
     "ink.tool.done": "{mark} {name}",
 }

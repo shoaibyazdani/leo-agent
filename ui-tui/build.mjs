@@ -69,6 +69,12 @@ const configs = [
     entryPoints: ["src/markdown.ts"],
     outfile: "dist/markdown.mjs",
   },
+  {
+    // Skills hub filtering, tested without Ink.
+    ...base,
+    entryPoints: ["src/skills.ts"],
+    outfile: "dist/skills.mjs",
+  },
 ];
 
 if (watch) {
