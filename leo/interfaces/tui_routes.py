@@ -59,6 +59,9 @@ MAX_QUEUED_EVENTS = 512
 #: SSE keep-alive cadence while no turn event is flowing.
 KEEPALIVE_SECONDS = 15.0
 
+#: A model waiting on a human cannot hold a turn forever.
+OPERATOR_REQUEST_TIMEOUT = 300.0
+
 #: Ops that change durable or live state and therefore share the HTTP
 #: approval route's cross-origin guard. Discovery and completion stay open
 #: to any same-machine reader; they are read-only.
@@ -68,6 +71,7 @@ _MUTATING_OPS = frozenset(
         TuiOp.PROMPT_CANCEL.value,
         TuiOp.APPROVAL_RESOLVE.value,
         TuiOp.APPROVAL_TELL.value,
+        TuiOp.CLARIFY_RESPOND.value,
         TuiOp.MODELS_SELECT.value,
     }
 )
@@ -84,6 +88,7 @@ class _Connection:
         self.seq = 0
         self.tasks: dict[str, asyncio.Task[None]] = {}
         self.engine_runs: dict[str, str] = {}
+        self.requests: dict[str, asyncio.Future[str]] = {}
         self.conversation_id: str | None = None
         self.streaming = False
         self.closed = False
@@ -432,6 +437,9 @@ async def _dispatch(
     if op is TuiOp.APPROVAL_TELL:
         return await _tell_approval(app, connection, params, http_request)
 
+    if op is TuiOp.CLARIFY_RESPOND:
+        return _clarify_respond(connection, params)
+
     if op is TuiOp.SESSION_LIST:
         limit = params.get("limit", 10)
         return {"sessions": await _sessions(int(limit) if str(limit).isdigit() else 10)}
@@ -633,6 +641,12 @@ async def _run_turn(
     attachments: list[dict[str, Any]],
     turn: TurnContext,
 ) -> None:
+    from ..tools.operator_request_tools import (
+        reset_operator_requester,
+        set_operator_requester,
+    )
+
+    requester_token = set_operator_requester(_operator_requester(connection, run_id))
     finished = False
     try:
         async for event in app.ask_stream(
@@ -665,6 +679,7 @@ async def _run_turn(
             conversation_id=connection.conversation_id,
         )
     finally:
+        reset_operator_requester(requester_token)
         if not finished and not connection.closed:
             connection.publish(
                 TuiEventOp.RUN_FINISHED.value,
@@ -893,6 +908,61 @@ async def _checkpoint_rewind(
         "forked_from": conversation_id,
         "checkpoint": asdict(target),
     }
+
+
+def _clarify_respond(
+    connection: _Connection | None, params: Mapping[str, Any]
+) -> dict[str, Any]:
+    if connection is None:
+        raise TuiProtocolError(
+            "connection_required", "clarify.respond needs an open tui connection"
+        )
+    request_id = str(params["request_id"])
+    future = connection.requests.get(request_id)
+    if future is None or future.done():
+        raise TuiProtocolError("not_found", "no pending operator request")
+    future.set_result(str(params.get("answer") or ""))
+    return {"request_id": request_id, "delivered": True}
+
+
+def _operator_requester(
+    connection: _Connection, run_id: str
+) -> Any:
+    """The requester the ask_operator tool sees for this turn."""
+
+    async def request(
+        *, question: str, options: list[str], secret: bool
+    ) -> str:
+        request_id = f"opreq_{uuid.uuid4().hex[:16]}"
+        future: asyncio.Future[str] = asyncio.get_running_loop().create_future()
+        connection.requests[request_id] = future
+        connection.publish(
+            TuiEventOp.CLARIFY_REQUEST.value,
+            {
+                "request_id": request_id,
+                "question": question,
+                "options": list(options),
+                "secret": bool(secret),
+            },
+            run_id=run_id,
+            conversation_id=connection.conversation_id,
+        )
+        try:
+            return await asyncio.wait_for(
+                future, timeout=OPERATOR_REQUEST_TIMEOUT
+            )
+        except asyncio.TimeoutError:
+            connection.publish(
+                TuiEventOp.CLARIFY_CANCELLED.value,
+                {"request_id": request_id, "reason": "timeout"},
+                run_id=run_id,
+                conversation_id=connection.conversation_id,
+            )
+            return ""
+        finally:
+            connection.requests.pop(request_id, None)
+
+    return request
 
 
 async def _agents_tree(params: Mapping[str, Any]) -> dict[str, Any]:

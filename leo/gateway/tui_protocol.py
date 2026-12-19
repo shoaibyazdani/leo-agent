@@ -43,6 +43,7 @@ class TuiOp(str, Enum):
     APPROVAL_LIST = "approval.list"
     APPROVAL_RESOLVE = "approval.resolve"
     APPROVAL_TELL = "approval.tell"
+    CLARIFY_RESPOND = "clarify.respond"
     SESSION_LIST = "session.list"
     SESSION_RESUME = "session.resume"
     SESSION_FEED = "session.feed"
@@ -73,6 +74,8 @@ class TuiEventOp(str, Enum):
     TOOL_COMPLETE = "tool.complete"
     APPROVAL_REQUEST = "approval.request"
     APPROVAL_RESOLVED = "approval.resolved"
+    CLARIFY_REQUEST = "clarify.request"
+    CLARIFY_CANCELLED = "clarify.cancelled"
     COMMAND_PROGRESS = "command.progress"
     ERROR = "error"
     RUN_FINISHED = "run.finished"
@@ -86,6 +89,7 @@ REQUIRED_PARAMS: dict[str, tuple[str, ...]] = {
     TuiOp.PROMPT_CANCEL.value: ("run_id",),
     TuiOp.APPROVAL_RESOLVE.value: ("approval_id",),
     TuiOp.APPROVAL_TELL.value: ("approval_id", "instruction"),
+    TuiOp.CLARIFY_RESPOND.value: ("request_id",),
     TuiOp.SESSION_RESUME.value: ("conversation_id",),
     TuiOp.SESSION_FEED.value: ("conversation_id",),
     TuiOp.CHECKPOINT_REWIND.value: ("checkpoint_id",),

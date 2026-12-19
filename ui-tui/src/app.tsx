@@ -191,6 +191,16 @@ export function App({
     null,
   );
   const [pending, setPending] = useState<PendingApproval | null>(null);
+  const [clarify, setClarify] = useState<{
+    requestId: string;
+    question: string;
+    options: string[];
+    secret: boolean;
+    text: string;
+    selected: number;
+    sending?: boolean;
+    note?: string;
+  } | null>(null);
   const [sessionPicker, setSessionPicker] = useState<{ index: number } | null>(
     null,
   );
@@ -384,6 +394,31 @@ export function App({
         }
         case "approval.request":
           if (data.approval_id) void openApproval(String(data.approval_id));
+          break;
+        case "clarify.request":
+          setClarify({
+            requestId: String(data.request_id ?? ""),
+            question: String(data.question ?? ""),
+            options: Array.isArray(data.options)
+              ? data.options.map((item) => String(item))
+              : [],
+            secret: Boolean(data.secret),
+            text: "",
+            selected: 0,
+          });
+          break;
+        case "clarify.cancelled":
+          setClarify((current) =>
+            current && current.requestId === String(data.request_id)
+              ? null
+              : current,
+          );
+          pushRow(
+            "system",
+            tr("ink.clarify.cancelled", {
+              reason: oneLine(data.reason ?? "cancelled", 80),
+            }),
+          );
           break;
         case "message.complete":
           finishStream();
@@ -834,6 +869,40 @@ export function App({
     }
   }, [client, tr]);
 
+  const handleCtrlC = useCallback(() => {
+    if (busy) {
+      void cancel();
+      lastCtrlC.current = Date.now();
+      return;
+    }
+    if (Date.now() - lastCtrlC.current < 2000) {
+      exit();
+      return;
+    }
+    lastCtrlC.current = Date.now();
+    setStatus(tr("ink.status.press_again"));
+  }, [busy, cancel, exit, tr]);
+
+  const answerClarify = useCallback(
+    async (value: string) => {
+      const current = clarify;
+      if (!current || current.sending) return;
+      setClarify({ ...current, sending: true, note: undefined });
+      try {
+        await client.rpc("clarify.respond", {
+          request_id: current.requestId,
+          answer: value,
+        });
+        setClarify(null);
+      } catch (error) {
+        setClarify((state) =>
+          state ? { ...state, sending: false, note: String(error) } : state,
+        );
+      }
+    },
+    [clarify, client],
+  );
+
   const resolveApproval = useCallback(
     async (
       decision: { approved?: boolean; choice?: string },
@@ -1095,6 +1164,7 @@ export function App({
     (skillsHub ? 12 : 0) +
     (pluginsHub ? 12 : 0) +
     (agentsHub ? 12 : 0) +
+    (clarify ? 10 : 0) +
     (todo.length ? todo.length + 1 : 0) +
     (busy && lastPrompt ? 1 : 0);
   const viewHeight = Math.max(3, size.rows - reserved);
@@ -1116,22 +1186,56 @@ export function App({
   const bar = scrollbar(totalLines, viewHeight, effectiveOffset);
 
   useInput((chunk, key) => {
+    if (clarify) {
+      if (key.ctrl && chunk.toLowerCase() === "c") {
+        handleCtrlC();
+        return;
+      }
+      if (clarify.sending) return;
+      if (key.escape) {
+        void answerClarify("");
+        return;
+      }
+      if (clarify.options.length) {
+        if (key.upArrow) {
+          setClarify({
+            ...clarify,
+            selected: moveSelection(clarify.selected, -1, clarify.options.length),
+          });
+          return;
+        }
+        if (key.downArrow) {
+          setClarify({
+            ...clarify,
+            selected: moveSelection(clarify.selected, 1, clarify.options.length),
+          });
+          return;
+        }
+        if (key.return) {
+          void answerClarify(clarify.options[clarify.selected] ?? "");
+          return;
+        }
+        return;
+      }
+      if (key.return) {
+        void answerClarify(clarify.text);
+        return;
+      }
+      if (key.backspace || key.delete) {
+        setClarify({ ...clarify, text: clarify.text.slice(0, -1) });
+        return;
+      }
+      if (chunk && !key.ctrl && !key.meta && !key.tab) {
+        setClarify({ ...clarify, text: clarify.text + chunk });
+      }
+      return;
+    }
     if (pending) {
       handleApprovalKey(chunk, key);
       return;
     }
     if (key.ctrl && chunk.toLowerCase() === "c") {
-      if (busy) {
-        void cancel();
-        lastCtrlC.current = Date.now();
-        return;
-      }
-      if (Date.now() - lastCtrlC.current < 2000) {
-        exit();
-        return;
-      }
-      lastCtrlC.current = Date.now();
-      setStatus(tr("ink.status.press_again"));
+      handleCtrlC();
       return;
     }
     if (key.ctrl && chunk.toLowerCase() === "x") {
@@ -1627,6 +1731,48 @@ export function App({
           </Box>
         ) : null}
       </Box>
+
+      {clarify ? (
+        <Box
+          borderStyle="round"
+          borderColor={palette.warn}
+          flexDirection="column"
+          paddingX={1}
+        >
+          <Text color={palette.warn} bold>
+            {tr("ink.clarify.title")}
+          </Text>
+          <Text wrap="wrap">{oneLine(clarify.question, 1000)}</Text>
+          {clarify.options.length ? (
+            clarify.options.map((option, index) => (
+              <Text
+                key={`${option}-${index}`}
+                inverse={index === clarify.selected}
+                color={index === clarify.selected ? palette.primary : undefined}
+              >
+                {index + 1}. {oneLine(option, 80)}
+              </Text>
+            ))
+          ) : (
+            <Text>
+              {clarify.secret
+                ? "•".repeat([...clarify.text].length)
+                : clarify.text}
+              <Text color={palette.accent}>▌</Text>
+            </Text>
+          )}
+          {clarify.note ? (
+            <Text color={palette.error}>{clarify.note}</Text>
+          ) : null}
+          <Text color={palette.muted}>
+            {clarify.options.length
+              ? tr("ink.clarify.options_hint")
+              : clarify.secret
+                ? tr("ink.clarify.secret_hint")
+                : tr("ink.clarify.hint")}
+          </Text>
+        </Box>
+      ) : null}
 
       {agentsHub ? (
         <Box

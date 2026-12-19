@@ -644,6 +644,63 @@ async def test_session_resume_hydrates_a_bounded_feed(
     assert missing["error"]["code"] == "not_found"
 
 
+async def test_clarify_respond_resolves_a_pending_request(
+    client: httpx.AsyncClient,
+) -> None:
+    import asyncio
+
+    from leo.interfaces import tui_routes
+
+    connection_id = (await client.post("/tui/connect")).json()["connection_id"]
+    connection = tui_routes._HUB.get(connection_id)
+    assert connection is not None
+    future = asyncio.get_running_loop().create_future()
+    connection.requests["req_1"] = future
+    reply = await rpc(
+        client,
+        "clarify.respond",
+        {"request_id": "req_1", "answer": "yes"},
+        connection=connection_id,
+    )
+    assert reply["ok"], reply
+    assert await future == "yes"
+    missing = await rpc(
+        client,
+        "clarify.respond",
+        {"request_id": "req_1"},
+        connection=connection_id,
+    )
+    assert missing["ok"] is False
+    assert missing["error"]["code"] == "not_found"
+
+
+async def test_ask_operator_tool_uses_the_turn_requester() -> None:
+    from leo.tools.operator_request_tools import (
+        ask_operator,
+        reset_operator_requester,
+        set_operator_requester,
+    )
+
+    unavailable = await ask_operator({"question": "which?"})
+    assert unavailable["success"] is False
+
+    seen: dict = {}
+
+    async def requester(*, question: str, options: list[str], secret: bool) -> str:
+        seen.update(question=question, options=options, secret=secret)
+        return "the answer"
+
+    token = set_operator_requester(requester)
+    try:
+        result = await ask_operator(
+            {"question": "which?", "options": ["a", "b"], "secret": True}
+        )
+    finally:
+        reset_operator_requester(token)
+    assert result == {"success": True, "answer": "the answer"}
+    assert seen == {"question": "which?", "options": ["a", "b"], "secret": True}
+
+
 async def test_rpc_model_catalog_and_select(
     client: httpx.AsyncClient,
     offline_app: LeoApp,
