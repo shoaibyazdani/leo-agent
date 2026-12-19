@@ -63,6 +63,12 @@ const configs = [
     entryPoints: ["src/modelPicker.ts"],
     outfile: "dist/modelPicker.mjs",
   },
+  {
+    // Markdown block parsing, tested without Ink.
+    ...base,
+    entryPoints: ["src/markdown.ts"],
+    outfile: "dist/markdown.mjs",
+  },
 ];
 
 if (watch) {

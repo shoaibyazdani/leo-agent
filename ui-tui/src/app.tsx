@@ -28,6 +28,7 @@ import {
 import { paletteFrom, type Palette } from "./theme";
 import { makeTranslator } from "./i18n";
 import { checkpointLine, pickCheckpoint } from "./checkpoints";
+import { parseMarkdown } from "./markdown";
 import { moveSelection, pickAt, windowAround, clampIndex } from "./picker";
 import {
   backFrom,
@@ -124,6 +125,37 @@ function toolRowText(content: string): string {
   } catch {
     return oneLine(content, 200);
   }
+}
+
+/** Render one assistant message as styled Markdown blocks. */
+function markdownSpans(
+  text: string,
+  palette: Palette,
+  live: boolean,
+): React.ReactNode[] {
+  return parseMarkdown(text, { live }).map((block, index) => {
+    const body = block.kind === "rule" ? "─".repeat(24) : block.text;
+    const rendered =
+      block.kind === "code"
+        ? "  " + body.split("\n").join("\n  ")
+        : block.kind === "quote"
+          ? "│ " + body.split("\n").join("\n│ ")
+          : body;
+    const color =
+      block.kind === "code"
+        ? palette.muted
+        : block.kind === "quote"
+          ? palette.thinking
+          : block.kind === "heading"
+            ? palette.primary
+            : undefined;
+    return (
+      <Text key={block.id} bold={block.kind === "heading"} color={color}>
+        {index > 0 ? "\n" : ""}
+        {rendered}
+      </Text>
+    );
+  });
 }
 
 /** Hydrate transcript rows from the protocol feed (resume / paging). */
@@ -1169,7 +1201,9 @@ export function App({
               wrap="wrap"
             >
               {rowPrefix(entry.row.kind)}
-              {entry.row.text}
+              {entry.row.kind === "assistant"
+                ? markdownSpans(entry.row.text, palette, !entry.row.done)
+                : entry.row.text}
             </Text>
           ),
         )}

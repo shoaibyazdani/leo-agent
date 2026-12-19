@@ -83,7 +83,10 @@ overlay (including explicit per-job
 `include` selection on batched cards), collapsible thinking/tool trails with
 counts (`ctrl+y` / `ctrl+t`), width-aware status rule, and an i18n catalog
 bridge: the Python catalog is the single source of prose, shipped to Ink over
-the protocol with per-key English fallback. Checkpoint browsing and
+the protocol with per-key English fallback. Assistant replies render as
+streaming Markdown blocks with stable boundaries (paragraph, heading, fence,
+list, quote, rule; the last block stays live while it grows). Checkpoint
+browsing and
 non-destructive rewind (`/checkpoints`, `/checkpoint`, `/rewind N`) reuse the
 Tier-1 fork service through the protocol. The 3-stage model picker
 (`ctrl+o`: provider → endpoint → reasoning effort) selects through the same
