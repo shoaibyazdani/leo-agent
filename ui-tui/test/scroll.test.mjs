@@ -6,6 +6,7 @@ import {
   isPinned,
   scrollBy,
   scrollbar,
+  sliceLines,
   viewport,
 } from "../dist/scroll.mjs";
 
@@ -32,6 +33,29 @@ test("page scrolling stops at both ends", () => {
 
 test("the scrollbar is absent when everything fits", () => {
   assert.equal(scrollbar(8, 10, 0), null);
+});
+
+test("sliceLines windows by summed height, not array index", () => {
+  const lines = [
+    { id: "a", height: 1 },
+    { id: "b", height: 3 },
+    { id: "c", height: 1 },
+    { id: "d", height: 1 },
+    { id: "e", height: 1 },
+  ];
+  assert.deepEqual(
+    sliceLines(lines, 0, 2).map((line) => line.id),
+    ["a", "b"],
+  );
+  assert.deepEqual(
+    sliceLines(lines, 2, 3).map((line) => line.id),
+    ["b", "c"],
+  );
+  assert.deepEqual(
+    sliceLines(lines, 4, 2).map((line) => line.id),
+    ["c", "d"],
+  );
+  assert.deepEqual(sliceLines(lines, 99, 2), []);
 });
 
 test("the thumb grows with the view and travels to the bottom", () => {

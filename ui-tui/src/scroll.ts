@@ -78,3 +78,30 @@ export function scrollbar(
     view.maxOffset === 0 ? 0 : Math.round((view.offset / view.maxOffset) * travel);
   return { track, thumbStart, thumbSize };
 }
+
+/**
+ * The entries intersecting a line window.
+ *
+ * Heights are per entry (a wrapped logical line can be several terminal
+ * lines), so slicing by array index would show the wrong window. An entry
+ * that straddles an edge is included whole: its height is small and the
+ * alternative is cutting text mid-word.
+ */
+export function sliceLines<T extends { height: number }>(
+  lines: T[],
+  offset: number,
+  height: number,
+): T[] {
+  const start = Math.max(0, Math.trunc(offset) || 0);
+  const end = start + Math.max(1, Math.trunc(height) || 1);
+  const out: T[] = [];
+  let cursor = 0;
+  for (const line of lines) {
+    const span = Math.max(1, Math.trunc(line.height) || 1);
+    const next = cursor + span;
+    if (next > start && cursor < end) out.push(line);
+    cursor = next;
+    if (cursor >= end) break;
+  }
+  return out;
+}

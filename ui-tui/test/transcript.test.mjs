@@ -186,12 +186,34 @@ test("flattenDisplay expands trails into exactly the painted lines", () => {
   };
   assert.deepEqual(
     flattenDisplay([open, folded]).map((line) => line.type),
-    ["trailHeader", "trailRow", "trailRow", "trailHeader"],
+    ["trailHeader", "text", "text", "trailHeader"],
   );
   assert.deepEqual(
     flattenDisplay([{ ...open, collapsed: true }]).map((line) => line.type),
     ["trailHeader"],
   );
+});
+
+test("a multiline row becomes many height-aware lines", () => {
+  const lines = flattenDisplay(
+    [
+      {
+        type: "row",
+        row: { id: "long", kind: "assistant", text: "one\ntwo\nthree\nfour", done: true },
+      },
+    ],
+    20,
+  );
+  assert.equal(lines.length, 4);
+  assert.equal(
+    lines.reduce((total, line) => total + line.height, 0),
+    4,
+  );
+  const wrapped = flattenDisplay(
+    [{ type: "row", row: { id: "wide", kind: "user", text: "x".repeat(45) } }],
+    10,
+  );
+  assert.ok(wrapped[0].height >= 5, wrapped[0].height);
 });
 
 test("trail summary shows marker, label and count", () => {

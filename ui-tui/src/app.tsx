@@ -28,7 +28,6 @@ import {
 import { paletteFrom, type Palette } from "./theme";
 import { makeTranslator } from "./i18n";
 import { checkpointLine, pickCheckpoint } from "./checkpoints";
-import { parseMarkdown } from "./markdown";
 import {
   filterSkills,
   isSelectableSkill,
@@ -61,13 +60,14 @@ import {
   flattenDisplay,
   lastUserPrompt,
   toggleTrails,
+  totalHeight,
   trailSummary,
   withTurnSeparators,
   type Row,
   type RowKind,
   type TrailState,
 } from "./transcript";
-import { scrollBy, scrollbar, viewport } from "./scroll";
+import { scrollBy, scrollbar, sliceLines, viewport } from "./scroll";
 import {
   formatElapsed,
   oneLine,
@@ -146,57 +146,6 @@ function toolRowText(content: string): string {
   }
 }
 
-const blockCache = new Map<string, ReturnType<typeof parseMarkdown>>();
-
-function blocksFor(text: string, live: boolean): ReturnType<typeof parseMarkdown> {
-  const key = `${live ? "1" : "0"}:${text}`;
-  const hit = blockCache.get(key);
-  if (hit) return hit;
-  const blocks = parseMarkdown(text, { live });
-  blockCache.set(key, blocks);
-  if (blockCache.size > 200) {
-    const oldest = blockCache.keys().next().value;
-    if (oldest !== undefined) blockCache.delete(oldest);
-  }
-  return blocks;
-}
-
-/** Render one assistant message as styled Markdown blocks. */
-function markdownSpans(
-  text: string,
-  palette: Palette,
-  live: boolean,
-  width: number,
-): React.ReactNode[] {
-  return blocksFor(text, live).map((block, index) => {
-    let body = block.kind === "rule" ? "─".repeat(Math.max(8, width - 2)) : block.text;
-    if (block.kind === "heading") {
-      body = `${"#".repeat(block.level ?? 1)} ${body}`;
-    }
-    const rendered =
-      block.kind === "code"
-        ? "  " + body.split("\n").join("\n  ")
-        : block.kind === "quote"
-          ? "│ " + body.split("\n").join("\n│ ")
-          : body;
-    const color =
-      block.kind === "code"
-        ? palette.muted
-        : block.kind === "quote"
-          ? palette.thinking
-          : block.kind === "heading"
-            ? palette.primary
-            : undefined;
-    return (
-      <Text key={block.id} bold={block.kind === "heading"} color={color}>
-        {index > 0 ? "\n" : ""}
-        {rendered}
-        {block.live ? <Text color={palette.accent}>▌</Text> : null}
-      </Text>
-    );
-  });
-}
-
 /** Hydrate transcript rows from the protocol feed (resume / paging). */
 function feedRows(feed?: ConversationFeed | null): Row[] {
   if (!feed?.messages?.length) return [];
@@ -230,6 +179,7 @@ export function App({
     columns: stdout.columns || 100,
     rows: stdout.rows || 30,
   });
+  const width = size.columns;
   const [rows, setRows] = useState<Row[]>(() => feedRows(initialFeed));
   const [input, setInput] = useState("");
   const [busy, setBusy] = useState(false);
@@ -489,6 +439,13 @@ export function App({
     return () => clearInterval(timer);
   }, [busy]);
 
+  // A replaced transcript starts at its newest line: a stale offset from the
+  // previous conversation must not leave the new one scrolled mid-history.
+  useEffect(() => {
+    setPinnedToBottom(true);
+    setScrollOffset(0);
+  }, [conversationId]);
+
   // Slash completion is server-ranked; path completion covers shell mode and
   // any token that looks like a filesystem path.
   useEffect(() => {
@@ -653,6 +610,8 @@ export function App({
     }
     if (text === "/clear") {
       setRows([]);
+      setPinnedToBottom(true);
+      setScrollOffset(0);
       return;
     }
     if (text === "/new") {
@@ -1070,16 +1029,14 @@ export function App({
     (busy && lastPrompt ? 1 : 0);
   const viewHeight = Math.max(3, size.rows - reserved);
   const flatLines = useMemo(
-    () => flattenDisplay(withTurnSeparators(buildTrails(rows, trails))),
-    [rows, trails],
+    () => flattenDisplay(withTurnSeparators(buildTrails(rows, trails)), width),
+    [rows, trails, width],
   );
-  const view = viewport(flatLines.length, viewHeight, scrollOffset);
+  const totalLines = totalHeight(flatLines);
+  const view = viewport(totalLines, viewHeight, scrollOffset);
   const effectiveOffset = pinnedToBottom ? view.maxOffset : view.offset;
-  const visibleLines = flatLines.slice(
-    effectiveOffset,
-    effectiveOffset + viewHeight,
-  );
-  const bar = scrollbar(flatLines.length, viewHeight, effectiveOffset);
+  const visibleLines = sliceLines(flatLines, effectiveOffset, viewHeight);
+  const bar = scrollbar(totalLines, viewHeight, effectiveOffset);
 
   useInput((chunk, key) => {
     if (pending) {
@@ -1324,15 +1281,19 @@ export function App({
       return;
     }
     if (key.pageUp) {
-      setPinnedToBottom(false);
-      setScrollOffset(
-        scrollBy(flatLines.length, viewHeight, effectiveOffset, -viewHeight),
+      const next = scrollBy(
+        totalLines,
+        viewHeight,
+        effectiveOffset,
+        -viewHeight,
       );
+      setScrollOffset(next);
+      setPinnedToBottom(next >= view.maxOffset);
       return;
     }
     if (key.pageDown) {
       const next = scrollBy(
-        flatLines.length,
+        totalLines,
         viewHeight,
         effectiveOffset,
         viewHeight,
@@ -1342,8 +1303,8 @@ export function App({
       return;
     }
     if (key.home) {
-      setPinnedToBottom(false);
       setScrollOffset(0);
+      setPinnedToBottom(view.maxOffset === 0);
       return;
     }
     if (key.end) {
@@ -1426,7 +1387,6 @@ export function App({
     () => paletteFrom(bootstrap.theme?.styles, bootstrap.theme?.dark),
     [bootstrap.theme],
   );
-  const width = size.columns;
   const elapsed = busy && startedAt ? formatElapsed(now - startedAt) : "";
   const face = FACES[Math.floor(now / 120) % FACES.length];
   const verb = busy
@@ -1475,50 +1435,82 @@ export function App({
 
       <Box flexDirection="row" flexGrow={1} overflow="hidden">
         <Box flexDirection="column" flexGrow={1}>
-          {visibleLines.map((line) =>
-            line.type === "trailHeader" ? (
-              <Text
-                key={line.id}
-                color={
-                  line.trail.kind === "thinking"
+          {visibleLines.map((line) => {
+            if (line.type === "separator") {
+              return (
+                <Text key={line.id} color={palette.muted}>
+                  {"─".repeat(Math.max(0, width - (bar ? 1 : 0)))}
+                </Text>
+              );
+            }
+            if (line.type === "trailHeader") {
+              return (
+                <Text
+                  key={line.id}
+                  color={
+                    line.trail.kind === "thinking"
+                      ? palette.thinking
+                      : palette.tool
+                  }
+                  dimColor
+                >
+                  {trailSummary(line.trail)}
+                </Text>
+              );
+            }
+            if (line.type === "markdown") {
+              const block = line.block;
+              const color =
+                block.kind === "code"
+                  ? palette.muted
+                  : block.kind === "quote"
                     ? palette.thinking
-                    : palette.tool
-                }
-                dimColor
-              >
-                {trailSummary(line.trail)}
-              </Text>
-            ) : line.type === "trailRow" ? (
+                    : block.kind === "heading"
+                      ? palette.primary
+                      : undefined;
+              const prefix =
+                block.kind === "code"
+                  ? "  "
+                  : block.kind === "quote"
+                    ? "│ "
+                    : block.kind === "heading" && line.first
+                      ? `${"#".repeat(block.level ?? 1)} `
+                      : "";
+              const body =
+                block.kind === "rule"
+                  ? "─".repeat(Math.max(0, width - (bar ? 1 : 0)))
+                  : line.text;
+              return (
+                <Text
+                  key={line.id}
+                  color={color}
+                  bold={block.kind === "heading"}
+                  wrap="wrap"
+                >
+                  {block.id === "b0" && line.first
+                    ? rowPrefix(line.row.kind)
+                    : ""}
+                  {prefix}
+                  {body}
+                  {block.live && line.last ? (
+                    <Text color={palette.accent}>▌</Text>
+                  ) : null}
+                </Text>
+              );
+            }
+            return (
               <Text
                 key={line.id}
                 color={rowColor(line.row.kind, palette)}
                 wrap="wrap"
               >
-                {rowPrefix(line.row.kind)}
-                {line.row.text}
+                {line.id === `${line.row.id}-0`
+                  ? rowPrefix(line.row.kind)
+                  : ""}
+                {line.text}
               </Text>
-            ) : line.type === "separator" ? (
-              <Text key={line.id} color={palette.muted}>
-                {"─".repeat(Math.max(0, width - (bar ? 1 : 0)))}
-              </Text>
-            ) : (
-              <Text
-                key={line.id}
-                color={rowColor(line.row.kind, palette)}
-                wrap="wrap"
-              >
-                {rowPrefix(line.row.kind)}
-                {line.row.kind === "assistant"
-                  ? markdownSpans(
-                      line.row.text,
-                      palette,
-                      !line.row.done,
-                      width,
-                    )
-                  : line.row.text}
-              </Text>
-            ),
-          )}
+            );
+          })}
         </Box>
         {bar ? (
           <Box flexDirection="column" width={1}>

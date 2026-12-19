@@ -7,6 +7,8 @@
  * module is pure so the grouping rules are tested without a terminal.
  */
 
+import { parseMarkdown, type MarkdownBlock } from "./markdown";
+
 export type RowKind = "user" | "assistant" | "thinking" | "tool" | "system";
 
 export interface Row {
@@ -174,36 +176,145 @@ export function lastUserPrompt(rows: Row[]): string {
 }
 
 export type FlatLine =
-  | { type: "row"; id: string; row: Row }
-  | { type: "separator"; id: string }
+  | { type: "text"; id: string; row: Row; text: string; height: number }
+  | { type: "separator"; id: string; height: number }
   | {
       type: "trailHeader";
       id: string;
       trail: Extract<DisplayRow, { type: "trail" }>;
+      height: number;
     }
-  | { type: "trailRow"; id: string; row: Row };
+  | {
+      type: "markdown";
+      id: string;
+      row: Row;
+      block: MarkdownBlock;
+      text: string;
+      first: boolean;
+      last: boolean;
+      height: number;
+    };
+
+/**
+ * Approximate the wrapped height of one logical line.
+ *
+ * Ink wraps by terminal cells; this greedy word walk counts code points, which
+ * is exact for ASCII and close enough for wide characters. Over-estimating is
+ * safe (the tail keeps a line too many); under-estimating is not, so long
+ * unbroken words are split by the limit.
+ */
+export function wrappedHeight(text: string, width: number): number {
+  const limit = Math.max(1, Math.trunc(width) || 1);
+  if (!text) return 1;
+  let total = 0;
+  for (const paragraph of String(text).split("\n")) {
+    if (!paragraph) {
+      total += 1;
+      continue;
+    }
+    let used = 0;
+    let lines = 1;
+    for (const token of paragraph.split(/(\s+)/)) {
+      if (!token) continue;
+      const length = [...token].length;
+      if (used + length <= limit) {
+        used += length;
+        continue;
+      }
+      if (length > limit) {
+        lines += Math.ceil(length / limit) - 1;
+        used = length % limit || limit;
+      } else {
+        lines += 1;
+        used = length;
+      }
+    }
+    total += lines;
+  }
+  return Math.max(1, total);
+}
 
 /**
  * Expand display entries into the exact lines the screen paints.
  *
- * Scrolling and the scrollbar work in line coordinates; this is the one place
- * that turns a variable-height trail into that count.
+ * Every logical line becomes its own entry with a width-aware height, so a
+ * long reply is many scrollable lines rather than one un-scrollable row.
+ * Scrolling and the scrollbar work on the summed height.
  */
-export function flattenDisplay(entries: DisplayRow[]): FlatLine[] {
+export function flattenDisplay(
+  entries: DisplayRow[],
+  width = 80,
+): FlatLine[] {
   const out: FlatLine[] = [];
+  const pushTextLines = (
+    baseId: string,
+    rowKind: RowKind,
+    row: Row,
+    text: string,
+    transform: (line: string, index: number) => string = (line) => line,
+  ) => {
+    const lines = String(text ?? "").split("\n");
+    for (const [index, raw] of lines.entries()) {
+      const line = transform(raw, index);
+      out.push({
+        type: "text",
+        id: `${baseId}-${index}`,
+        row,
+        text: line,
+        height: wrappedHeight(`${rowKind === "user" ? "● " : ""}${line}`, width),
+      });
+    }
+  };
+
   for (const entry of entries) {
     if (entry.type === "row") {
-      out.push({ type: "row", id: entry.row.id, row: entry.row });
+      const row = entry.row;
+      if (row.kind === "assistant") {
+        for (const block of parseMarkdown(row.text, { live: !row.done })) {
+          const lines = String(block.text ?? "").split("\n");
+          for (const [index, line] of lines.entries()) {
+            const prefix =
+              block.kind === "code"
+                ? "  "
+                : block.kind === "quote"
+                  ? "│ "
+                  : block.kind === "heading" && index === 0
+                    ? `${"#".repeat(block.level ?? 1)} `
+                    : "";
+            out.push({
+              type: "markdown",
+              id: `${row.id}-${block.id}-${index}`,
+              row,
+              block,
+              text: line,
+              first: index === 0,
+              last: index === lines.length - 1,
+              height: wrappedHeight(prefix + line, width),
+            });
+          }
+        }
+      } else {
+        pushTextLines(row.id, row.kind, row, row.text);
+      }
     } else if (entry.type === "separator") {
-      out.push({ type: "separator", id: entry.id });
+      out.push({ type: "separator", id: entry.id, height: 1 });
     } else {
-      out.push({ type: "trailHeader", id: `trail-${entry.id}`, trail: entry });
+      out.push({
+        type: "trailHeader",
+        id: `trail-${entry.id}`,
+        trail: entry,
+        height: 1,
+      });
       if (!entry.collapsed) {
         for (const row of entry.rows) {
-          out.push({ type: "trailRow", id: `${entry.id}-${row.id}`, row });
+          pushTextLines(`${entry.id}-${row.id}`, row.kind, row, row.text);
         }
       }
     }
   }
   return out;
+}
+
+export function totalHeight(lines: Array<{ height: number }>): number {
+  return lines.reduce((total, line) => total + Math.max(1, line.height || 1), 0);
 }
