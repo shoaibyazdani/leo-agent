@@ -53,7 +53,7 @@ type Attachment = { id: string; name: string; mime: string; size: number };
 
 type Command = { name?: string; help?: string; args_hint?: string; aliases?: string[]; allowed_for_caller?: boolean };
 
-type Turn = { text: string; attachmentIds: string[] };
+type Turn = { text: string; attachmentIds: string[]; files?: Attachment[] };
 
 type ToolHandle = {
   /** Tool state as the row shows it. */
@@ -86,7 +86,7 @@ type PaletteState = { open: boolean; matches: Command[]; index: number };
 
 /** One rendered thread entry. */
 type Entry =
-  | { key: number; kind: 'message'; role: 'user' | 'assistant'; content: string; meta: string; time: string; streaming?: boolean }
+  | { key: number; kind: 'message'; role: 'user' | 'assistant'; content: string; meta: string; time: string; files?: Attachment[]; streaming?: boolean }
   | { key: number; kind: 'notice'; text: string; tone: 'info' | 'warning' | 'danger'; retry?: boolean }
   | { key: number; kind: 'reasoning'; text: string; state: string }
   | { key: number; kind: 'tool'; toolCallId: string; name: string; risk: string; args: string; state: ToolHandle['state']; result: string; hasResult: boolean; open: boolean }
@@ -732,12 +732,12 @@ export default function ChatView() {
       const role = String(message?.role || '');
       const time = message?.created_at ? relativeTime(message.created_at) : '';
       if (role === 'user') {
-        next.push({ key: key(), kind: 'message', role: 'user', content: String(message.content ?? ''), meta: '', time });
+        next.push({ key: key(), kind: 'message', role: 'user', content: String(message.content ?? ''), meta: '', time, files: message.metadata?.attachments });
       } else if (role === 'assistant') {
         const meta = [message?.metadata?.provider, message?.metadata?.model].filter(Boolean).join(' / ');
         const pending = pendingCount(message?.metadata?.tool_calls_pending);
         if (message?.metadata?.run_status === 'incomplete' || pending) incomplete = true;
-        next.push({ key: key(), kind: 'message', role: 'assistant', content: String(message.content ?? ''), meta, time });
+        next.push({ key: key(), kind: 'message', role: 'assistant', content: String(message.content ?? ''), meta, time, files: message.metadata?.attachments });
       } else if (role === 'tool') {
         let parsed: Record<string, any> = {};
         try {
@@ -930,7 +930,7 @@ export default function ChatView() {
     let answer: Run = current;
     // The final content is authoritative for the answer bubble.
     if (typeof event?.content === 'string' && event.content) {
-      answer = { ...answer, answerBuffer: event.content };
+      answer = { ...ensureAnswer(), answerBuffer: event.content };
       run.current = answer;
       const k = answerKeyOf(answer);
       if (k !== undefined) patchEntry(k, (entry) => (entry.kind === 'message' ? { ...entry, content: event.content } : entry));
@@ -1134,16 +1134,16 @@ export default function ChatView() {
   }
 
   /** Shared by send and retry: echo the turn, then start the stream. */
-  function replayTurn({ text, attachmentIds }: Turn) {
+  function replayTurn({ text, attachmentIds, files = attached }: Turn) {
     hidePalette();
     stickToBottom.current = true;
-    lastTurn.current = { text, attachmentIds: [...attachmentIds] };
+    lastTurn.current = { text, attachmentIds: [...attachmentIds], files };
 
     if (!conversationIdRef.current) {
       setEntries([]);
       setEmptyState(false);
     }
-    pushEntry({ key: key(), kind: 'message', role: 'user', content: text, meta: '', time: 'just now' });
+    pushEntry({ key: key(), kind: 'message', role: 'user', content: text, meta: '', time: 'just now', files });
 
     setDraft('');
     setAttached([]);
@@ -1478,7 +1478,7 @@ export default function ChatView() {
             <div className="cv-chips" aria-label="Attached files">
               {attached.map((file, index) => (
                 <span key={`${file.id}-${index}`} className="cv-chip">
-                  <IconSpan name="paperclip" />
+                  {file.mime?.startsWith("image/") ? <img className="cv-image-thumb" src={attachmentUrl(file)} alt={file.name} /> : <IconSpan name="paperclip" />}
                   <span className="cv-chip__name">{truncate(file.name || 'file', 28)}</span>
                   {Number.isFinite(Number(file.size)) && <span className="cv-chip__size">{formatBytes(file.size)}</span>}
                   <button
@@ -1586,12 +1586,16 @@ export default function ChatView() {
 function groupToolCalls(entries: Entry[]): (Entry | Extract<Entry, { kind: 'tool' }>[])[] {
   const groups: (Entry | Extract<Entry, { kind: 'tool' }>[])[] = [];
   for (const entry of entries) {
-    if (entry.kind === 'message' && entry.role === 'assistant' && !entry.content.trim()) continue;
+    if (entry.kind === 'message' && entry.role === 'assistant' && !entry.content.trim() && !entry.files?.length) continue;
     const last = groups[groups.length - 1];
     if (entry.kind === 'tool' && Array.isArray(last)) last.push(entry);
     else groups.push(entry.kind === 'tool' ? [entry] : entry);
   }
   return groups;
+}
+
+function attachmentUrl(file: Attachment) {
+  return '/attachments/' + encodeURIComponent(file.id) + '/content';
 }
 
 function ThreadEntry({ entry, onRetry }: { entry: Entry; onRetry: () => void }) {
@@ -1610,6 +1614,10 @@ function ThreadEntry({ entry, onRetry }: { entry: Entry; onRetry: () => void }) 
           </div>
           <div className={`cv-msg__content${entry.streaming ? ' is-streaming' : ''}`}>
             <MarkdownLite text={entry.content} />
+            {Array.isArray(entry.files) && entry.files.filter(file => file?.id).map(file =>
+              file.mime?.startsWith('image/') ? <img key={file.id} className="cv-message-image" src={attachmentUrl(file)} alt={file.name || 'Attached image'} /> :
+                <span key={file.id} className="cv-chip">{file.name || 'Attachment'}</span>
+            )}
           </div>
         </article>
       );
