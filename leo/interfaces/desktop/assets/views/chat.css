@@ -943,3 +943,29 @@
 .cv-image-stage { flex: 1; min-height: 0; overflow: auto; }
 .cv-image-stage img { width: 100%; height: 100%; object-fit: contain; }
 .cv-image-stage img[data-zoom=true] { width: auto; height: auto; max-width: none; max-height: none; }
+
+.cv-composer__toolbar { container-type: inline-size; }
+.cv-model {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: min(42%, 230px);
+  padding: 6px 9px;
+  border-radius: 12px;
+  border: 1px solid var(--color-hairline);
+  background: var(--color-accent-soft);
+  color: var(--color-accent);
+  font: var(--font-caption);
+  text-overflow: ellipsis;
+  cursor: pointer;
+}
+.cv-model { display: inline-flex; align-items: center; gap: 8px; }
+.cv-model span:first-child { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.cv-model:hover { border-color: var(--color-accent); }
+.cv-model:disabled { opacity: .65; cursor: default; }
+@container (max-width: 690px) {
+  .cv-composer__hint { display: none; }
+}
+@container (max-width: 350px) {
+  .cv-composer__toolbar .cv-attach { font-size: 0; gap: 0; }
+  .cv-composer__toolbar .cv-attach svg { width: 16px; height: 16px; }
+}

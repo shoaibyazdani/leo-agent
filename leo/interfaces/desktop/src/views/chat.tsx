@@ -33,6 +33,7 @@ import {
 } from '@/lib/format';
 import { MarkdownLite } from '@/lib/markdown';
 import { Icon, type IconName } from '@/lib/icons';
+import { useApi } from '@/lib/useApi';
 import { useShell } from '@/shell/ViewContext';
 import { GlassButton } from '@/components/liquid-glass';
 
@@ -384,8 +385,39 @@ function ToolRow({ entry }: { entry: Extract<Entry, { kind: 'tool' }> }) {
 // Approval card: decisions fetch the row, then resolve it
 // ---------------------------------------------------------------------------
 
-type ApprovalRow = { id?: unknown; approval_id?: unknown; kind?: unknown; action?: unknown; choices?: unknown; proposal_digest?: unknown; digest?: unknown };
-type ApprovalCardView = { approval_id?: unknown; id?: unknown; kind?: unknown; choices?: unknown; proposal_digest?: unknown; shown_at?: unknown; presented_at?: unknown };
+type ScheduleView = { approval_id: string; kind: string; proposal_digest?: string };
+type Pending = {
+  id: string; action: string; reason: string; resource?: string; risk: string;
+  kind?: string; conversation_id?: string; metadata?: string | Record<string,string>;
+  schedule?: ScheduleView;
+};
+declare global {
+  interface Window {
+    LEO_APPROVALS: {
+      renderCard(node: HTMLElement, card: ScheduleView, options: {
+        chat: true; metadata: Pending['metadata']; post: typeof post;
+        onResolved: (result: { status?: string; outcome?: string }) => void;
+      }): void;
+    };
+  }
+}
+
+function ScheduleConsent({ row }: { row: Pending }) {
+  const host = useRef<HTMLDivElement>(null);
+  const { toast } = useShell();
+  const card = row.schedule;
+  useEffect(() => {
+    if (!host.current || !card) return;
+    window.LEO_APPROVALS.renderCard(host.current, card, {
+      chat: true, metadata: row.metadata, post,
+      onResolved: result => toast(result.outcome || result.status || 'Decision recorded.', { kind: 'info' }),
+    });
+    // Polls return fresh objects. Keep the user's job selections and note
+    // until the identity of the displayed proposal actually changes.
+  }, [row.id, card?.proposal_digest]);
+  return card ? <div className="schedule-consent" ref={host} data-approval-id={row.id} />
+    : <p role="status">Schedule details unavailable. Review the request in Approvals.</p>;
+}
 
 function ApprovalCard({ approvalId, name, reason }: { approvalId: string; name: string; reason: string }) {
   const { toast } = useShell();
@@ -393,12 +425,6 @@ function ApprovalCard({ approvalId, name, reason }: { approvalId: string; name: 
   const [note, setNote] = useState('');
   const [noteTone, setNoteTone] = useState<'approved' | 'denied' | ''>('');
   const [busy, setBusy] = useState(false);
-  const [choices, setChoices] = useState<{ value: string; label: string }[] | null>(null);
-  const [reasonText, setReasonText] = useState('');
-  const [acked, setAcked] = useState(false);
-  // The projection is kept between clicks: it holds the frozen choices and digest.
-  const projectionRef = useRef<ApprovalCardView | null>(null);
-
   const id = approvalId;
   const meta = [name ? `tool ${name}` : '', id ? `approval ${id}` : ''].filter(Boolean).join(' · ');
 
@@ -406,91 +432,26 @@ function ApprovalCard({ approvalId, name, reason }: { approvalId: string; name: 
     setState(tone);
     setNote(label);
     setNoteTone(tone);
-    setChoices(null);
+
   }
 
   async function decide(approved: boolean) {
     setBusy(true);
     setNote('Loading the approval…');
-    let row: ApprovalRow | undefined;
-    let projection: ApprovalCardView | null = null; // the server card view, not the DOM node
     try {
-      const payload = await get<{ approvals?: ApprovalRow[]; cards?: ApprovalCardView[] }>('/approvals');
-      const rows = Array.isArray(payload?.approvals) ? payload.approvals : [];
-      const cards = Array.isArray(payload?.cards) ? payload.cards : [];
-      row = rows.find((r) => String(r?.id ?? r?.approval_id ?? '') === id);
-      projection = cards.find((c) => String(c?.approval_id ?? c?.id ?? '') === id) || null;
-      if (!row && !projection) throw new Error('This approval is no longer pending.');
-    } catch (err) {
-      const e = err as { message?: string };
-      setNote(e?.message || 'Could not load the approval.');
-      setBusy(false);
-      return;
-    }
-    projectionRef.current = projection;
-    setBusy(false);
-    // A schedule card is a digest-bound CHOICE SET, not a boolean: never guess
-    // which choice an Approve click means. Present every frozen choice and let
-    // the operator pick one explicitly.
-    if (String(row?.kind || projection?.kind || '').toLowerCase().includes('schedule')) {
-      presentScheduleChoices(row, projection);
-      return;
-    }
-    try {
+      const payload = await get<{ approvals: Pending[] }>('/approvals');
+      const row = payload.approvals.find(r => String(r.id) === id);
+      if (!row) throw new Error('This approval is no longer pending.');
+      if (row.kind?.startsWith('schedule_') || row.action?.startsWith('schedule:')) {
+        setNote('Review the schedule proposal before choosing.');
+        return;
+      }
       await post(`/approvals/${encodeURIComponent(id)}/resolve`, {
         approved,
         confirm_action: String(row?.action ?? ''),
       });
       setResolved(approved ? 'Approved' : 'Denied', approved ? 'approved' : 'denied');
       toast(approved ? 'Approval approved.' : 'Approval denied.', { kind: approved ? 'success' : 'info' });
-    } catch (err) {
-      const e = err as { detail?: unknown; message?: string };
-      setNote(detailText(e?.detail) || e?.message || 'The decision was not recorded.');
-    }
-  }
-
-  /** Replace Approve/Deny with the card's own choices (value + label). */
-  function presentScheduleChoices(row: ApprovalRow | undefined, projection: ApprovalCardView | null) {
-    // The card projection owns the frozen choice set and digest; the raw row
-    // only has a JSON string (and maybe no digest at all).
-    const raw = projection?.choices ?? row?.choices;
-    const list = (Array.isArray(raw) ? raw : [])
-      .map((c) => (typeof c === 'string' ? { value: c, label: c } : (c as { value?: unknown; label?: unknown })))
-      .filter((c): c is { value: string; label: string } => Boolean(c && c.value))
-      .map((c) => ({ value: String(c.value), label: String(c.label || c.value) }));
-    const digest = String(projection?.proposal_digest ?? row?.proposal_digest ?? row?.digest ?? '');
-    if (!list.length) {
-      setNote('This card has no choices to offer. Refresh approvals.');
-      return;
-    }
-    if (!digest) {
-      // Without the digest the server cannot bind the decision to what was
-      // displayed; refuse rather than send a decision it would reject.
-      setNote('This card did not include the proposal digest, so it cannot be decided here.');
-      return;
-    }
-    setNote('Choose how to handle this schedule proposal:');
-    setChoices(list);
-  }
-
-  async function choose(choice: { value: string; label: string }) {
-    const projection = projectionRef.current;
-    const digest = String(projection?.proposal_digest ?? '');
-    setBusy(true);
-    setNote('Recording your decision…');
-    try {
-      // Presentation receipt first: a schedule resolve requires the card to
-      // have been shown. Ack grants nothing, so its failure is not fatal -
-      // the resolve reports the real problem if presentation is missing.
-      if (!acked && !(projection?.shown_at || projection?.presented_at)) {
-        await post(`/approvals/${encodeURIComponent(id)}/ack`, {}).catch(() => {});
-        setAcked(true); // a retry must not ack again
-      }
-      const body: Record<string, unknown> = { choice: choice.value, confirm_proposal_digest: digest };
-      if (reasonText.trim()) body.deny_reason = reasonText.trim();
-      await post(`/approvals/${encodeURIComponent(id)}/resolve`, body);
-      setResolved(`Recorded: ${choice.label}`, 'approved');
-      toast('Decision recorded.', { kind: 'success' });
     } catch (err) {
       const e = err as { detail?: unknown; message?: string };
       setNote(detailText(e?.detail) || e?.message || 'The decision was not recorded.');
@@ -508,7 +469,7 @@ function ApprovalCard({ approvalId, name, reason }: { approvalId: string; name: 
       </div>
       <p className="cv-approval__body">{reason || 'A tool call needs your decision.'}</p>
       {meta && <p className="cv-approval__meta">{meta}</p>}
-      {state === 'pending' && choices === null && (
+      {state === 'pending' && (
         <div className="cv-approval__actions">
           <button type="button" className="btn btn--secondary" disabled={busy} onClick={() => void decide(true)}>
             Approve
@@ -516,29 +477,6 @@ function ApprovalCard({ approvalId, name, reason }: { approvalId: string; name: 
           <button type="button" className="btn btn--danger" disabled={busy} onClick={() => void decide(false)}>
             Deny
           </button>
-        </div>
-      )}
-      {state === 'pending' && choices !== null && (
-        <div className="cv-approval__actions">
-          {choices.map((choice) => (
-            <button
-              key={choice.value}
-              type="button"
-              className={`btn ${badgeLike(choice.value) ? 'btn--danger' : 'btn--secondary'}`}
-              disabled={busy}
-              onClick={() => void choose(choice)}
-            >
-              {choice.label}
-            </button>
-          ))}
-          <input
-            className="field cv-approval__reason"
-            type="text"
-            placeholder="Optional reason (recorded with the decision)"
-            aria-label="Optional reason"
-            value={reasonText}
-            onChange={(event) => setReasonText(event.target.value)}
-          />
         </div>
       )}
       {note && <p className={`cv-approval__note${noteTone ? ` cv-approval__note--${noteTone}` : ''}`} role="status">{note}</p>}
@@ -549,6 +487,13 @@ function ApprovalCard({ approvalId, name, reason }: { approvalId: string; name: 
 // ---------------------------------------------------------------------------
 // The view
 // ---------------------------------------------------------------------------
+
+type ModelChoice = { name: string; model: string; enabled?: boolean; provider?: string };
+declare global {
+  interface Window {
+    openLeoModelPicker: (choices: ModelChoice[], current: string, apply: (name: string) => Promise<void>) => void;
+  }
+}
 
 export default function ChatView() {
   const { toast } = useShell();
@@ -566,6 +511,36 @@ export default function ChatView() {
   const [emptyState, setEmptyState] = useState(true);
   const [runStatus, setRunStatus] = useState<RunStatus>(null);
   const [streaming, setStreaming] = useState(false);
+
+  // The default belongs to the shared backend, including other channels.
+  const [switching, setSwitching] = useState(false);
+  const models = useApi((signal) => get<{
+    default_provider?: string;
+    catalog?: ModelChoice[];
+  }>('/health', { signal }), []);
+  const choices = (models.data?.catalog ?? []).filter(m => m.enabled !== false && m.name && m.model);
+  const selected = models.data?.default_provider ?? '';
+  useEffect(() => {
+    window.addEventListener('focus', models.reload);
+    window.addEventListener('leo:models-changed', models.reload);
+    return () => {
+      window.removeEventListener('focus', models.reload);
+      window.removeEventListener('leo:models-changed', models.reload);
+    };
+  }, [models.reload]);
+
+  async function chooseModel(provider: string) {
+    if (streamingRef.current || switching || !provider || provider === selected) return;
+    setSwitching(true);
+    try {
+      const result = await post<{ persisted: boolean }>('/models/default', { provider });
+      toast(result.persisted ? `Default model set to ${provider}` : `Using ${provider} until LEO restarts`,
+        { kind: result.persisted ? 'success' : 'warning' });
+    } finally {
+      models.reload();
+      setSwitching(false);
+    }
+  }
 
   // ---- composer ----
   const [draft, setDraft] = useState('');
@@ -597,18 +572,20 @@ export default function ChatView() {
     conversationIdRef.current = activeId;
   }, [activeId]);
 
-  type Pending = { id: string; action: string; reason: string; resource?: string; risk: string; conversation_id?: string; metadata?: string | Record<string,string> };
   const [pending, setPending] = useState<Pending[]>([]);
   useEffect(() => {
     let closed = false;
     let timer: ReturnType<typeof setTimeout>;
     async function refresh() {
       try {
-        const response = await get<{ approvals: Pending[] }>('/approvals');
+        const response = await get<{ approvals: Pending[]; cards?: ScheduleView[] }>('/approvals');
         if (!closed) setPending(response.approvals.map(row => ({ ...row, id: String(row.id ?? '') })).filter(row => {
           let meta = row.metadata;
           try { if (typeof meta === 'string') meta = JSON.parse(meta); } catch { meta = undefined; }
           const m = meta && typeof meta === 'object' ? meta : {};
+          row.metadata = m;
+          row.schedule = response.cards?.find(card => card.approval_id === row.id &&
+            (card.kind === 'schedule_create' || card.kind === 'schedule_edit'));
           return !!activeId && (row.conversation_id || m.origin_conversation_id || m.conversation_id || String(m.task_id ?? '').replace(/^task:/, '')) === activeId;
         }));
       } catch { /* Retry transient failures while the chat is open. */ }
@@ -1136,6 +1113,7 @@ export default function ChatView() {
 
   /** Shared by send and retry: echo the turn, then start the stream. */
   function replayTurn({ text, attachmentIds, files = attached }: Turn) {
+    if (switching) return;
     hidePalette();
     stickToBottom.current = true;
     lastTurn.current = { text, attachmentIds: [...attachmentIds], files };
@@ -1431,15 +1409,23 @@ export default function ChatView() {
                 const failed = entry.filter(tool => tool.state === 'failed').length;
                 const blocked = entry.filter(tool => tool.state === 'blocked').length;
                 return <details key={entry[0].key} className="cv-tool-group">
-                  <summary title={latest.name}>{running ? 'Working' : 'Tool activity'} · {entry.length} {entry.length === 1 ? 'call' : 'calls'}{blocked ? ' · ' + blocked + ' blocked' : ''}{failed ? ' · ' + failed + ' failed' : ''}</summary>
+                  <summary title={latest.name}>{running ? 'Working' : 'Tool activity'} · {entry.length} {entry.length === 1 ? 'call' : 'calls'}{blocked ? ' · ' + blocked + ' blocked' : ''}{failed > 0 && <span className="tool-failures"> · {failed} failed</span>}</summary>
                   {entry.map(tool => <ToolRow key={tool.key} entry={tool} />)}
                 </details>;
               }
-              const row = entry.kind === 'approval' && pending.find(item => item.id === entry.approvalId);
-              return <ThreadEntry key={entry.key} entry={row && entry.kind === 'approval' ? { ...entry, name: row.action, reason: [row.risk, row.reason, row.resource].filter(Boolean).join(' · ') } : entry} onRetry={retryLastTurn} />;
+              if (entry.kind === 'approval') {
+                const row = pending.find(item => item.id === entry.approvalId);
+                if (row?.schedule || row?.kind?.startsWith('schedule_') || /^schedule[:_](create|edit)$/.test(entry.name)) return null;
+                if (row) return <ApprovalCard key={entry.key} approvalId={row.id} name={row.action}
+                  reason={[row.risk, row.reason, row.resource].filter(Boolean).join(' · ')} />;
+              }
+              return <ThreadEntry key={entry.key} entry={entry} onRetry={retryLastTurn} />;
             })
           )}
-        {pending.filter(row => !entries.some(e => e.kind === "approval" && e.approvalId === row.id)).map(row => <ApprovalCard key={row.id} approvalId={row.id} name={row.action} reason={[row.risk, row.reason, row.resource].filter(Boolean).join(" · ")} />)}
+        {pending.filter(row => row.schedule || row.kind?.startsWith('schedule_') ||
+          !entries.some(e => e.kind === 'approval' && e.approvalId === row.id)).map(row => row.schedule || row.kind?.startsWith('schedule_') || row.action?.startsWith('schedule:')
+          ? <ScheduleConsent key={row.id} row={row} />
+          : <ApprovalCard key={row.id} approvalId={row.id} name={row.action} reason={[row.risk, row.reason, row.resource].filter(Boolean).join(' · ')} />)}
         </div>
 
         {runStatus && (
@@ -1533,6 +1519,17 @@ export default function ChatView() {
                 event.target.value = '';
               }}
             />
+            {models.error ? (
+              <button type="button" className="btn cv-model" onClick={models.reload}>Retry models</button>
+            ) : (
+              <button type="button" className="cv-model" aria-haspopup="dialog"
+                title="Choose the default model for all chats and channels"
+                disabled={streaming || switching || models.loading}
+                onClick={() => window.openLeoModelPicker(choices, selected, chooseModel)}>
+                <span>{choices.find(m => m.name === selected)?.model || selected || 'Choose model'}</span>
+                <span aria-hidden="true">⌄</span>
+              </button>
+            )}
             <p className="cv-composer__hint" id="cv-composer-shortcuts">
               <span><kbd>/</kbd> commands</span>
               <span><kbd>Shift+Enter</kbd> new line</span>
@@ -1542,7 +1539,7 @@ export default function ChatView() {
               className={`btn cv-send${streaming ? ' cv-send--stop' : ''}`}
               aria-label={streaming ? 'Stop' : 'Send message'}
               title={streaming ? 'Stop response' : 'Send message (Enter)'}
-              disabled={!streaming && !sendEnabled}
+              disabled={!streaming && (switching || !sendEnabled)}
               onClick={() => (streaming ? void stop() : send())}
             >
               {streaming ? 'Stop' : 'Send'}
@@ -1605,14 +1602,9 @@ function ThreadEntry({ entry, onRetry }: { entry: Entry; onRetry: () => void }) 
     case 'message':
       return (
         <article className={`cv-msg cv-msg--${entry.role}`}>
-          <div className="cv-msg__head">
+          <div className="cv-msg__head" title={entry.meta || undefined}>
+            {entry.time && <span className="cv-msg__time">{entry.time}</span>}
             <span className="cv-msg__role">{entry.role === 'user' ? 'You' : 'LEO'}</span>
-            {(entry.meta || entry.time) && (
-              <span className="cv-msg__meta">
-                {entry.meta && entry.meta}
-                {entry.time && <span className="cv-msg__time">{entry.time}</span>}
-              </span>
-            )}
           </div>
           <div className={`cv-msg__content${entry.streaming ? ' is-streaming' : ''}`}>
             <MarkdownLite text={entry.content} />

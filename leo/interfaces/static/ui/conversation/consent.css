@@ -1,0 +1,57 @@
+.schedule-consent {
+  --ink: light-dark(#211e2d, #f5f2fc);
+  --quiet: light-dark(#625d72, #b9b6cc);
+  --edge: light-dark(#ddd9e9, #393649);
+  border: 1px solid var(--edge);
+  border-radius: 18px;
+  padding: clamp(14px, 3%, 22px);
+  background: light-dark(#fff, #14141f);
+  color: var(--ink);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.chat-thread .schedule-consent { color-scheme: dark; }
+.schedule-consent > strong { font-size: 17px; }
+.schedule-consent .approval-card__title { margin: 8px 0; font-size: 15px; font-weight: 600; }
+.schedule-consent .approval-card__body {
+  font: inherit;
+  line-height: 1.7;
+  background: transparent;
+  border: 0;
+  color: inherit;
+  margin: 8px 0;
+  padding: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.schedule-consent :is(.approval-card__deadline,details,.approval-card__meta) {
+  font-size: 13px;
+  color: var(--quiet);
+  margin: 10px 0 0;
+}
+.schedule-consent .schedule-review {
+  border-inline-start: 3px solid #d99228;
+  padding-left: 10px;
+  margin: 10px 0;
+  font-weight: 550;
+}
+.schedule-consent .approval-card__actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 15px; }
+.schedule-consent button[data-choice] {
+  background: transparent;
+  color: var(--ink);
+  border: 1px solid var(--edge);
+  padding: 8px 14px;
+  border-radius: 11px;
+  font: 550 14px system-ui, sans-serif;
+  height: auto;
+  white-space: normal;
+  cursor: pointer;
+}
+.schedule-consent button[data-choice=once] { background: #d5b6ff; color: #211431; border-color: transparent; }
+.schedule-consent button[data-choice]:hover { border-color: #9971d4; }
+.schedule-consent button:disabled { opacity: .55; cursor: default; }
+.schedule-consent summary { cursor: pointer; width: fit-content; }
+.schedule-consent details button { margin: 10px 8px 0 0; }
+.schedule-consent input[type=text] { display: block; margin-top: 12px; width: 100%; background: transparent; color: inherit; padding: 8px; border: 1px solid var(--edge); border-radius: 8px; }
+.schedule-consent .approval-card__job { display: block; margin-top: 8px; }
+.schedule-consent [role=status]:empty { display: none; }

@@ -9,16 +9,20 @@
 <link rel="stylesheet" href="/assets/ui/theme.css" />
 <link rel="stylesheet" href="/assets/ui/components.css?v=20261212c" />
 <link rel="stylesheet" href="/assets/ui/onboarding.css" data-ob-styles="1" />
-<link rel="stylesheet" href="/assets/ui/conversation/chat.css?v=20261219f" />
+<link rel="stylesheet" href="/assets/ui/conversation/chat.css?v=20261219n" />
 <link rel="stylesheet" href="/assets/ui/motion.css" />
 <link rel="stylesheet" href="/assets/ui/quiet-depth.css?v=20261122b" />
 <link rel="stylesheet" href="/assets/ui/web-glass.css?v=20261218b" />
 <script src="/assets/ui/updates.js?v=20261218b" defer></script>
 <script src="/assets/ui/onboarding.js" defer></script>
-<script src="/assets/ui/approvals.js?v=20261126a" defer></script>
+<script src="/assets/ui/approvals.js?v=20261219n" defer></script>
 <script src="/assets/ui/app.js?v=20261218glass" defer></script>
 <script src="/assets/ui/conversation/markdown.js?v=20261219f" defer></script>
-<script src="/assets/ui/conversation/chat.js?v=20261219f" defer></script>
+<script src="/assets/ui/conversation/chat.js?v=20261219n" defer></script>
+  <link rel="stylesheet" href="/assets/ui/conversation/bubbles.css?v=20261219m">
+  <link rel="stylesheet" href="/assets/ui/conversation/model-picker.css?v=20261219n">
+  <script src="/assets/ui/conversation/model-picker.js?v=20261219n" defer></script>
+  <link rel="stylesheet" href="/assets/ui/conversation/consent.css?v=20261219n">
 </head>
 <body>
 <svg aria-hidden="true" width="0" height="0" style="position:absolute">
@@ -156,6 +160,9 @@
                 <button class="btn btn--primary chat-composer__send" id="send" type="submit" aria-label="Send message" data-tip="Send message"><svg class="icon icon--sm"><use href="#i-arrow-up"/></svg></button>
                 <button class="btn btn--danger chat-composer__send" id="stop-btn" type="button" hidden aria-label="Stop generating" data-tip="Stop generating"><svg class="icon icon--sm"><use href="#i-stop"/></svg></button>
               </form>
+              <button class="chat-picker" id="chat-picker" type="button" aria-haspopup="dialog" title="Default model for all chats and channels">
+                <span id="chat-picker-label">Choose model</span> ▾
+              </button>
               <p class="chat-composer__hint">Enter to send · Shift+Enter for a new line · / for commands. Attachments are sandboxed; external content is data, never instructions.</p>
             </div>
           </div>

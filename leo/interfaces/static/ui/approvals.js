@@ -104,7 +104,7 @@
 
     const body = document.createElement('pre');
     body.className = 'approval-card__body';
-    const pages = paginateText(view.body);
+    const pages = options.chat ? [view.body] : paginateText(view.body);
     if (pages.length === 1) {
       body.textContent = view.body;
     } else {
@@ -162,6 +162,7 @@
 
     const actions = document.createElement('div');
     actions.className = 'approval-card__actions';
+    let decide;
     view.choices.forEach((choice) => {
       const button = document.createElement('button');
       button.className = 'btn btn--sm';
@@ -169,7 +170,10 @@
       button.dataset.choice = choice.value;
       button.dataset.approvalId = view.approval_id;
       button.textContent = choice.label;
-      if (onChoice) {
+      if (options.chat) {
+        button.addEventListener('click', () => decide(choice.value,
+          view.jobs.length ? [...selected].sort((a, b) => a - b) : undefined));
+      } else if (onChoice) {
         button.addEventListener('click', () => onChoice(
           view,
           choice.value,
@@ -191,7 +195,87 @@
     meta.className = 'approval-card__meta';
     meta.textContent = `id: ${view.approval_id} · kind: ${view.kind} · digest: ${view.proposal_digest}`;
     container.appendChild(meta);
+    if (options.chat) decide = prepareChatCard(container, view, options, actions, meta);
     return view;
+  }
+
+  // Both chat surfaces use the same frozen proposal. Never infer permissions
+  // from the title or prompt, which are generated text.
+  function prepareChatCard(container, view, options, actions, meta) {
+    container.classList.add('schedule-consent');
+    const edit = view.kind === 'schedule_edit';
+    const deadline = container.querySelector('.approval-card__deadline');
+    if (deadline) {
+      deadline.textContent = view.deadline.replace(
+        /^If you don't answer within (.+) the job will NOT be created\.$/,
+        'If you don’t respond within $1, nothing will be scheduled.');
+    }
+    const heading = document.createElement('strong');
+    heading.textContent = edit ? 'Update this schedule?' : view.jobs.length ? 'Schedule these tasks?' : 'Schedule this?';
+    container.prepend(heading);
+    const metadata = options.metadata || {};
+    if (!['T1', 'T2'].includes(metadata.tier)) {
+      const warning = document.createElement('p');
+      warning.className = 'schedule-review';
+      warning.textContent = metadata.tier === 'T3' && metadata.tier_reason
+        ? 'Review before allowing · ' + metadata.tier_reason
+        : 'Review what will run and where the result will go.';
+      heading.after(warning);
+    }
+    const extra = document.createElement('details');
+    const summary = document.createElement('summary');
+    summary.textContent = 'More options';
+    const note = document.createElement('input');
+    note.type = 'text';
+    note.maxLength = 500;
+    note.placeholder = 'Optional reason for declining';
+    note.setAttribute('aria-label', note.placeholder);
+    extra.append(summary);
+    const buttons = [...actions.querySelectorAll('button')];
+    for (const button of buttons) {
+      const value = button.dataset.choice;
+      if (value === 'once') button.textContent = edit ? 'Apply changes' : view.jobs.length ? 'Schedule selected' : 'Schedule it';
+      else if (value === 'deny') button.textContent = 'No thanks';
+      else extra.append(button);
+    }
+    if (view.choices.some(c => c.value === 'deny')) extra.append(note);
+    extra.append(meta);
+    container.append(extra);
+    const status = document.createElement('p');
+    status.setAttribute('role', 'status');
+    container.append(status);
+    const incomplete = !view.proposal_digest || !view.body || !buttons.length;
+    const update = () => {
+      const empty = view.jobs.length && !container.querySelector('input[type=checkbox]:checked:enabled');
+      for (const button of buttons) {
+        button.disabled = incomplete || (button.dataset.choice !== 'deny' && (view.deny_only || !!empty));
+      }
+    };
+    if (incomplete) status.textContent = 'This proposal is incomplete. Review it in Approvals.';
+    container.onchange = update;
+    update();
+    return async (choice, include) => {
+      if (container.getAttribute('aria-busy') === 'true') return;
+      container.setAttribute('aria-busy', 'true');
+      container.inert = true;
+      buttons.forEach(button => { button.disabled = true; });
+      status.textContent = 'Saving your choice…';
+      try {
+        const answer = { choice, confirm_proposal_digest: view.proposal_digest };
+        if (choice === 'deny') answer.deny_reason = note.value.trim().slice(0, 500) || 'no reason supplied';
+        else if (include) answer.include = include;
+        if (!await options.receipt) await options.post(ACK_ROUTE(view.approval_id), {});
+        const result = await options.post(RESOLVE_ROUTE(view.approval_id), answer);
+        renderTerminal(container, result.card || view, result.status || 'resolved');
+        options.onResolved?.(result);
+      } catch (error) {
+        status.textContent = error.message || 'Could not save your choice. Please try again.';
+        update();
+      } finally {
+        container.inert = false;
+        container.removeAttribute('aria-busy');
+      }
+    };
   }
 
   async function requestJson(url, body) {
@@ -305,6 +389,10 @@
       : state === 'expired' ? '⌛ expired'
         : state === 'resolved' ? 'decision recorded' : '⛔ denied';
     verdict.textContent = `${label} · ${view.outcome || state}`;
+    if (container.classList.contains('schedule-consent')) {
+      verdict.textContent = view.outcome || (state === 'approved' ? 'Approved' :
+        state === 'denied' ? 'Declined' : state === 'expired' ? 'Expired' : 'No longer pending');
+    }
     container.appendChild(verdict);
     return view;
   }
