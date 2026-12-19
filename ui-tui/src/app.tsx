@@ -42,6 +42,7 @@ import {
   oneLine,
   type Bootstrap,
   type CardView,
+  type CheckpointRow,
   type CompletionItem,
   type ConversationFeed,
   type SessionRow,
@@ -156,6 +157,7 @@ export function App({
     initialFeed?.conversation_id ?? bootstrap.conversation_id,
   );
   const [sessions, setSessions] = useState<SessionRow[]>(bootstrap.sessions);
+  const [checkpoints, setCheckpoints] = useState<CheckpointRow[]>([]);
   const [completions, setCompletions] = useState<CompletionItem[]>([]);
   const [completionIndex, setCompletionIndex] = useState(0);
   const [completionMode, setCompletionMode] = useState<"slash" | "path" | null>(
@@ -505,6 +507,101 @@ export function App({
       return;
     }
 
+    const listCheckpoints = async (): Promise<CheckpointRow[]> => {
+      if (!conversationId) {
+        pushRow("system", tr("ink.checkpoint.no_conversation"));
+        return [];
+      }
+      const listed = await client.rpc<{ checkpoints: CheckpointRow[] }>(
+        "checkpoint.list",
+        { conversation_id: conversationId },
+      );
+      const found = listed.checkpoints || [];
+      setCheckpoints(found);
+      const lines = found
+        .slice(0, 10)
+        .map(
+          (item, index) =>
+            `${index + 1}. ${item.label || item.created_at} (#${item.upto_message_id})`,
+        )
+        .join("   ");
+      pushRow("system", lines || tr("ink.checkpoint.none"));
+      return found;
+    };
+
+    if (text === "/checkpoints") {
+      try {
+        await listCheckpoints();
+      } catch (error) {
+        pushRow("system", String(error));
+      }
+      return;
+    }
+
+    const checkpointSave = text.match(/^\/checkpoint(?:\s+(.*))?$/);
+    if (checkpointSave) {
+      if (!conversationId) {
+        pushRow("system", tr("ink.checkpoint.no_conversation"));
+        return;
+      }
+      try {
+        const saved = await client.rpc<{ checkpoint: CheckpointRow }>(
+          "checkpoint.save",
+          {
+            conversation_id: conversationId,
+            label: checkpointSave[1] || "",
+          },
+        );
+        pushRow(
+          "system",
+          tr("ink.checkpoint.saved", {
+            label: saved.checkpoint.label || saved.checkpoint.id,
+          }),
+        );
+      } catch (error) {
+        pushRow("system", String(error));
+      }
+      return;
+    }
+
+    const rewindMatch = text.match(/^\/(?:rewind|rollback)(?:\s+(\d+))?$/);
+    if (rewindMatch) {
+      try {
+        let found = checkpoints;
+        if (!found.length) found = await listCheckpoints();
+        if (!rewindMatch[1]) return;
+        const target = found[Number(rewindMatch[1]) - 1];
+        if (!target) {
+          pushRow("system", tr("ink.checkpoint.list_first"));
+          return;
+        }
+        const rewound = await client.rpc<{ conversation_id: string }>(
+          "checkpoint.rewind",
+          {
+            conversation_id: conversationId,
+            checkpoint_id: target.id,
+          },
+        );
+        const resumed = await client.rpc<{
+          conversation: { id: string };
+          feed: ConversationFeed | null;
+        }>("session.resume", {
+          conversation_id: rewound.conversation_id,
+        });
+        setConversationId(rewound.conversation_id);
+        setRows(feedRows(resumed.feed));
+        setCheckpoints([]);
+        setStatus(
+          tr("ink.checkpoint.rewound", {
+            label: target.label || target.id,
+          }),
+        );
+      } catch (error) {
+        pushRow("system", String(error));
+      }
+      return;
+    }
+
     pushRow("user", text);
     setBusy(true);
     setStartedAt(Date.now());
@@ -524,7 +621,7 @@ export function App({
       setBusy(false);
       runId.current = null;
     }
-  }, [client, conversationId, exit, input, pushRow, sessions, tr]);
+  }, [checkpoints, client, conversationId, exit, input, pushRow, sessions, tr]);
 
   const cancel = useCallback(async () => {
     const id = runId.current;

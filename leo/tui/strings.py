@@ -384,6 +384,11 @@ STRINGS: dict[str, str] = {
     "ink.error.stream": "stream disconnected: {error}",
     "ink.resume.none": "no recent conversations",
     "ink.resume.unknown": "no session {index}",
+    "ink.checkpoint.none": "no checkpoints",
+    "ink.checkpoint.saved": "checkpoint saved: {label}",
+    "ink.checkpoint.rewound": "rewound to {label}",
+    "ink.checkpoint.no_conversation": "no conversation yet",
+    "ink.checkpoint.list_first": "run /checkpoints first",
     "ink.tool.running": "⚙ {name} …",
     "ink.tool.done": "{mark} {name}",
 }

@@ -105,6 +105,14 @@ export interface FeedMessage {
   metadata?: Record<string, unknown>;
 }
 
+export interface CheckpointRow {
+  id: number;
+  conversation_id: string;
+  upto_message_id: number;
+  label: string;
+  created_at: string;
+}
+
 export interface ConversationFeed {
   conversation_id: string;
   channel?: string | null;

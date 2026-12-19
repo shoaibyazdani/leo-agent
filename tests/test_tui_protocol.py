@@ -427,6 +427,93 @@ async def test_session_resume_hydrates_a_bounded_feed(
     assert missing["error"]["code"] == "not_found"
 
 
+async def test_rpc_checkpoints_save_list_and_fork(
+    client: httpx.AsyncClient,
+) -> None:
+    from leo import db
+    from leo.contracts import utcnow
+
+    conversation_id = "conv_tui_checkpoints"
+    await _seed_conversation(
+        conversation_id, [("user", "one"), ("assistant", "two")]
+    )
+    saved = await rpc(
+        client,
+        "checkpoint.save",
+        {"conversation_id": conversation_id, "label": "first"},
+    )
+    assert saved["ok"], saved
+    checkpoint = saved["result"]["checkpoint"]
+    listed = await rpc(
+        client, "checkpoint.list", {"conversation_id": conversation_id}
+    )
+    assert [row["id"] for row in listed["result"]["checkpoints"]] == [
+        checkpoint["id"]
+    ]
+
+    await db.execute(
+        "INSERT INTO messages(conversation_id, role, content, metadata, created_at) "
+        "VALUES(?,?,?,?,?)",
+        (conversation_id, "user", "three", "{}", utcnow()),
+    )
+    rewound = await rpc(
+        client,
+        "checkpoint.rewind",
+        {
+            "conversation_id": conversation_id,
+            "checkpoint_id": checkpoint["id"],
+        },
+    )
+    assert rewound["ok"], rewound
+    forked = rewound["result"]["conversation_id"]
+    assert forked != conversation_id
+    copied = await db.fetchone(
+        "SELECT COUNT(*) AS count FROM messages WHERE conversation_id=?",
+        (forked,),
+    )
+    original = await db.fetchone(
+        "SELECT COUNT(*) AS count FROM messages WHERE conversation_id=?",
+        (conversation_id,),
+    )
+    assert copied["count"] == 2
+    assert original["count"] == 3, "rewind forks, it never truncates"
+
+
+async def test_rpc_checkpoint_errors_are_truthful(
+    client: httpx.AsyncClient,
+) -> None:
+    from leo import db
+    from leo.contracts import utcnow
+
+    missing = await rpc(
+        client, "checkpoint.list", {"conversation_id": "conv_missing"}
+    )
+    assert missing["ok"] is False
+    assert missing["error"]["code"] == "not_found"
+
+    empty_id = "conv_tui_empty"
+    await db.execute(
+        "INSERT INTO conversations(id, channel, subject, created_at, updated_at) "
+        "VALUES(?,?,?,?,?)",
+        (empty_id, "cli", "empty", utcnow(), utcnow()),
+    )
+    empty = await rpc(client, "checkpoint.save", {"conversation_id": empty_id})
+    assert empty["ok"] is False
+    assert empty["error"]["code"] == "empty_conversation"
+
+    bad_rewind = await rpc(
+        client,
+        "checkpoint.rewind",
+        {"conversation_id": empty_id, "checkpoint_id": 999},
+    )
+    assert bad_rewind["ok"] is False
+    assert bad_rewind["error"]["code"] == "not_found"
+
+    no_binding = await rpc(client, "checkpoint.list")
+    assert no_binding["ok"] is False
+    assert no_binding["error"]["code"] == "conversation_required"
+
+
 async def _seed_conversation(conversation_id: str, contents: list[tuple[str, str]]) -> None:
     from leo import db
     from leo.contracts import utcnow
