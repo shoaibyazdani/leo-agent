@@ -458,6 +458,15 @@ async def _dispatch(
     if op is TuiOp.COMMANDS_CATALOG:
         return {"commands": await _catalog(app)}
 
+    if op is TuiOp.CHECKPOINT_LIST:
+        return await _checkpoint_list(connection, params)
+
+    if op is TuiOp.CHECKPOINT_SAVE:
+        return await _checkpoint_save(connection, params)
+
+    if op is TuiOp.CHECKPOINT_REWIND:
+        return await _checkpoint_rewind(connection, params)
+
     if op is TuiOp.COMPLETE_SLASH:
         return _complete_slash(app, str(params["query"]))
 
@@ -657,6 +666,95 @@ async def _conversation_row(conversation_id: str) -> dict[str, Any] | None:
         (conversation_id,),
     )
     return dict(row) if row is not None else None
+
+
+def _conversation_param(
+    connection: _Connection | None, params: Mapping[str, Any]
+) -> str:
+    value = str(
+        params.get("conversation_id")
+        or (connection.conversation_id if connection is not None else "")
+        or ""
+    )
+    if not value:
+        raise TuiProtocolError(
+            "conversation_required", "no conversation is bound to this request"
+        )
+    return value
+
+
+async def _checkpoint_list(
+    connection: _Connection | None, params: Mapping[str, Any]
+) -> dict[str, Any]:
+    from dataclasses import asdict
+
+    from ..tui.checkpoints import list_checkpoints
+
+    conversation_id = _conversation_param(connection, params)
+    if await _conversation_row(conversation_id) is None:
+        raise TuiProtocolError("not_found", "conversation not found")
+    rows = await list_checkpoints(
+        conversation_id, limit=_int_param(params.get("limit"), 20) or 20
+    )
+    return {
+        "conversation_id": conversation_id,
+        "checkpoints": [asdict(row) for row in rows],
+    }
+
+
+async def _checkpoint_save(
+    connection: _Connection | None, params: Mapping[str, Any]
+) -> dict[str, Any]:
+    from dataclasses import asdict
+
+    from ..tui.checkpoints import save_checkpoint
+
+    conversation_id = _conversation_param(connection, params)
+    if await _conversation_row(conversation_id) is None:
+        raise TuiProtocolError("not_found", "conversation not found")
+    checkpoint = await save_checkpoint(
+        conversation_id, label=str(params.get("label") or "")
+    )
+    if checkpoint is None:
+        raise TuiProtocolError(
+            "empty_conversation", "no messages to checkpoint yet"
+        )
+    return {"checkpoint": asdict(checkpoint)}
+
+
+async def _checkpoint_rewind(
+    connection: _Connection | None, params: Mapping[str, Any]
+) -> dict[str, Any]:
+    from dataclasses import asdict
+
+    from ..tui.checkpoints import (
+        MAX_LIST_LIMIT,
+        fork_from_checkpoint,
+        list_checkpoints,
+    )
+
+    conversation_id = _conversation_param(connection, params)
+    if await _conversation_row(conversation_id) is None:
+        raise TuiProtocolError("not_found", "conversation not found")
+    wanted = _int_param(params.get("checkpoint_id"))
+    rows = await list_checkpoints(conversation_id, limit=MAX_LIST_LIMIT)
+    target = next((row for row in rows if row.id == wanted), None)
+    if target is None:
+        raise TuiProtocolError("not_found", "checkpoint not found")
+    forked = await fork_from_checkpoint(
+        conversation_id, target.upto_message_id, label=target.label
+    )
+    if forked is None:
+        raise TuiProtocolError(
+            "rewind_failed", "the checkpoint boundary is no longer a message"
+        )
+    if connection is not None:
+        connection.conversation_id = forked
+    return {
+        "conversation_id": forked,
+        "forked_from": conversation_id,
+        "checkpoint": asdict(target),
+    }
 
 
 def _complete_slash(app: Any, query: str) -> dict[str, Any]:

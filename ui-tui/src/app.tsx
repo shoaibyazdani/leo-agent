@@ -27,6 +27,7 @@ import {
 } from "./approval";
 import { paletteFrom, type Palette } from "./theme";
 import { makeTranslator } from "./i18n";
+import { checkpointLine, pickCheckpoint } from "./checkpoints";
 import {
   DEFAULT_TRAILS,
   buildTrails,
@@ -42,6 +43,7 @@ import {
   oneLine,
   type Bootstrap,
   type CardView,
+  type CheckpointRow,
   type CompletionItem,
   type ConversationFeed,
   type SessionRow,
@@ -499,6 +501,99 @@ export function App({
           ...current.filter((item) => item.id !== target.id),
         ]);
         setStatus(tr("ink.status.resumed", { id: target.id.slice(0, 12) }));
+      } catch (error) {
+        pushRow("system", String(error));
+      }
+      return;
+    }
+
+    // No checkpoint cache: the list is re-read for every command, so a save,
+    // a resume or a new conversation can never leave a stale 1-based target.
+    const fetchCheckpoints = async (): Promise<CheckpointRow[]> => {
+      if (!conversationId) {
+        pushRow("system", tr("ink.checkpoint.no_conversation"));
+        return [];
+      }
+      const listed = await client.rpc<{ checkpoints: CheckpointRow[] }>(
+        "checkpoint.list",
+        { conversation_id: conversationId, limit: 10 },
+      );
+      return listed.checkpoints || [];
+    };
+
+    const showCheckpoints = (found: CheckpointRow[]) => {
+      const lines = found.map(checkpointLine).join("   ");
+      pushRow("system", lines || tr("ink.checkpoint.none"));
+    };
+
+    if (text === "/checkpoints") {
+      try {
+        showCheckpoints(await fetchCheckpoints());
+      } catch (error) {
+        pushRow("system", String(error));
+      }
+      return;
+    }
+
+    const checkpointSave = text.match(/^\/checkpoint(?:\s+(.*))?$/);
+    if (checkpointSave) {
+      if (!conversationId) {
+        pushRow("system", tr("ink.checkpoint.no_conversation"));
+        return;
+      }
+      try {
+        const saved = await client.rpc<{ checkpoint: CheckpointRow }>(
+          "checkpoint.save",
+          {
+            conversation_id: conversationId,
+            label: checkpointSave[1] || "",
+          },
+        );
+        pushRow(
+          "system",
+          tr("ink.checkpoint.saved", {
+            label: saved.checkpoint.label || saved.checkpoint.id,
+          }),
+        );
+      } catch (error) {
+        pushRow("system", String(error));
+      }
+      return;
+    }
+
+    const rewindMatch = text.match(/^\/(?:rewind|rollback)(?:\s+(\d+))?$/);
+    if (rewindMatch) {
+      try {
+        const found = await fetchCheckpoints();
+        if (!rewindMatch[1]) {
+          showCheckpoints(found);
+          return;
+        }
+        const target = pickCheckpoint(found, rewindMatch[1]);
+        if (!target) {
+          pushRow("system", tr("ink.checkpoint.list_first"));
+          return;
+        }
+        const rewound = await client.rpc<{ conversation_id: string }>(
+          "checkpoint.rewind",
+          {
+            conversation_id: conversationId,
+            checkpoint_id: target.id,
+          },
+        );
+        const resumed = await client.rpc<{
+          conversation: { id: string };
+          feed: ConversationFeed | null;
+        }>("session.resume", {
+          conversation_id: rewound.conversation_id,
+        });
+        setConversationId(rewound.conversation_id);
+        setRows(feedRows(resumed.feed));
+        setStatus(
+          tr("ink.checkpoint.rewound", {
+            label: target.label || target.id,
+          }),
+        );
       } catch (error) {
         pushRow("system", String(error));
       }

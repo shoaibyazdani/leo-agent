@@ -54,6 +54,9 @@ Client operations:
 | `commands.catalog` | — | slash catalog for this surface |
 | `complete.slash` | `query` | ranked command completions |
 | `complete.path` | `query` | filesystem names only (no content) |
+| `checkpoint.list` | conversation bound, optional `limit` | saved message boundaries, newest first |
+| `checkpoint.save` | conversation bound, optional `label` | a new boundary at the current message |
+| `checkpoint.rewind` | `checkpoint_id` | forks a new conversation up to the boundary; the source is untouched |
 
 Server pushes: `hello`, `run.started`, `message.delta`, `message.complete`,
 `thinking.delta`, `tool.start`, `tool.complete`, `approval.request`,
@@ -77,12 +80,13 @@ composer, completion popup, approval overlay (including explicit per-job
 `include` selection on batched cards), collapsible thinking/tool trails with
 counts (`ctrl+y` / `ctrl+t`), width-aware status rule, and an i18n catalog
 bridge: the Python catalog is the single source of prose, shipped to Ink over
-the protocol with per-key English fallback.
+the protocol with per-key English fallback. Checkpoint browsing and
+non-destructive rewind (`/checkpoints`, `/checkpoint`, `/rewind N`) reuse the
+Tier-1 fork service through the protocol.
 `/resume N` rehydrates a session through the protocol; a launch-time
 `LEO_TUI_CONVERSATION` hydrates the same way.
 
-Not yet: subagent rollups and rewind browsing. Those remain tracked on the
-Tier-2 issue.
+Not yet: subagent rollups. That remains tracked on the Tier-2 issue.
 
 The connection registry is in-process, so the local API must run as one
 worker (the default). Scaling the API across workers would need a shared
