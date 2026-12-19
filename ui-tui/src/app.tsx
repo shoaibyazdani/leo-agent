@@ -58,8 +58,8 @@ import {
 import {
   DEFAULT_TRAILS,
   buildTrails,
+  flattenDisplay,
   lastUserPrompt,
-  tailDisplay,
   toggleTrails,
   trailSummary,
   withTurnSeparators,
@@ -67,6 +67,7 @@ import {
   type RowKind,
   type TrailState,
 } from "./transcript";
+import { scrollBy, scrollbar, viewport } from "./scroll";
 import {
   formatElapsed,
   oneLine,
@@ -264,6 +265,8 @@ export function App({
     warnings: string[];
     enabled: boolean;
   } | null>(null);
+  const [scrollOffset, setScrollOffset] = useState(0);
+  const [pinnedToBottom, setPinnedToBottom] = useState(true);
   const [trails, setTrails] = useState<TrailState>(DEFAULT_TRAILS);
 
   const streamRow = useRef<string | null>(null);
@@ -1055,6 +1058,29 @@ export function App({
       )
     : { rows: [] as PluginRow[], offset: 0 };
 
+  const lastPrompt = lastUserPrompt(rows);
+  const reserved =
+    8 +
+    (completions.length ? Math.min(8, completions.length) : 0) +
+    (pending ? 10 : 0) +
+    (sessionPicker ? 12 : 0) +
+    (modelPicker ? 12 : 0) +
+    (skillsHub ? 12 : 0) +
+    (pluginsHub ? 12 : 0) +
+    (busy && lastPrompt ? 1 : 0);
+  const viewHeight = Math.max(3, size.rows - reserved);
+  const flatLines = useMemo(
+    () => flattenDisplay(withTurnSeparators(buildTrails(rows, trails))),
+    [rows, trails],
+  );
+  const view = viewport(flatLines.length, viewHeight, scrollOffset);
+  const effectiveOffset = pinnedToBottom ? view.maxOffset : view.offset;
+  const visibleLines = flatLines.slice(
+    effectiveOffset,
+    effectiveOffset + viewHeight,
+  );
+  const bar = scrollbar(flatLines.length, viewHeight, effectiveOffset);
+
   useInput((chunk, key) => {
     if (pending) {
       handleApprovalKey(chunk, key);
@@ -1297,6 +1323,33 @@ export function App({
       }
       return;
     }
+    if (key.pageUp) {
+      setPinnedToBottom(false);
+      setScrollOffset(
+        scrollBy(flatLines.length, viewHeight, effectiveOffset, -viewHeight),
+      );
+      return;
+    }
+    if (key.pageDown) {
+      const next = scrollBy(
+        flatLines.length,
+        viewHeight,
+        effectiveOffset,
+        viewHeight,
+      );
+      setScrollOffset(next);
+      setPinnedToBottom(next >= view.maxOffset);
+      return;
+    }
+    if (key.home) {
+      setPinnedToBottom(false);
+      setScrollOffset(0);
+      return;
+    }
+    if (key.end) {
+      setPinnedToBottom(true);
+      return;
+    }
     if (key.ctrl && chunk.toLowerCase() === "y") {
       setTrails((state) => toggleTrails(state, "thinking"));
       return;
@@ -1395,16 +1448,6 @@ export function App({
     return [all[0]];
   }, [busyText, model, shortId, status, tr, width]);
 
-  const lastPrompt = lastUserPrompt(rows);
-  const reserved =
-    8 +
-    (completions.length ? Math.min(8, completions.length) : 0) +
-    (pending ? 10 : 0) +
-    (sessionPicker ? 12 : 0) +
-    (modelPicker ? 12 : 0) +
-    (skillsHub ? 12 : 0) +
-    (pluginsHub ? 12 : 0) +
-    (busy && lastPrompt ? 1 : 0);
   const sessionWindow = sessionPicker
     ? windowAround(
         sessions,
@@ -1412,8 +1455,6 @@ export function App({
         Math.min(8, Math.max(3, size.rows - 16)),
       )
     : { rows: [] as SessionRow[], offset: 0 };
-  const displayRows = withTurnSeparators(buildTrails(rows, trails));
-  const visibleRows = tailDisplay(displayRows, Math.max(3, size.rows - reserved));
   const selectedPlugin = pluginsHub
     ? pluginWindow.rows.find(
         (_row, offset) => pluginWindow.offset + offset === pluginsHub.index,
@@ -1432,42 +1473,65 @@ export function App({
       </Box>
       <Text color={palette.muted}>{"─".repeat(Math.max(0, width))}</Text>
 
-      <Box flexDirection="column" flexGrow={1} overflow="hidden">
-        {visibleRows.map((entry) =>
-          entry.type === "trail" ? (
-            <React.Fragment key={`trail-${entry.id}`}>
+      <Box flexDirection="row" flexGrow={1} overflow="hidden">
+        <Box flexDirection="column" flexGrow={1}>
+          {visibleLines.map((line) =>
+            line.type === "trailHeader" ? (
               <Text
-                color={entry.kind === "thinking" ? palette.thinking : palette.tool}
+                key={line.id}
+                color={
+                  line.trail.kind === "thinking"
+                    ? palette.thinking
+                    : palette.tool
+                }
                 dimColor
               >
-                {trailSummary(entry)}
+                {trailSummary(line.trail)}
               </Text>
-              {entry.collapsed
-                ? null
-                : entry.rows.map((row) => (
-                    <Text
-                      key={row.id}
-                      color={rowColor(row.kind, palette)}
-                      wrap="wrap"
-                    >
-                      {rowPrefix(row.kind)}
-                      {row.text}
-                    </Text>
-                  ))}
-            </React.Fragment>
-          ) : entry.type === "separator" ? (
-            <Text key={entry.id} color={palette.muted}>
-              {"─".repeat(Math.max(0, width))}
-            </Text>
-          ) : (
-            <Text key={entry.row.id} color={rowColor(entry.row.kind, palette)} wrap="wrap">
-              {rowPrefix(entry.row.kind)}
-              {entry.row.kind === "assistant"
-                ? markdownSpans(entry.row.text, palette, !entry.row.done, width)
-                : entry.row.text}
-            </Text>
-          ),
-        )}
+            ) : line.type === "trailRow" ? (
+              <Text
+                key={line.id}
+                color={rowColor(line.row.kind, palette)}
+                wrap="wrap"
+              >
+                {rowPrefix(line.row.kind)}
+                {line.row.text}
+              </Text>
+            ) : line.type === "separator" ? (
+              <Text key={line.id} color={palette.muted}>
+                {"─".repeat(Math.max(0, width - (bar ? 1 : 0)))}
+              </Text>
+            ) : (
+              <Text
+                key={line.id}
+                color={rowColor(line.row.kind, palette)}
+                wrap="wrap"
+              >
+                {rowPrefix(line.row.kind)}
+                {line.row.kind === "assistant"
+                  ? markdownSpans(
+                      line.row.text,
+                      palette,
+                      !line.row.done,
+                      width,
+                    )
+                  : line.row.text}
+              </Text>
+            ),
+          )}
+        </Box>
+        {bar ? (
+          <Box flexDirection="column" width={1}>
+            {Array.from({ length: bar.track }).map((_, index) => (
+              <Text key={index} color={palette.muted}>
+                {index >= bar.thumbStart &&
+                index < bar.thumbStart + bar.thumbSize
+                  ? "█"
+                  : "│"}
+              </Text>
+            ))}
+          </Box>
+        ) : null}
       </Box>
 
       {pluginsHub ? (

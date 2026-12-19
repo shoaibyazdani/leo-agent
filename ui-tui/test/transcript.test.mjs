@@ -5,6 +5,7 @@ import {
   DEFAULT_TRAILS,
   buildTrails,
   displayHeight,
+  flattenDisplay,
   lastUserPrompt,
   tailDisplay,
   toggleTrails,
@@ -153,6 +154,44 @@ test("turn separators are display entries counted by the tail budget", () => {
   const height = tail.reduce((total, entry) => total + displayHeight(entry), 0);
   assert.equal(height, 2);
   assert.equal(tail[tail.length - 1].row.id, "u2");
+});
+
+test("flattenDisplay expands trails into exactly the painted lines", () => {
+  const entries = withTurnSeparators([
+    { type: "row", row: row("u1", "user") },
+    { type: "row", row: row("a1", "assistant") },
+    { type: "row", row: row("u2", "user") },
+  ]);
+  const flat = flattenDisplay(entries);
+  assert.equal(
+    flat.length,
+    entries.reduce((total, entry) => total + displayHeight(entry), 0),
+  );
+
+  const open = {
+    type: "trail",
+    id: "t1",
+    kind: "tool",
+    rows: [row("x1", "tool"), row("x2", "tool")],
+    count: 2,
+    collapsed: false,
+  };
+  const folded = {
+    type: "trail",
+    id: "t2",
+    kind: "thinking",
+    rows: [row("y1", "thinking")],
+    count: 1,
+    collapsed: true,
+  };
+  assert.deepEqual(
+    flattenDisplay([open, folded]).map((line) => line.type),
+    ["trailHeader", "trailRow", "trailRow", "trailHeader"],
+  );
+  assert.deepEqual(
+    flattenDisplay([{ ...open, collapsed: true }]).map((line) => line.type),
+    ["trailHeader"],
+  );
 });
 
 test("trail summary shows marker, label and count", () => {

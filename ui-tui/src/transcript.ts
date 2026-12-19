@@ -172,3 +172,38 @@ export function lastUserPrompt(rows: Row[]): string {
   }
   return "";
 }
+
+export type FlatLine =
+  | { type: "row"; id: string; row: Row }
+  | { type: "separator"; id: string }
+  | {
+      type: "trailHeader";
+      id: string;
+      trail: Extract<DisplayRow, { type: "trail" }>;
+    }
+  | { type: "trailRow"; id: string; row: Row };
+
+/**
+ * Expand display entries into the exact lines the screen paints.
+ *
+ * Scrolling and the scrollbar work in line coordinates; this is the one place
+ * that turns a variable-height trail into that count.
+ */
+export function flattenDisplay(entries: DisplayRow[]): FlatLine[] {
+  const out: FlatLine[] = [];
+  for (const entry of entries) {
+    if (entry.type === "row") {
+      out.push({ type: "row", id: entry.row.id, row: entry.row });
+    } else if (entry.type === "separator") {
+      out.push({ type: "separator", id: entry.id });
+    } else {
+      out.push({ type: "trailHeader", id: `trail-${entry.id}`, trail: entry });
+      if (!entry.collapsed) {
+        for (const row of entry.rows) {
+          out.push({ type: "trailRow", id: `${entry.id}-${row.id}`, row });
+        }
+      }
+    }
+  }
+  return out;
+}
