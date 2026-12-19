@@ -730,6 +730,43 @@ async def test_rpc_model_catalog_and_select(
     assert missing["error"]["detail"]["status"] == 404
 
 
+async def test_rpc_tasks_plan_for_a_conversation(
+    client: httpx.AsyncClient,
+) -> None:
+    from leo import db
+    from leo.contracts import utcnow
+
+    stamp = utcnow()
+    await db.execute(
+        "INSERT INTO tasks(id,objective,status,plan,current_step,owner_agent,"
+        "created_at,updated_at,metadata) VALUES(?,?,?,?,?,?,?,?,?)",
+        (
+            "t_plan",
+            "Ship it",
+            "running",
+            json.dumps(["read", "edit", "test"]),
+            1,
+            "planner",
+            stamp,
+            stamp,
+            json.dumps({"correlation_id": "conv_plan"}),
+        ),
+    )
+    reply = await rpc(client, "tasks.plan", {"conversation_id": "conv_plan"})
+    assert reply["ok"], reply
+    task = reply["result"]["task"]
+    assert task["plan"] == ["read", "edit", "test"]
+    assert task["current_step"] == 1
+    assert task["status"] == "running"
+
+    empty = await rpc(client, "tasks.plan", {"conversation_id": "conv_none"})
+    assert empty["result"]["task"] is None
+
+    unbound = await rpc(client, "tasks.plan")
+    assert unbound["ok"] is False
+    assert unbound["error"]["code"] == "conversation_required"
+
+
 async def test_rpc_agents_tree_links_task_lineage(client: httpx.AsyncClient) -> None:
     from leo import db
     from leo.contracts import utcnow
