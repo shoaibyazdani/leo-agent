@@ -456,6 +456,19 @@ def catalog_for(language: str | None) -> tuple[str, dict[str, str]]:
 DEFAULT = Strings()
 
 
+def configure(language: str | None) -> Strings:
+    """Point the module-level lookup at a language's merged catalog.
+
+    Called once when a terminal surface starts; renderers keep calling ``t``
+    and pick up the new default without threading a language through every
+    signature.
+    """
+    global DEFAULT
+    resolved, catalog = catalog_for(language)
+    DEFAULT = Strings(catalog, language=resolved)
+    return DEFAULT
+
+
 def t(key: str, /, **values: Any) -> str:
     """Module-level lookup used by renderers (``t("tool.running", name=...)``)."""
     return DEFAULT(key, **values)

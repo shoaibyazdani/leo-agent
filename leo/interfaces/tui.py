@@ -32,7 +32,7 @@ from rich.text import Text
 from ..contracts import TurnContext, surface_capabilities
 from ..tui import errors as tui_errors
 from ..tui.safety import clean
-from ..tui.strings import t
+from ..tui.strings import configure, t
 from ..tui.theme import ansi_foreground, theme_for
 
 _LOG = logging.getLogger(__name__)
@@ -871,4 +871,7 @@ def run_tui(app: Any, conversation_id: str | None = None) -> int:
     """
     from .tui_interactive import InteractiveTUI
 
+    settings = getattr(app, "settings", None)
+    display = getattr(settings, "display", None)
+    configure(getattr(display, "language", "en"))
     return asyncio.run(InteractiveTUI(app, conversation_id=conversation_id).run())

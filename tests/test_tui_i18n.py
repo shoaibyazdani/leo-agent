@@ -44,6 +44,16 @@ def test_language_resolution_falls_back_to_english() -> None:
     assert catalog["ink.status.ready"] == STRINGS["ink.status.ready"]
 
 
+def test_configure_switches_the_module_default(monkeypatch) -> None:
+    from leo.tui import strings
+
+    monkeypatch.setattr(strings, "DEFAULT", strings.Strings())
+    configured = strings.configure("en-US")
+    assert configured.language == "en"
+    assert strings.DEFAULT is configured
+    assert strings.t("ink.status.ready") == STRINGS["ink.status.ready"]
+
+
 def test_partial_catalog_falls_back_per_key_and_formats_safely() -> None:
     translator = Strings(
         {"a": "hello {name}"},
