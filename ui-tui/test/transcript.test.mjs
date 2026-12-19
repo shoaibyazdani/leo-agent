@@ -12,6 +12,7 @@ import {
   trailSummary,
   withTurnSeparators,
 } from "../dist/transcript.mjs";
+import { sliceLines } from "../dist/scroll.mjs";
 
 const row = (id, kind, text = id) => ({ id, kind, text });
 
@@ -213,7 +214,30 @@ test("a multiline row becomes many height-aware lines", () => {
     [{ type: "row", row: { id: "wide", kind: "user", text: "x".repeat(45) } }],
     10,
   );
-  assert.ok(wrapped[0].height >= 5, wrapped[0].height);
+  assert.ok(wrapped.length >= 5, wrapped.length);
+});
+
+test("a paragraph taller than the viewport is fully reachable", () => {
+  const lines = flattenDisplay(
+    [
+      {
+        type: "row",
+        row: {
+          id: "p",
+          kind: "assistant",
+          text: "word ".repeat(60),
+          done: true,
+        },
+      },
+    ],
+    12,
+  );
+  assert.ok(lines.length > 20, lines.length);
+  assert.ok(lines.every((line) => line.height === 1));
+  const height = 10;
+  const maxOffset = Math.max(0, lines.length - height);
+  const window = sliceLines(lines, maxOffset, height);
+  assert.equal(window[window.length - 1].id, lines[lines.length - 1].id);
 });
 
 test("trail summary shows marker, label and count", () => {

@@ -59,6 +59,7 @@ import {
   buildTrails,
   flattenDisplay,
   lastUserPrompt,
+  rowPrefix,
   toggleTrails,
   totalHeight,
   trailSummary,
@@ -103,21 +104,6 @@ interface PendingApproval {
 
 const FACES = ["◐", "◓", "◑", "◒"];
 const VERBS = ["thinking", "composing", "working", "checking"];
-
-function rowPrefix(kind: RowKind): string {
-  switch (kind) {
-    case "user":
-      return "● ";
-    case "assistant":
-      return "LEO ";
-    case "thinking":
-      return "· ";
-    case "tool":
-      return "  ";
-    default:
-      return "  ";
-  }
-}
 
 function rowColor(kind: RowKind, palette: Palette): string | undefined {
   switch (kind) {
@@ -519,6 +505,8 @@ export function App({
       }>("session.resume", { conversation_id: id });
       setConversationId(id);
       setRows(feedRows(resumed.feed));
+      setPinnedToBottom(true);
+      setScrollOffset(0);
       setSessions((current) => {
         const target = current.find((item) => item.id === id);
         return target
@@ -617,6 +605,8 @@ export function App({
     if (text === "/new") {
       setConversationId(null);
       setRows([]);
+      setPinnedToBottom(true);
+      setScrollOffset(0);
       setStatus(tr("ink.status.new_conversation"));
       return;
     }
@@ -725,6 +715,8 @@ export function App({
         });
         setConversationId(rewound.conversation_id);
         setRows(feedRows(resumed.feed));
+        setPinnedToBottom(true);
+        setScrollOffset(0);
         setStatus(
           tr("ink.checkpoint.rewound", {
             label: target.label || target.id,
@@ -746,6 +738,8 @@ export function App({
       return;
     }
 
+    setPinnedToBottom(true);
+    setScrollOffset(0);
     pushRow("user", text);
     setBusy(true);
     setStartedAt(Date.now());
@@ -1028,11 +1022,18 @@ export function App({
     (pluginsHub ? 12 : 0) +
     (busy && lastPrompt ? 1 : 0);
   const viewHeight = Math.max(3, size.rows - reserved);
-  const flatLines = useMemo(
-    () => flattenDisplay(withTurnSeparators(buildTrails(rows, trails)), width),
-    [rows, trails, width],
-  );
-  const totalLines = totalHeight(flatLines);
+  const { flatLines, totalLines } = useMemo(() => {
+    const entries = withTurnSeparators(buildTrails(rows, trails));
+    let lines = flattenDisplay(entries, width);
+    let total = totalHeight(lines);
+    if (total > viewHeight) {
+      // The scrollbar takes one column; re-wrap so a line near the edge does
+      // not paint one terminal line more than its budgeted height.
+      lines = flattenDisplay(entries, Math.max(1, width - 1));
+      total = totalHeight(lines);
+    }
+    return { flatLines: lines, totalLines: total };
+  }, [rows, trails, width, viewHeight]);
   const view = viewport(totalLines, viewHeight, scrollOffset);
   const effectiveOffset = pinnedToBottom ? view.maxOffset : view.offset;
   const visibleLines = sliceLines(flatLines, effectiveOffset, viewHeight);
@@ -1468,14 +1469,6 @@ export function App({
                     : block.kind === "heading"
                       ? palette.primary
                       : undefined;
-              const prefix =
-                block.kind === "code"
-                  ? "  "
-                  : block.kind === "quote"
-                    ? "│ "
-                    : block.kind === "heading" && line.first
-                      ? `${"#".repeat(block.level ?? 1)} `
-                      : "";
               const body =
                 block.kind === "rule"
                   ? "─".repeat(Math.max(0, width - (bar ? 1 : 0)))
@@ -1487,10 +1480,6 @@ export function App({
                   bold={block.kind === "heading"}
                   wrap="wrap"
                 >
-                  {block.id === "b0" && line.first
-                    ? rowPrefix(line.row.kind)
-                    : ""}
-                  {prefix}
                   {body}
                   {block.live && line.last ? (
                     <Text color={palette.accent}>▌</Text>
@@ -1498,15 +1487,15 @@ export function App({
                 </Text>
               );
             }
+            if (line.type === "blank") {
+              return <Text key={line.id}> </Text>;
+            }
             return (
               <Text
                 key={line.id}
                 color={rowColor(line.row.kind, palette)}
                 wrap="wrap"
               >
-                {line.id === `${line.row.id}-0`
-                  ? rowPrefix(line.row.kind)
-                  : ""}
                 {line.text}
               </Text>
             );

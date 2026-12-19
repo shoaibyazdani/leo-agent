@@ -57,8 +57,7 @@ function fenceClose(line: string, marker: string): boolean {
 export function parseMarkdown(
   source: string,
   { live = true }: { live?: boolean } = {},
-): MarkdownBlock[] {
-  const lines = String(source ?? "").replace(/\r\n/g, "\n").split("\n");
+): MarkdownBlock[] {  const lines = String(source ?? "").replace(/\r\n/g, "\n").split("\n");
   const blocks: Omit<MarkdownBlock, "id">[] = [];
   let index = 0;
   while (index < lines.length) {
@@ -166,4 +165,30 @@ export function parseMarkdown(
     live: Boolean(live) && position === last,
     id: `b${position}`,
   }));
+}
+
+const CACHE = new Map<string, MarkdownBlock[]>();
+const CACHE_LIMIT = 200;
+
+/**
+ * Bounded memo of :func:`parseMarkdown`.
+ *
+ * Streaming text changes every delta (a miss), but unrelated re-renders and
+ * scroll pages reuse the same text and hit. The cache is FIFO-bounded so a
+ * long session cannot grow it without limit.
+ */
+export function parseMarkdownMemo(
+  source: string,
+  options: { live?: boolean } = {},
+): MarkdownBlock[] {
+  const key = `${options.live === false ? "0" : "1"}:${source}`;
+  const hit = CACHE.get(key);
+  if (hit) return hit;
+  const blocks = parseMarkdown(source, options);
+  CACHE.set(key, blocks);
+  if (CACHE.size > CACHE_LIMIT) {
+    const oldest = CACHE.keys().next().value;
+    if (oldest !== undefined) CACHE.delete(oldest);
+  }
+  return blocks;
 }
