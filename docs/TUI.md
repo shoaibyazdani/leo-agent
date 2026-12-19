@@ -6,8 +6,9 @@ POSIX raw-mode path, it falls back to the line-oriented REPL with the same
 engine calls and command semantics. No new runtime dependency is added: the
 surface is `rich` + `termios`.
 
-Tier 2 (a separate full-screen client process and gateway protocol) is not
-part of this work.
+Tier 2 (a separate full-screen client process and gateway protocol) lives in
+[`docs/TUI_TIER2.md`](TUI_TIER2.md); the Tier-1 surface documented here stays
+the fallback and keeps working unchanged.
 
 ## Launch
 
@@ -178,5 +179,6 @@ exist, no colour literals outside the theme, no new dependency).
 - Rewind is a fork, never a destructive truncation. Checkpoint rows are capped
   at 50 per conversation (the newest win); the global maintenance pass does
   not prune them.
-- Tier 2 (separate full-screen client, gateway event protocol) is a separate
-  project.
+- Tier 2 (separate full-screen client, gateway event protocol) is documented
+  in [`TUI_TIER2.md`](TUI_TIER2.md); this file describes only the Tier-1
+  surface that remains the fallback.

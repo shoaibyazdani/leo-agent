@@ -1,0 +1,654 @@
+"""HTTP transport for the Tier-2 TUI gateway protocol.
+
+The Ink frontend is a separate process and never imports LEO. It talks to the
+local API through three endpoints mounted here:
+
+* ``POST /tui/connect`` allocates one connection and returns the bootstrap
+  snapshot (protocol, model, command catalog, sessions, pending approvals);
+* ``GET  /tui/stream`` is the sequenced SSE push channel for that connection;
+* ``POST /tui/rpc`` carries every client request and returns exactly one
+  :class:`~leo.gateway.tui_protocol.TuiReply`.
+
+The routes are ordinary local-API routes: the existing auth middleware decides
+the principal (loopback is ``local``; ``LEO_API_TOKEN`` upgrades it to
+``api-token``), and a turn built here is a trusted ``tui`` surface turn. No
+authority is ever read from the request body.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+import uuid
+from collections.abc import Mapping
+from typing import Any
+
+from fastapi import APIRouter, HTTPException, Request
+from fastapi.encoders import jsonable_encoder
+from fastapi.responses import JSONResponse, StreamingResponse
+
+from ..contracts import TurnContext, surface_capabilities
+from ..gateway.tui_protocol import (
+    TUI_PROTOCOL_VERSION,
+    TuiError,
+    TuiEvent,
+    TuiEventOp,
+    TuiOp,
+    TuiProtocolError,
+    TuiReply,
+    TuiRequest,
+    map_engine_event,
+    parse_request,
+    reply_error,
+    reply_ok,
+)
+
+_LOG = logging.getLogger(__name__)
+
+router = APIRouter(prefix="/tui", tags=["tui"])
+
+#: One frontend normally owns one connection. The cap only stops a renderer
+#: crash loop from growing an unbounded set; the oldest connection is dropped.
+MAX_CONNECTIONS = 8
+
+#: A slow consumer drops its oldest queued event instead of growing forever.
+MAX_QUEUED_EVENTS = 512
+
+#: SSE keep-alive cadence while no turn event is flowing.
+KEEPALIVE_SECONDS = 15.0
+
+
+class _Connection:
+    """Per-frontend push queue plus the runs it started."""
+
+    def __init__(self, connection_id: str) -> None:
+        self.id = connection_id
+        self.queue: asyncio.Queue[TuiEvent | None] = asyncio.Queue(
+            maxsize=MAX_QUEUED_EVENTS
+        )
+        self.seq = 0
+        self.tasks: dict[str, asyncio.Task[None]] = {}
+        self.engine_runs: dict[str, str] = {}
+        self.conversation_id: str | None = None
+        self.streaming = False
+        self.closed = False
+
+    def next_seq(self) -> int:
+        self.seq += 1
+        return self.seq
+
+    def publish(
+        self,
+        op: str,
+        data: Mapping[str, Any] | None = None,
+        *,
+        run_id: str | None = None,
+        conversation_id: str | None = None,
+    ) -> None:
+        if self.closed:
+            return
+        event = TuiEvent(
+            seq=self.next_seq(),
+            op=op,
+            run_id=run_id,
+            conversation_id=conversation_id,
+            data=jsonable_encoder(dict(data or {})),
+        )
+        while True:
+            try:
+                self.queue.put_nowait(event)
+                return
+            except asyncio.QueueFull:
+                try:
+                    self.queue.get_nowait()
+                except asyncio.QueueEmpty:  # pragma: no cover - race-free here
+                    return
+
+    def publish_engine(self, event: Mapping[str, Any], run_id: str) -> None:
+        mapped = map_engine_event(
+            event,
+            seq=self.next_seq(),
+            run_id=run_id,
+            conversation_id=self.conversation_id,
+        )
+        if mapped.conversation_id:
+            self.conversation_id = mapped.conversation_id
+        if mapped.op == TuiEventOp.RUN_STARTED.value:
+            engine_run = str(mapped.data.get("run_id") or "")
+            if engine_run:
+                self.engine_runs[run_id] = engine_run
+        # The protocol's run_id is the client-facing correlation id; the
+        # engine's own id stays visible inside data for /runs cancellation.
+        mapped.run_id = run_id
+        if self.closed:
+            return
+        while True:
+            try:
+                self.queue.put_nowait(mapped)
+                return
+            except asyncio.QueueFull:
+                try:
+                    self.queue.get_nowait()
+                except asyncio.QueueEmpty:  # pragma: no cover
+                    return
+
+    def close(self) -> None:
+        self.closed = True
+        try:
+            self.queue.put_nowait(None)
+        except asyncio.QueueFull:
+            pass
+
+
+class _Hub:
+    """In-process registry of TUI connections (one LEO server owns one hub)."""
+
+    def __init__(self) -> None:
+        self._items: dict[str, _Connection] = {}
+
+    def open(self) -> _Connection:
+        while len(self._items) >= MAX_CONNECTIONS:
+            oldest = next(iter(self._items))
+            self._items.pop(oldest).close()
+        connection = _Connection(uuid.uuid4().hex)
+        self._items[connection.id] = connection
+        return connection
+
+    def get(self, connection_id: str | None) -> _Connection | None:
+        if not connection_id:
+            return None
+        return self._items.get(str(connection_id))
+
+    def close(self, connection_id: str) -> bool:
+        connection = self._items.pop(str(connection_id), None)
+        if connection is None:
+            return False
+        connection.close()
+        return True
+
+    def count(self) -> int:
+        return len(self._items)
+
+
+_HUB = _Hub()
+
+
+def _get_app() -> Any:
+    # Imported lazily: api.py mounts this router, so importing it back at
+    # module import time would be circular.
+    from .api import get_app
+
+    return get_app()
+
+
+def _connection(request: Request, params: Mapping[str, Any]) -> _Connection | None:
+    return _HUB.get(
+        request.headers.get("x-tui-connection") or str(params.get("connection_id") or "")
+    )
+
+
+async def _catalog(app: Any) -> list[dict[str, str]]:
+    from .tui import slash_catalog
+
+    try:
+        entries = slash_catalog(app)
+    except Exception:  # noqa: BLE001 - the prompt must open without a registry
+        _LOG.debug("tui catalog unavailable", exc_info=True)
+        entries = []
+    return [{"name": str(name), "help": str(help_text)} for name, help_text in entries]
+
+
+async def _sessions(limit: int = 10) -> list[dict[str, Any]]:
+    from dataclasses import asdict
+
+    from ..tui.sessions import recent_conversations
+
+    try:
+        rows = await recent_conversations(max(1, min(int(limit), 50)))
+    except Exception:  # noqa: BLE001 - resume must never take down the prompt
+        _LOG.debug("tui session listing failed", exc_info=True)
+        return []
+    return [asdict(row) for row in rows]
+
+
+async def _approvals(app: Any) -> dict[str, Any]:
+    from ..security.approval_cards import project_cards
+
+    pending = await app.permissions.pending_approvals()
+    cards = project_cards(pending)
+    return {
+        "approvals": pending,
+        "cards": [card.view().model_dump(mode="json") for card in cards],
+    }
+
+
+def _model_label(app: Any) -> tuple[str, str]:
+    models = getattr(getattr(app, "settings", None), "models", None)
+    default = str(getattr(models, "default", "") or "")
+    provider = str(getattr(models, "provider", "") or "")
+    return default, provider
+
+
+@router.post("/connect")
+async def connect(request: Request) -> dict[str, Any]:
+    """Allocate a connection and return everything the first frame needs."""
+    app = _get_app()
+    await app.initialize()
+    connection = _HUB.open()
+    model, provider = _model_label(app)
+    catalog = await _catalog(app)
+    sessions = await _sessions()
+    approvals = await _approvals(app)
+    principal = str(getattr(request.state, "principal", "local") or "local")
+    hello = {
+        "protocol": TUI_PROTOCOL_VERSION,
+        "connection_id": connection.id,
+        "model": model,
+        "provider": provider,
+        "cwd": os.getcwd(),
+        "principal": principal,
+        "conversation_id": None,
+        "commands": catalog,
+        "sessions": sessions,
+        "approvals": approvals,
+    }
+    connection.publish(TuiEventOp.HELLO.value, hello)
+    return jsonable_encoder(hello)
+
+
+@router.get("/stream")
+async def stream(
+    request: Request,
+    connection_id: str,
+    max_events: int = 0,
+    max_seconds: float = 3600.0,
+) -> StreamingResponse:
+    """Sequenced SSE push channel. Reconnect with the same connection id.
+
+    Frames are ``event: <op>`` plus ``data: <TuiEvent JSON>``; a comment every
+    :data:`KEEPALIVE_SECONDS` keeps proxies from closing an idle stream.
+    ``max_events``/``max_seconds`` are bounded client (and test) limits.
+    """
+    connection = _HUB.get(connection_id)
+    if connection is None:
+        raise HTTPException(404, "unknown tui connection")
+    if connection.streaming:
+        raise HTTPException(409, "connection already has a live stream")
+    connection.streaming = True
+    event_budget = max(0, min(int(max_events), 10000))
+    deadline = asyncio.get_running_loop().time() + max(
+        1.0, min(float(max_seconds), 86400.0)
+    )
+
+    async def generate():
+        emitted = 0
+        try:
+            while True:
+                if await request.is_disconnected():
+                    return
+                remaining = deadline - asyncio.get_running_loop().time()
+                if remaining <= 0:
+                    return
+                try:
+                    item = await asyncio.wait_for(
+                        connection.queue.get(), timeout=min(KEEPALIVE_SECONDS, remaining)
+                    )
+                except asyncio.TimeoutError:
+                    yield ": keep-alive\n\n"
+                    continue
+                if item is None:
+                    return
+                yield (
+                    f"event: {item.op}\n"
+                    f"data: {item.model_dump_json()}\n\n"
+                )
+                emitted += 1
+                if event_budget and emitted >= event_budget:
+                    return
+        finally:
+            connection.streaming = False
+
+    return StreamingResponse(
+        generate(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache, no-transform",
+            "X-Accel-Buffering": "no",
+            "Connection": "keep-alive",
+        },
+    )
+
+
+@router.post("/rpc")
+async def rpc(request: Request) -> JSONResponse:
+    """One request in, exactly one reply out. Errors are replies, not 500s."""
+    try:
+        payload = await request.json()
+    except Exception:  # noqa: BLE001 - malformed JSON is a client error
+        raise HTTPException(400, "request body must be JSON")
+    if not isinstance(payload, Mapping):
+        raise HTTPException(400, "request body must be a JSON object")
+
+    try:
+        parsed = parse_request(payload)
+    except TuiProtocolError as exc:
+        request_id = str(payload.get("id") or "invalid")
+        return JSONResponse(
+            TuiReply(id=request_id, ok=False, error=exc.as_error()).model_dump(
+                mode="json"
+            )
+        )
+
+    app = _get_app()
+    connection = _connection(request, parsed.params)
+    try:
+        result = await _dispatch(app, connection, parsed, request)
+        reply = reply_ok(parsed, jsonable_encoder(result))
+    except TuiProtocolError as exc:
+        reply = reply_error(parsed, exc.as_error())
+    except Exception as exc:  # noqa: BLE001 - the transport must stay truthful
+        _LOG.exception("tui rpc %s failed", parsed.op)
+        reply = reply_error(
+            parsed,
+            TuiError(
+                code="internal_error",
+                message=f"{type(exc).__name__}: {str(exc)[:300]}",
+            ),
+        )
+    return JSONResponse(reply.model_dump(mode="json"))
+
+
+async def _dispatch(
+    app: Any,
+    connection: _Connection | None,
+    request: TuiRequest,
+    http_request: Request,
+) -> dict[str, Any]:
+    op = TuiOp(request.op)
+    params = request.params
+
+    if op is TuiOp.PING:
+        return {"protocol": TUI_PROTOCOL_VERSION}
+
+    if op is TuiOp.PROMPT_SUBMIT:
+        return await _submit_prompt(app, connection, params, http_request)
+
+    if op is TuiOp.PROMPT_CANCEL:
+        return await _cancel_prompt(app, connection, params)
+
+    if op is TuiOp.APPROVAL_LIST:
+        return await _approvals(app)
+
+    if op is TuiOp.APPROVAL_RESOLVE:
+        return await _resolve_approval(app, connection, params, http_request)
+
+    if op is TuiOp.SESSION_LIST:
+        limit = params.get("limit", 10)
+        return {"sessions": await _sessions(int(limit) if str(limit).isdigit() else 10)}
+
+    if op is TuiOp.SESSION_RESUME:
+        conversation_id = str(params["conversation_id"])
+        row = await _conversation_row(conversation_id)
+        if row is None:
+            raise TuiProtocolError("not_found", "conversation not found")
+        if connection is not None:
+            connection.conversation_id = conversation_id
+        return {"conversation": row}
+
+    if op is TuiOp.COMMANDS_CATALOG:
+        return {"commands": await _catalog(app)}
+
+    if op is TuiOp.COMPLETE_SLASH:
+        return _complete_slash(app, str(params["query"]))
+
+    if op is TuiOp.COMPLETE_PATH:
+        return _complete_path(str(params["query"]))
+
+    raise TuiProtocolError("unknown_op", f"unknown op: {request.op}")  # pragma: no cover
+
+
+async def _submit_prompt(
+    app: Any,
+    connection: _Connection | None,
+    params: Mapping[str, Any],
+    http_request: Request,
+) -> dict[str, Any]:
+    if connection is None:
+        raise TuiProtocolError(
+            "connection_required", "prompt.submit needs an open tui connection"
+        )
+    live = [task for task in connection.tasks.values() if not task.done()]
+    if live:
+        raise TuiProtocolError(
+            "run_active", "a turn is already running on this connection"
+        )
+    message = str(params["message"])
+    from ..agents.profile import AgentPausedError
+
+    try:
+        await app.admit_turn(message)
+    except AgentPausedError as exc:
+        raise TuiProtocolError("agent_paused", str(exc))
+    conversation_id = params.get("conversation_id") or connection.conversation_id
+    conversation_id = str(conversation_id) if conversation_id else None
+    attachments = [
+        item for item in (params.get("attachments") or []) if isinstance(item, Mapping)
+    ]
+    principal = str(getattr(http_request.state, "principal", "local") or "local")
+    turn = TurnContext(
+        principal=f"operator:{principal}",
+        channel="cli",
+        conversation_id=conversation_id,
+        surface="tui",
+        capabilities=surface_capabilities("tui"),
+        origin="tui",
+        source="chat",
+        user_request=message,
+    )
+    run_id = f"tui_{uuid.uuid4().hex[:16]}"
+    task = asyncio.create_task(
+        _run_turn(
+            connection,
+            app,
+            run_id,
+            message,
+            conversation_id,
+            [dict(item) for item in attachments],
+            turn,
+        )
+    )
+    connection.tasks[run_id] = task
+    return {
+        "run_id": run_id,
+        "conversation_id": conversation_id,
+        "status": "started",
+    }
+
+
+async def _run_turn(
+    connection: _Connection,
+    app: Any,
+    run_id: str,
+    message: str,
+    conversation_id: str | None,
+    attachments: list[dict[str, Any]],
+    turn: TurnContext,
+) -> None:
+    finished = False
+    try:
+        async for event in app.ask_stream(
+            message,
+            "cli",
+            None,
+            conversation_id,
+            attachments,
+            turn=turn,
+        ):
+            kind = str(event.get("type") or "")
+            if kind == "run.finished":
+                finished = True
+            connection.publish_engine(event, run_id)
+    except asyncio.CancelledError:
+        finished = True
+        connection.publish(
+            TuiEventOp.RUN_FINISHED.value,
+            {"status": "cancelled"},
+            run_id=run_id,
+            conversation_id=connection.conversation_id,
+        )
+        raise
+    except Exception as exc:  # noqa: BLE001 - report, never crash the queue
+        _LOG.exception("tui turn %s failed", run_id)
+        connection.publish(
+            TuiEventOp.ERROR.value,
+            {"code": type(exc).__name__, "message": str(exc)[:500]},
+            run_id=run_id,
+            conversation_id=connection.conversation_id,
+        )
+    finally:
+        if not finished and not connection.closed:
+            connection.publish(
+                TuiEventOp.RUN_FINISHED.value,
+                {"status": "incomplete"},
+                run_id=run_id,
+                conversation_id=connection.conversation_id,
+            )
+        connection.tasks.pop(run_id, None)
+        connection.engine_runs.pop(run_id, None)
+
+
+async def _cancel_prompt(
+    app: Any, connection: _Connection | None, params: Mapping[str, Any]
+) -> dict[str, Any]:
+    if connection is None:
+        raise TuiProtocolError("connection_required", "prompt.cancel needs a connection")
+    run_id = str(params["run_id"])
+    task = connection.tasks.get(run_id)
+    engine_run_id = connection.engine_runs.get(run_id)
+    if engine_run_id:
+        try:
+            await app.cancel_run(engine_run_id)
+        except (LookupError, ValueError):
+            pass
+    if task is None or task.done():
+        raise TuiProtocolError("unknown_run", f"no live run: {run_id}")
+    task.cancel()
+    return {"run_id": run_id, "status": "cancelling"}
+
+
+async def _resolve_approval(
+    app: Any,
+    connection: _Connection | None,
+    params: Mapping[str, Any],
+    http_request: Request,
+) -> dict[str, Any]:
+    from .approval_actions import ApprovalActionError, resolve_approval_decision
+
+    principal = str(getattr(http_request.state, "principal", "local") or "local")
+    try:
+        result = await resolve_approval_decision(
+            app,
+            str(params["approval_id"]),
+            principal=principal,
+            approved=params.get("approved"),
+            confirm_action=params.get("confirm_action"),
+            choice=params.get("choice"),
+            confirm_proposal_digest=params.get("confirm_proposal_digest"),
+            deny_reason=params.get("deny_reason"),
+            include=params.get("include"),
+        )
+    except ApprovalActionError as exc:
+        raise TuiProtocolError(
+            "approval_error",
+            str(exc.detail),
+            status=exc.status,
+            detail=exc.detail,
+        )
+    if connection is not None:
+        connection.publish(
+            TuiEventOp.APPROVAL_RESOLVED.value,
+            {"approval_id": params["approval_id"], "result": result},
+            conversation_id=connection.conversation_id,
+        )
+    return result
+
+
+async def _conversation_row(conversation_id: str) -> dict[str, Any] | None:
+    from .. import db
+
+    row = await db.fetchone(
+        "SELECT id, channel, subject, created_at, updated_at FROM conversations WHERE id=?",
+        (conversation_id,),
+    )
+    return dict(row) if row is not None else None
+
+
+def _complete_slash(app: Any, query: str) -> dict[str, Any]:
+    from ..tui.completion import command_items, filter_items, slash_items
+
+    entries: list[Any] = []
+    commands = getattr(app, "commands", None)
+    if commands is not None:
+        entries = command_items(
+            commands.catalog(principal="chat", surface="chat")
+        )
+    local = slash_items(
+        [
+            ("help", "show every command"),
+            ("new", "start a new conversation"),
+            ("model", "pick a model"),
+            ("approvals", "show pending approvals"),
+            ("quit", "leave the TUI"),
+        ]
+    )
+    ranked = filter_items(entries + local, query, limit=16)
+    return {
+        "items": [
+            {
+                "name": item.name,
+                "description": item.description,
+                "insert": item.insert_text,
+                "group": item.group,
+            }
+            for item in ranked
+        ]
+    }
+
+
+def _complete_path(query: str, limit: int = 50) -> dict[str, Any]:
+    """Filesystem names only: never reads file content or follows a symlink."""
+    raw = str(query or "")
+    expanded = os.path.expanduser(raw)
+    if expanded.endswith(os.sep):
+        directory, prefix, display_dir = expanded, "", raw
+    else:
+        directory = os.path.dirname(expanded) or "."
+        prefix = os.path.basename(expanded)
+        display_dir = raw[: len(raw) - len(prefix)] if prefix else raw
+    items: list[dict[str, Any]] = []
+    try:
+        with os.scandir(directory) as scan:
+            entries = sorted(
+                scan,
+                key=lambda entry: (not entry.is_dir(follow_symlinks=False), entry.name.lower()),
+            )
+    except OSError:
+        return {"items": []}
+    for entry in entries:
+        if not entry.name.startswith(prefix):
+            continue
+        is_dir = entry.is_dir(follow_symlinks=False)
+        items.append(
+            {
+                "name": entry.name,
+                "path": display_dir + entry.name + (os.sep if is_dir else ""),
+                "kind": "directory" if is_dir else "file",
+            }
+        )
+        if len(items) >= max(1, min(int(limit), 200)):
+            break
+    return {"items": items}
+
+
+__all__ = ["router", "MAX_CONNECTIONS"]

@@ -1,0 +1,84 @@
+# LEO TUI, Tier 2
+
+Tier 2 moves the screen out of the Python process: a separate Node + React +
+Ink frontend is a client of LEO's local API, and the Python side only locates
+the built bundle, forwards launch options, and waits. The Tier-1 `rich` REPL
+stays the fallback and is unchanged.
+
+```sh
+leo --tui                    # try the Ink frontend, fall back to rich
+leo tui --ink                # same, as a subcommand option
+leo tui --ink --url http://127.0.0.1:8765
+```
+
+The frontend needs a running local API (`leo serve` or the LEO service) and a
+built bundle:
+
+```sh
+npm --prefix ui-tui install
+npm --prefix ui-tui run build      # writes ui-tui/dist/index.mjs
+```
+
+`LEO_NODE` points at a Node binary when it is not on `PATH`; `LEO_TUI_DIST`
+overrides the bundle path; `LEO_API_URL` overrides the API base URL. If Node or
+the bundle is missing, LEO prints why and opens the Tier-1 TUI instead of
+failing the launch.
+
+## Gateway protocol (v1)
+
+The envelope is versioned in `leo/gateway/tui_protocol.py`; the HTTP transport
+is `leo/interfaces/tui_routes.py`.
+
+| Endpoint | Purpose |
+|---|---|
+| `POST /tui/connect` | allocate a connection; returns protocol version, model, cwd, command catalog, recent sessions, pending approvals |
+| `GET /tui/stream?connection_id=…` | sequenced SSE pushes (`event: <op>`, `data: <TuiEvent JSON>`) |
+| `POST /tui/rpc` | one `TuiRequest` in, exactly one `TuiReply` out |
+
+Every request has `{id, op, params, protocol}` and every reply echoes `id` with
+`ok` plus either `result` or `error {code, message, detail}`. The connection id
+travels in the `x-tui-connection` header (or `params.connection_id`).
+
+Client operations:
+
+| Op | Params | Result |
+|---|---|---|
+| `ping` | — | protocol version |
+| `prompt.submit` | `message`, optional `conversation_id`, `attachments` | `run_id`, `conversation_id` |
+| `prompt.cancel` | `run_id` | `status: cancelling` |
+| `approval.list` | — | raw approval rows plus projected cards |
+| `approval.resolve` | `approval_id` plus the card's binding fields | the same decision body as the HTTP route |
+| `session.list` | optional `limit` | recent conversations |
+| `session.resume` | `conversation_id` | conversation row; binds the connection |
+| `commands.catalog` | — | slash catalog for this surface |
+| `complete.slash` | `query` | ranked command completions |
+| `complete.path` | `query` | filesystem names only (no content) |
+
+Server pushes: `hello`, `run.started`, `message.delta`, `message.complete`,
+`thinking.delta`, `tool.start`, `tool.complete`, `approval.request`,
+`approval.resolved`, `command.progress`, `status`, `error`, `run.finished`, and
+`event` for any engine event without a dedicated mapping. Unknown ops and
+events are additive: a client must ignore what it does not know.
+
+A turn is submitted with the trusted `tui` surface context; the transport's
+authenticated principal (`local` on loopback, `api-token` when
+`LEO_API_TOKEN` is set) is the operator identity, never a request-body field.
+
+## This slice
+
+Implemented: protocol envelope and validation, the three endpoints, prompt
+streaming/cancel, approval listing and resolution (shared binding rules with
+the HTTP route), session discovery, command catalog, slash and path
+completion, the launcher and `leo --tui`, and a minimal Ink screen with
+transcript, composer, completion popup, approval overlay and width-aware
+status rule.
+
+Not yet: per-job `include` selection on batched schedule cards in the Ink
+overlay, transcript hydration on resume inside the protocol (the screen uses
+the existing `/conversations/{id}` feed), the seed-derived theme engine,
+thinking/tool trail collapsing and subagent rollups, i18n catalogs, and
+rewind browsing. Those remain tracked on the Tier-2 issue.
+
+The connection registry is in-process, so the local API must run as one
+worker (the default). Scaling the API across workers would need a shared
+queue or a sticky connection, which is deliberately out of scope here.
