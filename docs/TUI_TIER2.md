@@ -48,6 +48,7 @@ Client operations:
 | `prompt.cancel` | `run_id` | `status: cancelling` |
 | `approval.list` | — | raw approval rows plus projected cards |
 | `approval.resolve` | `approval_id` plus the card's binding fields | the same decision body as the HTTP route |
+| `approval.tell` | `approval_id`, `instruction`, bound conversation | steers the held turn, then denies the card |
 | `session.list` | optional `limit` | recent conversations |
 | `session.resume` | `conversation_id` | conversation row plus a bounded transcript tail (200 newest messages); binds the connection |
 | `session.feed` | `conversation_id`, optional `after_id`, `limit` | oldest-first transcript page with `next_cursor` and `has_more`, for live paging |
@@ -81,7 +82,8 @@ and `leo --tui`, a seed-derived theme engine (WCAG-checked tokens shared by
 the rich TUI and the Ink frontend), and a minimal Ink screen with transcript,
 composer, completion popup, session switcher overlay (`ctrl+x`), approval
 overlay (including explicit per-job
-`include` selection on batched cards), collapsible thinking/tool trails with
+`include` selection on batched cards and `t` to tell LEO what to do instead
+before denying), collapsible thinking/tool trails with
 counts (`ctrl+y` / `ctrl+t`), width-aware status rule, and an i18n catalog
 bridge: the Python catalog is the single source of prose, shipped to Ink over
 the protocol with per-key English fallback. Assistant replies render as

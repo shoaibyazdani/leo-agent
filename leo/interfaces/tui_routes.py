@@ -67,6 +67,7 @@ _MUTATING_OPS = frozenset(
         TuiOp.PROMPT_SUBMIT.value,
         TuiOp.PROMPT_CANCEL.value,
         TuiOp.APPROVAL_RESOLVE.value,
+        TuiOp.APPROVAL_TELL.value,
         TuiOp.MODELS_SELECT.value,
     }
 )
@@ -428,6 +429,9 @@ async def _dispatch(
     if op is TuiOp.APPROVAL_RESOLVE:
         return await _resolve_approval(app, connection, params, http_request)
 
+    if op is TuiOp.APPROVAL_TELL:
+        return await _tell_approval(app, connection, params, http_request)
+
     if op is TuiOp.SESSION_LIST:
         limit = params.get("limit", 10)
         return {"sessions": await _sessions(int(limit) if str(limit).isdigit() else 10)}
@@ -693,6 +697,54 @@ async def _resolve_approval(
             TuiEventOp.APPROVAL_RESOLVED.value,
             {"approval_id": params["approval_id"], "result": result},
             conversation_id=connection.conversation_id,
+        )
+    return result
+
+
+async def _tell_approval(
+    app: Any,
+    connection: _Connection | None,
+    params: Mapping[str, Any],
+    http_request: Request,
+) -> dict[str, Any]:
+    from .approval_actions import ApprovalActionError, deny_with_instruction
+
+    conversation_id = str(
+        params.get("conversation_id")
+        or (connection.conversation_id if connection is not None else "")
+        or ""
+    )
+    if not conversation_id:
+        raise TuiProtocolError(
+            "conversation_required",
+            "approval.tell needs a conversation bound to the connection",
+        )
+    principal = str(getattr(http_request.state, "principal", "local") or "local")
+    try:
+        result = await deny_with_instruction(
+            app,
+            str(params["approval_id"]),
+            principal=principal,
+            conversation_id=conversation_id,
+            instruction=str(params["instruction"]),
+            confirm_action=params.get("confirm_action"),
+            confirm_proposal_digest=params.get("confirm_proposal_digest"),
+        )
+    except ApprovalActionError as exc:
+        raise TuiProtocolError(
+            "approval_error",
+            str(exc.detail),
+            status=exc.status,
+            detail=exc.detail,
+        )
+    if connection is not None:
+        connection.publish(
+            TuiEventOp.APPROVAL_RESOLVED.value,
+            {
+                "approval_id": params["approval_id"],
+                "result": result.get("approval"),
+            },
+            conversation_id=conversation_id,
         )
     return result
 

@@ -42,6 +42,7 @@ class TuiOp(str, Enum):
     PROMPT_CANCEL = "prompt.cancel"
     APPROVAL_LIST = "approval.list"
     APPROVAL_RESOLVE = "approval.resolve"
+    APPROVAL_TELL = "approval.tell"
     SESSION_LIST = "session.list"
     SESSION_RESUME = "session.resume"
     SESSION_FEED = "session.feed"
@@ -81,6 +82,7 @@ REQUIRED_PARAMS: dict[str, tuple[str, ...]] = {
     TuiOp.PROMPT_SUBMIT.value: ("message",),
     TuiOp.PROMPT_CANCEL.value: ("run_id",),
     TuiOp.APPROVAL_RESOLVE.value: ("approval_id",),
+    TuiOp.APPROVAL_TELL.value: ("approval_id", "instruction"),
     TuiOp.SESSION_RESUME.value: ("conversation_id",),
     TuiOp.SESSION_FEED.value: ("conversation_id",),
     TuiOp.CHECKPOINT_REWIND.value: ("checkpoint_id",),
