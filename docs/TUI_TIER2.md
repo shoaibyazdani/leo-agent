@@ -58,6 +58,7 @@ Client operations:
 | `skills.list` | — | registered skills with category, description and enabled state |
 | `plugins.list` | — | loaded declarative plugin manifests and manifest problems |
 | `agents.tree` | optional `limit` | recent agent runs with task lineage for the rollup tree |
+| `tasks.plan` | bound conversation | newest task plan, current step and status |
 | `complete.slash` | `query` | ranked command completions |
 | `complete.path` | `query` | filesystem names only (no content) |
 | `checkpoint.list` | conversation bound, optional `limit` | saved message boundaries, newest first |
@@ -102,13 +103,13 @@ inserts the chosen slash command into the composer (it never runs a skill by
 itself), and `/plugins` opens a read-only manifest hub with the selected
 plugin's grants and any load problems. `/agents` rolls recent agent runs into
 a tree with descendant and running counts, derived from the durable task
-lineage.
+lineage. The todo panel rides above the composer with the active task's plan
+window (`✓` done, `▸` active, `○` pending), refreshed when a turn finishes.
 `/resume N` rehydrates a session through the protocol; a launch-time
 `LEO_TUI_CONVERSATION` hydrates the same way.
 
-Not yet: server→client `clarify`/`sudo`/`secret` requests and the per-turn
-todo panel (the turn stream carries no plan events yet). Those remain tracked
-on the Tier-2 issue.
+Not yet: server→client `clarify`/`sudo`/`secret` requests. That remains
+tracked on the Tier-2 issue.
 Markdown rendering is block-level by design: inline emphasis/code/links and
 tables still render literally.
 
