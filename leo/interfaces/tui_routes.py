@@ -258,6 +258,9 @@ async def connect(request: Request) -> dict[str, Any]:
     sessions = await _sessions()
     approvals = await _approvals(app)
     principal = str(getattr(request.state, "principal", "local") or "local")
+    from ..tui.theme import theme_for
+
+    theme = theme_for(getattr(app, "settings", None))
     hello = {
         "protocol": TUI_PROTOCOL_VERSION,
         "connection_id": connection.id,
@@ -269,6 +272,11 @@ async def connect(request: Request) -> dict[str, Any]:
         "commands": catalog,
         "sessions": sessions,
         "approvals": approvals,
+        "theme": {
+            "name": theme.name,
+            "dark": theme.skin.dark,
+            "styles": dict(theme.skin.styles),
+        },
     }
     connection.publish(TuiEventOp.HELLO.value, hello)
     return jsonable_encoder(hello)

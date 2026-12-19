@@ -285,18 +285,32 @@ def ansi_foreground(theme: Theme, token: str = "prompt") -> str:
 def theme_for(settings: object | None = None) -> Theme:
     """Resolve the theme from a ``Settings`` object (or plain config mapping).
 
-    ``display.skin`` wins; the ``LEO_TUI_SKIN`` environment variable is the
-    escape hatch for a one-off session. Unknown values fall back to the
-    default skin.
+    A seed-derived palette wins when ``display.seed_primary`` or
+    ``display.seed_background`` is set (Tier 2, T4). Otherwise ``display.skin``
+    wins; the ``LEO_TUI_SKIN`` environment variable is the escape hatch for a
+    one-off session. Unknown values fall back to the default skin.
     """
     import os
 
+    display: object | None = None
+    if settings is not None:
+        display = getattr(settings, "display", None)
+        if display is None and isinstance(settings, Mapping):
+            display = settings.get("display") or {}
+
+    from .theme_seeds import derive_skin, seed_from_display
+
+    seed = seed_from_display(display)
+    if seed is not None:
+        return Theme(derive_skin(seed))
+
     name = None
-    display = getattr(settings, "display", None) if settings is not None else None
     if display is not None:
-        name = getattr(display, "skin", None)
-    if not name and isinstance(settings, Mapping):
-        name = (settings.get("display") or {}).get("skin")
+        name = (
+            display.get("skin")
+            if isinstance(display, Mapping)
+            else getattr(display, "skin", None)
+        )
     if not name:
         name = os.getenv("LEO_TUI_SKIN", "").strip() or None
     return Theme(resolve_skin(name))

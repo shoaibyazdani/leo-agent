@@ -466,6 +466,11 @@ automation:
 # here can widen permissions or unset a gate.
 display:
   skin: leo                 # leo (cyan) | mono | contrast
+  # Seed-derived palette (Tier 2): setting either hex derives every token
+  # instead of using `skin`; seed_mode is auto | dark | light.
+  # seed_primary: "#22d3ee"
+  # seed_background: "#0a0e12"
+  # seed_mode: auto
   timestamps: true          # HH:MM in the answer-box header
   tui_statusbar: top        # off | top | bottom
   # history_file: ~/.config/leo/history   # empty uses $XDG_CONFIG_HOME/leo/history

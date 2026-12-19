@@ -71,15 +71,15 @@ Implemented: protocol envelope and validation, the three endpoints, prompt
 streaming/cancel, approval listing and resolution (shared binding rules with
 the HTTP route), session discovery plus protocol-native transcript
 hydration/paging, command catalog, slash and path completion, the launcher
-and `leo --tui`, and a minimal Ink screen with transcript, composer,
-completion popup, approval overlay and width-aware status rule. `/resume N`
-rehydrates a session through the protocol; a launch-time
+and `leo --tui`, a seed-derived theme engine (WCAG-checked tokens shared by
+the rich TUI and the Ink frontend), and a minimal Ink screen with transcript,
+composer, completion popup, approval overlay and width-aware status rule.
+`/resume N` rehydrates a session through the protocol; a launch-time
 `LEO_TUI_CONVERSATION` hydrates the same way.
 
 Not yet: per-job `include` selection on batched schedule cards in the Ink
-overlay, the seed-derived theme engine, thinking/tool trail collapsing and
-subagent rollups, i18n catalogs, and rewind browsing. Those remain tracked on
-the Tier-2 issue.
+overlay, thinking/tool trail collapsing and subagent rollups, i18n catalogs,
+and rewind browsing. Those remain tracked on the Tier-2 issue.
 
 The connection registry is in-process, so the local API must run as one
 worker (the default). Scaling the API across workers would need a shared
