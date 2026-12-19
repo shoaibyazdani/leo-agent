@@ -417,7 +417,7 @@ async def _dispatch(
             raise TuiProtocolError("not_found", "conversation not found")
         if connection is not None:
             connection.conversation_id = conversation_id
-        feed = await load_conversation_feed(conversation_id, limit=200)
+        feed = await load_conversation_feed(conversation_id, limit=200, newest=True)
         return {
             "conversation": row,
             "feed": _sanitized_feed(http_request, feed),
@@ -432,8 +432,6 @@ async def _dispatch(
         )
         if feed is None:
             raise TuiProtocolError("not_found", "conversation not found")
-        if connection is not None:
-            connection.conversation_id = conversation_id
         return {"feed": _sanitized_feed(http_request, feed)}
 
     if op is TuiOp.COMMANDS_CATALOG:

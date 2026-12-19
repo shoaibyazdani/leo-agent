@@ -440,7 +440,7 @@ export function App({
       try {
         const resumed = await client.rpc<{
           conversation: { id: string };
-          feed: ConversationFeed;
+          feed: ConversationFeed | null;
         }>("session.resume", { conversation_id: target.id });
         setConversationId(target.id);
         setRows(feedRows(resumed.feed));

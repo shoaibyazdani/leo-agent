@@ -72,18 +72,24 @@ def bound_tool_feed_content(raw: Any) -> Any:
 
 
 async def load_conversation_feed(
-    conversation_id: str, after_id: int = 0, limit: int | None = None
+    conversation_id: str,
+    after_id: int = 0,
+    limit: int | None = None,
+    *,
+    newest: bool = False,
 ) -> dict[str, Any] | None:
     """One bounded page of a conversation, or ``None`` when it does not exist.
 
-    ``after_id`` powers live appends: an open client asks for newer rows
-    instead of re-downloading (and re-redacting) the whole history.
-    ``latest_id`` is the highest row id at this instant, so an empty
-    incremental page still tells the client where to resume.
+    ``after_id`` pages forward: an open client asks for rows newer than its
+    cursor instead of re-downloading (and re-redacting) the whole history.
+    ``latest_id`` is the highest row id at this instant, ``next_cursor`` the
+    id to pass on the next call, and ``has_more`` says whether rows remain
+    after this page.
 
-    ``limit`` asks for the newest rows only (returned oldest-first), which is
-    what a resumed TUI wants: a long session hydrates its tail, then pages
-    forward with ``after_id``. Omit it for the full feed the dashboard uses.
+    With ``limit``, rows are the *oldest* page after the cursor, which is what
+    forward paging needs. ``newest=True`` flips that to the newest rows
+    (still returned oldest-first) for a resumed TUI hydrating its tail.
+    Omit ``limit`` for the full feed the dashboard uses.
     """
     meta = await db.fetchone(
         "SELECT id, channel, subject, created_at, updated_at FROM conversations WHERE id=?",
@@ -100,11 +106,13 @@ async def load_conversation_feed(
         )
     else:
         bounded = max(1, min(int(limit), 2000))
-        rows = list(reversed(await db.fetchall(
-            "SELECT id, role, content, created_at, metadata FROM messages "
-            "WHERE conversation_id=? AND id>? ORDER BY id DESC LIMIT ?",
+        order = "DESC" if newest else "ASC"
+        page = await db.fetchall(
+            f"SELECT id, role, content, created_at, metadata FROM messages "
+            f"WHERE conversation_id=? AND id>? ORDER BY id {order} LIMIT ?",
             (conversation_id, cursor, bounded),
-        )))
+        )
+        rows = list(reversed(page)) if newest else page
     latest = await db.fetchone(
         "SELECT COALESCE(MAX(id), 0) AS latest_id FROM messages WHERE conversation_id=?",
         (conversation_id,),
@@ -119,6 +127,14 @@ async def load_conversation_feed(
         if record.get("role") == "tool":
             record["content"] = bound_tool_feed_content(record.get("content"))
         messages.append(record)
+    next_cursor = int(messages[-1]["id"]) if messages else cursor
+    has_more = False
+    if limit is not None and messages:
+        probe = await db.fetchone(
+            "SELECT 1 FROM messages WHERE conversation_id=? AND id>? LIMIT 1",
+            (conversation_id, next_cursor),
+        )
+        has_more = probe is not None
     return {
         "conversation_id": conversation_id,
         "channel": meta["channel"],
@@ -126,6 +142,8 @@ async def load_conversation_feed(
         "created_at": meta["created_at"],
         "updated_at": meta["updated_at"],
         "latest_id": int(latest["latest_id"] if latest else 0),
+        "next_cursor": next_cursor,
+        "has_more": has_more,
         "messages": messages,
     }
 

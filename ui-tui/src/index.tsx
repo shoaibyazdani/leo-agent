@@ -33,7 +33,7 @@ async function main(): Promise<void> {
     try {
       const resumed = await client.rpc<{
         conversation: { id: string };
-        feed: ConversationFeed;
+        feed: ConversationFeed | null;
       }>("session.resume", { conversation_id: resumeId });
       bootstrap.conversation_id = resumed.conversation.id;
       initialFeed = resumed.feed;

@@ -50,7 +50,7 @@ Client operations:
 | `approval.resolve` | `approval_id` plus the card's binding fields | the same decision body as the HTTP route |
 | `session.list` | optional `limit` | recent conversations |
 | `session.resume` | `conversation_id` | conversation row plus a bounded transcript tail (200 newest messages); binds the connection |
-| `session.feed` | `conversation_id`, optional `after_id`, `limit` | bounded transcript page, oldest-first, for live paging |
+| `session.feed` | `conversation_id`, optional `after_id`, `limit` | oldest-first transcript page with `next_cursor` and `has_more`, for live paging |
 | `commands.catalog` | — | slash catalog for this surface |
 | `complete.slash` | `query` | ranked command completions |
 | `complete.path` | `query` | filesystem names only (no content) |
