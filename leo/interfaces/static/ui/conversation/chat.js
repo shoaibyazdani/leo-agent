@@ -536,20 +536,18 @@
     return { card, statusEl, statusText, resultPre, head, toggle: head, body, excerpt };
   }
 
-  function turnToolRow(id, name) {
-    const host = $('chat-turn-tools');
-    host.hidden = false;
-    const row = document.createElement('div');
-    row.className = 'chat-turn-tool';
-    row.dataset.toolId = id;
-    const label = document.createElement('span');
-    label.className = 'chat-turn-tool__name';
-    label.textContent = name;
-    const status = document.createElement('span');
-    status.textContent = 'running';
-    row.append(iconNode('tools', 'icon icon--sm'), label, status);
-    host.appendChild(row);
-    return { row, status };
+  function appendTool(host, tool) {
+    let group = host.lastElementChild;
+    if (!group?.classList.contains('chat-tool-group')) {
+      group = document.createElement('details');
+      group.className = 'chat-tool-group';
+      group.appendChild(document.createElement('summary'));
+      host.appendChild(group);
+    }
+    group.appendChild(tool.card);
+    const count = group.childElementCount - 1;
+    group.firstElementChild.textContent = 'Tool activity · ' + count + (count === 1 ? ' call' : ' calls');
+    group.firstElementChild.title = tool.head.querySelector('.chat-tool__name').textContent;
   }
 
   function approvalNode({ approval_id, name, reason, tool_call_id = '', preview, risk }) {
@@ -788,7 +786,7 @@
         ? parsed.result
         : (parsed.output !== undefined ? parsed.output : message.content);
       setToolResult(tool, result);
-      host.appendChild(tool.card);
+      appendTool(host, tool);
     }
     if (Number.isFinite(Number(message.id))) {
       state.lastMessageId = Math.max(state.lastMessageId || 0, Number(message.id));
@@ -1361,9 +1359,8 @@
     } else if (event.type === 'tool.started') {
       const tool = toolNode({ name: event.name, risk: event.risk, arguments: event.arguments, status: 'running', toolCallId: event.tool_call_id });
       state.turnTools.set(event.tool_call_id, { name: event.name, ...tool });
-      threadEl().appendChild(tool.card);
-      const mini = turnToolRow(event.tool_call_id, event.name);
-      state.turnTools.get(event.tool_call_id).mini = mini;
+      appendTool(threadEl(), tool);
+
       maybeScroll();
     } else if (event.type === 'tool.finished') {
       const tool = state.turnTools.get(event.tool_call_id);

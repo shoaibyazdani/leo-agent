@@ -928,3 +928,5 @@
 
 .cv-tool:not([open]) { background: transparent; border-color: transparent; }
 .cv-tool .cv-tool__summary { padding: 2px 6px; min-height: 22px; font-size: 12px; }
+
+.cv-tool-group > summary { cursor: pointer; font-size: 12px; color: var(--color-text-secondary); padding: 3px 0; }

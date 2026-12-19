@@ -1423,7 +1423,16 @@ export default function ChatView() {
               </button>
             </div>
           ) : (
-            entries.map((entry) => {
+            groupToolCalls(entries).map((entry) => {
+              if (Array.isArray(entry)) {
+                const latest = entry[entry.length - 1];
+                const running = entry.some(tool => tool.state === 'running');
+                const failed = entry.filter(tool => tool.state === 'failed').length;
+                return <details key={entry[0].key} className="cv-tool-group">
+                  <summary title={latest.name}>{running ? 'Working' : 'Tool activity'} · {entry.length} {entry.length === 1 ? 'call' : 'calls'}{failed ? ' · ' + failed + ' failed' : ''}</summary>
+                  {entry.map(tool => <ToolRow key={tool.key} entry={tool} />)}
+                </details>;
+              }
               const row = entry.kind === 'approval' && pending.find(item => item.id === entry.approvalId);
               return <ThreadEntry key={entry.key} entry={row && entry.kind === 'approval' ? { ...entry, name: row.action, reason: [row.risk, row.reason, row.resource].filter(Boolean).join(' · ') } : entry} onRetry={retryLastTurn} />;
             })
@@ -1559,6 +1568,17 @@ export default function ChatView() {
 // ---------------------------------------------------------------------------
 // One thread entry
 // ---------------------------------------------------------------------------
+
+function groupToolCalls(entries: Entry[]): (Entry | Extract<Entry, { kind: 'tool' }>[])[] {
+  const groups: (Entry | Extract<Entry, { kind: 'tool' }>[])[] = [];
+  for (const entry of entries) {
+    if (entry.kind === 'message' && entry.role === 'assistant' && !entry.content.trim()) continue;
+    const last = groups[groups.length - 1];
+    if (entry.kind === 'tool' && Array.isArray(last)) last.push(entry);
+    else groups.push(entry.kind === 'tool' ? [entry] : entry);
+  }
+  return groups;
+}
 
 function ThreadEntry({ entry, onRetry }: { entry: Entry; onRetry: () => void }) {
   switch (entry.kind) {
