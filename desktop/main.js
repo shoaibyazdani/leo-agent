@@ -41,30 +41,37 @@ const { isTreeAlive } = require('./lib/process-tree');
 const { createManagedBackend } = require('./lib/managed-backend');
 const { detectSourceDatabase, migrateDatabase } = require('./lib/home-import');
 
-const DEFAULT_API_URL = 'http://127.0.0.1:8765';
-const sharedProfileFile = path.join(app.getPath('userData'), 'use-installed-service');
-const allowProfileChoice = !process.env.LEO_HOME && !process.env.LEO_EXTERNAL_API
-  && !process.env.LEO_API_URL && !process.env.LEO_API_TOKEN;
-if (allowProfileChoice && fs.existsSync(sharedProfileFile)) {
-  process.env.LEO_EXTERNAL_API = '1';
-  process.env.LEO_API_URL = DEFAULT_API_URL;
+const { installedOrigin: DEFAULT_API_URL, installedServiceReady, canChooseProfile } = require('./lib/installed-service');
+const allowProfileChoice = canChooseProfile(process.env);
+
+function profileFile() {
+  return path.join(app.getPath('userData'), 'use-installed-service');
+}
+
+async function selectInstalledService() {
+  if (!allowProfileChoice) return;
+  // A saved opt-out takes precedence even when the CLI service is running.
+  const file = profileFile();
+  if (fs.existsSync(file) && fs.readFileSync(file, 'utf8').trim() === '0') return;
+  if (await installedServiceReady(app.getPath('home'))) {
+    process.env.LEO_EXTERNAL_API = '1';
+  }
 }
 
 async function chooseInstalledService(item) {
+  const previous = !item.checked;
   try {
-    if (item.checked) {
-      const health = await probeHealth({ origin: DEFAULT_API_URL });
-      if (!health.healthy) throw new Error('Start your installed LEO service on port 8765 first.');
-      fs.writeFileSync(sharedProfileFile, '1', { mode: 0o600, flag: 'wx' });
-    } else {
-      fs.rmSync(sharedProfileFile, { force: true });
+    if (item.checked && !await installedServiceReady(app.getPath('home'))) {
+      throw new Error('Start the installed LEO service on port 8765 first.');
     }
-    await dialog.showMessageBox({ message: 'Quit and reopen LEO to switch profiles.',
-      detail: 'Your conversations and credentials stay in their original profiles.' });
+    fs.writeFileSync(profileFile(), item.checked ? '1' : '0', { mode: 0o600 });
   } catch (error) {
-    item.checked = fs.existsSync(sharedProfileFile);
+    item.checked = previous;
     dialog.showErrorBox('Could not switch LEO profiles', error.message);
+    return;
   }
+  await dialog.showMessageBox({ message: 'Quit and reopen LEO to switch profiles.',
+    detail: 'Your conversations and credentials stay in their original profiles.' });
 }
 
 // Mutable: the managed backend may land on a different loopback port when the
@@ -671,7 +678,7 @@ function buildApplicationMenu() {
       { label: 'Settings…', accelerator: 'CmdOrCtrl+,', click: () => menuSettings() },
       { label: 'Check Health', accelerator: 'CmdOrCtrl+Shift+H', click: () => { void refreshHealth(); } },
       { label: 'Reload Backend', accelerator: 'CmdOrCtrl+R', click: () => { void reloadShell(); } },
-      { label: 'Use Installed LEO Service (localhost:8765)', type: 'checkbox',
+      { label: 'Use Installed LEO Service (localhost:8765)', type: 'checkbox', visible: app.isPackaged,
         checked: process.env.LEO_EXTERNAL_API === '1', enabled: allowProfileChoice,
         click: chooseInstalledService },
       { label: 'Import Existing LEO Data…', click: () => { void importExistingHome(); } },
@@ -802,6 +809,8 @@ if (!hasSingleInstanceLock) {
   app.whenReady().then(async () => {
     if (quitting) return;
     if (!app.isPackaged) app.dock?.setIcon(APP_ICON);
+    if (app.isPackaged) await selectInstalledService();
+    if (quitting) return;
     installContentSecurityPolicy();
     buildApplicationMenu();
     if (process.env.LEO_EXTERNAL_API === '1') await startExternalBackend();
