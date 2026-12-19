@@ -1,3 +1,4 @@
+import { ChatImage } from '@/components/ChatImage';
 /* Markdown-lite for untrusted text, as React nodes.
  *
  * Supports paragraphs, fenced code blocks, inline code, bold, italic and
@@ -41,7 +42,7 @@ function inline(text: string, keyBase: string): ReactNode[] {
   const out: ReactNode[] = [];
   // Ordered alternation: code spans first, then links, then emphasis, so a
   // marker inside one construct is never re-read by another.
-  const pattern = /`([^`\n]+)`|\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)|\*\*([^*\n]+)\*\*|__([^_\n]+)__|\*([^*\n]+)\*|_([^_\n]+)_/g;
+  const pattern = /`([^`\n]+)`|\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)|\*\*([^*\n]+)\*\*|__([^_\n]+)__|\*([^*\n]+)\*|_([^_\n]+)_|!\[([^\]\n]*)\]\((\/(?:attachments|artifacts)\/[A-Za-z0-9_-]+\/content)\)/g;
   let last = 0;
   let match: RegExpExecArray | null;
   let i = 0;
@@ -59,6 +60,7 @@ function inline(text: string, keyBase: string): ReactNode[] {
     else if (match[5] !== undefined) out.push(<strong key={key}>{match[5]}</strong>);
     else if (match[6] !== undefined) out.push(<em key={key}>{match[6]}</em>);
     else if (match[7] !== undefined) out.push(<em key={key}>{match[7]}</em>);
+    else if (match[9]) out.push(<ChatImage key={key} className="cv-message-image" src={match[9]} alt={match[8] || 'Image from LEO'} />);
     last = pattern.lastIndex;
   }
   if (last < text.length) out.push(text.slice(last));

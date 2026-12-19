@@ -197,6 +197,7 @@ export function Shell() {
     setTheme((current) => THEMES[(THEMES.indexOf(current) + 1) % THEMES.length]);
   }, []);
 
+  const Chat = LAZY.get("chat")!;
   const Actions = LAZY.get(entry.id)!;
   const nav = useMemo(
     () =>
@@ -250,11 +251,14 @@ export function Shell() {
               <h1 className="view-header__title">{entry.label}</h1>
               <div className="view-header__actions">{headerActions}</div>
             </header>
-            <div className="view-body" key={entry.id}>
+            <div className="view-body" inert={entry.id !== "chat"} style={{ gridArea: "2 / 1", visibility: entry.id === "chat" ? "visible" : "hidden" }}>
+              <Suspense fallback={<SkeletonRows rows={4} />}><Chat /></Suspense>
+            </div>
+            {entry.id !== "chat" && <div className="view-body" style={{ gridArea: "2 / 1" }} key={entry.id}>
               <Suspense fallback={<SkeletonRows rows={4} className="view-loading" />}>
                 <Actions />
               </Suspense>
-            </div>
+            </div>}
           </main>
         </div>
       </div>

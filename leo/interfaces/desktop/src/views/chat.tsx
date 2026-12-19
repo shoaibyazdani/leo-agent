@@ -1,3 +1,4 @@
+import { ChatImage } from '@/components/ChatImage';
 /* Chat view: conversation sidebar + streaming thread + composer.
  *
  * Data flow:
@@ -53,7 +54,7 @@ type Attachment = { id: string; name: string; mime: string; size: number };
 
 type Command = { name?: string; help?: string; args_hint?: string; aliases?: string[]; allowed_for_caller?: boolean };
 
-type Turn = { text: string; attachmentIds: string[] };
+type Turn = { text: string; attachmentIds: string[]; files?: Attachment[] };
 
 type ToolHandle = {
   /** Tool state as the row shows it. */
@@ -86,7 +87,7 @@ type PaletteState = { open: boolean; matches: Command[]; index: number };
 
 /** One rendered thread entry. */
 type Entry =
-  | { key: number; kind: 'message'; role: 'user' | 'assistant'; content: string; meta: string; time: string; streaming?: boolean }
+  | { key: number; kind: 'message'; role: 'user' | 'assistant'; content: string; meta: string; time: string; files?: Attachment[]; streaming?: boolean }
   | { key: number; kind: 'notice'; text: string; tone: 'info' | 'warning' | 'danger'; retry?: boolean }
   | { key: number; kind: 'reasoning'; text: string; state: string }
   | { key: number; kind: 'tool'; toolCallId: string; name: string; risk: string; args: string; state: ToolHandle['state']; result: string; hasResult: boolean; open: boolean }
@@ -360,8 +361,8 @@ function ReasoningPanel({ text, state }: { text: string; state: string }) {
 function ToolRow({ entry }: { entry: Extract<Entry, { kind: 'tool' }> }) {
   const tone = entry.state === 'done' ? 'success' : entry.state === 'blocked' ? 'warning' : entry.state === 'failed' ? 'danger' : 'info';
   return (
-    <details className="cv-tool" data-tool-call-id={entry.toolCallId} data-state={entry.state} open={entry.open}>
-      <summary className="cv-tool__summary">
+    <details className="cv-tool" data-tool-call-id={entry.toolCallId} data-state={entry.state}>
+      <summary className="cv-tool__summary" title={entry.name + " · " + entry.state}>
         <IconSpan name="tools" />
         <span className="cv-tool__name">{entry.name}</span>
         {entry.risk && <span className={`badge ${badgeModifier(statusTone(entry.risk))}`}>{entry.risk}</span>}
@@ -596,6 +597,28 @@ export default function ChatView() {
     conversationIdRef.current = activeId;
   }, [activeId]);
 
+  type Pending = { id: string; action: string; reason: string; resource?: string; risk: string; conversation_id?: string; metadata?: string | Record<string,string> };
+  const [pending, setPending] = useState<Pending[]>([]);
+  useEffect(() => {
+    let closed = false;
+    let timer: ReturnType<typeof setTimeout>;
+    async function refresh() {
+      try {
+        const response = await get<{ approvals: Pending[] }>('/approvals');
+        if (!closed) setPending(response.approvals.map(row => ({ ...row, id: String(row.id ?? '') })).filter(row => {
+          let meta = row.metadata;
+          try { if (typeof meta === 'string') meta = JSON.parse(meta); } catch { meta = undefined; }
+          const m = meta && typeof meta === 'object' ? meta : {};
+          return !!activeId && (row.conversation_id || m.origin_conversation_id || m.conversation_id || String(m.task_id ?? '').replace(/^task:/, '')) === activeId;
+        }));
+      } catch { /* Retry transient failures while the chat is open. */ }
+      if (!closed) timer = setTimeout(refresh, 3000);
+    }
+    setPending([]);
+    if (activeId) void refresh();
+    return () => { closed = true; clearTimeout(timer); };
+  }, [activeId]);
+
   const key = () => nextKey.current++;
 
   // ---- entry-list helpers -------------------------------------------------
@@ -619,7 +642,7 @@ export default function ChatView() {
   // After every thread change, follow the bottom while the operator is there.
   useLayoutEffect(() => {
     scrollToBottom();
-  }, [entries, scrollToBottom]);
+  }, [entries, pending.length, scrollToBottom]);
 
   function onThreadScroll() {
     const node = threadRef.current;
@@ -710,12 +733,12 @@ export default function ChatView() {
       const role = String(message?.role || '');
       const time = message?.created_at ? relativeTime(message.created_at) : '';
       if (role === 'user') {
-        next.push({ key: key(), kind: 'message', role: 'user', content: String(message.content ?? ''), meta: '', time });
+        next.push({ key: key(), kind: 'message', role: 'user', content: String(message.content ?? ''), meta: '', time, files: message.metadata?.attachments });
       } else if (role === 'assistant') {
         const meta = [message?.metadata?.provider, message?.metadata?.model].filter(Boolean).join(' / ');
         const pending = pendingCount(message?.metadata?.tool_calls_pending);
         if (message?.metadata?.run_status === 'incomplete' || pending) incomplete = true;
-        next.push({ key: key(), kind: 'message', role: 'assistant', content: String(message.content ?? ''), meta, time });
+        next.push({ key: key(), kind: 'message', role: 'assistant', content: String(message.content ?? ''), meta, time, files: message.metadata?.attachments });
       } else if (role === 'tool') {
         let parsed: Record<string, any> = {};
         try {
@@ -908,7 +931,7 @@ export default function ChatView() {
     let answer: Run = current;
     // The final content is authoritative for the answer bubble.
     if (typeof event?.content === 'string' && event.content) {
-      answer = { ...answer, answerBuffer: event.content };
+      answer = { ...ensureAnswer(), answerBuffer: event.content };
       run.current = answer;
       const k = answerKeyOf(answer);
       if (k !== undefined) patchEntry(k, (entry) => (entry.kind === 'message' ? { ...entry, content: event.content } : entry));
@@ -964,6 +987,11 @@ export default function ChatView() {
   }
 
   function applyEvent(event: Record<string, any>) {
+    if (event.conversation_id && !conversationIdRef.current) {
+      conversationIdRef.current = String(event.conversation_id);
+      setActiveId(String(event.conversation_id));
+      scheduleConversationSave(String(event.conversation_id));
+    }
     const type = String(event?.type || '');
     if (!type) return;
     const runId = String(event?.run_id ?? '');
@@ -1013,7 +1041,7 @@ export default function ChatView() {
           kind: 'approval',
           approvalId: String(event?.approval_id || ''),
           name: String(event?.name || ''),
-          reason: String(event?.reason || ''),
+          reason: [event.risk, event.reason].filter(Boolean).join(' · '),
         });
         break;
       case 'message.finished':
@@ -1107,16 +1135,16 @@ export default function ChatView() {
   }
 
   /** Shared by send and retry: echo the turn, then start the stream. */
-  function replayTurn({ text, attachmentIds }: Turn) {
+  function replayTurn({ text, attachmentIds, files = attached }: Turn) {
     hidePalette();
     stickToBottom.current = true;
-    lastTurn.current = { text, attachmentIds: [...attachmentIds] };
+    lastTurn.current = { text, attachmentIds: [...attachmentIds], files };
 
     if (!conversationIdRef.current) {
       setEntries([]);
       setEmptyState(false);
     }
-    pushEntry({ key: key(), kind: 'message', role: 'user', content: text, meta: '', time: 'just now' });
+    pushEntry({ key: key(), kind: 'message', role: 'user', content: text, meta: '', time: 'just now', files });
 
     setDraft('');
     setAttached([]);
@@ -1139,12 +1167,12 @@ export default function ChatView() {
     autoGrow();
   }, [draft, autoGrow]);
 
-  const sendEnabled = streaming || draft.trim().length > 0;
+  const sendEnabled = streaming || draft.trim().length > 0 || attached.length > 0;
 
   function send() {
     if (streamingRef.current || disposed.current) return;
     const text = draft.trim();
-    if (!text) return;
+    if (!text && !attached.length) return;
     replayTurn({ text, attachmentIds: attached.map((a) => a.id).filter(Boolean) });
   }
 
@@ -1396,8 +1424,22 @@ export default function ChatView() {
               </button>
             </div>
           ) : (
-            entries.map((entry) => <ThreadEntry key={entry.key} entry={entry} onRetry={retryLastTurn} />)
+            groupToolCalls(entries).map((entry) => {
+              if (Array.isArray(entry)) {
+                const latest = entry[entry.length - 1];
+                const running = entry.some(tool => tool.state === 'running');
+                const failed = entry.filter(tool => tool.state === 'failed').length;
+                const blocked = entry.filter(tool => tool.state === 'blocked').length;
+                return <details key={entry[0].key} className="cv-tool-group">
+                  <summary title={latest.name}>{running ? 'Working' : 'Tool activity'} · {entry.length} {entry.length === 1 ? 'call' : 'calls'}{blocked ? ' · ' + blocked + ' blocked' : ''}{failed ? ' · ' + failed + ' failed' : ''}</summary>
+                  {entry.map(tool => <ToolRow key={tool.key} entry={tool} />)}
+                </details>;
+              }
+              const row = entry.kind === 'approval' && pending.find(item => item.id === entry.approvalId);
+              return <ThreadEntry key={entry.key} entry={row && entry.kind === 'approval' ? { ...entry, name: row.action, reason: [row.risk, row.reason, row.resource].filter(Boolean).join(' · ') } : entry} onRetry={retryLastTurn} />;
+            })
           )}
+        {pending.filter(row => !entries.some(e => e.kind === "approval" && e.approvalId === row.id)).map(row => <ApprovalCard key={row.id} approvalId={row.id} name={row.action} reason={[row.risk, row.reason, row.resource].filter(Boolean).join(" · ")} />)}
         </div>
 
         {runStatus && (
@@ -1409,6 +1451,20 @@ export default function ChatView() {
 
         <div
           className={`cv-composer glass${dragging ? ' is-dragover' : ''}`}
+          onPaste={(event) => {
+            const clipboard = event.clipboardData;
+            const files = Array.from(clipboard.files);
+            if (!files.length) {
+              for (const item of Array.from(clipboard.items)) {
+                const file = item.kind === 'file' && item.getAsFile();
+                if (file) files.push(file);
+              }
+            }
+            if (!files.length) return;
+            // Keep native text insertion when the clipboard offers text too.
+            if (!clipboard.getData('text/plain')) event.preventDefault();
+            void handleFiles(files);
+          }}
           onDragOver={(event) => {
             event.preventDefault();
             setDragging(true);
@@ -1424,7 +1480,7 @@ export default function ChatView() {
             <div className="cv-chips" aria-label="Attached files">
               {attached.map((file, index) => (
                 <span key={`${file.id}-${index}`} className="cv-chip">
-                  <IconSpan name="paperclip" />
+                  {file.mime?.startsWith("image/") ? <ChatImage className="cv-image-thumb" src={attachmentUrl(file)} alt={file.name} /> : <IconSpan name="paperclip" />}
                   <span className="cv-chip__name">{truncate(file.name || 'file', 28)}</span>
                   {Number.isFinite(Number(file.size)) && <span className="cv-chip__size">{formatBytes(file.size)}</span>}
                   <button
@@ -1529,6 +1585,21 @@ export default function ChatView() {
 // One thread entry
 // ---------------------------------------------------------------------------
 
+function groupToolCalls(entries: Entry[]): (Entry | Extract<Entry, { kind: 'tool' }>[])[] {
+  const groups: (Entry | Extract<Entry, { kind: 'tool' }>[])[] = [];
+  for (const entry of entries) {
+    if (entry.kind === 'message' && entry.role === 'assistant' && !entry.content.trim() && !entry.meta && !entry.time && !entry.files?.length) continue;
+    const last = groups[groups.length - 1];
+    if (entry.kind === 'tool' && Array.isArray(last)) last.push(entry);
+    else groups.push(entry.kind === 'tool' ? [entry] : entry);
+  }
+  return groups;
+}
+
+function attachmentUrl(file: Attachment) {
+  return '/attachments/' + encodeURIComponent(file.id) + '/content';
+}
+
 function ThreadEntry({ entry, onRetry }: { entry: Entry; onRetry: () => void }) {
   switch (entry.kind) {
     case 'message':
@@ -1545,6 +1616,10 @@ function ThreadEntry({ entry, onRetry }: { entry: Entry; onRetry: () => void }) 
           </div>
           <div className={`cv-msg__content${entry.streaming ? ' is-streaming' : ''}`}>
             <MarkdownLite text={entry.content} />
+            {Array.isArray(entry.files) && entry.files.filter(file => file?.id).map(file =>
+              file.mime?.startsWith('image/') ? <ChatImage key={file.id} className="cv-message-image" src={attachmentUrl(file)} alt={file.name || 'Attached image'} /> :
+                <span key={file.id} className="cv-chip">{file.name || 'Attachment'}</span>
+            )}
           </div>
         </article>
       );

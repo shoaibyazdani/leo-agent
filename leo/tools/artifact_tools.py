@@ -138,7 +138,8 @@ def register(registry: ToolRegistry, services: Any = None) -> list[str]:
                 name="artifact_save",
                 description=(
                     "Register an existing workspace file the agent produced as an "
-                    "Artifact Library record (path is confined to allowed roots)."
+                    "Artifact Library record (path is confined to allowed roots). For a photo in desktop chat, "
+                    "include ![description](/artifacts/ID/content) in your reply using the returned record ID."
                 ),
                 category="artifacts",
                 risk=RiskLevel.MEDIUM,

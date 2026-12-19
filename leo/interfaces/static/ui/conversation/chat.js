@@ -446,10 +446,7 @@
       const chip = document.createElement('span');
       chip.className = 'attach-chip';
       if (String(att.mime || '').startsWith('image/')) {
-        const img = document.createElement('img');
-        img.alt = '';
-        img.src = `/attachments/${encodeURIComponent(att.id)}/content`;
-        chip.appendChild(img);
+        chip.append(window.LEOMarkdown.imageButton(`/attachments/${encodeURIComponent(att.id)}/content`, att.name || 'Attached image'));
       } else {
         chip.insertAdjacentHTML('afterbegin', ico('file', 'icon icon--sm'));
       }
@@ -484,6 +481,7 @@
     // aria-expanded/aria-label keep the collapsed state legible to screen readers.
     const head = document.createElement('button');
     head.type = 'button';
+    head.title = toolName;
     head.className = 'chat-tool__head chat-tool__toggle';
     const nameEl = document.createElement('span');
     nameEl.className = 'chat-tool__name';
@@ -535,20 +533,29 @@
     return { card, statusEl, statusText, resultPre, head, toggle: head, body, excerpt };
   }
 
-  function turnToolRow(id, name) {
-    const host = $('chat-turn-tools');
-    host.hidden = false;
-    const row = document.createElement('div');
-    row.className = 'chat-turn-tool';
-    row.dataset.toolId = id;
-    const label = document.createElement('span');
-    label.className = 'chat-turn-tool__name';
-    label.textContent = name;
-    const status = document.createElement('span');
-    status.textContent = 'running';
-    row.append(iconNode('tools', 'icon icon--sm'), label, status);
-    host.appendChild(row);
-    return { row, status };
+  function appendTool(host, tool) {
+    let group = host.lastElementChild;
+    if (!group?.classList.contains('chat-tool-group')) {
+      group = document.createElement('details');
+      group.className = 'chat-tool-group';
+      group.appendChild(document.createElement('summary'));
+      host.appendChild(group);
+    }
+    group.appendChild(tool.card);
+    updateToolSummary(tool);
+    group.firstElementChild.title = tool.head.querySelector('.chat-tool__name').textContent;
+  }
+
+  function updateToolSummary(tool) {
+    const group = tool.card.parentElement;
+    if (!group?.classList.contains('chat-tool-group')) return;
+    tool.card.dataset.state = tool.statusText.textContent;
+    const count = group.childElementCount - 1;
+    group.firstElementChild.textContent = 'Tool activity · ' + count + (count === 1 ? ' call' : ' calls');
+    for (const state of ['blocked', 'failed']) {
+      const total = group.querySelectorAll('.chat-tool[data-state="' + state + '"]').length;
+      if (total) group.firstElementChild.textContent += ' · ' + total + ' ' + state;
+    }
   }
 
   function approvalNode({ approval_id, name, reason, tool_call_id = '', preview, risk }) {
@@ -713,11 +720,11 @@
         continue;
       }
       let meta = {};
-      try { meta = JSON.parse(record.metadata || '{}') || {}; } catch { meta = {}; }
-      const owner = meta.origin_conversation_id || meta.conversation_id;
+      try { meta = typeof record.metadata === 'string' ? JSON.parse(record.metadata) : record.metadata || {}; } catch { meta = {}; }
+      const owner = record.conversation_id || meta.origin_conversation_id || meta.conversation_id;
       const linked = tools.has(id) || state.approvalCalls.has(id);
       if (!conversation || (owner ? String(owner) !== String(conversation)
-        : !linked && String(meta.task_id || '') !== String(conversation))) continue;
+        : !linked && String(meta.task_id || '').replace(/^task:/, '') !== String(conversation))) continue;
       const card = approvalNode({
         approval_id: id,
         name: record.action,
@@ -770,7 +777,7 @@
       let parsed = {};
       try { parsed = JSON.parse(message.content || '{}'); } catch { parsed = {}; }
       const blocked = Boolean(parsed.approval_required);
-      const failed = Boolean(parsed.error) || blocked;
+      const failed = Boolean(parsed.error) || parsed.success === false || blocked;
       const args = message.metadata?.arguments ?? parsed.arguments ?? {};
       const tool = toolNode({
         name: message.metadata?.name || parsed.name || 'tool',
@@ -787,7 +794,7 @@
         ? parsed.result
         : (parsed.output !== undefined ? parsed.output : message.content);
       setToolResult(tool, result);
-      host.appendChild(tool.card);
+      appendTool(host, tool);
     }
     if (Number.isFinite(Number(message.id))) {
       state.lastMessageId = Math.max(state.lastMessageId || 0, Number(message.id));
@@ -1360,9 +1367,8 @@
     } else if (event.type === 'tool.started') {
       const tool = toolNode({ name: event.name, risk: event.risk, arguments: event.arguments, status: 'running', toolCallId: event.tool_call_id });
       state.turnTools.set(event.tool_call_id, { name: event.name, ...tool });
-      threadEl().appendChild(tool.card);
-      const mini = turnToolRow(event.tool_call_id, event.name);
-      state.turnTools.get(event.tool_call_id).mini = mini;
+      appendTool(threadEl(), tool);
+
       maybeScroll();
     } else if (event.type === 'tool.finished') {
       const tool = state.turnTools.get(event.tool_call_id);
@@ -1373,7 +1379,7 @@
         tool.statusEl.className = `status status--${blocked ? 'warn' : failed ? 'danger' : 'success'}`;
         tool.statusText.textContent = blocked ? 'blocked' : failed ? 'failed' : 'done';
         setToolResult(tool, event.result || '');
-        if (tool.mini) tool.mini.status.textContent = blocked ? 'blocked' : failed ? 'failed' : 'done';
+        updateToolSummary(tool);
       }
     } else if (event.type === 'approval.required') {
       setChatStatus('waiting_approval', STATUS_LABELS.waiting_approval);
@@ -1385,7 +1391,7 @@
         blocked.card.dataset.approvalId = event.approval_id;
         blocked.statusEl.className = 'status status--warn';
         blocked.statusText.textContent = 'blocked';
-        if (blocked.mini) blocked.mini.status.textContent = 'blocked';
+        updateToolSummary(blocked);
       }
       state.approvalCalls.set(String(event.approval_id), event.tool_call_id);
       // Tool names can differ from the action required by confirm_action.
@@ -1676,9 +1682,7 @@
       const chip = document.createElement('span');
       chip.className = 'attach-chip';
       if (record.mime && record.mime.startsWith('image/') && record.objectUrl) {
-        const img = document.createElement('img');
-        img.src = record.objectUrl; img.alt = '';
-        chip.appendChild(img);
+        chip.append(window.LEOMarkdown.imageButton(record.objectUrl, record.name || 'Attached image'));
       } else {
         chip.insertAdjacentHTML('afterbegin', ico('file', 'icon icon--sm'));
       }
@@ -2188,6 +2192,7 @@
       else { renderEmpty(); await syncPendingApprovals(); }
     });
     setInterval(refreshSessions, SESSION_REFRESH_MS);
+    setInterval(() => { if (state.running && !document.hidden) void syncPendingApprovals(); }, 3000);
     connectEventStream();
     autosize();
     $('message').focus();

@@ -300,3 +300,90 @@ def test_format_helpers() -> None:
     assert out["bytes"] == "1.5 KB"
     assert out["tone"] == ["success", "danger", "warning"]
     assert out["rel"] == "just now"
+
+
+def test_chat_navigation_approvals_tools_and_images():
+    """Run the shipped React UI with deterministic API fixtures and no provider."""
+    import base64
+    import mimetypes
+    from urllib.parse import urlsplit
+
+    pw = pytest.importorskip("playwright.sync_api")
+    if not (DESKTOP / "node_modules/.bin/esbuild").exists():
+        pytest.skip("renderer build dependencies unavailable")
+    subprocess.run(["node", "build.mjs"], cwd=DESKTOP, check=True)
+    photo = {"id": "att_demo", "name": "photo.png", "mime": "image/png", "size": 68}
+    png = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/mZkAAAAASUVORK5CYII=")
+    sent = []
+    history = [
+        {"role": "tool", "content": json.dumps({"approval_required": "blocked"})},
+        {"role": "tool", "content": json.dumps({"success": False})},
+    ]
+
+    def route(req):
+        path = urlsplit(req.request.url).path
+        if path == "/desktop" or path.startswith("/desktop/assets/"):
+            file = DESKTOP / ("index.html" if path == "/desktop" else path.removeprefix("/desktop/"))
+            return req.fulfill(body=file.read_bytes(), content_type=mimetypes.guess_type(file)[0])
+        if path.endswith("/content"):
+            return req.fulfill(body=png, content_type="image/png")
+        if path == "/chat/stream":
+            sent.append(req.request.post_data_json)
+            events = [{"type": "run.started", "run_id": "r", "conversation_id": "conv_demo"},
+                      {"type": "message.finished", "run_id": "r", "content": "![Photo](/artifacts/art_demo/content)"},
+                      {"type": "run.finished", "run_id": "r"}]
+            return req.fulfill(content_type="text/event-stream", body="".join(
+                "data: " + json.dumps(event) + "\n\n" for event in events))
+        payload = {
+            "/conversations/conv_demo": {"messages": history},
+            "/attachments": photo,
+            "/approvals": {"approvals": [
+                {"id": "bad", "metadata": {"task_id": 3}},
+                {"id": "other", "conversation_id": "different"},
+                {"id": 42, "metadata": {"task_id": "task:conv_demo"}, "action": "computer_click", "risk": "high"},
+            ]},
+        }.get(path, {})
+        req.fulfill(json=payload)
+
+    with pw.sync_playwright() as engine:
+        try:
+            browser = engine.chromium.launch()
+        except pw.Error as exc:
+            pytest.skip(f"Chromium unavailable: {exc}")
+        page = browser.new_page()
+        page.route("**/*", route)
+        page.add_init_script("localStorage.setItem('leo_chat_conversation','conv_demo')")
+        page.goto("http://leo.test/desktop")
+        pw.expect(page.locator(".cv-approval")).to_have_count(1)
+        pw.expect(page.locator('[data-approval-id="42"]')).to_contain_text("high")
+        pw.expect(page.locator(".cv-tool-group > summary")).to_contain_text("2 calls · 1 blocked · 1 failed")
+        composer = page.get_by_role("textbox", name="Message")
+        composer.fill("draft")
+        composer.evaluate("e => window.originalComposer = e")
+        page.get_by_role("button", name="Settings", exact=True).first.click()
+        assert composer.evaluate("e => !!e.closest('[inert]')")
+        page.get_by_role("button", name="Chat", exact=True).first.click()
+        assert composer.evaluate("e => e === window.originalComposer && e.value === 'draft'")
+        composer.fill("")
+        composer.evaluate("""e => {
+            const data = new DataTransfer();
+            data.items.add(new File(['png'], 'photo.png', {type: 'image/png'}));
+            e.dispatchEvent(new ClipboardEvent('paste', {clipboardData: data, bubbles: true}));
+        }""")
+
+        def check_viewer(selector):
+            page.locator(selector).click()
+            dialog = page.get_by_role("dialog")
+            pw.expect(dialog).to_be_visible()
+            page.wait_for_function("document.querySelector('dialog[open] img')?.naturalWidth > 0")
+            dialog.get_by_text("Actual size").click()
+            pw.expect(dialog.locator("img")).to_have_attribute("data-zoom", "true")
+            page.keyboard.press("Escape")
+            pw.expect(dialog).to_have_count(0)
+
+        check_viewer(".cv-image-thumb")
+        page.get_by_role("button", name="Send message").click()
+        check_viewer(".cv-msg--user .cv-message-image")
+        check_viewer(".cv-msg--assistant .cv-message-image")
+        assert sent[0]["attachment_ids"] == ["att_demo"]
+        browser.close()
