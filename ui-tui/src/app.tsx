@@ -26,6 +26,7 @@ import {
   toggleIncluded,
 } from "./approval";
 import { paletteFrom, type Palette } from "./theme";
+import { makeTranslator } from "./i18n";
 import {
   DEFAULT_TRAILS,
   buildTrails,
@@ -170,6 +171,7 @@ export function App({
   const historyIndex = useRef(-1);
   const lastCtrlC = useRef(0);
   const rowSeq = useRef(0);
+  const tr = useMemo(() => makeTranslator(bootstrap.i18n), [bootstrap.i18n]);
 
   const nextRowId = useCallback((prefix: string) => {
     rowSeq.current += 1;
@@ -279,7 +281,7 @@ export function App({
           if (callId) toolRows.current.set(callId, id);
           setRows((previous) => [
             ...previous,
-            { id, kind: "tool", text: `⚙ ${name} …` },
+            { id, kind: "tool", text: tr("ink.tool.running", { name }) },
           ]);
           break;
         }
@@ -294,12 +296,12 @@ export function App({
             setRows((previous) =>
               previous.map((row) =>
                 row.id === rowId
-                  ? { ...row, text: `${mark} ${name}`, done: true }
+                  ? { ...row, text: tr("ink.tool.done", { mark, name }), done: true }
                   : row,
               ),
             );
           } else {
-            pushRow("tool", `${mark} ${name}`);
+            pushRow("tool", tr("ink.tool.done", { mark, name }));
           }
           break;
         }
@@ -317,7 +319,9 @@ export function App({
         case "error":
           pushRow(
             "system",
-            `error: ${oneLine(data.message ?? data.code ?? "turn failed", 300)}`,
+            tr("ink.error.prefix", {
+              message: oneLine(data.message ?? data.code ?? "turn failed", 300),
+            }),
           );
           setBusy(false);
           break;
@@ -337,7 +341,7 @@ export function App({
       }
       if (event.conversation_id) setConversationId(event.conversation_id);
     },
-    [appendStream, finishStream, nextRowId, openApproval, pushRow],
+    [appendStream, finishStream, nextRowId, openApproval, pushRow, tr],
   );
 
   // Full-screen alternate buffer: Ink keeps drawing as usual, but into the
@@ -367,12 +371,12 @@ export function App({
         }
       } catch (error) {
         if (!controller.signal.aborted) {
-          pushRow("system", `stream disconnected: ${String(error)}`);
+          pushRow("system", tr("ink.error.stream", { error: String(error) }));
         }
       }
     })();
     return () => controller.abort();
-  }, [client, handleEvent, pushRow]);
+  }, [client, handleEvent, pushRow, tr]);
 
   useEffect(() => {
     if (!busy) return;
@@ -465,7 +469,7 @@ export function App({
     if (text === "/new") {
       setConversationId(null);
       setRows([]);
-      setStatus("new conversation");
+      setStatus(tr("ink.status.new_conversation"));
       return;
     }
     const resumeMatch = text.match(/^\/resume(?:\s+(\d+))?$/);
@@ -475,12 +479,12 @@ export function App({
           .slice(0, 10)
           .map((item, index) => `${index + 1}. ${item.preview || item.id}`)
           .join("   ");
-        pushRow("system", lines || "no recent conversations");
+        pushRow("system", lines || tr("ink.resume.none"));
         return;
       }
       const target = sessions[Number(resumeMatch[1]) - 1];
       if (!target) {
-        pushRow("system", `no session ${resumeMatch[1]}`);
+        pushRow("system", tr("ink.resume.unknown", { index: resumeMatch[1] }));
         return;
       }
       try {
@@ -494,7 +498,7 @@ export function App({
           target,
           ...current.filter((item) => item.id !== target.id),
         ]);
-        setStatus(`resumed ${target.id.slice(0, 12)}`);
+        setStatus(tr("ink.status.resumed", { id: target.id.slice(0, 12) }));
       } catch (error) {
         pushRow("system", String(error));
       }
@@ -520,18 +524,18 @@ export function App({
       setBusy(false);
       runId.current = null;
     }
-  }, [client, conversationId, exit, input, pushRow, sessions]);
+  }, [client, conversationId, exit, input, pushRow, sessions, tr]);
 
   const cancel = useCallback(async () => {
     const id = runId.current;
     if (!id) return;
-    setStatus("cancelling…");
+    setStatus(tr("ink.status.cancelling"));
     try {
       await client.rpc("prompt.cancel", { run_id: id });
     } catch (error) {
       setStatus(String(error));
     }
-  }, [client]);
+  }, [client, tr]);
 
   const resolveApproval = useCallback(
     async (
@@ -623,7 +627,7 @@ export function App({
         if (key.return) {
           const included = pending.included || [];
           if (!canConfirmSelection(included)) {
-            setPending({ ...pending, note: "select at least one job" });
+            setPending({ ...pending, note: tr("ink.approval.jobs.none") });
             return;
           }
           const choice = card?.choices[pending.selected]?.value;
@@ -662,7 +666,7 @@ export function App({
         void resolveApproval({ approved: false }, card, pending.action);
       }
     },
-    [pending, resolveApproval],
+    [pending, resolveApproval, tr],
   );
 
   useInput((chunk, key) => {
@@ -689,7 +693,7 @@ export function App({
         return;
       }
       lastCtrlC.current = Date.now();
-      setStatus("press Ctrl+C again to exit");
+      setStatus(tr("ink.status.press_again"));
       return;
     }
     if (key.return) {
@@ -766,7 +770,7 @@ export function App({
   const verb = busy
     ? VERBS[Math.floor((now - startedAt) / 4000) % VERBS.length]
     : "ready";
-  const busyText = busy ? `${face} ${verb} ${elapsed}` : "ready";
+  const busyText = busy ? `${face} ${verb} ${elapsed}` : tr("ink.status.ready");
   const shortId = conversationId ? conversationId.replace(/^conv_/, "").slice(0, 8) : "new";
 
   const statusSegments = useMemo(() => {
@@ -774,13 +778,13 @@ export function App({
       busyText,
       model || "model",
       `conv ${shortId}`,
-      status || "^Y fold · ^T tools · ^C exit",
+      status || tr("ink.status.hint"),
     ];
     if (width >= 100) return all;
     if (width >= 72) return [all[0], all[1], all[2]];
     if (width >= 48) return [all[0], all[1]];
     return [all[0]];
-  }, [busyText, model, shortId, status, width]);
+  }, [busyText, model, shortId, status, tr, width]);
 
   const reserved = 8 + (completions.length ? Math.min(8, completions.length) : 0) + (pending ? 10 : 0);
   const displayRows = buildTrails(rows, trails);
@@ -842,7 +846,9 @@ export function App({
           paddingX={1}
         >
           <Text color={palette.warn} bold>
-            approval · {pending.card?.title || pending.approvalId}
+            {tr("ink.approval.title", {
+              title: pending.card?.title || pending.approvalId,
+            })}
           </Text>
           {pending.card?.body ? (
             <Text wrap="wrap">{oneLine(pending.card.body, 1000)}</Text>
@@ -850,7 +856,7 @@ export function App({
           {pending.stage === "jobs" ? (
             <>
               <Text color={palette.muted}>
-                jobs to keep · space toggle · a pending · n none · enter approve · esc back
+                {tr("ink.approval.jobs.hint")}
               </Text>
               {(pending.batchNumbers || []).map((number, position) => {
                 const job = pending.card?.jobs?.[position] || {};
@@ -868,13 +874,15 @@ export function App({
                     [{checked ? "x" : " "}] {number}.{" "}
                     {oneLine(job.name || "job", 60)}
                     {status ? ` (${oneLine(status, 20)})` : ""}
-                    {pendingJob ? "" : " · fixed"}
+                    {pendingJob ? "" : tr("ink.approval.jobs.fixed")}
                   </Text>
                 );
               })}
               <Text color={palette.muted}>
-                selected {(pending.included || []).length} /{" "}
-                {(pending.batchNumbers || []).length}
+                {tr("ink.approval.jobs.selected", {
+                  selected: (pending.included || []).length,
+                  total: (pending.batchNumbers || []).length,
+                })}
               </Text>
             </>
           ) : pending.card?.choices?.length ? (
@@ -889,12 +897,12 @@ export function App({
             ))
           ) : (
             <Text>
-              [y] approve  [n] deny  [esc] later
+              {tr("ink.approval.hint.command")}
             </Text>
           )}
           {pending.card?.proposal_digest && pending.stage !== "jobs" ? (
             <Text color={palette.muted}>
-              number selects · enter confirms · esc defers
+              {tr("ink.approval.hint.card")}
             </Text>
           ) : null}
           {pending.note ? <Text color={palette.error}>{pending.note}</Text> : null}
@@ -924,7 +932,7 @@ export function App({
           <Text color={palette.accent}>▌</Text>
         </Text>
         {!input ? (
-          <Text color={palette.muted}> ask LEO · / for commands · ! for shell</Text>
+          <Text color={palette.muted}> {tr("ink.composer.placeholder")}</Text>
         ) : null}
       </Box>
       <Text>

@@ -77,6 +77,7 @@ display:
   seed_primary: ""          # Tier 2: derive every token from this hex…
   seed_background: ""       # …and this background (either one is enough)
   seed_mode: auto           # auto | dark | light
+  language: en              # UI language (unknown codes fall back to en)
   timestamps: true
   tui_statusbar: top        # off | top | bottom
   history_file: ""          # empty => $XDG_CONFIG_HOME/leo/history

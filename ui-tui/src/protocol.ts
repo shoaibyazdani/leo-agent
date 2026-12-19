@@ -64,6 +64,12 @@ export interface Bootstrap {
     dark: boolean;
     styles: Record<string, string>;
   };
+  i18n?: {
+    language: string;
+    fallback: string;
+    languages: string[];
+    strings: Record<string, string>;
+  };
 }
 
 export interface CardChoice {

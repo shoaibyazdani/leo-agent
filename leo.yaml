@@ -471,6 +471,7 @@ display:
   # seed_primary: "#22d3ee"
   # seed_background: "#0a0e12"
   # seed_mode: auto
+  language: en              # UI language (unknown codes fall back to en)
   timestamps: true          # HH:MM in the answer-box header
   tui_statusbar: top        # off | top | bottom
   # history_file: ~/.config/leo/history   # empty uses $XDG_CONFIG_HOME/leo/history

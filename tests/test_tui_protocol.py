@@ -124,6 +124,26 @@ async def test_connect_exposes_seed_derived_theme(
     assert body["theme"]["styles"]["primary"].startswith("#")
 
 
+async def test_connect_exposes_the_merged_ink_catalog(
+    client: httpx.AsyncClient, offline_app: LeoApp
+) -> None:
+    from leo.tui.strings import STRINGS
+
+    offline_app.settings.display.language = "en-US"
+    body = (await client.post("/tui/connect")).json()
+    i18n = body["i18n"]
+    assert i18n["language"] == "en"
+    assert i18n["fallback"] == "en"
+    assert i18n["languages"] == ["en"]
+    ink = {key: value for key, value in STRINGS.items() if key.startswith("ink.")}
+    assert i18n["strings"] == ink
+    assert i18n["strings"]["ink.status.ready"]
+
+    offline_app.settings.display.language = "zz-ZZ"
+    unknown = (await client.post("/tui/connect")).json()
+    assert unknown["i18n"]["language"] == "en"
+
+
 async def test_rpc_discovery_ops(client: httpx.AsyncClient) -> None:
     ping = await rpc(client, "ping")
     assert ping["ok"] and ping["result"]["protocol"] == TUI_PROTOCOL_VERSION
