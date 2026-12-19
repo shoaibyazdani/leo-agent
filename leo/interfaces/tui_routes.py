@@ -462,7 +462,12 @@ async def _dispatch(
     if op is TuiOp.MODELS_CATALOG:
         from .model_actions import model_catalog
 
-        return model_catalog(app)
+        conversation_id = str(
+            params.get("conversation_id")
+            or (connection.conversation_id if connection is not None else "")
+            or ""
+        ) or None
+        return await model_catalog(app, conversation_id)
 
     if op is TuiOp.MODELS_SELECT:
         from .model_actions import ModelActionError, select_model

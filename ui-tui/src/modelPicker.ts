@@ -20,6 +20,8 @@ export interface ModelProvider {
   enabled: boolean;
   reasoning_efforts: string[];
   reasoning_effort?: string | null;
+  effective_effort?: string | null;
+  effective_source?: string;
 }
 
 export interface ModelCatalog {
@@ -69,7 +71,15 @@ export function effortOptions(
 ): string[] {
   const declared = catalog.providers?.[provider]?.reasoning_efforts || [];
   const source = declared.length ? declared : catalog.efforts || [];
-  return ["default", ...source.filter((item, index) => source.indexOf(item) === index)];
+  const options = [
+    "default",
+    ...source.filter((item, index) => source.indexOf(item) === index),
+  ];
+  const effective = catalog.providers?.[provider]?.effective_effort;
+  if (effective && !options.includes(String(effective))) {
+    options.push(String(effective));
+  }
+  return options;
 }
 
 /** Where a provider row leads: a grouped vendor drills in, a lone one doesn't. */
@@ -91,8 +101,10 @@ export function defaultEffortIndex(
   catalog: ModelCatalog,
   provider: string,
 ): number {
+  const entry = catalog.providers?.[provider];
   const current =
-    catalog.providers?.[provider]?.reasoning_effort ??
+    entry?.effective_effort ??
+    entry?.reasoning_effort ??
     catalog.reasoning_effort ??
     "default";
   const index = effortOptions(catalog, provider).indexOf(String(current));

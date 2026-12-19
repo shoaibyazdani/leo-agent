@@ -509,7 +509,9 @@ export function App({
 
   const openModelPicker = useCallback(async () => {
     try {
-      const catalog = await client.rpc<ModelCatalog>("models.catalog");
+      const catalog = await client.rpc<ModelCatalog>("models.catalog", {
+        conversation_id: conversationId,
+      });
       setModelCatalog(catalog);
       const current = providerRows(catalog).findIndex((row) =>
         row.members.includes(catalog.current),
@@ -972,6 +974,10 @@ export function App({
               default_provider: string;
               model: string;
               warning?: string | null;
+              reasoning?: {
+                effort?: string | null;
+                effort_source?: string;
+              } | null;
             }>("models.select", {
               provider,
               reasoning_effort: effort,
@@ -979,6 +985,7 @@ export function App({
             });
             setModel(selected.model);
             setModelPicker(null);
+            const effortValue = selected.reasoning?.effort;
             setStatus(
               selected.warning
                 ? tr("ink.model.warning", {
@@ -986,10 +993,17 @@ export function App({
                     model: selected.model,
                     warning: selected.warning,
                   })
-                : tr("ink.model.selected", {
-                    provider: selected.default_provider,
-                    model: selected.model,
-                  }),
+                : effortValue
+                  ? tr("ink.model.selected_effort", {
+                      provider: selected.default_provider,
+                      model: selected.model,
+                      effort: effortValue,
+                      source: selected.reasoning?.effort_source || "unset",
+                    })
+                  : tr("ink.model.selected", {
+                      provider: selected.default_provider,
+                      model: selected.model,
+                    }),
             );
           } catch (error) {
             pushRow("system", String(error));

@@ -494,6 +494,12 @@ async def test_rpc_model_catalog_and_select(
     session = await offline_app.reasoning_selection("conv_picker")
     assert session["effort"] == "high"
     assert session["effort_source"] == "session"
+    reopened = await rpc(
+        client, "models.catalog", {"conversation_id": "conv_picker"}
+    )
+    entry = reopened["result"]["providers"]["mock"]
+    assert entry["effective_effort"] == "high"
+    assert entry["effective_source"] == "session"
 
     cleared = await rpc(
         client,
@@ -507,6 +513,14 @@ async def test_rpc_model_catalog_and_select(
     assert cleared["ok"], cleared
     after = await offline_app.reasoning_selection("conv_picker")
     assert after["effort_source"] != "session"
+    reopened_after = await rpc(
+        client, "models.catalog", {"conversation_id": "conv_picker"}
+    )
+    # "default (inherit)" clears only the session scope; the status line now
+    # reports what remains, and the reopened catalog highlights it.
+    remaining = reopened_after["result"]["providers"]["mock"]
+    assert remaining["effective_effort"] == "high"
+    assert remaining["effective_source"] == "global"
 
     bad_effort = await rpc(
         client, "models.select", {"provider": "mock", "reasoning_effort": "nope"}

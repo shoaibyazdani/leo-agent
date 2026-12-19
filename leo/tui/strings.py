@@ -401,8 +401,9 @@ STRINGS: dict[str, str] = {
     "ink.model.stage.effort": "reasoning effort",
     "ink.model.hint": "↑/↓ or j/k move · enter select · esc back",
     "ink.model.selected": "model: {provider} · {model}",
+    "ink.model.selected_effort": "model: {provider} · {model} · effort {effort} ({source})",
     "ink.model.warning": "model: {provider} · {model} · {warning}",
-    "ink.model.effort.default": "default (no override)",
+    "ink.model.effort.default": "default (inherit)",
     "ink.tool.running": "⚙ {name} …",
     "ink.tool.done": "{mark} {name}",
 }

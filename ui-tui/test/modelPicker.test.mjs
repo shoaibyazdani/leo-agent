@@ -54,6 +54,37 @@ test("default effort follows provider, then global, then default", () => {
   assert.equal(defaultEffortIndex(noOverride, "openai"), 3);
 });
 
+test("the effective effort wins over the provider config", () => {
+  const withEffective = {
+    ...catalog,
+    providers: {
+      ...catalog.providers,
+      openai: {
+        ...catalog.providers.openai,
+        reasoning_effort: "low",
+        effective_effort: "high",
+      },
+    },
+  };
+  assert.equal(defaultEffortIndex(withEffective, "openai"), 5);
+});
+
+test("an effective effort outside the declared wire set is still shown", () => {
+  const odd = {
+    ...catalog,
+    providers: {
+      ...catalog.providers,
+      openai: {
+        ...catalog.providers.openai,
+        reasoning_efforts: ["low"],
+        effective_effort: "max",
+      },
+    },
+  };
+  assert.equal(effortOptions(odd, "openai").includes("max"), true);
+  assert.equal(defaultEffortIndex(odd, "openai"), effortOptions(odd, "openai").indexOf("max"));
+});
+
 test("back walks the stages and closes at provider", () => {
   assert.equal(backFrom({ stage: "provider", index: 0 }, catalog), null);
   assert.deepEqual(backFrom({ stage: "endpoint", index: 2, group: "opencode" }, catalog), {

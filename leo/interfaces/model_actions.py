@@ -64,12 +64,16 @@ def persist_default_provider(provider: str) -> tuple[bool, str | None]:
 _UNSET = object()
 
 
-def model_catalog(app: Any) -> dict[str, Any]:
+async def model_catalog(app: Any, conversation_id: str | None = None) -> dict[str, Any]:
     """Provider rows, the live default, and the effort vocabulary.
 
     Rows mirror the rich picker: a vendor with sibling endpoints folds into one
     drill-in row, present providers only (an unconfigured preset is not
     selectable), and the current provider is marked.
+
+    Each provider carries the effort a turn would actually send: session
+    override > global override > provider config > global config > unset. The
+    picker highlights that, so reopening it after a pick shows the pick.
     """
     from ..models.presets import (
         PROVIDER_DESCRIPTIONS,
@@ -122,21 +126,51 @@ def model_catalog(app: Any) -> dict[str, Any]:
         consumed.add(slug)
 
     payload: dict[str, Any] = {}
+    state = getattr(app, "reasoning_state", None)
+    session_effort = await state.effort_for(conversation_id) if state is not None else None
+    global_effort = await state.global_effort() if state is not None else None
+    configured_effort = getattr(settings.models, "reasoning_effort", None)
     for name, provider in providers.items():
         declared = list(getattr(provider, "reasoning_efforts", None) or [])
+        provider_effort = getattr(provider, "reasoning_effort", None)
+        effective = session_effort or global_effort or provider_effort or configured_effort
+        source = (
+            "session"
+            if session_effort
+            else "global"
+            if global_effort
+            else "provider"
+            if provider_effort
+            else "config"
+            if configured_effort
+            else "unset"
+        )
         payload[name] = {
             "name": name,
             "label": provider_label(name),
             "model": str(getattr(provider, "model", "") or ""),
             "kind": str(getattr(provider, "kind", "") or ""),
             "enabled": bool(getattr(provider, "enabled", True)),
-            "reasoning_effort": getattr(provider, "reasoning_effort", None),
+            "reasoning_effort": provider_effort,
+            "effective_effort": effective,
+            "effective_source": source,
             "reasoning_efforts": declared,
         }
 
     return {
         "current": current,
-        "reasoning_effort": getattr(settings.models, "reasoning_effort", None),
+        "reasoning_effort": session_effort or global_effort or configured_effort,
+        "reasoning_source": (
+            "session"
+            if session_effort
+            else "global"
+            if global_effort
+            else "config"
+            if configured_effort
+            else "unset"
+        ),
+        "session_effort": session_effort,
+        "global_effort": global_effort,
         "efforts": [effort for effort in EFFORT_LADDER if effort != "ultra"],
         "rows": rows,
         "providers": payload,
