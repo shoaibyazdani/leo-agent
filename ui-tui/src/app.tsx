@@ -28,6 +28,7 @@ import {
 import { paletteFrom, type Palette } from "./theme";
 import { makeTranslator } from "./i18n";
 import { checkpointLine, pickCheckpoint } from "./checkpoints";
+import { moveSelection, pickAt, windowAround } from "./picker";
 import {
   DEFAULT_TRAILS,
   buildTrails,
@@ -164,6 +165,9 @@ export function App({
     null,
   );
   const [pending, setPending] = useState<PendingApproval | null>(null);
+  const [sessionPicker, setSessionPicker] = useState<{ index: number } | null>(
+    null,
+  );
   const [trails, setTrails] = useState<TrailState>(DEFAULT_TRAILS);
 
   const streamRow = useRef<string | null>(null);
@@ -451,6 +455,38 @@ export function App({
     setCompletionMode(null);
   }, [completionIndex, completions, completionMode, input]);
 
+  const resumeSession = useCallback(
+    async (id: string) => {
+      const resumed = await client.rpc<{
+        conversation: { id: string };
+        feed: ConversationFeed | null;
+      }>("session.resume", { conversation_id: id });
+      setConversationId(id);
+      setRows(feedRows(resumed.feed));
+      setSessions((current) => {
+        const target = current.find((item) => item.id === id);
+        return target
+          ? [target, ...current.filter((item) => item.id !== id)]
+          : current;
+      });
+      setStatus(tr("ink.status.resumed", { id: id.slice(0, 12) }));
+    },
+    [client, tr],
+  );
+
+  const openSessionPicker = useCallback(async () => {
+    setSessionPicker({ index: 0 });
+    try {
+      const listed = await client.rpc<{ sessions: SessionRow[] }>(
+        "session.list",
+        { limit: 20 },
+      );
+      setSessions(listed.sessions || []);
+    } catch (error) {
+      pushRow("system", String(error));
+    }
+  }, [client, pushRow]);
+
   const submit = useCallback(async () => {
     const text = input.trim();
     if (!text) return;
@@ -490,17 +526,7 @@ export function App({
         return;
       }
       try {
-        const resumed = await client.rpc<{
-          conversation: { id: string };
-          feed: ConversationFeed | null;
-        }>("session.resume", { conversation_id: target.id });
-        setConversationId(target.id);
-        setRows(feedRows(resumed.feed));
-        setSessions((current) => [
-          target,
-          ...current.filter((item) => item.id !== target.id),
-        ]);
-        setStatus(tr("ink.status.resumed", { id: target.id.slice(0, 12) }));
+        await resumeSession(target.id);
       } catch (error) {
         pushRow("system", String(error));
       }
@@ -619,7 +645,7 @@ export function App({
       setBusy(false);
       runId.current = null;
     }
-  }, [client, conversationId, exit, input, pushRow, sessions, tr]);
+  }, [client, conversationId, exit, input, pushRow, resumeSession, sessions, tr]);
 
   const cancel = useCallback(async () => {
     const id = runId.current;
@@ -769,6 +795,51 @@ export function App({
       handleApprovalKey(chunk, key);
       return;
     }
+    if (key.ctrl && chunk.toLowerCase() === "x") {
+      if (sessionPicker) setSessionPicker(null);
+      else void openSessionPicker();
+      return;
+    }
+    if (sessionPicker) {
+      if (key.escape) {
+        setSessionPicker(null);
+        return;
+      }
+      if (key.upArrow || chunk === "k") {
+        setSessionPicker({
+          index: moveSelection(sessionPicker.index, -1, sessions.length),
+        });
+        return;
+      }
+      if (key.downArrow || chunk === "j") {
+        setSessionPicker({
+          index: moveSelection(sessionPicker.index, 1, sessions.length),
+        });
+        return;
+      }
+      if (key.return) {
+        const target = pickAt(sessions, sessionPicker.index);
+        setSessionPicker(null);
+        if (target) {
+          resumeSession(target.id).catch((error) =>
+            pushRow("system", String(error)),
+          );
+        }
+        return;
+      }
+      if (chunk === "n") {
+        setSessionPicker(null);
+        setConversationId(null);
+        setRows([]);
+        setStatus(tr("ink.status.new_conversation"));
+        return;
+      }
+      if (chunk === "d") {
+        pushRow("system", tr("ink.picker.sessions.delete"));
+        return;
+      }
+      return;
+    }
     if (key.ctrl && chunk.toLowerCase() === "y") {
       setTrails((state) => toggleTrails(state, "thinking"));
       return;
@@ -881,7 +952,18 @@ export function App({
     return [all[0]];
   }, [busyText, model, shortId, status, tr, width]);
 
-  const reserved = 8 + (completions.length ? Math.min(8, completions.length) : 0) + (pending ? 10 : 0);
+  const reserved =
+    8 +
+    (completions.length ? Math.min(8, completions.length) : 0) +
+    (pending ? 10 : 0) +
+    (sessionPicker ? 12 : 0);
+  const sessionWindow = sessionPicker
+    ? windowAround(
+        sessions,
+        sessionPicker.index,
+        Math.min(8, Math.max(3, size.rows - 16)),
+      )
+    : { rows: [] as SessionRow[], offset: 0 };
   const displayRows = buildTrails(rows, trails);
   const visibleRows = tailDisplay(displayRows, Math.max(3, size.rows - reserved));
 
@@ -932,6 +1014,40 @@ export function App({
           ),
         )}
       </Box>
+
+      {sessionPicker ? (
+        <Box
+          borderStyle="round"
+          borderColor={palette.border}
+          flexDirection="column"
+          paddingX={1}
+        >
+          <Text color={palette.primary} bold>
+            {tr("ink.picker.sessions.title")}
+          </Text>
+          {sessionWindow.rows.length ? (
+            sessionWindow.rows.map((item, offset) => {
+              const index = sessionWindow.offset + offset;
+              const selected = index === sessionPicker.index;
+              return (
+                <Text
+                  key={item.id}
+                  inverse={selected}
+                  color={selected ? palette.primary : undefined}
+                >
+                  {oneLine(item.preview || item.id, 70)}
+                  <Text color={palette.muted}> {item.updated_at || ""}</Text>
+                </Text>
+              );
+            })
+          ) : (
+            <Text color={palette.muted}>
+              {tr("ink.picker.sessions.empty")}
+            </Text>
+          )}
+          <Text color={palette.muted}>{tr("ink.picker.sessions.hint")}</Text>
+        </Box>
+      ) : null}
 
       {pending ? (
         <Box

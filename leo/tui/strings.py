@@ -389,6 +389,10 @@ STRINGS: dict[str, str] = {
     "ink.checkpoint.rewound": "rewound to {label}",
     "ink.checkpoint.no_conversation": "no conversation yet",
     "ink.checkpoint.list_first": "run /checkpoints first",
+    "ink.picker.sessions.title": "sessions",
+    "ink.picker.sessions.hint": "↑/↓ move · enter resume · n new · esc close",
+    "ink.picker.sessions.empty": "no recent conversations",
+    "ink.picker.sessions.delete": "closing a session is not available on this surface",
     "ink.tool.running": "⚙ {name} …",
     "ink.tool.done": "{mark} {name}",
 }

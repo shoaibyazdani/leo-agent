@@ -76,7 +76,8 @@ the HTTP route), session discovery plus protocol-native transcript
 hydration/paging, command catalog, slash and path completion, the launcher
 and `leo --tui`, a seed-derived theme engine (WCAG-checked tokens shared by
 the rich TUI and the Ink frontend), and a minimal Ink screen with transcript,
-composer, completion popup, approval overlay (including explicit per-job
+composer, completion popup, session switcher overlay (`ctrl+x`), approval
+overlay (including explicit per-job
 `include` selection on batched cards), collapsible thinking/tool trails with
 counts (`ctrl+y` / `ctrl+t`), width-aware status rule, and an i18n catalog
 bridge: the Python catalog is the single source of prose, shipped to Ink over
