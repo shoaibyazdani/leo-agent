@@ -48,7 +48,8 @@ In the TUI, Telegram and other connected slash-command channels, send
 `/update` to check, `/update apply` to install and `/update status` to
 inspect the last attempt. The interactive TUI asks first: `/update` and
 `/update apply` open a confirmation card (Update Now / Cancel), while
-`check`, `status`, `history` and `channel` stay read-only and run immediately.
+`check`, `status`, `history` and `channel` stay read-only and run immediately
+(`rollback` also runs immediately - it has its own `yes` confirmation).
 Follow any approval prompt and retry with the provided approval ID.
 
 ## The update pipeline

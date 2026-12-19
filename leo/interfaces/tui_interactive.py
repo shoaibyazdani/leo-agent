@@ -1210,9 +1210,19 @@ class InteractiveTUI(ChatTUI):
 
     @staticmethod
     def _update_needs_confirmation(args: list[str]) -> bool:
-        """True when this /update would install rather than only report."""
-        first = str(args[0]).lower() if args else ""
-        return first not in {"check", "status", "history", "channel", "rollback"}
+        """True when this /update would install rather than only report.
+
+        The backend parser scans every token (``/update check yes`` becomes an
+        apply), so the gate asks that same parser instead of looking at
+        ``args[0]`` - otherwise a read-only verb followed by an apply token
+        would install without the card.
+        """
+        from ..commands.builtins import parse_update_args
+
+        parsed = parse_update_args(args)
+        return parsed.action not in {
+            "check", "status", "history", "channel", "rollback",
+        }
 
     def _toggle_thinking(self) -> None:
         """Collapse or expand the live thinking section (R14).

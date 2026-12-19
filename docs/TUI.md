@@ -61,7 +61,8 @@ classify - correction, context or new task - and handle before finishing), so
 `/deny` also act inline. `/bg` and `/btw` are dispatched inline rather than
 queued; their backend primitives remain unavailable exactly as the command
 catalog reports. `/update` and `/update apply` open a confirmation card before
-installing (read-only `check`, `status`, `history` and `channel` run at once).
+installing; the read-only verbs `check`, `status`, `history` and `channel`, plus
+`rollback` (which has its own literal `yes` confirmation), run immediately.
 
 Shell mode: `!<command>` runs in the terminal without starting a model turn;
 `{!<command>}` interpolates the bounded output into the prompt. Output is

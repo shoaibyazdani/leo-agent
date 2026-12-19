@@ -100,6 +100,25 @@ def test_update_is_registered():
     assert spec.handler is builtins.update_command
 
 
+@pytest.mark.parametrize(
+    "argv, action",
+    [
+        ([], "apply"),
+        (["apply"], "apply"),
+        (["check"], "check"),
+        (["check", "dev", "--offline"], "check"),
+        (["check", "yes"], "apply"),
+        (["status", "apply"], "apply"),
+        (["channel", "apply"], "apply"),
+        (["rollback", "yes"], "rollback"),
+    ],
+)
+def test_parse_update_args_mirrors_the_dispatch_surface(argv, action):
+    # The TUI's confirmation gate reads this parser, so the token order that
+    # turns a read-only verb into an apply is part of the contract.
+    assert builtins.parse_update_args(argv).action == action
+
+
 async def test_explicit_check_reports_without_installing(repo, monkeypatch):
     calls: list[tuple[str, ...]] = []
     monkeypatch.setattr(builtins, "_git", _git_map({
