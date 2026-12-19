@@ -50,7 +50,12 @@ MARKER_ID = "conv-upgrade-marker"
 
 
 def install_over(app: InstalledApp, artifact: Path) -> str:
-    """Install ``artifact`` over whatever is currently installed."""
+    """Install ``artifact`` over whatever is currently installed.
+
+    On Windows the NSIS setup runs silently over the existing install. On
+    macOS the DMG carries no installer, so the app bundle is replaced with the
+    new one - the same effect as dragging the new app over the old one.
+    """
     artifact = artifact.resolve()
     app.artifact = artifact
     if app.platform == "mac":
@@ -121,17 +126,30 @@ def launch_ready(app: InstalledApp, checks: Checks, label: str) -> dict:
     return state
 
 
-def quit_clean(app: InstalledApp, checks: Checks, label: str, backend_pid: int) -> None:
+def require(state: dict, key: str, label: str):
+    """A launch-dependent value, or a recorded failure instead of a KeyError."""
+    value = state.get(key)
+    expect(value is not None, f"{label}: unavailable because the launch failed")
+    return value
+
+
+def quit_clean(app: InstalledApp, checks: Checks, label: str, state: dict) -> None:
     def run():
-        app.quit()
-        wait_until(
-            lambda: not process_alive(backend_pid),
-            timeout=60,
-            interval=0.5,
-            description="backend exit",
-        )
-        expect(not pid_file(app.user_data).exists(), "pid file survived the quit")
-        return "clean quit, pid file removed, no orphan backend"
+        backend_pid = require(state, "pid", label)
+        try:
+            app.quit()
+            wait_until(
+                lambda: not process_alive(backend_pid),
+                timeout=60,
+                interval=0.5,
+                description="backend exit",
+            )
+            expect(not pid_file(app.user_data).exists(), "pid file survived the quit")
+            return "clean quit, pid file removed, no orphan backend"
+        finally:
+            # Never let a hung app leak into the next install phase; a clean
+            # quit has already exited, so this is a no-op in the passing case.
+            app.force_kill()
 
     checks.run(f"{label}: clean quit", run)
 
@@ -161,6 +179,12 @@ def marker_present(db: Path) -> bool:
         connection.close()
 
 
+def assert_marker(db: Path, label: str) -> str:
+    """Assert the seeded conversation survived; ``Checks`` only fails on raises."""
+    expect(marker_present(db), f"{label}: seeded conversation {MARKER_ID} is missing from {db}")
+    return f"{MARKER_ID} present in {db}"
+
+
 def run(old_artifact: Path, new_artifact: Path, platform: str, arch: str, work_root: Path, checks: Checks) -> None:
     work = Path(tempfile.mkdtemp(prefix="leo-qa-upgrade-", dir=work_root))
     app = InstalledApp(old_artifact, platform, work)
@@ -179,23 +203,23 @@ def run(old_artifact: Path, new_artifact: Path, platform: str, arch: str, work_r
     try:
         checks.run("install old artifact", lambda: install_over(app, old_artifact))
         old = launch_ready(app, checks, "old")
-        checks.run("old: seed conversation marker", lambda: seed_marker(old["db"]))
-        quit_clean(app, checks, "old", old["pid"])
+        checks.run("old: seed conversation marker", lambda: seed_marker(require(old, "db", "old")))
+        quit_clean(app, checks, "old", old)
 
         checks.run("upgrade: install new artifact over the old build", lambda: install_over(app, new_artifact))
         upgraded = launch_ready(app, checks, "upgraded")
-        checks.run("upgrade: user data preserved", lambda: marker_present(upgraded["db"]))
-        quit_clean(app, checks, "upgraded", upgraded["pid"])
+        checks.run("upgrade: user data preserved", lambda: assert_marker(require(upgraded, "db", "upgraded"), "upgrade"))
+        quit_clean(app, checks, "upgraded", upgraded)
 
         checks.run("reinstall: install new artifact over itself", lambda: install_over(app, new_artifact))
         reinstalled = launch_ready(app, checks, "reinstalled")
-        checks.run("reinstall: user data preserved", lambda: marker_present(reinstalled["db"]))
-        quit_clean(app, checks, "reinstalled", reinstalled["pid"])
+        checks.run("reinstall: user data preserved", lambda: assert_marker(require(reinstalled, "db", "reinstalled"), "reinstall"))
+        quit_clean(app, checks, "reinstalled", reinstalled)
 
         checks.run("rollback: install old artifact again", lambda: install_over(app, old_artifact))
         rolled_back = launch_ready(app, checks, "rollback")
-        checks.run("rollback: user data preserved", lambda: marker_present(rolled_back["db"]))
-        quit_clean(app, checks, "rollback", rolled_back["pid"])
+        checks.run("rollback: user data preserved", lambda: assert_marker(require(rolled_back, "db", "rollback"), "rollback"))
+        quit_clean(app, checks, "rollback", rolled_back)
     finally:
         app.force_kill()
         checks.run("uninstall", lambda: (app.uninstall(), "artifact uninstalled")[1])

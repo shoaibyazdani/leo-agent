@@ -12,6 +12,11 @@ name: Desktop upgrade QA
 #   new (candidate):  50459316945 -> a80022191c1d9318d4f71a24a0fb7716d7698017
 # workflow_dispatch can override the run ids; on pull_request it uses the
 # pinned defaults below.
+#
+# Refresh duty: these CI artifacts expire (desktop-release.yml keeps them 14
+# days), after which the download step fails until the pins are updated. When
+# that happens, dispatch this workflow with a fresh old_run_id/new_run_id, or
+# update the defaults here.
 
 on:
   pull_request:
