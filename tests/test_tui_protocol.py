@@ -365,9 +365,43 @@ async def test_rpc_approval_tell_steers_then_denies(
     from leo.contracts import RiskLevel
 
     decision = await offline_app.permissions.authorize(
-        "learning:engine", "learning.note", None, RiskLevel.HIGH
+        "learning:engine",
+        "learning.note",
+        None,
+        RiskLevel.HIGH,
+        conversation_id="conv_tell",
     )
     approval_id = decision.approval_id
+
+    wrong = await rpc(
+        client,
+        "approval.tell",
+        {
+            "approval_id": approval_id,
+            "instruction": "use a safer command",
+            "conversation_id": "conv_tell",
+            "confirm_action": "not-the-action",
+        },
+    )
+    assert wrong["ok"] is False
+    assert wrong["error"]["detail"]["status"] == 409
+    assert await db.fetchone(
+        "SELECT 1 FROM turn_steers WHERE conversation_id=?", ("conv_tell",)
+    ) is None, "a refused tell must not queue a steer"
+
+    mismatch = await rpc(
+        client,
+        "approval.tell",
+        {
+            "approval_id": approval_id,
+            "instruction": "use a safer command",
+            "conversation_id": "conv_other",
+            "confirm_action": "learning.note",
+        },
+    )
+    assert mismatch["ok"] is False
+    assert mismatch["error"]["detail"]["status"] == 409
+
     told = await rpc(
         client,
         "approval.tell",
@@ -375,6 +409,7 @@ async def test_rpc_approval_tell_steers_then_denies(
             "approval_id": approval_id,
             "instruction": "use a safer command",
             "conversation_id": "conv_tell",
+            "confirm_action": "learning.note",
         },
     )
     assert told["ok"], told
@@ -388,11 +423,23 @@ async def test_rpc_approval_tell_steers_then_denies(
     row = await db.fetchone("SELECT status FROM approvals WHERE id=?", (approval_id,))
     assert row["status"] == "denied"
 
-    no_conversation = await rpc(
-        client, "approval.tell", {"approval_id": approval_id, "instruction": "x"}
+    again = await rpc(
+        client,
+        "approval.tell",
+        {
+            "approval_id": approval_id,
+            "instruction": "again",
+            "conversation_id": "conv_tell",
+            "confirm_action": "learning.note",
+        },
     )
-    assert no_conversation["ok"] is False
-    assert no_conversation["error"]["code"] == "conversation_required"
+    assert again["ok"] is False
+    assert again["error"]["detail"]["status"] == 409
+    count = await db.fetchone(
+        "SELECT COUNT(*) AS count FROM turn_steers WHERE conversation_id=?",
+        ("conv_tell",),
+    )
+    assert count["count"] == 1, "an already-denied card must not steer again"
 
     empty = await rpc(
         client,
@@ -401,6 +448,62 @@ async def test_rpc_approval_tell_steers_then_denies(
     )
     assert empty["ok"] is False
     assert empty["error"]["code"] == "missing_params"
+
+
+async def test_rpc_approval_tell_on_a_schedule_card(
+    client: httpx.AsyncClient, offline_app: LeoApp
+) -> None:
+    from leo import db
+
+    card = await offline_app.permissions.create_schedule_card(
+        kind="schedule_create",
+        body='Schedule "Water" (every day at 8am): Drink water.',
+        proposal_digest="tell-digest",
+        requested_by="chat:web",
+        conversation_id="conv_tell_sched",
+    )
+    no_digest = await rpc(
+        client,
+        "approval.tell",
+        {
+            "approval_id": card.approval_id,
+            "instruction": "not at 8am",
+            "conversation_id": "conv_tell_sched",
+        },
+    )
+    assert no_digest["ok"] is False
+    assert no_digest["error"]["detail"]["status"] == 409
+    assert await db.fetchone(
+        "SELECT 1 FROM turn_steers WHERE conversation_id=?",
+        ("conv_tell_sched",),
+    ) is None, "the digest check must happen before steering"
+
+    await offline_app.permissions.present_schedule_card(
+        card.approval_id, surface="tui"
+    )
+    await offline_app.permissions.acknowledge_schedule_card(
+        card.approval_id, surface="tui"
+    )
+    told = await rpc(
+        client,
+        "approval.tell",
+        {
+            "approval_id": card.approval_id,
+            "instruction": "not at 8am",
+            "conversation_id": "conv_tell_sched",
+            "confirm_proposal_digest": "tell-digest",
+        },
+    )
+    assert told["ok"], told
+    row = await db.fetchone(
+        "SELECT status FROM approvals WHERE id=?", (card.approval_id,)
+    )
+    assert row["status"] == "denied"
+    steer = await db.fetchone(
+        "SELECT content FROM turn_steers WHERE conversation_id=?",
+        ("conv_tell_sched",),
+    )
+    assert steer["content"] == "not at 8am"
 
 
 async def test_rpc_cancels_a_live_run(

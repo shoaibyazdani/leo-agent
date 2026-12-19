@@ -89,6 +89,7 @@ interface PendingApproval {
   included?: number[];
   jobCursor?: number;
   tellText?: string;
+  sending?: boolean;
 }
 
 const FACES = ["◐", "◓", "◑", "◒"];
@@ -828,6 +829,7 @@ export function App({
       }
 
       if (pending.stage === "tell") {
+        if (pending.sending) return;
         if (key.backspace || key.delete) {
           setPending({
             ...pending,
@@ -842,17 +844,22 @@ export function App({
             return;
           }
           void (async () => {
+            setPending({ ...pending, sending: true, note: undefined });
             try {
               await client.rpc("approval.tell", {
                 approval_id: pending.approvalId,
                 instruction,
                 conversation_id: conversationId,
+                confirm_action: pending.action,
+                confirm_proposal_digest: card?.proposal_digest,
               });
               setPending(null);
               setStatus(tr("ink.approval.tell.sent"));
             } catch (error) {
               setPending((current) =>
-                current ? { ...current, note: String(error) } : current,
+                current
+                  ? { ...current, sending: false, note: String(error) }
+                  : current,
               );
             }
           })();

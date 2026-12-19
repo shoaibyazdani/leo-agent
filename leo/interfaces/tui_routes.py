@@ -727,6 +727,8 @@ async def _tell_approval(
             principal=principal,
             conversation_id=conversation_id,
             instruction=str(params["instruction"]),
+            confirm_action=params.get("confirm_action"),
+            confirm_proposal_digest=params.get("confirm_proposal_digest"),
         )
     except ApprovalActionError as exc:
         raise TuiProtocolError(
