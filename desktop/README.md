@@ -16,7 +16,10 @@ On launch, a packaged desktop app checks for a running LEO service on
 the current user's installed CLI database at `~/.local/share/leo-agent/.leo/data/leo.db`
 and the desktop page is accessible. The service owns provider keys and
 conversations and continues running when the window closes. The desktop
-profile stays separate. No data is copied or merged.
+profile stays separate. No data is copied or merged. Desktop update checks
+stay enabled on eligible builds. If the CLI is offline, the app starts its
+bundled backend and keeps your saved preference for the next launch.
+An unreadable or invalid preference also falls back to the bundled backend.
 
 To keep using a separate profile, uncheck **LEO Agent → Use Installed LEO
 Service** and reopen the app. For a custom service set `LEO_EXTERNAL_API=1`

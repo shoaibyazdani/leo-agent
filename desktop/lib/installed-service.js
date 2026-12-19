@@ -20,8 +20,12 @@ async function installedServiceReady(home, fetchLocal = request) {
   const health = await fetchLocal(installedOrigin + '/health');
   if (!health.ok || !classifyHealth(health.statusCode, health.body).healthy) return false;
   const data = JSON.parse(health.body);
-  if (typeof data.db !== 'string' || !path.isAbsolute(data.db) ||
-      path.relative(db, data.db) !== '') return false;
+  if (typeof data.db !== 'string' || !path.isAbsolute(data.db)) return false;
+  try {
+    if (fs.realpathSync.native(db) !== fs.realpathSync.native(data.db)) return false;
+  } catch {
+    return false;
+  }
   const shell = await fetchLocal(installedOrigin + '/desktop');
   return shell.ok && shell.statusCode === 200 && shell.body.includes('/desktop/assets/app/main.js');
 }
