@@ -545,6 +545,9 @@ async def _dispatch(
     if op is TuiOp.AGENTS_TREE:
         return await _agents_tree(params)
 
+    if op is TuiOp.TASKS_PLAN:
+        return await _tasks_plan(connection, params)
+
     if op is TuiOp.CHECKPOINT_LIST:
         return await _checkpoint_list(connection, params)
 
@@ -933,6 +936,57 @@ async def _agents_tree(params: Mapping[str, Any]) -> dict[str, Any]:
             }
         )
     return {"nodes": nodes, "total": len(nodes)}
+
+
+async def _tasks_plan(
+    connection: _Connection | None, params: Mapping[str, Any]
+) -> dict[str, Any]:
+    """The newest task plan bound to this conversation, or null.
+
+    The task engine records ``correlation_id`` (and some callers
+    ``conversation_id``) in task metadata; both are checked. A plan is a list of
+    step strings with ``current_step`` pointing at the active one.
+    """
+    import json
+
+    from .. import db
+
+    conversation_id = str(
+        params.get("conversation_id")
+        or (connection.conversation_id if connection is not None else "")
+        or ""
+    )
+    if not conversation_id:
+        raise TuiProtocolError(
+            "conversation_required", "tasks.plan needs a conversation"
+        )
+    row = await db.fetchone(
+        "SELECT id,objective,status,plan,current_step,updated_at FROM tasks "
+        "WHERE (json_extract(metadata,'$.correlation_id')=? "
+        "OR json_extract(metadata,'$.conversation_id')=? "
+        "OR json_extract(metadata,'$.origin.conversation_id')=?) "
+        "AND status IN ('created','planning','ready','running','waiting','blocked','verifying') "
+        "ORDER BY updated_at DESC, rowid DESC LIMIT 1",
+        (conversation_id, conversation_id, conversation_id),
+    )
+    if row is None:
+        return {"task": None}
+    try:
+        plan = json.loads(row["plan"] or "[]")
+    except (TypeError, ValueError):
+        plan = []
+    if not isinstance(plan, list):
+        plan = []
+    return {
+        "task": {
+            "id": row["id"],
+            "objective": str(row["objective"] or ""),
+            "status": str(row["status"] or ""),
+            "current_step": int(row["current_step"] or 0),
+            "plan": [str(step) for step in plan],
+            "updated_at": str(row["updated_at"] or ""),
+        }
+    }
 
 
 def _complete_slash(app: Any, query: str) -> dict[str, Any]:

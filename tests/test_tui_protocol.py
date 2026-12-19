@@ -730,6 +730,41 @@ async def test_rpc_model_catalog_and_select(
     assert missing["error"]["detail"]["status"] == 404
 
 
+async def test_rpc_tasks_plan_for_a_conversation(
+    client: httpx.AsyncClient, offline_app: LeoApp
+) -> None:
+    from leo import db
+    from leo.tools import task_tools
+
+    created = await task_tools._create(
+        {"objective": "Ship it", "plan": ["read", "edit", "test"]},
+        {
+            "services": {"tasks": offline_app.tasks},
+            "origin_context": {
+                "channel": "cli",
+                "target": "",
+                "conversation_id": "conv_plan",
+            },
+        },
+    )
+    task_id = created["task_id"]
+    reply = await rpc(client, "tasks.plan", {"conversation_id": "conv_plan"})
+    assert reply["ok"], reply
+    task = reply["result"]["task"]
+    assert task["id"] == task_id
+    assert task["plan"] == ["read", "edit", "test"]
+    assert task["status"] == "created"
+
+    # A finished task is a receipt, not a live panel.
+    await db.execute("UPDATE tasks SET status='completed' WHERE id=?", (task_id,))
+    empty = await rpc(client, "tasks.plan", {"conversation_id": "conv_plan"})
+    assert empty["result"]["task"] is None
+
+    unbound = await rpc(client, "tasks.plan")
+    assert unbound["ok"] is False
+    assert unbound["error"]["code"] == "conversation_required"
+
+
 async def test_rpc_agents_tree_links_task_lineage(client: httpx.AsyncClient) -> None:
     from leo import db
     from leo.contracts import utcnow

@@ -93,6 +93,12 @@ const configs = [
     entryPoints: ["src/agents.ts"],
     outfile: "dist/agents.mjs",
   },
+  {
+    // Todo panel step window, tested without Ink.
+    ...base,
+    entryPoints: ["src/todo.ts"],
+    outfile: "dist/todo.mjs",
+  },
 ];
 
 if (watch) {

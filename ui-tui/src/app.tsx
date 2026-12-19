@@ -49,6 +49,7 @@ import {
   type AgentNode,
   type AgentRollup,
 } from "./agents";
+import { todoLines, todoSummary, type TodoTask } from "./todo";
 import { moveSelection, pickAt, windowAround, clampIndex } from "./picker";
 import {
   backFrom,
@@ -215,10 +216,13 @@ export function App({
   } | null>(null);
   const [scrollOffset, setScrollOffset] = useState(0);
   const [pinnedToBottom, setPinnedToBottom] = useState(true);
+  const [todoTask, setTodoTask] = useState<TodoTask | null>(null);
   const [trails, setTrails] = useState<TrailState>(DEFAULT_TRAILS);
 
   const streamRow = useRef<string | null>(null);
   const toolRows = useRef(new Map<string, string>());
+  const conversationRef = useRef(conversationId);
+  conversationRef.current = conversationId;
   const runId = useRef<string | null>(null);
   const history = useRef<string[]>([]);
   const historyIndex = useRef(-1);
@@ -237,6 +241,26 @@ export function App({
       { id: nextRowId(kind), kind, text },
     ]);
   }, [nextRowId]);
+
+  const refreshTodo = useCallback(async () => {
+    const requested = conversationId;
+    if (!requested) {
+      setTodoTask(null);
+      return;
+    }
+    try {
+      const result = await client.rpc<{ task: TodoTask | null }>(
+        "tasks.plan",
+        { conversation_id: requested },
+      );
+      // A slow reply for a conversation the operator already left must not
+      // overwrite the new one's panel.
+      if (conversationRef.current !== requested) return;
+      setTodoTask(result.task);
+    } catch {
+      // The panel is advisory; a failed read must not break the turn.
+    }
+  }, [client, conversationId]);
 
   const appendStream = useCallback(
     (kind: "assistant" | "thinking", delta: string) => {
@@ -368,6 +392,7 @@ export function App({
           finishStream();
           setBusy(false);
           runId.current = null;
+          void refreshTodo();
           break;
         case "error":
           pushRow(
@@ -377,6 +402,7 @@ export function App({
             }),
           );
           setBusy(false);
+          void refreshTodo();
           break;
         case "status":
           setStatus(oneLine(data.message ?? data.status ?? "", 120));
@@ -394,7 +420,7 @@ export function App({
       }
       if (event.conversation_id) setConversationId(event.conversation_id);
     },
-    [appendStream, finishStream, nextRowId, openApproval, pushRow, tr],
+    [appendStream, finishStream, nextRowId, openApproval, pushRow, refreshTodo, tr],
   );
 
   // Full-screen alternate buffer: Ink keeps drawing as usual, but into the
@@ -443,6 +469,10 @@ export function App({
     setPinnedToBottom(true);
     setScrollOffset(0);
   }, [conversationId]);
+
+  useEffect(() => {
+    void refreshTodo();
+  }, [refreshTodo]);
 
   // Slash completion is server-ranked; path completion covers shell mode and
   // any token that looks like a filesystem path.
@@ -1055,6 +1085,7 @@ export function App({
     : { rows: [] as AgentRollup[], offset: 0 };
 
   const lastPrompt = lastUserPrompt(rows);
+  const todo = useMemo(() => todoLines(todoTask, 5), [todoTask]);
   const reserved =
     8 +
     (completions.length ? Math.min(8, completions.length) : 0) +
@@ -1064,6 +1095,7 @@ export function App({
     (skillsHub ? 12 : 0) +
     (pluginsHub ? 12 : 0) +
     (agentsHub ? 12 : 0) +
+    (todo.length ? todo.length + 1 : 0) +
     (busy && lastPrompt ? 1 : 0);
   const viewHeight = Math.max(3, size.rows - reserved);
   const { flatLines, totalLines } = useMemo(() => {
@@ -1900,6 +1932,19 @@ export function App({
         </Box>
       ) : null}
 
+      {todo.length ? (
+        <Box flexDirection="column">
+          <Text color={palette.muted}>{oneLine(todoSummary(todoTask), width)}</Text>
+          {todo.map((item) => (
+            <Text
+              key={item.index}
+              color={item.mark === "▸" ? palette.primary : palette.muted}
+            >
+              {item.mark} {oneLine(item.text, Math.max(8, width - 4))}
+            </Text>
+          ))}
+        </Box>
+      ) : null}
       <Text color={palette.muted}>{"─".repeat(Math.max(0, width))}</Text>
       {busy && lastPrompt && width > 8 ? (
         <Text color={palette.muted}>
