@@ -60,7 +60,9 @@ classify - correction, context or new task - and handle before finishing), so
 `/steer` is only an explicit alias. `/stop`, `/approve` and
 `/deny` also act inline. `/bg` and `/btw` are dispatched inline rather than
 queued; their backend primitives remain unavailable exactly as the command
-catalog reports.
+catalog reports. `/update` and `/update apply` open a confirmation card before
+installing; the read-only verbs `check`, `status`, `history` and `channel`, plus
+`rollback` (which has its own literal `yes` confirmation), run immediately.
 
 Shell mode: `!<command>` runs in the terminal without starting a model turn;
 `{!<command>}` interpolates the bounded output into the prompt. Output is
@@ -111,7 +113,7 @@ restart.
 | R18 Esc / double Ctrl+C | Done | Esc Esc keeps the draft in history; double Ctrl+C exits |
 | R19 hotkeys | Done | Ctrl+O/T/X/G/L/Y; Esc closes panels |
 | R20 draft stash | Done | Ctrl+S parks/opens; Enter restores, `d` deletes |
-| R21 approval panel | Done | double border, arrows/digits/Enter; opens with deny highlighted so a stray Enter denies; Esc/Ctrl+C resolves a deny |
+| R21 approval panel | Done | rounded card, pointer on the highlighted row, arrows/digits/Enter; opens with deny highlighted so a stray Enter denies; Esc/Ctrl+C resolves a deny |
 | R22 tell-instead | Done | instruction steers the held turn before the deny |
 | R23 exact action | Done | the full command/body is shown, never just a tool name; the fallback prefers the full `command` field over the truncated `command_preview` — for new approvals only the preview is stored (the full command is unredacted and deliberately never persisted), so the panel shows the preview there |
 | R24 countdown | Done | ticks from the approval's durable deadline |
@@ -143,7 +145,9 @@ leo/tui/history.py                durable input history
 leo/tui/statusbar.py              width-tiered bar, context bar, busy ticker
 leo/tui/render.py                 banner, boxes, thinking, tool rows, footer
 leo/tui/completion.py             popup, filtering, ghost, palette
+leo/tui/cards.py                  rounded choice-card layout shared by panels
 leo/tui/approval.py               approval panel state machine
+leo/tui/update_panel.py           /update confirmation card
 leo/tui/pickers.py                select panels, model picker, queue, drafts
 leo/tui/sessions.py               recent conversations and /resume arming
 leo/tui/shell.py                  shell mode and interpolation

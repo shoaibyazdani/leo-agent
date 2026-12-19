@@ -408,6 +408,88 @@ async def test_untouched_approval_denies_and_esc_denies(tmp_path) -> None:
 
 
 @pytest.mark.asyncio
+async def test_update_opens_a_confirmation_and_esc_cancels(tmp_path) -> None:
+    app = _FakeApp(_settings(tmp_path))
+    tui, terminal, driver = _tui(tmp_path, app)
+    task = asyncio.create_task(tui.run())
+    await _until(lambda: tui._keys is not None)
+    driver.send(*_text("/update"), Key(name="enter"))
+    await _until(lambda: tui._panel is not None)
+    output = terminal.output()
+    assert "Update LEO" in output
+    assert "Update Now" in output and "Cancel" in output
+    driver.send(Key(name="esc"))
+    await _until(lambda: tui._panel is None)
+    assert "update cancelled" in terminal.output()
+    await _run(tui, driver, task)
+
+
+@pytest.mark.asyncio
+async def test_update_confirmation_runs_the_command_only_on_apply(tmp_path, monkeypatch) -> None:
+    app = _FakeApp(_settings(tmp_path))
+    tui, terminal, driver = _tui(tmp_path, app)
+    calls: list[tuple[str, list[str]]] = []
+
+    async def fake_run(name: str, args: list[str]) -> None:
+        calls.append((name, list(args)))
+
+    monkeypatch.setattr(tui, "_run_command_captured", fake_run)
+    task = asyncio.create_task(tui.run())
+    await _until(lambda: tui._keys is not None)
+    driver.send(*_text("/update apply"), Key(name="enter"))
+    await _until(lambda: tui._panel is not None)
+    driver.send(Key(name="enter"))  # the default choice is Update Now
+    await _until(lambda: calls == [("update", ["apply"])])
+    await _run(tui, driver, task)
+
+
+@pytest.mark.asyncio
+async def test_update_check_is_not_gated_by_the_confirmation(tmp_path, monkeypatch) -> None:
+    app = _FakeApp(_settings(tmp_path))
+    tui, terminal, driver = _tui(tmp_path, app)
+    calls: list[tuple[str, list[str]]] = []
+
+    async def fake_run(name: str, args: list[str]) -> None:
+        calls.append((name, list(args)))
+
+    monkeypatch.setattr(tui, "_run_command_captured", fake_run)
+    task = asyncio.create_task(tui.run())
+    await _until(lambda: tui._keys is not None)
+    driver.send(*_text("/update check"), Key(name="enter"))
+    await _until(lambda: calls == [("update", ["check"])])
+    assert tui._panel is None
+    await _run(tui, driver, task)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "command",
+    ["/update check yes", "/update status apply", "/update channel apply"],
+)
+async def test_update_confirmation_catches_an_apply_token_after_a_read_only_verb(
+    tmp_path, monkeypatch, command
+) -> None:
+    # The backend parser scans every token, so a read-only verb first does not
+    # make the invocation read-only. The gate must reach the same verdict.
+    app = _FakeApp(_settings(tmp_path))
+    tui, terminal, driver = _tui(tmp_path, app)
+    calls: list[tuple[str, list[str]]] = []
+
+    async def fake_run(name: str, args: list[str]) -> None:
+        calls.append((name, list(args)))
+
+    monkeypatch.setattr(tui, "_run_command_captured", fake_run)
+    task = asyncio.create_task(tui.run())
+    await _until(lambda: tui._keys is not None)
+    driver.send(*_text(command), Key(name="enter"))
+    await _until(lambda: tui._panel is not None)
+    assert calls == []
+    driver.send(Key(name="esc"))
+    await _until(lambda: tui._panel is None)
+    await _run(tui, driver, task)
+
+
+@pytest.mark.asyncio
 async def test_esc_timer_resets_when_the_operator_types(tmp_path) -> None:
     app = _FakeApp(_settings(tmp_path))
     tui, terminal, driver = _tui(tmp_path, app)

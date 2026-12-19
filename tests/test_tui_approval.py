@@ -340,19 +340,19 @@ def test_render_box_title_marker_tell_row_and_hint() -> None:
     rows = panel.render(60, THEME)
     text = "\n".join(row.plain for row in rows)
 
-    assert rows[0].plain.startswith("╔") and rows[0].plain.endswith("╗")
-    assert rows[-1].plain.startswith("╚") and rows[-1].plain.endswith("╝")
-    assert all(row.plain.startswith("║") and row.plain.endswith("║") for row in rows[1:-1])
+    assert rows[0].plain.startswith("╭") and rows[0].plain.endswith("╮")
+    assert rows[-1].plain.startswith("╰") and rows[-1].plain.endswith("╯")
+    assert all(row.plain.startswith("│") and row.plain.endswith("│") for row in rows[1:-1])
     assert "Approval needed" in text
-    assert "▸ 1) Allow" in text
-    assert "2) Deny" in text
+    assert "❯ [1] Allow" in text
+    assert "[2] Deny" in text
     assert t("approval.tell_label") in text
     assert t("approval.hint") in text
     assert "echo hello" in text
 
-    # The title is painted with the warn token, not a literal colour.
-    warn = THEME.style("warn")
-    assert any(span.style == warn for span in rows[1].spans)
+    # The title is painted with the approval-title token, not a literal colour.
+    title = THEME.style("approvalTitle", bold=True)
+    assert any(span.style == title for span in rows[1].spans)
 
 
 def test_render_box_rows_never_exceed_width() -> None:
@@ -409,7 +409,7 @@ def test_render_tell_mode_prompt_text_cursor_and_steer_hint() -> None:
     assert has_cursor_span(panel)
     assert "steering" in text
     # The choice rows are replaced by the focused freetext row.
-    assert "▸ 1)" not in text
+    assert "❯ [1]" not in text
     for width in (20, 40, 70):
         assert all(row.cell_len <= width for row in panel.render(width, THEME))
 

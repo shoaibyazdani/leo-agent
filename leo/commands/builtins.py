@@ -1195,7 +1195,7 @@ class _UpdateArgs:
     unknown: tuple[str, ...] = ()
 
 
-def _update_action(ctx: CommandContext) -> _UpdateArgs:
+def parse_update_args(argv: Iterable[str]) -> _UpdateArgs:
     """Parse the subcommand surface without inventing flags.
 
     ``yes`` keeps its historical meaning (apply) unless ``rollback`` was named,
@@ -1204,6 +1204,10 @@ def _update_action(ctx: CommandContext) -> _UpdateArgs:
     ``channel``); anything that fits no documented slot is reported, not
     guessed. Channel tokens keep their original case because git refs are
     case-sensitive.
+
+    This is pure so every surface that wants to know what /update would do -
+    the dispatcher and the TUI's confirmation gate - reads the same answer
+    instead of guessing from the first token.
     """
     action = "apply"
     no_snapshot = False
@@ -1215,7 +1219,7 @@ def _update_action(ctx: CommandContext) -> _UpdateArgs:
     switch_main = False
     channel: str | None = None
     unknown: list[str] = []
-    for raw in (str(arg) for arg in ctx.argv):
+    for raw in (str(arg) for arg in argv):
         token = raw.lower()
         if token in ("apply", "install"):
             action = "apply"
@@ -1260,6 +1264,11 @@ def _update_action(ctx: CommandContext) -> _UpdateArgs:
         offline=offline, stash=stash, switch_main=switch_main,
         channel=channel, unknown=tuple(unknown),
     )
+
+
+def _update_action(ctx: CommandContext) -> _UpdateArgs:
+    """Parse /update arguments from the command context."""
+    return parse_update_args(ctx.argv)
 
 
 def _update_check_report(

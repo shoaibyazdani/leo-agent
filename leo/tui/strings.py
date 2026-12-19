@@ -136,6 +136,7 @@ STRINGS: dict[str, str] = {
     "approval.tell_prompt": "Tell LEO what to do instead ›",
     "approval.tell_empty": "Type an instruction, or press Esc to cancel.",
     "approval.deny_reason_prompt": "Reason (optional, Enter to deny) ›",
+    "approval.deny_reason_hint": "Enter denies · Esc returns to the choices",
     "approval.decided": "{choice} {approval_id}",
     "approval.denied": "denied {approval_id}",
     "approval.failed": "could not decide {approval_id}: {error}",
@@ -147,6 +148,19 @@ STRINGS: dict[str, str] = {
     "approval.how_choice": "/approve {id} <choice>   or   /deny {id}",
     "approval.card_unavailable": "{id}  {action}  risk={risk}  (card body unavailable)",
     "approval.row": "{id}  {action}  risk={risk}  requested_by={requested_by}",
+    # -- update confirmation --------------------------------------------
+    "update.title": "Update LEO",
+    "update.body": (
+        "This will check the release channel, install the update and restart LEO."
+    ),
+    "update.body_detail": (
+        "The conversation is kept; the session returns when the new version "
+        "is verified."
+    ),
+    "update.choice.apply": "Update Now -- install and restart",
+    "update.choice.cancel": "Cancel -- keep this session",
+    "update.hint": "Type 1/2, or use ↑/↓ then Enter. Esc cancels.",
+    "update.cancelled": "update cancelled -- nothing changed",
     # -- steer / stop ----------------------------------------------------
     "steer.sent": "↪ steering the running turn",
     "steer.empty": "usage: /steer <correction>",

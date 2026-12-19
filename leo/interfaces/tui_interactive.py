@@ -51,6 +51,7 @@ from ..tui import shell as shell_mod
 from ..tui import statusbar as statusbar_mod
 from ..tui import strings as strings_mod
 from ..tui import theme as theme_mod
+from ..tui import update_panel as update_panel_mod
 from ..tui import voice as voice_mod
 from ..tui.composer import Composer
 from ..tui.history import HistoryStore, history_path
@@ -1200,7 +1201,28 @@ class InteractiveTUI(ChatTUI):
         if name in {"help", "h"}:
             self._commit(Text.from_markup(t("help.body")))
             return
+        if name == "update" and self._update_needs_confirmation(args):
+            # A bare /update applies, so the interactive surface asks first.
+            # Read-only verbs (check/status/history/channel) run immediately.
+            self._panel = _UpdatePanel(update_panel_mod.UpdatePanel(), args)
+            return
         await self._run_command_captured(name, args)
+
+    @staticmethod
+    def _update_needs_confirmation(args: list[str]) -> bool:
+        """True when this /update would install rather than only report.
+
+        The backend parser scans every token (``/update check yes`` becomes an
+        apply), so the gate asks that same parser instead of looking at
+        ``args[0]`` - otherwise a read-only verb followed by an apply token
+        would install without the card.
+        """
+        from ..commands.builtins import parse_update_args
+
+        parsed = parse_update_args(args)
+        return parsed.action not in {
+            "check", "status", "history", "channel", "rollback",
+        }
 
     def _toggle_thinking(self) -> None:
         """Collapse or expand the live thinking section (R14).
@@ -1557,6 +1579,18 @@ class InteractiveTUI(ChatTUI):
                 # Enter writes the removed message back into the queue.
                 self._panel.panel.messages = list(self._queued)
             self._commit(Text(t("panel.queue.delete_hint"), style=self.theme.style("muted")))
+        elif isinstance(action, tuple) and action[0] == "update":
+            pending = self._panel
+            self._panel = None
+            if (
+                isinstance(pending, _UpdatePanel)
+                and action[1] == update_panel_mod.APPLY
+            ):
+                await self._run_command_captured("update", pending.args)
+            else:
+                self._commit(Text(
+                    t("update.cancelled"), style=self.theme.style("muted")
+                ))
         elif isinstance(action, tuple) and action[0] == "stay":
             self._panel = None
 
@@ -1965,6 +1999,33 @@ class _DraftPanel(_PanelBase):
 
     def render(self, width: int, height: int, theme: theme_mod.Theme) -> list[Text]:
         return self.panel.render(width, theme)
+
+
+class _UpdatePanel(_PanelBase):
+    """Modal confirmation for /update; the REPL runs the command on apply."""
+
+    def __init__(self, panel: Any, args: list[str]) -> None:
+        super().__init__(panel)
+        self.args = list(args)
+
+    async def handle(self, key: Key) -> Any:
+        if key.kind == "text" and not key.ctrl:
+            action = self.panel.select_number(key.text)
+            return ("update", action) if action else None
+        if key.name == "up":
+            self.panel.move(-1)
+            return None
+        if key.name == "down":
+            self.panel.move(1)
+            return None
+        if key.name == "enter":
+            return ("update", self.panel.submit())
+        if key.name in {"esc", "q"}:
+            return ("update", update_panel_mod.CANCEL)
+        return None
+
+    def render(self, width: int, height: int, theme: theme_mod.Theme) -> list[Text]:
+        return self.panel.render(width, theme, height=height)
 
 
 # --------------------------------------------------------------------------- #
