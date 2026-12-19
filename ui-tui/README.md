@@ -9,6 +9,7 @@ npm install
 npm run build      # dist/index.mjs
 npm start          # needs a running `leo serve`
 npm run dev        # rebuild on change
+npm test           # node --test on the pure theme bridge
 npm run typecheck
 ```
 

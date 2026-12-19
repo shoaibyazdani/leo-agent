@@ -176,7 +176,8 @@ def test_command_approval_in_chat_and_dashboard() -> None:
             return route.fulfill(json={"conversations": [{"id": "current", "title": "Active"}]})
         if path == "/conversations/current":
             return route.fulfill(json={"messages": [
-                {"role": "tool", "content": json.dumps({"approval_required": "one"})}
+                {"role": "tool", "content": json.dumps({"approval_required": "one"})},
+                {"role": "tool", "content": json.dumps({"success": False})},
             ]})
         return route.fulfill(json={})
 
@@ -186,7 +187,10 @@ def test_command_approval_in_chat_and_dashboard() -> None:
         page.add_init_script("localStorage.setItem('leo_chat_conversation', 'current')")
         page.route("**/*", respond)
         page.goto("http://localhost/")
-        page.locator(".chat-tool").wait_for()
+        summary = page.locator(".chat-tool-group > summary")
+        summary.wait_for()
+        assert "2 calls · 1 blocked · 1 failed" in summary.inner_text()
+        assert not page.locator(".chat-tool").first.is_visible()
         for key, owner in [("one", "current"), ("two", "current"), ("other", "elsewhere")]:
             rows.append({"id": key, "action": "shell.run", "metadata": json.dumps({
                 "origin_conversation_id": "" if key == "one" else owner, "task_id": "different",

@@ -17,6 +17,16 @@ import { Box, Text, useApp, useInput, useStdout } from "ink";
 
 import { TuiClient } from "./client";
 import {
+  allIncluded,
+  canConfirmSelection,
+  isPendingJob,
+  jobNumbers as batchNumbers,
+  needsJobSelection,
+  pendingJobNumbers,
+  toggleIncluded,
+} from "./approval";
+import { paletteFrom, type Palette } from "./theme";
+import {
   formatElapsed,
   oneLine,
   tailRows,
@@ -50,12 +60,14 @@ interface PendingApproval {
   kind?: string;
   selected: number;
   note?: string;
+  stage?: "choice" | "jobs";
+  batchNumbers?: number[];
+  included?: number[];
+  jobCursor?: number;
 }
 
 const FACES = ["◐", "◓", "◑", "◒"];
 const VERBS = ["thinking", "composing", "working", "checking"];
-const ACCENT = "cyan";
-const MUTED = "gray";
 
 function rowPrefix(kind: RowKind): string {
   switch (kind) {
@@ -72,16 +84,16 @@ function rowPrefix(kind: RowKind): string {
   }
 }
 
-function rowColor(kind: RowKind): string | undefined {
+function rowColor(kind: RowKind, palette: Palette): string | undefined {
   switch (kind) {
     case "user":
-      return ACCENT;
+      return palette.userEcho;
     case "thinking":
-      return MUTED;
+      return palette.thinking;
     case "tool":
-      return "yellow";
+      return palette.tool;
     case "system":
-      return "red";
+      return palette.error;
     default:
       return undefined;
   }
@@ -218,6 +230,10 @@ export function App({
                 action: row?.action,
                 kind: row?.kind,
                 selected: 0,
+                stage: "choice",
+                batchNumbers: batchNumbers(card?.jobs),
+                included: [],
+                jobCursor: 0,
               }
             : current,
         );
@@ -492,21 +508,16 @@ export function App({
       decision: { approved?: boolean; choice?: string },
       card?: CardView,
       action?: string,
+      include?: number[],
     ) => {
       if (!pending) return;
       const params: Record<string, unknown> = {
         approval_id: pending.approvalId,
       };
       if (card?.proposal_digest && decision.choice) {
-        if ((card.jobs?.length || 0) > 1 && !/deny/i.test(decision.choice)) {
-          setPending({
-            ...pending,
-            note: "batched card: resolve from the dashboard for per-job include",
-          });
-          return;
-        }
         params.choice = decision.choice;
         params.confirm_proposal_digest = card.proposal_digest;
+        if (include !== undefined) params.include = include;
       } else {
         params.approved = Boolean(decision.approved);
         params.confirm_action = action;
@@ -522,13 +533,77 @@ export function App({
   );
 
   const handleApprovalKey = useCallback(
-    (chunk: string, key: { escape?: boolean; return?: boolean }) => {
+    (
+      chunk: string,
+      key: {
+        escape?: boolean;
+        return?: boolean;
+        upArrow?: boolean;
+        downArrow?: boolean;
+      },
+    ) => {
       if (!pending) return;
       const card = pending.card;
       if (key.escape) {
-        setPending(null);
+        if (pending.stage === "jobs") {
+          setPending({ ...pending, stage: "choice", note: undefined });
+        } else {
+          setPending(null);
+        }
         return;
       }
+
+      if (pending.stage === "jobs") {
+        const numbers = pending.batchNumbers || [];
+        const cursor = pending.jobCursor || 0;
+        if (key.upArrow) {
+          setPending({ ...pending, jobCursor: Math.max(0, cursor - 1) });
+          return;
+        }
+        if (key.downArrow) {
+          setPending({
+            ...pending,
+            jobCursor: Math.min(numbers.length - 1, cursor + 1),
+          });
+          return;
+        }
+        if (chunk === " ") {
+          const value = numbers[cursor];
+          const job = card?.jobs?.[cursor];
+          if (value !== undefined && job && isPendingJob(job)) {
+            setPending({
+              ...pending,
+              included: toggleIncluded(pending.included || [], value),
+              note: undefined,
+            });
+          }
+          return;
+        }
+        if (chunk.toLowerCase() === "a") {
+          setPending({
+            ...pending,
+            included: allIncluded(pendingJobNumbers(card?.jobs), true),
+          });
+          return;
+        }
+        if (chunk.toLowerCase() === "n") {
+          setPending({ ...pending, included: allIncluded(numbers, false) });
+          return;
+        }
+        if (key.return) {
+          const included = pending.included || [];
+          if (!canConfirmSelection(included)) {
+            setPending({ ...pending, note: "select at least one job" });
+            return;
+          }
+          const choice = card?.choices[pending.selected]?.value;
+          if (choice) {
+            void resolveApproval({ choice }, card, pending.action, included);
+          }
+        }
+        return;
+      }
+
       const digit = Number.parseInt(chunk, 10);
       if (card && Number.isInteger(digit) && digit >= 1 && digit <= card.choices.length) {
         setPending({ ...pending, selected: digit - 1, note: undefined });
@@ -536,11 +611,18 @@ export function App({
       }
       if (card?.proposal_digest) {
         if (key.return && card.choices[pending.selected]) {
-          void resolveApproval(
-            { choice: card.choices[pending.selected].value },
-            card,
-            pending.action,
-          );
+          const choice = card.choices[pending.selected].value;
+          if (needsJobSelection(card.jobs, choice)) {
+            setPending({
+              ...pending,
+              stage: "jobs",
+              batchNumbers: batchNumbers(card.jobs),
+              included: pendingJobNumbers(card.jobs),
+              jobCursor: 0,
+            });
+            return;
+          }
+          void resolveApproval({ choice }, card, pending.action);
         }
         return;
       }
@@ -636,6 +718,10 @@ export function App({
     }
   });
 
+  const palette = useMemo(
+    () => paletteFrom(bootstrap.theme?.styles, bootstrap.theme?.dark),
+    [bootstrap.theme],
+  );
   const width = size.columns;
   const elapsed = busy && startedAt ? formatElapsed(now - startedAt) : "";
   const face = FACES[Math.floor(now / 120) % FACES.length];
@@ -664,18 +750,18 @@ export function App({
   return (
     <Box flexDirection="column" height={size.rows} width={size.columns}>
       <Box justifyContent="space-between">
-        <Text color={ACCENT} bold>
+        <Text color={palette.primary} bold>
           LEO
         </Text>
-        <Text color={MUTED}>
+        <Text color={palette.muted}>
           {bootstrap.principal} · {bootstrap.cwd}
         </Text>
       </Box>
-      <Text color={MUTED}>{"─".repeat(Math.max(0, width))}</Text>
+      <Text color={palette.muted}>{"─".repeat(Math.max(0, width))}</Text>
 
       <Box flexDirection="column" flexGrow={1} overflow="hidden">
         {visibleRows.map((row) => (
-          <Text key={row.id} color={rowColor(row.kind)} wrap="wrap">
+          <Text key={row.id} color={rowColor(row.kind, palette)} wrap="wrap">
             {rowPrefix(row.kind)}
             {row.text}
           </Text>
@@ -685,21 +771,51 @@ export function App({
       {pending ? (
         <Box
           borderStyle="double"
-          borderColor="yellow"
+          borderColor={palette.warn}
           flexDirection="column"
           paddingX={1}
         >
-          <Text color="yellow" bold>
+          <Text color={palette.warn} bold>
             approval · {pending.card?.title || pending.approvalId}
           </Text>
           {pending.card?.body ? (
             <Text wrap="wrap">{oneLine(pending.card.body, 1000)}</Text>
           ) : null}
-          {pending.card?.choices?.length ? (
+          {pending.stage === "jobs" ? (
+            <>
+              <Text color={palette.muted}>
+                jobs to keep · space toggle · a pending · n none · enter approve · esc back
+              </Text>
+              {(pending.batchNumbers || []).map((number, position) => {
+                const job = pending.card?.jobs?.[position] || {};
+                const checked = (pending.included || []).includes(number);
+                const pendingJob = isPendingJob(job);
+                const cursor = position === (pending.jobCursor || 0);
+                const status = String(job.status ?? "");
+                return (
+                  <Text
+                    key={`${number}-${position}`}
+                    inverse={cursor}
+                    color={cursor ? (pendingJob ? palette.primary : palette.muted) : undefined}
+                    dimColor={!pendingJob}
+                  >
+                    [{checked ? "x" : " "}] {number}.{" "}
+                    {oneLine(job.name || "job", 60)}
+                    {status ? ` (${oneLine(status, 20)})` : ""}
+                    {pendingJob ? "" : " · fixed"}
+                  </Text>
+                );
+              })}
+              <Text color={palette.muted}>
+                selected {(pending.included || []).length} /{" "}
+                {(pending.batchNumbers || []).length}
+              </Text>
+            </>
+          ) : pending.card?.choices?.length ? (
             pending.card.choices.map((choice, index) => (
               <Text
                 key={choice.value}
-                color={index === pending.selected ? ACCENT : undefined}
+                color={index === pending.selected ? palette.primary : undefined}
                 inverse={index === pending.selected}
               >
                 {index + 1}. {choice.label || choice.value}
@@ -710,12 +826,12 @@ export function App({
               [y] approve  [n] deny  [esc] later
             </Text>
           )}
-          {pending.card?.proposal_digest ? (
-            <Text color={MUTED}>
+          {pending.card?.proposal_digest && pending.stage !== "jobs" ? (
+            <Text color={palette.muted}>
               number selects · enter confirms · esc defers
             </Text>
           ) : null}
-          {pending.note ? <Text color="red">{pending.note}</Text> : null}
+          {pending.note ? <Text color={palette.error}>{pending.note}</Text> : null}
         </Box>
       ) : null}
 
@@ -724,30 +840,33 @@ export function App({
           {completions.slice(0, 8).map((item, index) => (
             <Text
               key={`${item.name}-${index}`}
-              color={index === completionIndex ? ACCENT : undefined}
+              color={index === completionIndex ? palette.primary : undefined}
               inverse={index === completionIndex}
             >
               {completionMode === "slash" ? `/${item.name}` : item.name}{" "}
-              <Text color={MUTED}>{oneLine(item.description, 80)}</Text>
+              <Text color={palette.muted}>{oneLine(item.description, 80)}</Text>
             </Text>
           ))}
         </Box>
       ) : null}
 
-      <Text color={MUTED}>{"─".repeat(Math.max(0, width))}</Text>
+      <Text color={palette.muted}>{"─".repeat(Math.max(0, width))}</Text>
       <Box>
-        <Text color={ACCENT}>{busy ? "… " : "› "}</Text>
+        <Text color={palette.primary}>{busy ? "… " : "› "}</Text>
         <Text wrap="wrap">
           {input}
-          <Text color={ACCENT}>▌</Text>
+          <Text color={palette.accent}>▌</Text>
         </Text>
         {!input ? (
-          <Text color={MUTED}> ask LEO · / for commands · ! for shell</Text>
+          <Text color={palette.muted}> ask LEO · / for commands · ! for shell</Text>
         ) : null}
       </Box>
       <Text>
         {statusSegments.map((segment, index) => (
-          <Text key={`${segment}-${index}`} color={index === 0 ? ACCENT : MUTED}>
+          <Text
+            key={`${segment}-${index}`}
+            color={index === 0 ? palette.primary : palette.muted}
+          >
             {index > 0 ? " │ " : ""}
             {segment}
           </Text>

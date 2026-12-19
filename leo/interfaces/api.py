@@ -23,6 +23,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Streamin
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, StrictInt, field_validator
 
+from leo import __version__
 from .. import db
 from ..contracts import (
     GoalScope,
@@ -228,7 +229,7 @@ async def lifespan(fastapi_app: FastAPI):
     await _app.shutdown()
 
 
-api = FastAPI(title="LEO API", version="0.1.0", lifespan=lifespan)
+api = FastAPI(title="LEO API", version=__version__, lifespan=lifespan)
 
 # Browser dashboards are served from a configured dev origin; allow only those
 # explicit origins and the headers the API actually needs.

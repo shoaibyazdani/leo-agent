@@ -20,6 +20,7 @@ sys.path.insert(0, str(SCRIPTS))
 import qa_backend  # noqa: E402
 import qa_common  # noqa: E402
 import qa_installed  # noqa: E402
+import qa_upgrade  # noqa: E402
 
 
 # --------------------------------------------------------------------------- #
@@ -191,6 +192,37 @@ def test_windows_quit_waits_until_the_main_window_accepts_close(monkeypatch, tmp
     assert len(commands) == 2
     assert all("Get-Process -Id 501" in cmd and ".CloseMainWindow()" in cmd for cmd in commands)
     assert 0 < app.proc.wait.call_args.kwargs["timeout"] < 2
+
+
+# --------------------------------------------------------------------------- #
+# qa_upgrade
+# --------------------------------------------------------------------------- #
+def test_upgrade_marker_assertion_fails_when_the_conversation_is_missing(tmp_path: Path) -> None:
+    db = tmp_path / "leo.db"
+    connection = sqlite3.connect(db)
+    try:
+        connection.execute("CREATE TABLE conversations (id TEXT PRIMARY KEY)")
+        connection.commit()
+    finally:
+        connection.close()
+
+    # Checks.run only fails on an exception, so the marker check must raise.
+    with pytest.raises(AssertionError, match=qa_upgrade.MARKER_ID):
+        qa_upgrade.assert_marker(db, "upgrade")
+
+    connection = sqlite3.connect(db)
+    try:
+        connection.execute("INSERT INTO conversations(id) VALUES(?)", (qa_upgrade.MARKER_ID,))
+        connection.commit()
+    finally:
+        connection.close()
+    assert qa_upgrade.MARKER_ID in qa_upgrade.assert_marker(db, "upgrade")
+
+
+def test_upgrade_require_records_a_missing_launch_value_instead_of_keyerror() -> None:
+    with pytest.raises(AssertionError, match="unavailable because the launch failed"):
+        qa_upgrade.require({}, "db", "upgraded")
+    assert qa_upgrade.require({"db": "/tmp/leo.db"}, "db", "upgraded") == "/tmp/leo.db"
 
 
 # --------------------------------------------------------------------------- #

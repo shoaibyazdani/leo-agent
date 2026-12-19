@@ -33,13 +33,54 @@
     return a;
   }
 
+  function imageButton(src, alt) {
+    const trigger = document.createElement('button');
+    trigger.type = 'button';
+    trigger.className = 'chat-image-open';
+    trigger.setAttribute('aria-label', 'Open image: ' + alt);
+    const image = document.createElement('img');
+    image.src = src;
+    image.alt = alt;
+    trigger.append(image);
+    trigger.addEventListener('click', () => {
+      const dialog = document.createElement('dialog');
+      dialog.className = 'chat-image-dialog';
+      dialog.setAttribute('aria-label', alt);
+      const header = document.createElement('header');
+      const title = document.createElement('span');
+      title.textContent = alt;
+      const zoom = document.createElement('button');
+      zoom.type = 'button';
+      zoom.textContent = 'Actual size';
+      zoom.setAttribute('aria-pressed', 'false');
+      zoom.onclick = () => {
+        const actual = dialog.classList.toggle('actual-size');
+        zoom.textContent = actual ? 'Fit to window' : 'Actual size';
+        zoom.setAttribute('aria-pressed', String(actual));
+      };
+      const close = document.createElement('button');
+      close.type = 'button';
+      close.textContent = 'Close';
+      close.onclick = () => dialog.close();
+      header.append(title, zoom, close);
+      const stage = document.createElement('div');
+      stage.append(image.cloneNode());
+      dialog.append(header, stage);
+      dialog.addEventListener('close', () => { dialog.remove(); trigger.focus(); }, { once: true });
+      document.body.append(dialog);
+      dialog.showModal();
+      close.focus();
+    });
+    return trigger;
+  }
+
   function inlineNodes(text, target) {
     let rest = String(text ?? '');
     while (rest) {
       // code span
       let m = CODE_SPAN.exec(rest);
       if (m) {
-        if (m.index > 0) inlineFormatted(rest.slice(0, m.index), target);
+        if (m.index > 0) inlineNodes(rest.slice(0, m.index), target);
         const code = document.createElement('code');
         code.className = 'inline';
         code.textContent = m[2];
@@ -50,6 +91,13 @@
       // markdown link
       m = LINK.exec(rest);
       if (m) {
+        const photo = m.index > 0 && rest[m.index - 1] === '!' && /^\/(attachments|artifacts)\/[A-Za-z0-9_-]+\/content$/.test(m[2]);
+        if (photo) {
+          inlineFormatted(rest.slice(0, m.index - 1), target);
+          target.append(imageButton(m[2], m[1] || 'Image from LEO'));
+          rest = rest.slice(m.index + m[0].length);
+          continue;
+        }
         if (m.index > 0) inlineFormatted(rest.slice(0, m.index), target);
         const href = safeHref(m[2]);
         if (href) target.appendChild(makeLink(href, m[1] || m[2]));
@@ -283,5 +331,5 @@
     host.appendChild(md);
   }
 
-  window.LEOMarkdown = { renderInto };
+  window.LEOMarkdown = { renderInto, imageButton };
 })();

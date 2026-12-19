@@ -21,8 +21,9 @@ TUI_MODULES = [
     pathlib.Path("leo/interfaces/tui.py"),
     pathlib.Path("leo/interfaces/tui_interactive.py"),
 ]
-#: theme.py is the one module allowed to contain colour values.
-COLOUR_ALLOWED = {"theme.py"}
+#: theme.py and its seed-derivation engine are the theme layer; every other
+#: module asks for a token by name.
+COLOUR_ALLOWED = {"theme.py", "theme_seeds.py"}
 
 
 def _literal_keys(path: pathlib.Path) -> set[str]:

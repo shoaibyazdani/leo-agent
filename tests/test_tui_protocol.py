@@ -109,6 +109,19 @@ async def test_connect_returns_protocol_snapshot(client: httpx.AsyncClient) -> N
     assert body["principal"] == "local"
     assert isinstance(body["commands"], list)
     assert body["approvals"] == {"approvals": [], "cards": []}
+    assert body["theme"]["name"] == "leo"
+    assert body["theme"]["styles"]["primary"]
+
+
+async def test_connect_exposes_seed_derived_theme(
+    client: httpx.AsyncClient, offline_app: LeoApp
+) -> None:
+    offline_app.settings.display.seed_primary = "#ff0000"
+    offline_app.settings.display.seed_background = "#000000"
+    body = (await client.post("/tui/connect")).json()
+    assert body["theme"]["name"] == "seed"
+    assert body["theme"]["dark"] is True
+    assert body["theme"]["styles"]["primary"].startswith("#")
 
 
 async def test_rpc_discovery_ops(client: httpx.AsyncClient) -> None:
