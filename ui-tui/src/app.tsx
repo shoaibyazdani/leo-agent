@@ -28,7 +28,7 @@ import {
 import { paletteFrom, type Palette } from "./theme";
 import { makeTranslator } from "./i18n";
 import { checkpointLine, pickCheckpoint } from "./checkpoints";
-import { moveSelection, pickAt, windowAround } from "./picker";
+import { moveSelection, pickAt, windowAround, clampIndex } from "./picker";
 import {
   DEFAULT_TRAILS,
   buildTrails,
@@ -481,11 +481,18 @@ export function App({
         "session.list",
         { limit: 20 },
       );
-      setSessions(listed.sessions || []);
+      const refreshed = listed.sessions || [];
+      setSessions(refreshed);
+      // The user may have moved while the request was in flight; never leave
+      // an index pointing past a now-shorter list.
+      setSessionPicker((current) =>
+        current ? { index: clampIndex(current.index, refreshed.length) } : current,
+      );
     } catch (error) {
+      setStatus(tr("ink.picker.sessions.stale"));
       pushRow("system", String(error));
     }
-  }, [client, pushRow]);
+  }, [client, pushRow, tr]);
 
   const submit = useCallback(async () => {
     const text = input.trim();
@@ -795,8 +802,23 @@ export function App({
       handleApprovalKey(chunk, key);
       return;
     }
+    if (key.ctrl && chunk.toLowerCase() === "c") {
+      if (busy) {
+        void cancel();
+        lastCtrlC.current = Date.now();
+        return;
+      }
+      if (Date.now() - lastCtrlC.current < 2000) {
+        exit();
+        return;
+      }
+      lastCtrlC.current = Date.now();
+      setStatus(tr("ink.status.press_again"));
+      return;
+    }
     if (key.ctrl && chunk.toLowerCase() === "x") {
       if (sessionPicker) setSessionPicker(null);
+      else if (busy) setStatus(tr("ink.picker.busy"));
       else void openSessionPicker();
       return;
     }
@@ -835,7 +857,7 @@ export function App({
         return;
       }
       if (chunk === "d") {
-        pushRow("system", tr("ink.picker.sessions.delete"));
+        setStatus(tr("ink.picker.sessions.delete"));
         return;
       }
       return;
@@ -846,20 +868,6 @@ export function App({
     }
     if (key.ctrl && chunk.toLowerCase() === "t") {
       setTrails((state) => toggleTrails(state, "tool"));
-      return;
-    }
-    if (key.ctrl && chunk.toLowerCase() === "c") {
-      if (busy) {
-        void cancel();
-        lastCtrlC.current = Date.now();
-        return;
-      }
-      if (Date.now() - lastCtrlC.current < 2000) {
-        exit();
-        return;
-      }
-      lastCtrlC.current = Date.now();
-      setStatus(tr("ink.status.press_again"));
       return;
     }
     if (key.return) {
