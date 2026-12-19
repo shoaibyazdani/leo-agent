@@ -498,7 +498,20 @@ async def _dispatch(
 
     if op is TuiOp.SKILLS_LIST:
         skills = await app.skills.list()
-        return {"skills": [skill.model_dump(mode="json") for skill in skills]}
+        # The hub only paints these fields; keeping the protocol row curated
+        # avoids shipping schemas, provenance and documentation to every client.
+        return {
+            "skills": [
+                {
+                    "name": skill.name,
+                    "description": skill.description,
+                    "category": skill.category,
+                    "enabled": bool(getattr(skill, "enabled", True)),
+                    "status": str(getattr(skill, "status", "") or ""),
+                }
+                for skill in skills
+            ]
+        }
 
     if op is TuiOp.CHECKPOINT_LIST:
         return await _checkpoint_list(connection, params)

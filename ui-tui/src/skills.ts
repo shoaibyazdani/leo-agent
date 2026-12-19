@@ -1,8 +1,10 @@
 /**
  * Pure filtering for the skills hub.
  *
- * The hub is a composer aid, not an executor: choosing a row inserts its slash
- * command and the operator still decides to send it.
+ * The hub is a composer aid, not an executor: choosing a runnable row inserts
+ * its slash command and the operator still decides to send it. Rows that are
+ * disabled or archived stay visible for information but are never inserted --
+ * the command registry would not route them anyway.
  */
 
 export interface SkillRow {
@@ -11,6 +13,21 @@ export interface SkillRow {
   category?: string;
   enabled?: boolean;
   status?: string;
+}
+
+function statusOf(row: SkillRow): string {
+  return String(row.status || "").trim().toLowerCase();
+}
+
+export function isSelectableSkill(row: SkillRow): boolean {
+  return row.enabled !== false && statusOf(row) !== "archived";
+}
+
+export type SkillState = "archived" | "disabled" | "";
+
+export function skillState(row: SkillRow): SkillState {
+  if (statusOf(row) === "archived") return "archived";
+  return row.enabled === false ? "disabled" : "";
 }
 
 export function filterSkills(rows: SkillRow[], query: string): SkillRow[] {
@@ -27,8 +44,7 @@ export function skillInsertText(row: SkillRow): string {
   return `/${row.name} `;
 }
 
+/** Language-neutral line; the screen adds the translated state suffix. */
 export function skillLine(row: SkillRow): string {
-  const state = row.enabled === false ? " · disabled" : "";
-  const category = row.category ? ` · ${row.category}` : "";
-  return `${row.name}${category}${state}`;
+  return row.category ? `${row.name} · ${row.category}` : row.name;
 }

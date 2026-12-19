@@ -1,12 +1,19 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
-import { filterSkills, skillInsertText, skillLine } from "../dist/skills.mjs";
+import {
+  filterSkills,
+  isSelectableSkill,
+  skillInsertText,
+  skillLine,
+  skillState,
+} from "../dist/skills.mjs";
 
 const rows = [
   { name: "deploy", category: "ops", description: "Ship it", enabled: true },
   { name: "memory-search", category: "memory", description: "Find notes", enabled: false },
   { name: "review", category: "code", description: "Review a diff" },
+  { name: "old", category: "code", enabled: true, status: "archived" },
 ];
 
 test("filterSkills matches name, category and description", () => {
@@ -14,17 +21,29 @@ test("filterSkills matches name, category and description", () => {
     "deploy",
     "memory-search",
     "review",
+    "old",
   ]);
   assert.deepEqual(filterSkills(rows, "MEM").map((row) => row.name), ["memory-search"]);
   assert.deepEqual(filterSkills(rows, "diff").map((row) => row.name), ["review"]);
   assert.deepEqual(filterSkills(rows, "zzz"), []);
 });
 
+test("only enabled, non-archived skills are insertable", () => {
+  assert.equal(isSelectableSkill(rows[0]), true);
+  assert.equal(isSelectableSkill(rows[1]), false);
+  assert.equal(isSelectableSkill(rows[2]), true);
+  assert.equal(isSelectableSkill(rows[3]), false);
+  assert.equal(skillState(rows[1]), "disabled");
+  assert.equal(skillState(rows[3]), "archived");
+  assert.equal(skillState(rows[0]), "");
+});
+
 test("a chosen skill only fills the composer", () => {
   assert.equal(skillInsertText(rows[0]), "/deploy ");
 });
 
-test("a row line names category and disabled state", () => {
+test("the line carries no untranslated state word", () => {
   assert.equal(skillLine(rows[0]), "deploy · ops");
-  assert.equal(skillLine(rows[1]), "memory-search · memory · disabled");
+  assert.equal(skillLine({ name: "bare" }), "bare");
+  assert.equal(skillLine(rows[1]), "memory-search · memory");
 });

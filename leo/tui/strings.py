@@ -407,6 +407,9 @@ STRINGS: dict[str, str] = {
     "ink.skills.title": "skills",
     "ink.skills.hint": "type to filter · ↑/↓ move · enter inserts · esc close",
     "ink.skills.empty": "no matching skills",
+    "ink.skills.disabled": "disabled",
+    "ink.skills.archived": "archived",
+    "ink.skills.unavailable": "{name} is not enabled",
     "ink.tool.running": "⚙ {name} …",
     "ink.tool.done": "{mark} {name}",
 }

@@ -162,8 +162,10 @@ async def test_rpc_discovery_ops(client: httpx.AsyncClient) -> None:
 
     skills = await rpc(client, "skills.list")
     assert skills["ok"]
-    assert isinstance(skills["result"]["skills"], list)
-    assert all("name" in item for item in skills["result"]["skills"])
+    rows = skills["result"]["skills"]
+    assert rows, "native skills are seeded, so the hub cannot be empty"
+    assert {"name", "category", "description", "enabled", "status"} <= set(rows[0])
+    assert all(isinstance(row["name"], str) and row["name"] for row in rows)
 
 
 async def test_complete_path_lists_names_only(

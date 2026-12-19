@@ -31,8 +31,10 @@ import { checkpointLine, pickCheckpoint } from "./checkpoints";
 import { parseMarkdown } from "./markdown";
 import {
   filterSkills,
+  isSelectableSkill,
   skillInsertText,
   skillLine,
+  skillState,
   type SkillRow,
 } from "./skills";
 import { moveSelection, pickAt, windowAround, clampIndex } from "./picker";
@@ -1130,11 +1132,16 @@ export function App({
       }
       if (key.return) {
         const target = pickAt(skillRows, skillsHub.index);
+        if (!target) return;
+        if (!isSelectableSkill(target)) {
+          setStatus(tr("ink.skills.unavailable", { name: target.name }));
+          return;
+        }
         setSkillsHub(null);
-        if (target) setInput(skillInsertText(target));
+        setInput(skillInsertText(target));
         return;
       }
-      if (chunk && !key.ctrl && !key.meta) {
+      if (chunk && !key.ctrl && !key.meta && !key.tab) {
         setSkillsHub({
           ...skillsHub,
           filter: skillsHub.filter + chunk,
@@ -1323,6 +1330,7 @@ export function App({
             skillWindow.rows.map((row, offset) => {
               const index = skillWindow.offset + offset;
               const selected = index === skillsHub.index;
+              const state = skillState(row);
               return (
                 <Text
                   key={row.name}
@@ -1330,6 +1338,14 @@ export function App({
                   color={selected ? palette.primary : undefined}
                 >
                   {skillLine(row)}
+                  {state ? (
+                    <Text color={palette.warn}>
+                      {" · "}
+                      {state === "archived"
+                        ? tr("ink.skills.archived")
+                        : tr("ink.skills.disabled")}
+                    </Text>
+                  ) : null}
                   {row.description ? (
                     <Text color={palette.muted}>
                       {" "}
