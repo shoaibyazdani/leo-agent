@@ -14,7 +14,7 @@ import {
 
 test("job numbers trust the server list only when every row has an index", () => {
   assert.deepEqual(jobNumbers([{ index: 3 }, { index: 1 }]), [3, 1]);
-  assert.deepEqual(jobNumbers([{ index: 2 }, { index: 2 }]), [2]);
+  assert.deepEqual(jobNumbers([{ index: 2 }, { index: 2 }]), [2, 2]);
   // One missing index falls back for the whole list: never mix schemes.
   assert.deepEqual(jobNumbers([{ index: 3 }, { name: "b" }, { index: 7 }]), [1, 2, 3]);
   assert.deepEqual(jobNumbers([]), []);

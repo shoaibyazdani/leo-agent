@@ -16,17 +16,18 @@ function explicitIndex(value: unknown): number | null {
 }
 
 /**
- * The 1-based number of every row.
+ * The 1-based number of every row, position for position.
  *
  * Server indices are trusted only when the whole list carries valid ones;
  * mixing them with positional fallbacks could make two rows share a number.
+ * Duplicates are not removed here: callers pair this list with the job rows by
+ * position, so the include set (see `pendingJobNumbers`) is where dedupe lives.
  */
 export function jobNumbers(jobs: Job[] = []): number[] {
   const explicit = jobs.length > 0 && jobs.every((job) => explicitIndex(job.index) !== null);
-  const numbers = jobs.map((job, position) =>
+  return jobs.map((job, position) =>
     explicit ? (explicitIndex(job.index) as number) : position + 1,
   );
-  return [...new Set(numbers)];
 }
 
 /** A resolved proposal is shown but never toggled (the server refuses it). */

@@ -784,20 +784,19 @@ export function App({
           {pending.stage === "jobs" ? (
             <>
               <Text color={palette.muted}>
-                jobs to keep · space toggle · a all · n none · enter approve · esc back
+                jobs to keep · space toggle · a pending · n none · enter approve · esc back
               </Text>
               {(pending.batchNumbers || []).map((number, position) => {
                 const job = pending.card?.jobs?.[position] || {};
                 const checked = (pending.included || []).includes(number);
                 const pendingJob = isPendingJob(job);
-                const cursor =
-                  pendingJob && position === (pending.jobCursor || 0);
+                const cursor = position === (pending.jobCursor || 0);
                 const status = String(job.status ?? "");
                 return (
                   <Text
                     key={`${number}-${position}`}
                     inverse={cursor}
-                    color={cursor ? palette.primary : undefined}
+                    color={cursor ? (pendingJob ? palette.primary : palette.muted) : undefined}
                     dimColor={!pendingJob}
                   >
                     [{checked ? "x" : " "}] {number}.{" "}
