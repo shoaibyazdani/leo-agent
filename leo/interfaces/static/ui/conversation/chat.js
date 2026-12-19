@@ -542,9 +542,20 @@
       host.appendChild(group);
     }
     group.appendChild(tool.card);
+    updateToolSummary(tool);
+    group.firstElementChild.title = tool.head.querySelector('.chat-tool__name').textContent;
+  }
+
+  function updateToolSummary(tool) {
+    const group = tool.card.parentElement;
+    if (!group?.classList.contains('chat-tool-group')) return;
+    tool.card.dataset.state = tool.statusText.textContent;
     const count = group.childElementCount - 1;
     group.firstElementChild.textContent = 'Tool activity · ' + count + (count === 1 ? ' call' : ' calls');
-    group.firstElementChild.title = tool.head.querySelector('.chat-tool__name').textContent;
+    for (const state of ['blocked', 'failed']) {
+      const total = group.querySelectorAll('.chat-tool[data-state="' + state + '"]').length;
+      if (total) group.firstElementChild.textContent += ' · ' + total + ' ' + state;
+    }
   }
 
   function approvalNode({ approval_id, name, reason, tool_call_id = '', preview, risk }) {
@@ -766,7 +777,7 @@
       let parsed = {};
       try { parsed = JSON.parse(message.content || '{}'); } catch { parsed = {}; }
       const blocked = Boolean(parsed.approval_required);
-      const failed = Boolean(parsed.error) || blocked;
+      const failed = Boolean(parsed.error) || parsed.success === false || blocked;
       const args = message.metadata?.arguments ?? parsed.arguments ?? {};
       const tool = toolNode({
         name: message.metadata?.name || parsed.name || 'tool',
@@ -1368,7 +1379,7 @@
         tool.statusEl.className = `status status--${blocked ? 'warn' : failed ? 'danger' : 'success'}`;
         tool.statusText.textContent = blocked ? 'blocked' : failed ? 'failed' : 'done';
         setToolResult(tool, event.result || '');
-        if (tool.mini) tool.mini.status.textContent = blocked ? 'blocked' : failed ? 'failed' : 'done';
+        updateToolSummary(tool);
       }
     } else if (event.type === 'approval.required') {
       setChatStatus('waiting_approval', STATUS_LABELS.waiting_approval);
@@ -1380,7 +1391,7 @@
         blocked.card.dataset.approvalId = event.approval_id;
         blocked.statusEl.className = 'status status--warn';
         blocked.statusText.textContent = 'blocked';
-        if (blocked.mini) blocked.mini.status.textContent = 'blocked';
+        updateToolSummary(blocked);
       }
       state.approvalCalls.set(String(event.approval_id), event.tool_call_id);
       // Tool names can differ from the action required by confirm_action.

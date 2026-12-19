@@ -936,7 +936,7 @@
 
 .cv-image-open { display: inline-block; max-width: 100%; padding: 0; border: 0; background: transparent; cursor: zoom-in; vertical-align: middle; }
 .cv-image-dialog[open] { display: flex; flex-direction: column; position: fixed; inset: 0; margin: auto; width: min(94vw, 1440px); height: 90vh; max-height: 94vh; padding: 12px; border-radius: 12px; background: var(--color-bg-elevated); color: var(--color-text-primary); }
-.cv-image-dialog::backdrop { background: rgb(0 0 0 / 78%); }
+.cv-image-dialog::backdrop { background: var(--color-scrim); }
 .cv-image-dialog header { display: flex; align-items: center; gap: 12px; padding-bottom: 10px; }
 .cv-image-dialog header span { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .cv-image-dialog header button { cursor: pointer; padding: 4px 8px; }

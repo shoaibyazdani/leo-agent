@@ -605,11 +605,11 @@ export default function ChatView() {
     async function refresh() {
       try {
         const response = await get<{ approvals: Pending[] }>('/approvals');
-        if (!closed) setPending(response.approvals.filter(row => {
+        if (!closed) setPending(response.approvals.map(row => ({ ...row, id: String(row.id ?? '') })).filter(row => {
           let meta = row.metadata;
           try { if (typeof meta === 'string') meta = JSON.parse(meta); } catch { meta = undefined; }
-          const m = typeof meta === 'object' ? meta : {};
-          return !!activeId && (row.conversation_id || m.origin_conversation_id || m.conversation_id || m.task_id?.replace(/^task:/, '')) === activeId;
+          const m = meta && typeof meta === 'object' ? meta : {};
+          return !!activeId && (row.conversation_id || m.origin_conversation_id || m.conversation_id || String(m.task_id ?? '').replace(/^task:/, '')) === activeId;
         }));
       } catch { /* Retry transient failures while the chat is open. */ }
       if (!closed) timer = setTimeout(refresh, 3000);
@@ -1429,8 +1429,9 @@ export default function ChatView() {
                 const latest = entry[entry.length - 1];
                 const running = entry.some(tool => tool.state === 'running');
                 const failed = entry.filter(tool => tool.state === 'failed').length;
+                const blocked = entry.filter(tool => tool.state === 'blocked').length;
                 return <details key={entry[0].key} className="cv-tool-group">
-                  <summary title={latest.name}>{running ? 'Working' : 'Tool activity'} · {entry.length} {entry.length === 1 ? 'call' : 'calls'}{failed ? ' · ' + failed + ' failed' : ''}</summary>
+                  <summary title={latest.name}>{running ? 'Working' : 'Tool activity'} · {entry.length} {entry.length === 1 ? 'call' : 'calls'}{blocked ? ' · ' + blocked + ' blocked' : ''}{failed ? ' · ' + failed + ' failed' : ''}</summary>
                   {entry.map(tool => <ToolRow key={tool.key} entry={tool} />)}
                 </details>;
               }
@@ -1587,7 +1588,7 @@ export default function ChatView() {
 function groupToolCalls(entries: Entry[]): (Entry | Extract<Entry, { kind: 'tool' }>[])[] {
   const groups: (Entry | Extract<Entry, { kind: 'tool' }>[])[] = [];
   for (const entry of entries) {
-    if (entry.kind === 'message' && entry.role === 'assistant' && !entry.content.trim() && !entry.files?.length) continue;
+    if (entry.kind === 'message' && entry.role === 'assistant' && !entry.content.trim() && !entry.meta && !entry.time && !entry.files?.length) continue;
     const last = groups[groups.length - 1];
     if (entry.kind === 'tool' && Array.isArray(last)) last.push(entry);
     else groups.push(entry.kind === 'tool' ? [entry] : entry);
