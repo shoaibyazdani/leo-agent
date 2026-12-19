@@ -429,7 +429,6 @@ STRINGS: dict[str, str] = {
     "ink.tool.done": "{mark} {name}",
     "ink.clarify.title": "operator input",
     "ink.clarify.hint": "enter answers · esc declines",
-    "ink.clarify.secret_hint": "input is hidden",
     "ink.clarify.options_hint": "↑/↓ choose · enter answers · esc declines",
     "ink.clarify.cancelled": "operator input cancelled: {reason}",
 }

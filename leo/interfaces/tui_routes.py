@@ -59,9 +59,6 @@ MAX_QUEUED_EVENTS = 512
 #: SSE keep-alive cadence while no turn event is flowing.
 KEEPALIVE_SECONDS = 15.0
 
-#: A model waiting on a human cannot hold a turn forever.
-OPERATOR_REQUEST_TIMEOUT = 300.0
-
 #: Ops that change durable or live state and therefore share the HTTP
 #: approval route's cross-origin guard. Discovery and completion stay open
 #: to any same-machine reader; they are read-only.
@@ -154,6 +151,13 @@ class _Connection:
 
     def close(self) -> None:
         self.closed = True
+        from ..tools.operator_request_tools import OperatorRequestUnavailable
+
+        for future in list(self.requests.values()):
+            if not future.done():
+                future.set_exception(
+                    OperatorRequestUnavailable("the tui connection closed")
+                )
         try:
             self.queue.put_nowait(None)
         except asyncio.QueueFull:
@@ -921,7 +925,12 @@ def _clarify_respond(
     future = connection.requests.get(request_id)
     if future is None or future.done():
         raise TuiProtocolError("not_found", "no pending operator request")
-    future.set_result(str(params.get("answer") or ""))
+    answer = str(params.get("answer") or "")
+    if len(answer) > 4000:
+        raise TuiProtocolError(
+            "answer_too_long", "answer must be at most 4000 characters"
+        )
+    future.set_result(answer)
     return {"request_id": request_id, "delivered": True}
 
 
@@ -930,9 +939,18 @@ def _operator_requester(
 ) -> Any:
     """The requester the ask_operator tool sees for this turn."""
 
-    async def request(
-        *, question: str, options: list[str], secret: bool
-    ) -> str:
+    async def request(*, question: str, options: list[str]) -> str:
+        from ..tools.operator_request_tools import (
+            REQUEST_TIMEOUT_SECONDS,
+            OperatorRequestUnavailable,
+        )
+
+        if connection.requests:
+            # One question at a time: the Ink overlay has one slot, and a
+            # second request would make the first unreachable.
+            raise OperatorRequestUnavailable(
+                "another operator request is already pending"
+            )
         request_id = f"opreq_{uuid.uuid4().hex[:16]}"
         future: asyncio.Future[str] = asyncio.get_running_loop().create_future()
         connection.requests[request_id] = future
@@ -942,22 +960,31 @@ def _operator_requester(
                 "request_id": request_id,
                 "question": question,
                 "options": list(options),
-                "secret": bool(secret),
             },
             run_id=run_id,
             conversation_id=connection.conversation_id,
         )
-        try:
-            return await asyncio.wait_for(
-                future, timeout=OPERATOR_REQUEST_TIMEOUT
-            )
-        except asyncio.TimeoutError:
+
+        def cancelled(reason: str) -> None:
             connection.publish(
                 TuiEventOp.CLARIFY_CANCELLED.value,
-                {"request_id": request_id, "reason": "timeout"},
+                {"request_id": request_id, "reason": reason},
                 run_id=run_id,
                 conversation_id=connection.conversation_id,
             )
+
+        try:
+            return await asyncio.wait_for(
+                future, timeout=REQUEST_TIMEOUT_SECONDS
+            )
+        except asyncio.TimeoutError:
+            cancelled("timeout")
+            return ""
+        except asyncio.CancelledError:
+            cancelled("disconnected" if connection.closed else "turn_cancelled")
+            raise
+        except OperatorRequestUnavailable:
+            cancelled("disconnected")
             return ""
         finally:
             connection.requests.pop(request_id, None)

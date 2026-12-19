@@ -664,6 +664,20 @@ async def test_clarify_respond_resolves_a_pending_request(
     )
     assert reply["ok"], reply
     assert await future == "yes"
+
+    long_future = asyncio.get_running_loop().create_future()
+    connection.requests["req_long"] = long_future
+    too_long = await rpc(
+        client,
+        "clarify.respond",
+        {"request_id": "req_long", "answer": "x" * 4001},
+        connection=connection_id,
+    )
+    assert too_long["ok"] is False
+    assert too_long["error"]["code"] == "answer_too_long"
+    assert long_future.done() is False
+    connection.requests.pop("req_long", None)
+
     missing = await rpc(
         client,
         "clarify.respond",
@@ -686,19 +700,52 @@ async def test_ask_operator_tool_uses_the_turn_requester() -> None:
 
     seen: dict = {}
 
-    async def requester(*, question: str, options: list[str], secret: bool) -> str:
-        seen.update(question=question, options=options, secret=secret)
+    async def requester(*, question: str, options: list[str]) -> str:
+        seen.update(question=question, options=options)
         return "the answer"
 
     token = set_operator_requester(requester)
     try:
         result = await ask_operator(
-            {"question": "which?", "options": ["a", "b"], "secret": True}
+            {"question": "which?", "options": ["a", "b"]}
         )
     finally:
         reset_operator_requester(token)
     assert result == {"success": True, "answer": "the answer"}
-    assert seen == {"question": "which?", "options": ["a", "b"], "secret": True}
+    assert seen == {"question": "which?", "options": ["a", "b"]}
+
+
+async def test_operator_requester_publishes_cancellation() -> None:
+    import asyncio
+
+    from leo.interfaces import tui_routes
+
+    class FakeConnection:
+        def __init__(self) -> None:
+            self.requests: dict = {}
+            self.conversation_id = "conv_tell"
+            self.closed = False
+            self.published: list[tuple[str, dict]] = []
+
+        def publish(self, op, data=None, **kwargs):  # noqa: ANN001
+            self.published.append((op, dict(data or {})))
+
+    connection = FakeConnection()
+    requester = tui_routes._operator_requester(connection, "run_1")
+    task = asyncio.create_task(requester(question="pick one", options=[]))
+    await asyncio.sleep(0)
+    assert connection.published[0][0] == "clarify.request"
+    request_id = connection.published[0][1]["request_id"]
+    assert request_id in connection.requests
+
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert (
+        "clarify.cancelled",
+        {"request_id": request_id, "reason": "turn_cancelled"},
+    ) in connection.published
+    assert request_id not in connection.requests
 
 
 async def test_rpc_model_catalog_and_select(

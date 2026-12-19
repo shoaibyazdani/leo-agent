@@ -195,7 +195,6 @@ export function App({
     requestId: string;
     question: string;
     options: string[];
-    secret: boolean;
     text: string;
     selected: number;
     sending?: boolean;
@@ -402,7 +401,6 @@ export function App({
             options: Array.isArray(data.options)
               ? data.options.map((item) => String(item))
               : [],
-            secret: Boolean(data.secret),
             text: "",
             selected: 0,
           });
@@ -427,6 +425,7 @@ export function App({
           finishStream();
           setBusy(false);
           runId.current = null;
+          setClarify(null);
           void refreshTodo();
           break;
         case "error":
@@ -895,12 +894,13 @@ export function App({
         });
         setClarify(null);
       } catch (error) {
-        setClarify((state) =>
-          state ? { ...state, sending: false, note: String(error) } : state,
-        );
+        // A failed answer is normally a stale request (turn gone, request
+        // cancelled); keeping the overlay open would leave no way out.
+        setClarify(null);
+        pushRow("system", String(error));
       }
     },
-    [clarify, client],
+    [clarify, client, pushRow],
   );
 
   const resolveApproval = useCallback(
@@ -1118,6 +1118,9 @@ export function App({
         ? tr("ink.model.stage.endpoint")
         : tr("ink.model.stage.effort")
     : "";
+  const clarifyWindow = clarify
+    ? windowAround(clarify.options, clarify.selected, 8)
+    : { rows: [] as string[], offset: 0 };
   const skillRows = useMemo(
     () => (skillsHub ? filterSkills(skillsHub.rows, skillsHub.filter) : []),
     [skillsHub],
@@ -1164,7 +1167,11 @@ export function App({
     (skillsHub ? 12 : 0) +
     (pluginsHub ? 12 : 0) +
     (agentsHub ? 12 : 0) +
-    (clarify ? 10 : 0) +
+    (clarify
+      ? 4 +
+        (clarify.options.length ? Math.min(8, clarify.options.length) : 1) +
+        (clarify.note ? 1 : 0)
+      : 0) +
     (todo.length ? todo.length + 1 : 0) +
     (busy && lastPrompt ? 1 : 0);
   const viewHeight = Math.max(3, size.rows - reserved);
@@ -1744,20 +1751,21 @@ export function App({
           </Text>
           <Text wrap="wrap">{oneLine(clarify.question, 1000)}</Text>
           {clarify.options.length ? (
-            clarify.options.map((option, index) => (
-              <Text
-                key={`${option}-${index}`}
-                inverse={index === clarify.selected}
-                color={index === clarify.selected ? palette.primary : undefined}
-              >
-                {index + 1}. {oneLine(option, 80)}
-              </Text>
-            ))
+            clarifyWindow.rows.map((option, position) => {
+              const index = clarifyWindow.offset + position;
+              return (
+                <Text
+                  key={`${option}-${index}`}
+                  inverse={index === clarify.selected}
+                  color={index === clarify.selected ? palette.primary : undefined}
+                >
+                  {index + 1}. {oneLine(option, 80)}
+                </Text>
+              );
+            })
           ) : (
             <Text>
-              {clarify.secret
-                ? "•".repeat([...clarify.text].length)
-                : clarify.text}
+              {clarify.text}
               <Text color={palette.accent}>▌</Text>
             </Text>
           )}
@@ -1767,9 +1775,7 @@ export function App({
           <Text color={palette.muted}>
             {clarify.options.length
               ? tr("ink.clarify.options_hint")
-              : clarify.secret
-                ? tr("ink.clarify.secret_hint")
-                : tr("ink.clarify.hint")}
+              : tr("ink.clarify.hint")}
           </Text>
         </Box>
       ) : null}

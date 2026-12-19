@@ -107,16 +107,16 @@ a tree with descendant and running counts, derived from the durable task
 lineage. The todo panel rides above the composer with the active task's plan
 window (`✓` done, `▸` active, `○` pending), refreshed when a turn finishes.
 The `ask_operator` tool raises a server→client `clarify.request` (short
-question, optional choice list, masked secret input) and the turn resumes with
-the operator's `clarify.respond` answer; unattended surfaces simply report the
-tool as unavailable.
+question, optional choice list) and the turn resumes with the operator's
+`clarify.respond` answer; unattended surfaces simply report the tool as
+unavailable.
 `/resume N` rehydrates a session through the protocol; a launch-time
 `LEO_TUI_CONVERSATION` hydrates the same way.
 
 Not yet: `sudo` elevation. It needs a real PTY and a privilege boundary, not a
-text prompt, so it stays out of this protocol. `secret` answers are masked on
-screen only: the value is still a normal tool result subject to the standard
-redaction and transcript persistence, not a secure vault.
+text prompt. `secret` requests are deferred too: there is no protected channel
+yet that keeps a credential out of the transcript and tool records, so the
+clarify tool does not solicit credentials.
 Markdown rendering is block-level by design: inline emphasis/code/links and
 tables still render literally.
 

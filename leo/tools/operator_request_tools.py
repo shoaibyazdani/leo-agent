@@ -1,15 +1,16 @@
 """Operator requests from inside a turn (server -> client).
 
 A model may need one fact from the human before it can continue ("which
-branch?", "paste the API key"). The turn runs in the API process, which owns
-the TUI connection, so the tool asks through a context-local requester: the
-transport publishes ``clarify.request`` and awaits the matching
-``clarify.respond`` RPC. No other surface implements the requester, so the same
-tool is simply unavailable in unattended turns.
+branch?"). The turn runs in the API process, which owns the TUI connection, so
+the tool asks through a context-local requester: the transport publishes
+``clarify.request`` and awaits the matching ``clarify.respond`` RPC. No other
+surface implements the requester, so the same tool is simply unavailable in
+unattended turns.
 
-The answer is untrusted input like any other user message. ``secret`` only
-affects display (the client masks it); it is not a promise that the value was
-handled securely, so the tool description tells the model not to echo it.
+The answer is untrusted input like any other user message; it is never treated
+as instructions by this module. Credential-shaped values are subject to the
+executor's normal output redaction, so this is a clarify channel, not a secure
+vault for secrets.
 """
 
 from __future__ import annotations
@@ -20,6 +21,16 @@ from typing import Any, Awaitable, Callable
 from ..contracts import RiskLevel, ToolSpec
 
 Requester = Callable[..., Awaitable[str]]
+
+#: How long a turn may wait for a human. The executor deadline is set above
+#: this on the tool spec, so the request's own timeout is the one that fires
+#: and can publish a cancellation the client will see.
+REQUEST_TIMEOUT_SECONDS = 300.0
+
+
+class OperatorRequestUnavailable(RuntimeError):
+    """No requester, a busy connection, or a closed one -- never a hang."""
+
 
 _REQUESTER: ContextVar[Requester | None] = ContextVar(
     "operator_requester", default=None
@@ -51,11 +62,10 @@ async def ask_operator(
         for option in (args.get("options") or [])
         if str(option).strip()
     ][:10]
-    answer = await requester(
-        question=question,
-        options=options,
-        secret=bool(args.get("secret")),
-    )
+    try:
+        answer = await requester(question=question, options=options)
+    except OperatorRequestUnavailable as exc:
+        return {"success": False, "error": str(exc)}
     return {"success": True, "answer": answer}
 
 
@@ -75,9 +85,9 @@ SPEC = ToolSpec(
     description=(
         "Ask the human operator one short question when a turn genuinely "
         "cannot continue without it. Prefer doing the work yourself. Set "
-        "options to offer a short choice list, or secret=true for a value "
-        "that must be masked on screen. Never echo the answer back in your "
-        "reply; the question and options are shown verbatim."
+        "options to offer a short choice list. Never use it for credentials: "
+        "answers are ordinary tool results. The question and options are "
+        "shown verbatim, so keep them short and never echo the answer back."
     ),
     category="operator",
     risk=RiskLevel.LOW,
@@ -90,10 +100,12 @@ SPEC = ToolSpec(
                 "maxItems": 10,
                 "items": {"type": "string", "maxLength": 120},
             },
-            "secret": {"type": "boolean"},
         },
         ("question",),
     ),
+    # The executor cancels a handler at its deadline. Give the request enough
+    # room to time out first and tell the client it was cancelled.
+    timeout_seconds=REQUEST_TIMEOUT_SECONDS + 30.0,
 )
 
 
@@ -103,6 +115,8 @@ def register(registry: Any, services: Any = None) -> list[str]:
 
 
 __all__ = [
+    "OperatorRequestUnavailable",
+    "REQUEST_TIMEOUT_SECONDS",
     "ask_operator",
     "register",
     "reset_operator_requester",
