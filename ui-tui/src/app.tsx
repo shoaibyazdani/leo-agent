@@ -84,10 +84,11 @@ interface PendingApproval {
   kind?: string;
   selected: number;
   note?: string;
-  stage?: "choice" | "jobs";
+  stage?: "choice" | "jobs" | "tell";
   batchNumbers?: number[];
   included?: number[];
   jobCursor?: number;
+  tellText?: string;
 }
 
 const FACES = ["◐", "◓", "◑", "◒"];
@@ -809,15 +810,59 @@ export function App({
         return?: boolean;
         upArrow?: boolean;
         downArrow?: boolean;
+        backspace?: boolean;
+        delete?: boolean;
+        ctrl?: boolean;
+        meta?: boolean;
       },
     ) => {
       if (!pending) return;
       const card = pending.card;
       if (key.escape) {
-        if (pending.stage === "jobs") {
+        if (pending.stage === "jobs" || pending.stage === "tell") {
           setPending({ ...pending, stage: "choice", note: undefined });
         } else {
           setPending(null);
+        }
+        return;
+      }
+
+      if (pending.stage === "tell") {
+        if (key.backspace || key.delete) {
+          setPending({
+            ...pending,
+            tellText: (pending.tellText || "").slice(0, -1),
+          });
+          return;
+        }
+        if (key.return) {
+          const instruction = (pending.tellText || "").trim();
+          if (!instruction) {
+            setPending({ ...pending, note: tr("ink.approval.tell.empty") });
+            return;
+          }
+          void (async () => {
+            try {
+              await client.rpc("approval.tell", {
+                approval_id: pending.approvalId,
+                instruction,
+                conversation_id: conversationId,
+              });
+              setPending(null);
+              setStatus(tr("ink.approval.tell.sent"));
+            } catch (error) {
+              setPending((current) =>
+                current ? { ...current, note: String(error) } : current,
+              );
+            }
+          })();
+          return;
+        }
+        if (chunk && !key.ctrl && !key.meta) {
+          setPending({
+            ...pending,
+            tellText: (pending.tellText || "") + chunk,
+          });
         }
         return;
       }
@@ -873,6 +918,10 @@ export function App({
         return;
       }
 
+      if (chunk === "t") {
+        setPending({ ...pending, stage: "tell", tellText: "" });
+        return;
+      }
       const digit = Number.parseInt(chunk, 10);
       if (card && Number.isInteger(digit) && digit >= 1 && digit <= card.choices.length) {
         setPending({ ...pending, selected: digit - 1, note: undefined });
@@ -1444,7 +1493,18 @@ export function App({
           {pending.card?.body ? (
             <Text wrap="wrap">{oneLine(pending.card.body, 1000)}</Text>
           ) : null}
-          {pending.stage === "jobs" ? (
+          {pending.stage === "tell" ? (
+            <>
+              <Text color={palette.muted}>
+                {tr("ink.approval.tell.prompt")}
+              </Text>
+              <Text>
+                {pending.tellText || ""}
+                <Text color={palette.accent}>▌</Text>
+              </Text>
+              <Text color={palette.muted}>{tr("ink.approval.tell.hint")}</Text>
+            </>
+          ) : pending.stage === "jobs" ? (
             <>
               <Text color={palette.muted}>
                 {tr("ink.approval.jobs.hint")}

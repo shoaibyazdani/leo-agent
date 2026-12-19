@@ -358,6 +358,51 @@ async def test_rpc_schedule_choice_requires_shown_digest(
     assert "choice and confirm_proposal_digest" in no_digest["error"]["message"]
 
 
+async def test_rpc_approval_tell_steers_then_denies(
+    client: httpx.AsyncClient, offline_app: LeoApp
+) -> None:
+    from leo import db
+    from leo.contracts import RiskLevel
+
+    decision = await offline_app.permissions.authorize(
+        "learning:engine", "learning.note", None, RiskLevel.HIGH
+    )
+    approval_id = decision.approval_id
+    told = await rpc(
+        client,
+        "approval.tell",
+        {
+            "approval_id": approval_id,
+            "instruction": "use a safer command",
+            "conversation_id": "conv_tell",
+        },
+    )
+    assert told["ok"], told
+    assert told["result"]["steer"]["ok"] is True
+    steer = await db.fetchone(
+        "SELECT content FROM turn_steers WHERE conversation_id=? "
+        "ORDER BY created_at DESC LIMIT 1",
+        ("conv_tell",),
+    )
+    assert steer["content"] == "use a safer command"
+    row = await db.fetchone("SELECT status FROM approvals WHERE id=?", (approval_id,))
+    assert row["status"] == "denied"
+
+    no_conversation = await rpc(
+        client, "approval.tell", {"approval_id": approval_id, "instruction": "x"}
+    )
+    assert no_conversation["ok"] is False
+    assert no_conversation["error"]["code"] == "conversation_required"
+
+    empty = await rpc(
+        client,
+        "approval.tell",
+        {"approval_id": approval_id, "instruction": "   ", "conversation_id": "c"},
+    )
+    assert empty["ok"] is False
+    assert empty["error"]["code"] == "missing_params"
+
+
 async def test_rpc_cancels_a_live_run(
     client: httpx.AsyncClient,
     offline_app: LeoApp,

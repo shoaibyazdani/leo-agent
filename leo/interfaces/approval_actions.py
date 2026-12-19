@@ -102,4 +102,80 @@ async def resolve_approval_decision(
     return decision.model_dump(mode="json")
 
 
-__all__ = ["ApprovalActionError", "resolve_approval_decision"]
+async def deny_with_instruction(
+    app: Any,
+    approval_id: str,
+    *,
+    principal: str,
+    conversation_id: str,
+    instruction: str,
+) -> dict[str, Any]:
+    """Steer the held turn with an instruction, then deny the approval.
+
+    The steer is durable and is applied at the turn's next model boundary, so
+    the operator's correction is not lost if the turn is between tool rounds.
+    A failed steer never denies silently: the error is reported and the card
+    stays pending.
+    """
+    import contextlib
+
+    from ..security.approval_cards import card_from_row, normalize_choice
+    from ..tui.steer import steer_turn
+
+    text = str(instruction or "").strip()
+    if not text:
+        raise ApprovalActionError(400, "instruction must not be empty")
+    row = await db.fetchone("SELECT * FROM approvals WHERE id=?", (approval_id,))
+    if not row:
+        raise ApprovalActionError(404, "approval not found")
+
+    steered = await steer_turn(app, conversation_id, text, source="tui:tell")
+    if not steered.get("ok"):
+        raise ApprovalActionError(409, str(steered.get("error") or "steer failed"))
+
+    if is_schedule_kind(row["kind"]):
+        card = card_from_row(row)
+        canonical = normalize_choice("deny", card.kind)
+        if canonical is None:
+            raise ApprovalActionError(409, "this card has no deny choice")
+        if not row.get("shown_at"):
+            try:
+                await app.permissions.present_schedule_card(
+                    approval_id, surface="tui"
+                )
+            except Exception as exc:  # noqa: BLE001 - reported to the operator
+                raise ApprovalActionError(409, str(exc))
+        with contextlib.suppress(Exception):
+            await app.permissions.acknowledge_schedule_card(
+                approval_id, surface="tui"
+            )
+        try:
+            resolution = await app.permissions.resolve_schedule_card(
+                approval_id,
+                choice=canonical,
+                resolver=f"operator:{principal}",
+                confirm_proposal_digest=str(card.proposal_digest or ""),
+                deny_reason=text,
+            )
+        except Exception as exc:  # noqa: BLE001 - reported to the operator
+            raise ApprovalActionError(409, str(exc))
+        decision: Any = resolution.as_dict()
+    else:
+        try:
+            resolved = await app.permissions.resolve_approval(
+                approval_id, False, principal
+            )
+        except KeyError:
+            raise ApprovalActionError(404, "approval not found")
+        except ValueError as exc:
+            raise ApprovalActionError(409, str(exc))
+        decision = resolved.model_dump(mode="json")
+
+    return {"steer": steered, "approval": decision}
+
+
+__all__ = [
+    "ApprovalActionError",
+    "deny_with_instruction",
+    "resolve_approval_decision",
+]
