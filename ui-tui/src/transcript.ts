@@ -1,0 +1,140 @@
+/**
+ * Transcript trail grouping (T6).
+ *
+ * Thinking and tool rows arrive one event at a time. Rendering every one of
+ * them buries the answer, so adjacent rows of the same kind become one
+ * collapsible trail with a count. The screen owns the collapsed booleans; this
+ * module is pure so the grouping rules are tested without a terminal.
+ */
+
+export type RowKind = "user" | "assistant" | "thinking" | "tool" | "system";
+
+export interface Row {
+  id: string;
+  kind: RowKind;
+  text: string;
+  done?: boolean;
+}
+
+export type TrailKind = "thinking" | "tool";
+
+export interface TrailState {
+  thinking: boolean;
+  tool: boolean;
+}
+
+export type DisplayRow =
+  | { type: "row"; row: Row }
+  | {
+      type: "trail";
+      id: string;
+      kind: TrailKind;
+      rows: Row[];
+      count: number;
+      collapsed: boolean;
+    };
+
+/** Thinking starts folded; tool rows stay visible until folded by hand. */
+export const DEFAULT_TRAILS: TrailState = { thinking: true, tool: false };
+
+function isTrailKind(kind: RowKind): kind is TrailKind {
+  return kind === "thinking" || kind === "tool";
+}
+
+/**
+ * Collapse each run of adjacent same-kind rows into one trail.
+ *
+ * Thinking is special: a finished single thinking row is still a trail (the
+ * live flow streams a whole block into one row), while a live row stays plain
+ * so the operator sees it arrive. Tool rows keep the singleton passthrough --
+ * one call already renders as one row. A run is broken only by a row of
+ * another kind, which keeps the transcript's real order.
+ */
+export function buildTrails(rows: Row[], state: TrailState): DisplayRow[] {
+  const out: DisplayRow[] = [];
+  let position = 0;
+  while (position < rows.length) {
+    const row = rows[position];
+    if (!isTrailKind(row.kind)) {
+      out.push({ type: "row", row });
+      position += 1;
+      continue;
+    }
+    let end = position;
+    while (end < rows.length && rows[end].kind === row.kind) end += 1;
+    const group = rows.slice(position, end);
+    const foldableThinking =
+      row.kind === "thinking" && Boolean(group[0].done);
+    if (group.length === 1 && !foldableThinking) {
+      out.push({ type: "row", row: group[0] });
+    } else {
+      out.push({
+        type: "trail",
+        id: group[0].id,
+        kind: row.kind,
+        rows: group,
+        count: group.length,
+        collapsed: state[row.kind],
+      });
+    }
+    position = end;
+  }
+  return out;
+}
+
+/** Rendered lines for one entry (a row is one line; a trail has a header). */
+export function displayHeight(entry: DisplayRow): number {
+  if (entry.type === "row") return 1;
+  return 1 + (entry.collapsed ? 0 : entry.rows.length);
+}
+
+/**
+ * Tail the display by rendered lines, not entries.
+ *
+ * An expanded trail is many lines but one entry. Tailing entries alone lets a
+ * long expanded tool run overflow the transcript box and clip the newest rows
+ * after it. When an expanded trail cannot fit in the remaining budget, keep
+ * its header and only its newest rows: the tail is what must stay visible.
+ */
+export function tailDisplay(entries: DisplayRow[], limit: number): DisplayRow[] {
+  if (limit <= 0) return [];
+  const kept: DisplayRow[] = [];
+  let used = 0;
+  for (let index = entries.length - 1; index >= 0; index -= 1) {
+    const entry = entries[index];
+    const height = displayHeight(entry);
+    if (used + height <= limit) {
+      kept.push(entry);
+      used += height;
+      continue;
+    }
+    if (entry.type === "trail" && !entry.collapsed) {
+      const room = limit - used - 1;
+      if (room > 0) {
+        kept.push({ ...entry, rows: entry.rows.slice(-room) });
+        used = limit;
+      }
+    }
+    break;
+  }
+  return kept.reverse();
+}
+
+export function toggleTrails(state: TrailState, kind: TrailKind): TrailState {
+  return { ...state, [kind]: !state[kind] };
+}
+
+export function trailSummary(entry: {
+  kind: TrailKind;
+  count: number;
+  collapsed: boolean;
+}): string {
+  const marker = entry.collapsed ? "▸" : "▾";
+  const label =
+    entry.kind === "thinking"
+      ? "thinking"
+      : entry.count === 1
+        ? "tool call"
+        : "tool calls";
+  return `${marker} ${label} · ${entry.count}`;
+}

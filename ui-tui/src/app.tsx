@@ -27,9 +27,18 @@ import {
 } from "./approval";
 import { paletteFrom, type Palette } from "./theme";
 import {
+  DEFAULT_TRAILS,
+  buildTrails,
+  tailDisplay,
+  toggleTrails,
+  trailSummary,
+  type Row,
+  type RowKind,
+  type TrailState,
+} from "./transcript";
+import {
   formatElapsed,
   oneLine,
-  tailRows,
   type Bootstrap,
   type CardView,
   type CompletionItem,
@@ -37,15 +46,6 @@ import {
   type SessionRow,
   type TuiEvent,
 } from "./protocol";
-
-type RowKind = "user" | "assistant" | "thinking" | "tool" | "system";
-
-interface Row {
-  id: string;
-  kind: RowKind;
-  text: string;
-  done?: boolean;
-}
 
 interface RawApproval {
   id: string;
@@ -161,8 +161,10 @@ export function App({
     null,
   );
   const [pending, setPending] = useState<PendingApproval | null>(null);
+  const [trails, setTrails] = useState<TrailState>(DEFAULT_TRAILS);
 
   const streamRow = useRef<string | null>(null);
+  const toolRows = useRef(new Map<string, string>());
   const runId = useRef<string | null>(null);
   const history = useRef<string[]>([]);
   const historyIndex = useRef(-1);
@@ -186,14 +188,21 @@ export function App({
       if (!delta) return;
       setRows((previous) => {
         const id = streamRow.current;
-        if (id && previous.some((row) => row.id === id)) {
-          return previous.map((row) =>
-            row.id === id ? { ...row, text: row.text + delta } : row,
-          );
+        const index = id
+          ? previous.findIndex((row) => row.id === id)
+          : -1;
+        if (index >= 0 && previous[index].kind === kind) {
+          const next = [...previous];
+          next[index] = { ...next[index], text: next[index].text + delta };
+          return next;
         }
+        // A different kind starts a new block: close the old row first so a
+        // later thinking delta can never append back into an earlier position.
+        const next = index >= 0 ? [...previous] : previous;
+        if (index >= 0) next[index] = { ...next[index], done: true };
         const fresh = nextRowId(kind);
         streamRow.current = fresh;
-        return [...previous, { id: fresh, kind, text: delta }];
+        return [...next, { id: fresh, kind, text: delta }];
       });
     },
     [nextRowId],
@@ -263,14 +272,35 @@ export function App({
           appendStream("thinking", String(data.delta ?? ""));
           break;
         case "tool.start": {
+          finishStream();
           const name = oneLine(data.name ?? "tool", 80);
-          pushRow("tool", `⚙ ${name} …`);
+          const callId = String(data.tool_call_id ?? "");
+          const id = nextRowId("tool");
+          if (callId) toolRows.current.set(callId, id);
+          setRows((previous) => [
+            ...previous,
+            { id, kind: "tool", text: `⚙ ${name} …` },
+          ]);
           break;
         }
         case "tool.complete": {
+          finishStream();
           const name = oneLine(data.name ?? "tool", 80);
           const mark = data.success === false || data.is_error ? "✗" : "✓";
-          pushRow("tool", `${mark} ${name}`);
+          const callId = String(data.tool_call_id ?? "");
+          const rowId = callId ? toolRows.current.get(callId) : undefined;
+          if (rowId) {
+            toolRows.current.delete(callId);
+            setRows((previous) =>
+              previous.map((row) =>
+                row.id === rowId
+                  ? { ...row, text: `${mark} ${name}`, done: true }
+                  : row,
+              ),
+            );
+          } else {
+            pushRow("tool", `${mark} ${name}`);
+          }
           break;
         }
         case "approval.request":
@@ -307,7 +337,7 @@ export function App({
       }
       if (event.conversation_id) setConversationId(event.conversation_id);
     },
-    [appendStream, finishStream, openApproval, pushRow],
+    [appendStream, finishStream, nextRowId, openApproval, pushRow],
   );
 
   // Full-screen alternate buffer: Ink keeps drawing as usual, but into the
@@ -640,6 +670,14 @@ export function App({
       handleApprovalKey(chunk, key);
       return;
     }
+    if (key.ctrl && chunk.toLowerCase() === "y") {
+      setTrails((state) => toggleTrails(state, "thinking"));
+      return;
+    }
+    if (key.ctrl && chunk.toLowerCase() === "t") {
+      setTrails((state) => toggleTrails(state, "tool"));
+      return;
+    }
     if (key.ctrl && chunk.toLowerCase() === "c") {
       if (busy) {
         void cancel();
@@ -736,7 +774,7 @@ export function App({
       busyText,
       model || "model",
       `conv ${shortId}`,
-      status || "ctrl+c twice to exit",
+      status || "^Y fold · ^T tools · ^C exit",
     ];
     if (width >= 100) return all;
     if (width >= 72) return [all[0], all[1], all[2]];
@@ -745,7 +783,8 @@ export function App({
   }, [busyText, model, shortId, status, width]);
 
   const reserved = 8 + (completions.length ? Math.min(8, completions.length) : 0) + (pending ? 10 : 0);
-  const visibleRows = tailRows(rows, Math.max(3, size.rows - reserved));
+  const displayRows = buildTrails(rows, trails);
+  const visibleRows = tailDisplay(displayRows, Math.max(3, size.rows - reserved));
 
   return (
     <Box flexDirection="column" height={size.rows} width={size.columns}>
@@ -760,12 +799,39 @@ export function App({
       <Text color={palette.muted}>{"─".repeat(Math.max(0, width))}</Text>
 
       <Box flexDirection="column" flexGrow={1} overflow="hidden">
-        {visibleRows.map((row) => (
-          <Text key={row.id} color={rowColor(row.kind, palette)} wrap="wrap">
-            {rowPrefix(row.kind)}
-            {row.text}
-          </Text>
-        ))}
+        {visibleRows.map((entry) =>
+          entry.type === "trail" ? (
+            <React.Fragment key={`trail-${entry.id}`}>
+              <Text
+                color={entry.kind === "thinking" ? palette.thinking : palette.tool}
+                dimColor
+              >
+                {trailSummary(entry)}
+              </Text>
+              {entry.collapsed
+                ? null
+                : entry.rows.map((row) => (
+                    <Text
+                      key={row.id}
+                      color={rowColor(row.kind, palette)}
+                      wrap="wrap"
+                    >
+                      {rowPrefix(row.kind)}
+                      {row.text}
+                    </Text>
+                  ))}
+            </React.Fragment>
+          ) : (
+            <Text
+              key={entry.row.id}
+              color={rowColor(entry.row.kind, palette)}
+              wrap="wrap"
+            >
+              {rowPrefix(entry.row.kind)}
+              {entry.row.text}
+            </Text>
+          ),
+        )}
       </Box>
 
       {pending ? (
