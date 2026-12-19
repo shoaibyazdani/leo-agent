@@ -51,6 +51,12 @@ const configs = [
     entryPoints: ["src/checkpoints.ts"],
     outfile: "dist/checkpoints.mjs",
   },
+  {
+    // Overlay selection/windowing, tested without Ink.
+    ...base,
+    entryPoints: ["src/picker.ts"],
+    outfile: "dist/picker.mjs",
+  },
 ];
 
 if (watch) {
