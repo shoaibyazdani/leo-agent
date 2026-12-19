@@ -36,9 +36,18 @@ test("a short plan is shown whole and a completed task is all done", () => {
   );
 });
 
+test("a failed step is never shown active", () => {
+  const lines = todoLines(
+    task({ status: "failed", plan: ["a", "b", "c"], current_step: 1 }),
+    3,
+  );
+  assert.deepEqual(lines.map((line) => line.mark), ["✓", "✗", "○"]);
+});
+
 test("empty plans and summaries degrade safely", () => {
   assert.deepEqual(todoLines(null), []);
   assert.deepEqual(todoLines(task({ plan: [] })), []);
   assert.equal(todoSummary(null), "");
   assert.equal(todoSummary(task()), "running · 3/6");
+  assert.equal(todoSummary(task({ objective: "Ship it" })), "Ship it · running · 3/6");
 });

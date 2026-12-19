@@ -18,7 +18,7 @@ export interface TodoTask {
 export interface TodoLine {
   index: number;
   text: string;
-  mark: "✓" | "▸" | "○";
+  mark: "✓" | "▸" | "○" | "✗";
 }
 
 export function todoLines(
@@ -27,20 +27,29 @@ export function todoLines(
 ): TodoLine[] {
   if (!task || !Array.isArray(task.plan) || !task.plan.length) return [];
   const size = Math.max(1, Math.trunc(limit) || 1);
-  const current =
-    task.status === "completed"
-      ? task.plan.length
-      : Math.max(
-          0,
-          Math.min(
-            Math.trunc(task.current_step ?? 0) || 0,
-            task.plan.length - 1,
-          ),
-        );
+  const dead = task.status === "failed" || task.status === "cancelled";
+  const completed = task.status === "completed";
+  const current = completed
+    ? task.plan.length
+    : Math.max(
+        0,
+        Math.min(
+          Math.trunc(task.current_step ?? 0) || 0,
+          task.plan.length - 1,
+        ),
+      );
   const all: TodoLine[] = task.plan.map((text, index) => ({
     index,
     text: String(text ?? ""),
-    mark: index < current ? "✓" : index === current ? "▸" : "○",
+    mark: completed
+      ? "✓"
+      : index < current
+        ? "✓"
+        : index === current
+          ? dead
+            ? "✗"
+            : "▸"
+          : "○",
   }));
   if (all.length <= size) return all;
   const start = Math.max(
@@ -56,5 +65,6 @@ export function todoSummary(task: TodoTask | null | undefined): string {
     task.status === "completed"
       ? task.plan.length
       : Math.max(0, Math.min(task.current_step ?? 0, task.plan.length));
-  return `${task.status || "task"} · ${done}/${task.plan.length}`;
+  const objective = String(task.objective || "").trim();
+  return `${objective ? `${objective} · ` : ""}${task.status || "task"} · ${done}/${task.plan.length}`;
 }

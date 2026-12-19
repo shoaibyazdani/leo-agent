@@ -136,18 +136,18 @@ def _engine(ctx: dict[str, Any], registered_services: Any = None) -> Any:
 async def _create(args: dict[str, Any], ctx: dict[str, Any], services: Any = None) -> Any:
     engine = _engine(ctx, services)
     metadata = dict(args.get("metadata") or {})
-    if args.get("background"):
-        # The chat that asked for background work is where progress belongs.
-        # The executor injects the live conversation/channel under
-        # ``origin_context``; writing it into metadata gives the progress hub,
-        # the delivery path and post-restart recovery the same origin fact.
-        origin = dict(ctx.get("origin_context") or {})
-        if origin:
-            metadata.setdefault("origin", {
-                "channel": str(origin.get("channel") or ""),
-                "target": str(origin.get("target") or ""),
-                "conversation_id": str(origin.get("conversation_id") or ""),
-            })
+    # The chat that asked is where progress belongs, foreground or background.
+    # The executor injects the live conversation/channel under
+    # ``origin_context``; writing it into metadata gives the progress hub, the
+    # delivery path, post-restart recovery and the TUI todo panel the same
+    # origin fact.
+    origin = dict(ctx.get("origin_context") or {})
+    if origin:
+        metadata.setdefault("origin", {
+            "channel": str(origin.get("channel") or ""),
+            "target": str(origin.get("target") or ""),
+            "conversation_id": str(origin.get("conversation_id") or ""),
+        })
     task = await engine.create(
         objective=args["objective"],
         plan=list(args.get("plan") or []),

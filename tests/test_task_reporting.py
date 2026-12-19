@@ -190,7 +190,7 @@ async def test_engine_progress_emits_iteration_details(hub_env):
 
 
 async def test_task_create_background_captures_origin(tmp_path):
-    """background=true records the chat that asked; the executor injects it."""
+    """Origin is recorded for every created task, background or not."""
     from leo.contracts import ToolCall
     from leo.tools.executor import ToolExecutorImpl
     from leo.tools.registry import ToolRegistry
@@ -226,14 +226,15 @@ async def test_task_create_background_captures_origin(tmp_path):
     assert origin["target"] == "42"
     assert origin["conversation_id"] == "conv_1"
 
-    # Without the flag, no origin is captured: a foreground task reports to the
-    # turn it runs in, not to a stored chat.
+    # Without the flag the origin is still recorded: the TUI todo panel finds
+    # a task from its conversation whether the work runs in-turn or in the
+    # background, and delivery/recovery use the same fact.
     call2 = ToolCall(
         name="task_create", arguments={"objective": "fg job"}, actor="chat:telegram"
     )
     result2 = await executor.execute(call2)
     task2 = await engine.get(result2.output["task_id"])
-    assert ORIGIN_KEY not in task2.metadata
+    assert task2.metadata[ORIGIN_KEY]["conversation_id"] == "conv_1"
 
 
 def test_completion_summary_is_readable_not_raw_json():

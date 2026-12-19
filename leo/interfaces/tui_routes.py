@@ -962,10 +962,12 @@ async def _tasks_plan(
         )
     row = await db.fetchone(
         "SELECT id,objective,status,plan,current_step,updated_at FROM tasks "
-        "WHERE json_extract(metadata,'$.correlation_id')=? "
+        "WHERE (json_extract(metadata,'$.correlation_id')=? "
         "OR json_extract(metadata,'$.conversation_id')=? "
+        "OR json_extract(metadata,'$.origin.conversation_id')=?) "
+        "AND status IN ('created','planning','ready','running','waiting','blocked','verifying') "
         "ORDER BY updated_at DESC, rowid DESC LIMIT 1",
-        (conversation_id, conversation_id),
+        (conversation_id, conversation_id, conversation_id),
     )
     if row is None:
         return {"task": None}

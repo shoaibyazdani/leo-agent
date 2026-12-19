@@ -731,35 +731,33 @@ async def test_rpc_model_catalog_and_select(
 
 
 async def test_rpc_tasks_plan_for_a_conversation(
-    client: httpx.AsyncClient,
+    client: httpx.AsyncClient, offline_app: LeoApp
 ) -> None:
     from leo import db
-    from leo.contracts import utcnow
+    from leo.tools import task_tools
 
-    stamp = utcnow()
-    await db.execute(
-        "INSERT INTO tasks(id,objective,status,plan,current_step,owner_agent,"
-        "created_at,updated_at,metadata) VALUES(?,?,?,?,?,?,?,?,?)",
-        (
-            "t_plan",
-            "Ship it",
-            "running",
-            json.dumps(["read", "edit", "test"]),
-            1,
-            "planner",
-            stamp,
-            stamp,
-            json.dumps({"correlation_id": "conv_plan"}),
-        ),
+    created = await task_tools._create(
+        {"objective": "Ship it", "plan": ["read", "edit", "test"]},
+        {
+            "services": {"tasks": offline_app.tasks},
+            "origin_context": {
+                "channel": "cli",
+                "target": "",
+                "conversation_id": "conv_plan",
+            },
+        },
     )
+    task_id = created["task_id"]
     reply = await rpc(client, "tasks.plan", {"conversation_id": "conv_plan"})
     assert reply["ok"], reply
     task = reply["result"]["task"]
+    assert task["id"] == task_id
     assert task["plan"] == ["read", "edit", "test"]
-    assert task["current_step"] == 1
-    assert task["status"] == "running"
+    assert task["status"] == "created"
 
-    empty = await rpc(client, "tasks.plan", {"conversation_id": "conv_none"})
+    # A finished task is a receipt, not a live panel.
+    await db.execute("UPDATE tasks SET status='completed' WHERE id=?", (task_id,))
+    empty = await rpc(client, "tasks.plan", {"conversation_id": "conv_plan"})
     assert empty["result"]["task"] is None
 
     unbound = await rpc(client, "tasks.plan")

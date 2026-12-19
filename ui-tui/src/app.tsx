@@ -221,6 +221,8 @@ export function App({
 
   const streamRow = useRef<string | null>(null);
   const toolRows = useRef(new Map<string, string>());
+  const conversationRef = useRef(conversationId);
+  conversationRef.current = conversationId;
   const runId = useRef<string | null>(null);
   const history = useRef<string[]>([]);
   const historyIndex = useRef(-1);
@@ -241,15 +243,19 @@ export function App({
   }, [nextRowId]);
 
   const refreshTodo = useCallback(async () => {
-    if (!conversationId) {
+    const requested = conversationId;
+    if (!requested) {
       setTodoTask(null);
       return;
     }
     try {
       const result = await client.rpc<{ task: TodoTask | null }>(
         "tasks.plan",
-        { conversation_id: conversationId },
+        { conversation_id: requested },
       );
+      // A slow reply for a conversation the operator already left must not
+      // overwrite the new one's panel.
+      if (conversationRef.current !== requested) return;
       setTodoTask(result.task);
     } catch {
       // The panel is advisory; a failed read must not break the turn.
@@ -396,6 +402,7 @@ export function App({
             }),
           );
           setBusy(false);
+          void refreshTodo();
           break;
         case "status":
           setStatus(oneLine(data.message ?? data.status ?? "", 120));
