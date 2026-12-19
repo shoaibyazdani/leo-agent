@@ -42,6 +42,13 @@ import {
   pluginLine,
   type PluginRow,
 } from "./plugins";
+import {
+  agentLine,
+  buildAgentTree,
+  filterAgents,
+  type AgentNode,
+  type AgentRollup,
+} from "./agents";
 import { moveSelection, pickAt, windowAround, clampIndex } from "./picker";
 import {
   backFrom,
@@ -200,6 +207,11 @@ export function App({
     problems: string[];
     warnings: string[];
     enabled: boolean;
+  } | null>(null);
+  const [agentsHub, setAgentsHub] = useState<{
+    index: number;
+    filter: string;
+    rows: AgentRollup[];
   } | null>(null);
   const [scrollOffset, setScrollOffset] = useState(0);
   const [pinnedToBottom, setPinnedToBottom] = useState(true);
@@ -583,6 +595,21 @@ export function App({
     }
   }, [client, pushRow]);
 
+  const openAgentsHub = useCallback(async () => {
+    try {
+      const tree = await client.rpc<{ nodes: AgentNode[] }>("agents.tree", {
+        limit: 100,
+      });
+      setAgentsHub({
+        index: 0,
+        filter: "",
+        rows: buildAgentTree(tree.nodes || []),
+      });
+    } catch (error) {
+      pushRow("system", String(error));
+    }
+  }, [client, pushRow]);
+
   const submit = useCallback(async () => {
     const text = input.trim();
     if (!text) return;
@@ -738,6 +765,11 @@ export function App({
       return;
     }
 
+    if (text === "/agents") {
+      await openAgentsHub();
+      return;
+    }
+
     setPinnedToBottom(true);
     setScrollOffset(0);
     pushRow("user", text);
@@ -759,7 +791,7 @@ export function App({
       setBusy(false);
       runId.current = null;
     }
-  }, [client, conversationId, exit, input, openPluginsHub, openSkillsHub, pushRow, resumeSession, sessions, tr]);
+  }, [client, conversationId, exit, input, openAgentsHub, openPluginsHub, openSkillsHub, pushRow, resumeSession, sessions, tr]);
 
   const cancel = useCallback(async () => {
     const id = runId.current;
@@ -1010,6 +1042,17 @@ export function App({
         Math.min(8, Math.max(3, size.rows - 18)),
       )
     : { rows: [] as PluginRow[], offset: 0 };
+  const agentRows = useMemo(
+    () => (agentsHub ? filterAgents(agentsHub.rows, agentsHub.filter) : []),
+    [agentsHub],
+  );
+  const agentWindow = agentsHub
+    ? windowAround(
+        agentRows,
+        agentsHub.index,
+        Math.min(8, Math.max(3, size.rows - 18)),
+      )
+    : { rows: [] as AgentRollup[], offset: 0 };
 
   const lastPrompt = lastUserPrompt(rows);
   const reserved =
@@ -1020,6 +1063,7 @@ export function App({
     (modelPicker ? 12 : 0) +
     (skillsHub ? 12 : 0) +
     (pluginsHub ? 12 : 0) +
+    (agentsHub ? 12 : 0) +
     (busy && lastPrompt ? 1 : 0);
   const viewHeight = Math.max(3, size.rows - reserved);
   const { flatLines, totalLines } = useMemo(() => {
@@ -1059,7 +1103,7 @@ export function App({
       return;
     }
     if (key.ctrl && chunk.toLowerCase() === "x") {
-      if (modelPicker || skillsHub || pluginsHub) return;
+      if (modelPicker || skillsHub || pluginsHub || agentsHub) return;
       if (sessionPicker) setSessionPicker(null);
       else if (busy) setStatus(tr("ink.picker.busy"));
       else void openSessionPicker();
@@ -1106,7 +1150,7 @@ export function App({
       return;
     }
     if (key.ctrl && chunk.toLowerCase() === "o") {
-      if (sessionPicker || skillsHub || pluginsHub) return;
+      if (sessionPicker || skillsHub || pluginsHub || agentsHub) return;
       if (busy) {
         setStatus(tr("ink.picker.busy"));
         return;
@@ -1276,6 +1320,43 @@ export function App({
         setPluginsHub({
           ...pluginsHub,
           filter: pluginsHub.filter + chunk,
+          index: 0,
+        });
+      }
+      return;
+    }
+    if (agentsHub) {
+      if (key.escape) {
+        setAgentsHub(null);
+        return;
+      }
+      if (key.upArrow) {
+        setAgentsHub({
+          ...agentsHub,
+          index: moveSelection(agentsHub.index, -1, agentRows.length),
+        });
+        return;
+      }
+      if (key.downArrow) {
+        setAgentsHub({
+          ...agentsHub,
+          index: moveSelection(agentsHub.index, 1, agentRows.length),
+        });
+        return;
+      }
+      if (key.backspace || key.delete) {
+        setAgentsHub({
+          ...agentsHub,
+          filter: agentsHub.filter.slice(0, -1),
+          index: 0,
+        });
+        return;
+      }
+      if (key.return) return; // read-only
+      if (chunk && !key.ctrl && !key.meta && !key.tab) {
+        setAgentsHub({
+          ...agentsHub,
+          filter: agentsHub.filter + chunk,
           index: 0,
         });
       }
@@ -1514,6 +1595,38 @@ export function App({
           </Box>
         ) : null}
       </Box>
+
+      {agentsHub ? (
+        <Box
+          borderStyle="round"
+          borderColor={palette.border}
+          flexDirection="column"
+          paddingX={1}
+        >
+          <Text color={palette.primary} bold>
+            {tr("ink.agents.title")}
+            {agentsHub.filter ? ` · ${agentsHub.filter}` : ""}
+          </Text>
+          {agentWindow.rows.length ? (
+            agentWindow.rows.map((row, offset) => {
+              const index = agentWindow.offset + offset;
+              const selected = index === agentsHub.index;
+              return (
+                <Text
+                  key={row.id}
+                  inverse={selected}
+                  color={selected ? palette.primary : undefined}
+                >
+                  {agentLine(row)}
+                </Text>
+              );
+            })
+          ) : (
+            <Text color={palette.muted}>{tr("ink.agents.empty")}</Text>
+          )}
+          <Text color={palette.muted}>{tr("ink.agents.hint")}</Text>
+        </Box>
+      ) : null}
 
       {pluginsHub ? (
         <Box

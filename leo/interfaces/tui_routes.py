@@ -542,6 +542,9 @@ async def _dispatch(
             "warnings": warnings,
         }
 
+    if op is TuiOp.AGENTS_TREE:
+        return await _agents_tree(params)
+
     if op is TuiOp.CHECKPOINT_LIST:
         return await _checkpoint_list(connection, params)
 
@@ -887,6 +890,50 @@ async def _checkpoint_rewind(
         "forked_from": conversation_id,
         "checkpoint": asdict(target),
     }
+
+
+async def _agents_tree(params: Mapping[str, Any]) -> dict[str, Any]:
+    """Recent agent runs with the task lineage the engine records.
+
+    ``agent_runs.metadata.root_task_id`` and the owning task's
+    ``metadata.parent_task_id`` are the durable parent links; the frontend
+    folds them into a tree with descendant/running counts.
+    """
+    import json
+
+    from .. import db
+
+    limit = max(1, min(_int_param(params.get("limit"), 100) or 100, 500))
+    rows = await db.fetchall(
+        "SELECT ar.id, ar.agent_id, ar.task_id, ar.status AS run_status, "
+        "ar.started_at, ar.finished_at, t.objective, t.status AS task_status, "
+        "t.metadata AS task_metadata "
+        "FROM agent_runs ar LEFT JOIN tasks t ON t.id = ar.task_id "
+        "ORDER BY ar.started_at DESC, ar.id DESC LIMIT ?",
+        (limit,),
+    )
+    nodes = []
+    for row in rows:
+        try:
+            metadata = json.loads(row["task_metadata"] or "{}")
+        except (TypeError, ValueError):
+            metadata = {}
+        if not isinstance(metadata, dict):
+            metadata = {}
+        nodes.append(
+            {
+                "id": row["id"],
+                "task_id": str(row["task_id"] or ""),
+                "parent_task_id": str(metadata.get("parent_task_id") or ""),
+                "agent_id": str(row["agent_id"] or ""),
+                "label": str(row["objective"] or row["agent_id"] or "agent"),
+                "status": str(row["run_status"] or ""),
+                "task_status": str(row["task_status"] or ""),
+                "started_at": str(row["started_at"] or ""),
+                "finished_at": str(row["finished_at"] or ""),
+            }
+        )
+    return {"nodes": nodes, "total": len(nodes)}
 
 
 def _complete_slash(app: Any, query: str) -> dict[str, Any]:

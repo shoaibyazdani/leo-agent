@@ -54,6 +54,7 @@ class TuiOp(str, Enum):
     MODELS_SELECT = "models.select"
     SKILLS_LIST = "skills.list"
     PLUGINS_LIST = "plugins.list"
+    AGENTS_TREE = "agents.tree"
     COMPLETE_SLASH = "complete.slash"
     COMPLETE_PATH = "complete.path"
 

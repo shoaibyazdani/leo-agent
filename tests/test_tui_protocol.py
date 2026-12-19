@@ -730,6 +730,40 @@ async def test_rpc_model_catalog_and_select(
     assert missing["error"]["detail"]["status"] == 404
 
 
+async def test_rpc_agents_tree_links_task_lineage(client: httpx.AsyncClient) -> None:
+    from leo import db
+    from leo.contracts import utcnow
+
+    stamp = utcnow()
+    for task_id, parent in (("t_root", ""), ("t_child", "t_root")):
+        await db.execute(
+            "INSERT INTO tasks(id,objective,status,owner_agent,created_at,updated_at,metadata) "
+            "VALUES(?,?,?,?,?,?,?)",
+            (
+                task_id,
+                f"job {task_id}",
+                "running",
+                "planner",
+                stamp,
+                stamp,
+                json.dumps({"parent_task_id": parent} if parent else {}),
+            ),
+        )
+    for run_id, task_id in (("r_root", "t_root"), ("r_child", "t_child")):
+        await db.execute(
+            "INSERT INTO agent_runs(id,agent_id,task_id,status,started_at,metadata) "
+            "VALUES(?,?,?,?,?,?)",
+            (run_id, "planner", task_id, "completed", stamp, "{}"),
+        )
+
+    tree = await rpc(client, "agents.tree", {"limit": 10})
+    assert tree["ok"], tree
+    nodes = {node["id"]: node for node in tree["result"]["nodes"]}
+    assert nodes["r_root"]["task_id"] == "t_root"
+    assert nodes["r_root"]["label"] == "job t_root"
+    assert nodes["r_child"]["parent_task_id"] == "t_root"
+
+
 async def test_rpc_checkpoints_save_list_and_fork(
     client: httpx.AsyncClient,
 ) -> None:
