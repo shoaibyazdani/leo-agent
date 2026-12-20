@@ -896,6 +896,10 @@ def install_service(
             execute("systemctl", "--user", "enable", "--now", "leo.service")
             detail = "systemd user service enabled (leo.service)"
         elif sys.platform == "darwin":
+            import plistlib
+
+            from .macos_bundle import ensure_macos_launcher_bundle
+
             home = Path.home()
             wrapper = home / ".config" / "leo" / "serve.sh"
             wrapper.parent.mkdir(parents=True, exist_ok=True)
@@ -910,27 +914,28 @@ def install_service(
             wrapper.chmod(0o700)
             logs = home / ".config" / "leo" / "logs"
             logs.mkdir(parents=True, exist_ok=True)
+            bundle = ensure_macos_launcher_bundle(home=home, run=runner)
+            if bundle.ok and bundle.executable_path is not None:
+                program_args = [str(bundle.executable_path), "/bin/sh", str(wrapper)]
+                detail = f"LaunchAgent installed (com.leo.agent via {bundle.bundle_path})"
+            else:
+                program_args = ["/bin/sh", str(wrapper)]
+                note = f"; {bundle.detail}" if bundle.detail else ""
+                detail = f"LaunchAgent installed (com.leo.agent{note})"
             plist = home / "Library" / "LaunchAgents" / "com.leo.agent.plist"
             plist.parent.mkdir(parents=True, exist_ok=True)
-            plist.write_text(
-                '<?xml version="1.0" encoding="UTF-8"?>\n'
-                '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" '
-                '"http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n'
-                '<plist version="1.0"><dict>'
-                '<key>Label</key><string>com.leo.agent</string>'
-                f'<key>ProgramArguments</key><array><string>/bin/sh</string>'
-                f'<string>{wrapper}</string></array>'
-                '<key>RunAtLoad</key><true/>'
-                '<key>KeepAlive</key><true/>'
-                f'<key>StandardOutPath</key><string>{logs / "serve.log"}</string>'
-                f'<key>StandardErrorPath</key><string>{logs / "serve.err.log"}</string>'
-                '</dict></plist>\n',
-                encoding="utf-8",
-            )
+            plist_payload = {
+                "Label": "com.leo.agent",
+                "ProgramArguments": program_args,
+                "RunAtLoad": True,
+                "KeepAlive": True,
+                "StandardOutPath": str(logs / "serve.log"),
+                "StandardErrorPath": str(logs / "serve.err.log"),
+            }
+            plist.write_bytes(plistlib.dumps(plist_payload, fmt=plistlib.FMT_XML, sort_keys=False))
             uid = os.getuid()
             execute("launchctl", "bootout", f"gui/{uid}", str(plist), optional=True)
             execute("launchctl", "bootstrap", f"gui/{uid}", str(plist))
-            detail = "LaunchAgent installed (com.leo.agent)"
         else:
             # Windows uses the task scheduler / manual run; the wizard must not
             # fail just because there is no systemd or launchd here.
