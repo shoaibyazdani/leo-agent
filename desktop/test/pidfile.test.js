@@ -8,6 +8,10 @@ const path = require('node:path');
 
 const {
   PID_FILE_NAME,
+  RELOAD_FILE_NAME,
+  reloadFilePath,
+  requestReload,
+  takeReloadRequest,
   pidFilePath,
   serializePidFile,
   parsePidFile,
@@ -153,4 +157,33 @@ test('reclaimStaleChild reports an unkillable orphan', async () => {
   });
   assert.equal(result.action, 'killed');
   assert.equal(result.orphan, true);
+});
+
+test('reload request roundtrip is consumed once', () => {
+  const home = tempHome();
+  const file = reloadFilePath(home);
+  assert.equal(file, path.join(home, RELOAD_FILE_NAME));
+  requestReload(file, { pid: 4321, requestedAt: new Date(0).toISOString() });
+  const taken = takeReloadRequest(file, { isAlive: () => true, now: () => 1000 });
+  assert.deepEqual(taken, { pid: 4321, requestedAt: '1970-01-01T00:00:00.000Z' });
+  // Consumed: a second look must not bounce the backend again.
+  assert.equal(takeReloadRequest(file, { isAlive: () => true, now: () => 1000 }), null);
+});
+
+test('a stale or dead-requester reload request is discarded', () => {
+  const home = tempHome();
+  const file = reloadFilePath(home);
+  requestReload(file, { pid: 4321, requestedAt: new Date(0).toISOString() });
+  assert.equal(takeReloadRequest(file, { isAlive: () => true, now: () => 120_000 }), null);
+
+  requestReload(file, { pid: 4321, requestedAt: new Date(0).toISOString() });
+  assert.equal(takeReloadRequest(file, { isAlive: () => false, now: () => 1000 }), null);
+});
+
+test('requestReload writes atomically with owner-only permissions', () => {
+  const home = tempHome();
+  const file = reloadFilePath(home);
+  requestReload(file, { pid: 4321 });
+  const mode = fs.statSync(file).mode & 0o777;
+  assert.equal(mode, 0o600);
 });

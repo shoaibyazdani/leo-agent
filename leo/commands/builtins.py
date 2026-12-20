@@ -17,13 +17,13 @@ import asyncio
 import json
 import os
 import re
-import shutil
 import subprocess
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable, Mapping
 
-from .. import db, maintenance
+from .. import db, maintenance, service_control
 from ..config import Settings
 from ..contracts import MemoryCategory, MemoryKind, RiskLevel, ToolCall, new_id, utcnow
 from ..security.permissions import ApprovalRequired
@@ -1047,17 +1047,76 @@ def _restart_targets() -> tuple[list[str], str]:
             discovered.append(unit)
     if discovered:
         return sorted(set(discovered)), "auto-detected"
-    return ["leo-agent.service"], "fallback default"
+    return [_platform_default_target(platform=None)], "fallback default"
 
 
-def _spawn_restart(units: list[str], delay: int) -> bool:
-    """Detached child that restarts the units once this reply has landed."""
-    if not units or not shutil.which("systemctl"):
+def _platform_default_target(platform: str | None = None) -> str:
+    """Fallback unit/label when no env var and no auto-detection finds anything."""
+    target = service_control.resolve_target(platform)
+    if target.manager == "launchd":
+        return service_control.DEFAULT_LAUNCHD_LABEL
+    return service_control.DEFAULT_SYSTEMD_UNIT
+
+
+def _can_restart_on(platform: str | None = None) -> tuple[bool, str]:
+    """Return (True, reason) if a restart can be attempted on this host.
+
+    Checks the actual supervisor, not a single binary. ``service_control``
+    already knows both systemd and launchd; this just asks it.
+    """
+    target = service_control.resolve_target(platform)
+    if target.manager == "none":
+        return False, "no service manager available"
+    return True, target.manager
+
+
+def _spawn_restart(units: list[str], delay: int, platform: str | None = None) -> bool:
+    """Detached child that restarts the units once this reply has landed.
+
+    Uses ``service_control`` to choose the right supervisor (systemd or launchd)
+    instead of hardcoding ``systemctl``.
+    """
+    if not units:
         return False
+    can_restart, _ = _can_restart_on(platform)
+    if not can_restart:
+        return False
+    target = service_control.resolve_target(platform)
+    if target.manager == "systemd":
+        joined = " ".join(units)
+        # Respect the scope the unit was detected in (system units need no --user).
+        scope = "--user " if target.user_scope else ""
+        cmd = ["/bin/sh", "-c", f"sleep {delay}; systemctl {scope}restart {joined}"]
+    elif target.manager == "launchd":
+        # kickstart -k kills the running instance and starts it again, which
+        # is launchd's restart (plain kickstart is a no-op while it runs).
+        joined = " ".join(f"{service_control._gui_domain()}/{u}" for u in units)
+        cmd = ["/bin/sh", "-c",
+               f"sleep {delay}; launchctl kickstart -k {joined}"]
+    elif target.manager == "desktop":
+        # The desktop shell supervises this backend; the only way to bounce it
+        # is to ask the shell, which is what service_control.restart does.
+        # Sleep first so this reply is delivered before the reload lands.
+        cmd = [sys.executable, "-c",
+               f"import time; time.sleep({delay}); "
+               "from leo.service_control import restart; restart()"]
+    else:
+        return False
+    # The child must outlive this process. Windows has no setsid: there the
+    # detached console is a creation flag (start_new_session is POSIX-only).
+    if os.name == "nt":
+        import _winapi
+
+        extra: dict[str, Any] = {
+            "creationflags": _winapi.CREATE_NEW_PROCESS_GROUP | _winapi.DETACHED_PROCESS
+        }
+    else:
+        extra = {"start_new_session": True}
     try:
         subprocess.Popen(  # noqa: S603 - fixed argv, no shell, no user input
-            ["/bin/sh", "-c", f"sleep {delay}; systemctl restart {' '.join(units)}"],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
+            cmd,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            **extra,
         )
     except OSError:
         return False
@@ -1531,10 +1590,11 @@ async def restart_command(ctx: CommandContext) -> CommandResult:
     """
     units, source = _restart_targets()
     delay = max(1, int(os.getenv("LEO_RESTART_DELAY_SECONDS") or 3))
-    if not shutil.which("systemctl"):
+    can_restart, reason = _can_restart_on()
+    if not can_restart:
         return _summary(
             ctx, "restart",
-            "Cannot restart: systemctl is not available on this host. "
+            f"Cannot restart: {reason}. "
             f"Restart the process that runs 'leo serve' manually (targets: {', '.join(units)}).",
             {"units": units, "scheduled": False},
         )

@@ -107,12 +107,14 @@ keeps the strict refusal with git's reason. A detached HEAD is switched back to
 `main` the same way.
 
 The restart is a detached child: it sleeps (`LEO_RESTART_DELAY_SECONDS`,
-default 3) so the reply is delivered first, then runs `systemctl restart` on
-the units that supervise this checkout. Unit selection is
-`LEO_SERVICE_UNITS` > `LEO_SERVICE_UNIT` > auto-detected active `leo*` units >
-`leo-agent.service`. Without `systemctl` the reply says "Send /restart to load
-the new code" - but `/restart` needs systemd too, so a standalone or Windows
-install must be stopped and started by hand.
+default 3) so the reply is delivered first, then restarts whatever supervises
+this checkout. On Linux that is `systemctl restart` on the selected units; on
+macOS it is `launchctl kickstart -k` of the LaunchAgent; in the desktop app on
+Windows it asks the desktop shell to restart its managed backend. Unit
+selection is `LEO_SERVICE_UNITS` > `LEO_SERVICE_UNIT` > auto-detected active
+`leo*` units > the platform's default. Without a supervisor the reply says
+"Send /restart to load the new code" - and `/restart` says the same, so a
+standalone console install must be stopped and started by hand.
 
 ### Channels
 
@@ -170,8 +172,10 @@ version), or re-run the installer from the previous checkout.
 `install.ps1` installs into `$env:USERPROFILE\.local\share\leo-agent` with
 `.venv\Scripts\python.exe` and a `leo.cmd` launcher.
 
-- There is no systemd on Windows, so `/update apply` cannot restart LEO and
-  `/restart` cannot either. Stop LEO, update, then start it again.
+- There is no systemd on Windows. In the desktop app, `/restart` and
+  `/update apply` work: the backend asks the desktop shell (which supervises
+  it) to restart the backend. A bare `leo serve` started from PowerShell has
+  no supervisor, so stop it, update, then start it again.
 - The dependency installer uses `.venv\Scripts\python.exe`. If you need to
   reinstall manually, use the following recovery steps.
 

@@ -25,6 +25,7 @@ import os
 import shutil
 import signal
 import subprocess
+import sys
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -188,7 +189,12 @@ def _terminate(pid: int | None) -> None:
 def _manual_deps_command(root: Path, units: list[str] | None = None) -> str:
     command = f"cd {root} && uv pip install --python {_venv_python(root)} -e ."
     if units:
-        command += " && systemctl restart " + " ".join(units)
+        if sys.platform == "darwin":
+            command += " && launchctl kickstart -k " + " ".join(
+                f"gui/{os.getuid()}/{unit}" for unit in units
+            )
+        else:
+            command += " && systemctl restart " + " ".join(units)
     else:
         command += " && /restart"
     return command
@@ -214,6 +220,16 @@ class UpdateManager:
 
     def _which(self, name: str) -> str | None:
         return (self.deps.which or shutil.which)(name)
+
+    def _can_restart(self) -> bool:
+        """True if this host's supervisor (systemd or launchd) is available."""
+        from leo.service_control import resolve_target
+        target = resolve_target()
+        if target.manager == "launchd":
+            return self._which("launchctl") is not None
+        if target.manager == "systemd":
+            return self._which("systemctl") is not None
+        return False
 
     def _lock(self) -> UpdateLock:
         return UpdateLock(lock_path(self.root, self.home))
@@ -770,9 +786,9 @@ class UpdateManager:
         # -- verify supervisor + restart ------------------------------------
         units, source = self._units()
         delay = self._delay()
-        can_restart = bool(units) and bool(self._which("systemctl"))
+        can_restart = bool(units) and self._can_restart()
         if not can_restart:
-            reason = "no systemd units to restart" if not units else "systemctl is not available"
+            reason = "no service units to restart" if not units else "no service manager available"
             receipt.step("restart", "skipped", reason, now=now)
             receipt.finish("success", now=now, verified=False)
             return UpdateReport(

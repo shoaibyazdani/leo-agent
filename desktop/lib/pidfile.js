@@ -166,8 +166,66 @@ async function reclaimStaleChild({
   return { action: 'none' };
 }
 
+// Reload handoff: the backend cannot respawn itself, and the shell has no
+// server to receive a request. So the backend writes a small marker and the
+// shell, which owns the child, picks it up and does restart().
+const RELOAD_FILE_NAME = 'desktop-reload.json';
+
+/** @param {string} leoHome */
+function reloadFilePath(leoHome) {
+  return path.join(leoHome, RELOAD_FILE_NAME);
+}
+
+/**
+ * Ask the desktop shell to restart its backend (called by the backend).
+ * The record names the requester so a stale request is never acted on later.
+ * @param {string} file
+ * @param {{pid: number, requestedAt?: string}} record
+ * @param {{fsModule?: typeof fs}} [options]
+ */
+function requestReload(file, record, { fsModule = fs } = {}) {
+  fsModule.mkdirSync(path.dirname(file), { recursive: true });
+  const temp = `${file}.${process.pid}.tmp`;
+  const payload = { pid: Number(record.pid), requestedAt: record.requestedAt || new Date().toISOString() };
+  fsModule.writeFileSync(temp, `${JSON.stringify(payload, null, 2)}\n`, { mode: 0o600 });
+  fsModule.renameSync(temp, file);
+}
+
+/**
+ * Read and clear a pending reload request. A marker older than maxAgeMs (or
+ * for a pid that is no longer alive) is discarded, so a crashed request cannot
+ * bounce the backend on some later launch.
+ * @param {string} file
+ * @param {{fsModule?: typeof fs, isAlive?: (pid: number) => boolean, now?: () => number, maxAgeMs?: number}} [options]
+ * @returns {{pid: number, requestedAt: string}|null}
+ */
+function takeReloadRequest(file, {
+  fsModule = fs, isAlive = isProcessAlive, now = () => Date.now(), maxAgeMs = 60_000,
+} = {}) {
+  let data;
+  try {
+    data = JSON.parse(fsModule.readFileSync(file, 'utf8'));
+  } catch {
+    return null;
+  }
+  try { fsModule.unlinkSync(file); } catch { /* already gone */ }
+  if (!data || typeof data !== 'object') return null;
+  const pid = Number(data.pid);
+  if (!Number.isInteger(pid) || pid <= 0) return null;
+  const requested = Date.parse(String(data.requestedAt || ''));
+  if (!Number.isFinite(requested) || now() - requested > maxAgeMs) return null;
+  // The requester is the backend we are about to replace; it must still be
+  // the child we are running, not an unrelated process that reused the pid.
+  if (!isAlive(pid)) return null;
+  return { pid, requestedAt: String(data.requestedAt) };
+}
+
 module.exports = {
   PID_FILE_NAME,
+  RELOAD_FILE_NAME,
+  reloadFilePath,
+  requestReload,
+  takeReloadRequest,
   pidFilePath,
   serializePidFile,
   parsePidFile,
