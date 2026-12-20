@@ -5,8 +5,9 @@ reports the operator's events as they happen (a callback for the CLI, an async
 queue for SSE). The safety rules are the same on every surface and are enforced
 here, not by callers:
 
-* a run is live only when asked AND ``settings.computer.live_actions`` allows
-  (:func:`resolve_live` is applied in the constructor);
+* a run acts by default; it is a dry run only when the caller asked for one
+  (``live=False``) or the deployment set ``settings.computer.live_actions``
+  false (:func:`resolve_live` is applied in the constructor);
 * a live run's gate is LEO's approval protocol; a dry run's gate never asks;
 * a dry run still captures the screen (read-only) so the planner can see it;
 * only one run at a time in a process: a second one is refused with 409, so
@@ -39,11 +40,16 @@ DECIDERS = ("model", "local")
 _RUN_LOCK = threading.Lock()
 
 
-def resolve_live(settings: Any, requested: bool) -> bool:
-    """Live only when the caller asked AND the deployment allows it."""
-    return bool(requested) and bool(
-        getattr(getattr(settings, "computer", None), "live_actions", False)
-    )
+def resolve_live(settings: Any, requested: bool | None = None) -> bool:
+    """Live unless the caller asked for a dry run or the deployment turned it off.
+
+    Acting is the default: a user who asks LEO to use the computer expects it to
+    use it. ``requested=False`` (an explicit dry run) still records only, and
+    ``computer.live_actions: false`` in the config forces recording only.
+    """
+    if requested is False:
+        return False
+    return bool(getattr(getattr(settings, "computer", None), "live_actions", False))
 
 
 class OperatorServiceError(RuntimeError):
@@ -60,7 +66,7 @@ class OperatorService:
         app: Any,
         *,
         actor: str = "local",
-        live: bool = False,
+        live: bool | None = None,
         decider_spec: str = "model",
         read_screen: bool = True,
         max_turns: int = 24,

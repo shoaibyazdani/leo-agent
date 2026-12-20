@@ -113,11 +113,12 @@ async def test_a_dry_run_never_goes_live_and_stops_its_session(env):
     assert any(e.kind == "command" for e in events)
 
 
-async def test_live_needs_the_setting(env):
-    assert resolve_live(env.settings, True) is False
-    env.settings.computer.live_actions = True
-    assert resolve_live(env.settings, True) is True
+async def test_live_is_the_default_but_can_be_turned_off(env):
+    # Acting is the default; an explicit dry run or a config off stops it.
+    assert resolve_live(env.settings) is True
     assert resolve_live(env.settings, False) is False
+    env.settings.computer.live_actions = False
+    assert resolve_live(env.settings, True) is False
 
 
 async def test_a_dry_run_gate_does_not_ask(env):
@@ -178,13 +179,19 @@ def client(env, monkeypatch):
 
 
 def test_the_run_route_returns_the_result(client):
+    # An omitted `live` means act (the deployment allows it in this fixture).
     response = client.post(
         "/desktop/operator/run", json={"task": "t", "decider": "local"}
     )
     assert response.status_code == 200
     body = response.json()
-    assert body["status"] == "done" and body["live"] is False
+    assert body["status"] == "done" and body["live"] is True
     assert any(e["kind"] == "command" for e in body["events"])
+    # An explicit dry run still records only.
+    dry = client.post(
+        "/desktop/operator/run", json={"task": "t", "decider": "local", "live": False}
+    )
+    assert dry.status_code == 200 and dry.json()["live"] is False
 
 
 def test_the_run_route_rejects_a_bad_decider(client):

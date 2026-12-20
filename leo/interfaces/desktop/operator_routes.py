@@ -36,7 +36,8 @@ router = APIRouter()
 
 class OperatorRunRequest(BaseModel):
     task: str = Field(min_length=1, max_length=4000)
-    live: bool = False
+    # Omitted: act (unless the deployment disabled it). false: a dry run.
+    live: bool | None = None
     decider: str = "model"
     read_screen: bool = True
     max_turns: int = Field(default=24, ge=1, le=200)

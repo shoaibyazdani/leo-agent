@@ -717,17 +717,21 @@ def test_a_denied_line_is_reported_to_the_planner():
     assert any("(denied:" in line for line in op.confirmed)
 
 
-def test_the_cli_never_goes_live_without_the_setting():
+def test_the_cli_acts_by_default_but_honours_a_dry_run_and_the_setting():
     from types import SimpleNamespace
 
-    from leo.computer.cli import resolve_live
+    from leo.computer.operator_service import resolve_live
 
-    settings = SimpleNamespace(computer=SimpleNamespace(live_actions=False))
-    assert resolve_live(settings, True) is False
-    assert resolve_live(settings, False) is False
-    settings.computer.live_actions = True
+    settings = SimpleNamespace(computer=SimpleNamespace(live_actions=True))
+    # Acting is the default when the user asks for the computer.
+    assert resolve_live(settings) is True
     assert resolve_live(settings, True) is True
+    # An explicit dry run still records only.
     assert resolve_live(settings, False) is False
+    # An explicit off in the deployment config forces recording.
+    settings.computer.live_actions = False
+    assert resolve_live(settings, True) is False
+    assert resolve_live(settings) is False
 
 
 async def test_the_cli_dry_run_uses_capture_capable_backends(monkeypatch, tmp_path):
@@ -806,3 +810,26 @@ async def test_the_cli_dry_run_uses_capture_capable_backends(monkeypatch, tmp_pa
     )
     assert picked == ["capture"]
     assert result.status == "done"
+
+
+def test_the_cli_command_acts_by_default_and_honours_dry_run(monkeypatch):
+    from types import SimpleNamespace
+
+    from typer.testing import CliRunner
+
+    from leo import interfaces
+    from leo.computer import cli as computer_cli
+    from leo.interfaces import cli as interface_cli
+
+    seen: list[bool] = []
+
+    async def fake_run(app, task, *, live, decider_spec, max_turns, read_screen):
+        seen.append(live)
+        return SimpleNamespace(status="done", summary="ok")
+
+    monkeypatch.setattr(computer_cli, "_run", fake_run)
+    monkeypatch.setattr(interface_cli, "ready", lambda: object())
+    runner = CliRunner()
+    assert runner.invoke(interface_cli.cli, ["computer", "run", "t"]).exit_code == 0
+    assert runner.invoke(interface_cli.cli, ["computer", "run", "t", "--dry-run"]).exit_code == 0
+    assert seen == [True, False]

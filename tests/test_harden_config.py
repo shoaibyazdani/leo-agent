@@ -365,16 +365,18 @@ def test_utcnow_is_iso_and_timezone_aware():
 
 
 # ------------------------------------------------------- computer live actions
-def test_computer_live_actions_is_a_real_field_defaulting_off(tmp_path, monkeypatch):
+def test_computer_live_actions_is_a_real_field_defaulting_on(tmp_path, monkeypatch):
+    # On by default: the desktop tools are meant to act. A dry_run call still
+    # records only, and the safety gate still asks for risky lines.
     settings = _load(tmp_path, monkeypatch=monkeypatch)
-    assert settings.computer.live_actions is False
+    assert settings.computer.live_actions is True
 
-    enabled = _load(
+    disabled = _load(
         tmp_path,
-        "computer:\n  live_actions: true\n",
+        "computer:\n  live_actions: false\n",
         monkeypatch=monkeypatch,
     )
-    assert enabled.computer.live_actions is True
+    assert disabled.computer.live_actions is False
 
 
 def test_allowed_executables_is_a_real_security_field(tmp_path, monkeypatch):

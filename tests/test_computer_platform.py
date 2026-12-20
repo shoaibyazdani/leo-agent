@@ -307,9 +307,12 @@ async def test_desktop_tools_register_and_run_through_the_executor(policy_env):
         actor="operator",
         dry_run=False,
     )
+    # This check stays non-live (and needs no Quartz): live is on by default now,
+    # so it is turned off explicitly for the call.
+    policy_env.settings.computer.live_actions = False
     result = await executor.execute(call)
     assert result.success
-    # No live opt-in: the session recorded the event instead of posting it.
+    # Live off: the session recorded the event instead of posting it.
     assert result.output["executed"] is False
     assert "1 event" in result.output["detail"]
 
@@ -855,3 +858,43 @@ def test_the_capture_thread_counts_the_give_up_attempt(monkeypatch):
     assert cap.stats["attempts"] == 2  # the kept grab and the give-up one
     assert cap.stats["errors"] == 1
     assert cap.last_error == "grab failed"
+
+
+def test_computer_type_is_medium_risk():
+    from leo.contracts import RiskLevel
+    from leo.integrations.desktop.tools import COMPUTER_SPECS
+
+    risk = {spec.name: spec.risk for spec, _ in COMPUTER_SPECS}
+    assert risk["computer_type"] == RiskLevel.MEDIUM
+    assert all(value != RiskLevel.HIGH for value in risk.values())
+
+
+async def test_a_dry_session_never_needs_a_display(monkeypatch):
+    """A dry call (live off, no frame wanted) must not call pick_display: Quartz
+    is not importable in a bare macOS venv."""
+    from types import SimpleNamespace
+
+    from leo.integrations.desktop import tools as desktop_tools
+
+    def no_display(index):
+        raise AssertionError("pick_display called in a dry session")
+
+    monkeypatch.setattr(desktop_tools, "pick_display", no_display, raising=False)
+    monkeypatch.setattr(
+        "leo.integrations.desktop.displays.pick_display", no_display, raising=False
+    )
+    desktop_tools._SESSIONS.clear()
+    ctx = {
+        "actor": "dry-test",
+        "dry_run": False,
+        "settings": SimpleNamespace(computer=SimpleNamespace(live_actions=False)),
+    }
+    try:
+        session = desktop_tools._session(ctx)
+        result = await session.execute(
+            desktop_tools.Command("move", {"x": 10, "y": 20}, raw="move 10 20"),
+            dry_run=True,
+        )
+        assert result.ok
+    finally:
+        desktop_tools.close_sessions()

@@ -51,7 +51,7 @@ type Outcome =
 
 export default function ComputerView() {
   const [task, setTask] = useState('');
-  const [live, setLive] = useState(false);
+  const [live, setLive] = useState(true);
   const [decider, setDecider] = useState<'model' | 'local'>('model');
   const [maxTurns, setMaxTurns] = useState('24');
   const [rows, setRows] = useState<Row[]>([]);
