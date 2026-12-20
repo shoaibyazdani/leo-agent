@@ -14,6 +14,8 @@ The helper is skipped gracefully if ``clang`` or ``codesign`` is unavailable
 (or if the bundle parent cannot be created), and it keeps a build stamp plus
 a ``codesign --verify --strict`` check so re-running onboarding reuses an
 intact, unchanged bundle without resetting existing macOS permission grants.
+Version fields are excluded from the stamp: a LEO release bump alone never
+re-signs the bundle, so it never resets TCC grants tied to its cdhash.
 
 Note: this LaunchAgent bundle (``com.leo.agent``) and the packaged Electron
 app (``com.leo.desktop``) deliberately both display as **"LEO Agent"** in
@@ -167,9 +169,11 @@ def build_info_plist(
     app_name: str = APP_NAME,
     bundle_identifier: str = BUNDLE_IDENTIFIER,
     executable_name: str = EXECUTABLE_NAME,
-    version: str = BUNDLE_VERSION,
+    version: str | None = None,
 ) -> bytes:
     """Serialize ``Contents/Info.plist`` for the background launcher bundle."""
+    if version is None:
+        version = BUNDLE_VERSION
     payload: dict[str, Any] = {
         "CFBundleDevelopmentRegion": "en",
         "CFBundleDisplayName": app_name,
@@ -186,9 +190,18 @@ def build_info_plist(
     return plistlib.dumps(payload, fmt=plistlib.FMT_XML, sort_keys=True)
 
 
+# Version fields live in the plist but not in the stamp: the bundle's cdhash
+# decides its TCC identity, so a version-only change must not trigger a
+# rebuild/re-sign that would reset existing grants.
+_UNSTAMPED_PLIST_KEYS = ("CFBundleVersion", "CFBundleShortVersionString")
+
+
 def _compute_stamp(info_plist: bytes) -> str:
+    payload = plistlib.loads(info_plist)
+    for key in _UNSTAMPED_PLIST_KEYS:
+        payload.pop(key, None)
     digest = hashlib.sha256()
-    digest.update(info_plist)
+    digest.update(plistlib.dumps(payload, fmt=plistlib.FMT_XML, sort_keys=True))
     digest.update(b"\0")
     digest.update(_LAUNCHER_SOURCE.encode("utf-8"))
     return digest.hexdigest()
@@ -230,17 +243,23 @@ def ensure_macos_launcher_bundle(
         except OSError:
             stamp_ok = False
         if stamp_ok:
+            sig_ok = True
             verify_codesign = find_tool("codesign")
             if verify_codesign:
-                verify_proc = runner(
-                    [verify_codesign, "--verify", "--strict", str(target)],
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                )
-                sig_ok = verify_proc.returncode == 0
-            else:
-                sig_ok = True
+                try:
+                    verify_proc = runner(
+                        [verify_codesign, "--verify", "--strict", str(target)],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                except OSError:
+                    # Treat an unexecutable codesign as a failed verification so
+                    # we fall through to the rebuild path (which degrades to
+                    # BundleResult(ok=False)) instead of breaking onboarding.
+                    sig_ok = False
+                else:
+                    sig_ok = verify_proc.returncode == 0
             if sig_ok:
                 return BundleResult(
                     ok=True,

@@ -87,6 +87,70 @@ def test_ensure_bundle_builds_once_and_reuses_unchanged_bundle(tmp_path: Path) -
     ]
 
 
+def test_ensure_bundle_reuses_when_only_version_changes(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    calls: list[list[str]] = []
+
+    def fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        calls.append(cmd)
+        if cmd[0] == "/usr/bin/clang":
+            out = Path(cmd[cmd.index("-o") + 1])
+            out.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    def fake_which(name: str) -> str | None:
+        return {"clang": "/usr/bin/clang", "codesign": "/usr/bin/codesign"}.get(name)
+
+    first = macos_bundle.ensure_macos_launcher_bundle(
+        home=tmp_path, run=fake_run, which=fake_which
+    )
+    assert first.ok and first.rebuilt
+
+    # A LEO release bump changes Info.plist but must not re-sign the bundle,
+    # otherwise its cdhash changes and macOS TCC grants are reset.
+    monkeypatch.setattr(macos_bundle, "BUNDLE_VERSION", "999.0.0")
+    calls.clear()
+    second = macos_bundle.ensure_macos_launcher_bundle(
+        home=tmp_path, run=fake_run, which=fake_which
+    )
+    assert second.ok and not second.rebuilt
+    assert calls == [
+        ["/usr/bin/codesign", "--verify", "--strict", str(first.bundle_path)]
+    ]
+
+
+def test_ensure_bundle_treats_codesign_exec_failure_as_failed_verification(
+    tmp_path: Path,
+) -> None:
+    def fake_which(name: str) -> str | None:
+        return {"clang": "/usr/bin/clang", "codesign": "/usr/bin/codesign"}.get(name)
+
+    def working_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if cmd[0] == "/usr/bin/clang":
+            out = Path(cmd[cmd.index("-o") + 1])
+            out.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    first = macos_bundle.ensure_macos_launcher_bundle(
+        home=tmp_path, run=working_run, which=fake_which
+    )
+    assert first.ok and first.rebuilt
+
+    def failing_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if cmd[0] == "/usr/bin/clang":
+            out = Path(cmd[cmd.index("-o") + 1])
+            out.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        raise OSError("cannot execute codesign")
+
+    result = macos_bundle.ensure_macos_launcher_bundle(
+        home=tmp_path, run=failing_run, which=fake_which
+    )
+    assert not result.ok
+    assert "failed to create LEO Agent.app" in result.detail
+
+
 def test_ensure_bundle_rebuilds_when_signature_check_fails_and_keeps_unrelated_old_dir(
     tmp_path: Path,
 ) -> None:
