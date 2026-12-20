@@ -585,8 +585,6 @@ def test_system_prompt_carries_the_boot_line_when_boot_info_exists() -> None:
     assert "AFTER the config file was written" in prompt
 
 
-
-
 # ---------------------------------------------------------------------------
 # local surfaces (desktop app, web dashboard): no gateway adapter to push
 # through, so the notice is written into the conversation transcript
@@ -631,9 +629,11 @@ async def test_a_desktop_restart_is_announced_in_the_conversation(notice_db) -> 
     assert rows[0]["content"] == RESTART_ANNOUNCEMENT
     assert json.loads(rows[0]["metadata"])["restart_notice"] is True
     assert not await _marker_exists()
-    assert [topic for topic, _ in events.emitted] == ["chat.completed"]
+    # A distinct topic: evolution subscribers count chat.completed as a real
+    # turn, and a system notice has no user turn behind it.
+    assert [topic for topic, _ in events.emitted] == ["restart.announced"]
     assert events.emitted[0][1]["conversation_id"] == "conv_desktop"
-    assert events.emitted[0][1]["restart_notice"] is True
+    assert events.emitted[0][1]["channel"] == "desktop"
     # one boot answers once
     assert await announce_restart_if_pending(app) is None
     rows = await db.fetchall("SELECT 1 FROM messages WHERE conversation_id=?", ("conv_desktop",))
@@ -648,6 +648,43 @@ async def test_a_local_restart_marker_for_an_unknown_conversation_is_not_written
     assert await announce_restart_if_pending(app) is None
     row = await db.fetchone("SELECT 1 FROM messages WHERE conversation_id=?", ("conv_missing",))
     assert row is None
+    # The same database owns both rows, so a missing conversation is
+    # definitive: the marker is dropped, not retried on every boot.
+    assert not await _marker_exists()
+
+
+@pytest.mark.asyncio
+async def test_a_local_restart_marker_without_a_conversation_is_dropped(notice_db) -> None:
+    await mark_restart_pending("desktop", "local-subject")
+    app = SimpleNamespace(gateway=SimpleNamespace(adapters={}))
+
+    assert await announce_restart_if_pending(app) is None
+    assert not await _marker_exists()
+
+
+@pytest.mark.asyncio
+async def test_a_failed_transcript_write_restores_the_claim(notice_db, monkeypatch) -> None:
+    """The claim is handed back when the insert fails so a later boot can retry."""
+    await _add_conversation_row("conv_desktop", "desktop")
+    await mark_restart_pending("desktop", "", conversation_id="conv_desktop")
+    original = db.execute
+
+    async def failing_execute(sql: str, *args: Any, **kwargs: Any) -> Any:
+        if str(sql).lstrip().upper().startswith("INSERT INTO MESSAGES"):
+            raise RuntimeError("disk full")
+        return await original(sql, *args, **kwargs)
+
+    monkeypatch.setattr(db, "execute", failing_execute)
+    app = SimpleNamespace(gateway=SimpleNamespace(adapters={}))
+
+    assert await announce_restart_if_pending(app) is None
+    rows = await db.fetchall("SELECT 1 FROM messages WHERE conversation_id=?", ("conv_desktop",))
+    assert rows == []
+    assert await _marker_exists()
+
+    monkeypatch.undo()
+    assert await announce_restart_if_pending(app) == RESTART_ANNOUNCEMENT
+    assert not await _marker_exists()
 
 
 @pytest.mark.asyncio

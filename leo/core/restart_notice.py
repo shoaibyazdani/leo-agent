@@ -313,11 +313,17 @@ async def _announce_in_conversation(
     The desktop app, the web dashboard and the TUI read the messages table
     over ``/conversations/{id}``; there is no messaging adapter to push
     through. Writing the notice as an assistant message makes it part of the
-    history the client already loads, and ``chat.completed`` lets a live
-    client refetch the transcript.
+    history the client already loads, and a ``restart.announced`` event lets a
+    live web dashboard refetch the transcript. That event is deliberately not
+    ``chat.completed``: evolution subscribers count those as real turns, and a
+    system notice has no user turn behind it.
     """
     conversation_id = str(payload.get("conversation_id") or "")
     if not conversation_id:
+        # Same database, so there is no sibling that could still answer this:
+        # drop the marker instead of retrying it on every boot until the TTL.
+        if stored is not None:
+            await _take_marker(stored)
         _LOG.info(
             "restart announcement skipped: marker names no conversation",
             extra={"channel": channel},
@@ -325,38 +331,54 @@ async def _announce_in_conversation(
         return None
     exists = await db.fetchone("SELECT id FROM conversations WHERE id=?", (conversation_id,))
     if exists is None:
+        if stored is not None:
+            await _take_marker(stored)
         _LOG.info(
             "restart announcement skipped: conversation not found",
             extra={"channel": channel, "conversation_id": conversation_id},
         )
         return None
+    claimed = None
     if stored is not None:
         claimed = await _take_marker(stored)
         if claimed is None:
             _LOG.info("restart announcement skipped: claimed elsewhere", extra={"channel": channel})
             return None
     now = datetime.now(timezone.utc).isoformat()
-    await db.execute(
-        "INSERT INTO messages(conversation_id,role,content,metadata,created_at) "
-        "VALUES(?,?,?,?,?)",
-        (
-            conversation_id,
-            "assistant",
-            RESTART_ANNOUNCEMENT,
-            json.dumps({
-                "provider": "system", "model": "", "run_status": "completed",
-                "tool_calls": [], "tool_calls_pending": [], "restart_notice": True,
-            }, default=str),
-            now,
-        ),
-    )
-    await db.execute("UPDATE conversations SET updated_at=? WHERE id=?", (now, conversation_id))
+    try:
+        await db.execute(
+            "INSERT INTO messages(conversation_id,role,content,metadata,created_at) "
+            "VALUES(?,?,?,?,?)",
+            (
+                conversation_id,
+                "assistant",
+                RESTART_ANNOUNCEMENT,
+                json.dumps({
+                    "provider": "system", "model": "", "run_status": "completed",
+                    "tool_calls": [], "tool_calls_pending": [], "restart_notice": True,
+                }, default=str),
+                now,
+            ),
+        )
+        await db.execute("UPDATE conversations SET updated_at=? WHERE id=?", (now, conversation_id))
+    except Exception as exc:  # noqa: BLE001 - a boot must never fail on courtesy
+        _LOG.warning(
+            "restart announcement could not be written",
+            extra={"channel": channel, "conversation_id": conversation_id, "error": str(exc)},
+        )
+        # Hand the claim back like a failed gateway send, so a later boot can
+        # still tell the operator; the marker's TTL expires if nothing can.
+        if claimed is not None:
+            try:
+                await _restore_marker(claimed)
+            except Exception:  # noqa: BLE001 - restore is best effort
+                _LOG.debug("restart marker restore failed", exc_info=True)
+        return None
     events = getattr(app, "events", None)
     if events is not None:
         try:
             await events.emit(
-                "chat.completed", conversation_id=conversation_id, channel=channel,
-                provider="system", restart_notice=True,
+                "restart.announced", conversation_id=conversation_id, channel=channel,
             )
         except Exception:  # noqa: BLE001 - the transcript row is already durable
             _LOG.debug("restart notice event failed", exc_info=True)
