@@ -32,12 +32,18 @@ administrator privileges:
 2. The tool asks the owner for the password through the protected prompt. The
    prompt names the command; it never contains a credential.
 3. `leo/security/elevation.py` runs one `sudo` invocation on a pseudo-terminal
-   with echo disabled:
+   with echo disabled (if echo cannot be disabled, the elevation is refused):
    - `sudo -k` first: a cached timestamp is dropped, so nothing is reused
      silently;
-   - `-S -p ''`: the password is read from the PTY, with no prompt text;
+   - `-S -p ''`: the password is read from the PTY, with no prompt text, and
+     the secret is wiped as soon as it has been written;
    - the command runs as `/bin/sh -c 'exec 0</dev/null; <command>'`, so the
      elevated child can never read the buffered password;
+   - a root-side watchdog signals the whole process group at the deadline
+     (the unprivileged parent cannot reliably stop a root child), and the
+     parent's own TERM/KILL is only the backstop;
+   - output is drained with a hard per-stream cap (a spewing command cannot
+     exhaust memory);
    - `sudo -k` again in `finally`.
 4. A wrong password runs nothing and yields a generic authentication failure.
    Output is truncated to the shell cap and defensively redacted against the
@@ -51,16 +57,24 @@ elevation.
 | surface | protected prompt | notes |
 |---|---|---|
 | Ink TUI (`leo --tui`) | masked overlay | reuses `clarify.request`/`clarify.respond` with `secret: true`; the answer is never published |
-| terminal TUI (`leo chat`) | masked modal | drawn by the TUI; buffer cleared when the prompt closes |
+| terminal TUI (`leo chat`, full screen) | masked modal | drawn by the TUI; bounded buffer, cleared when the prompt closes. The line-mode fallback (pipes, injected input) has no protected prompt and refuses |
 | web dashboard / Electron desktop | `secret.request` SSE frame + `POST /secret/respond` | origin-guarded, operator principals only, one-shot, 8 pending requests cap, no echo on errors |
 | WhatsApp / Telegram / other chat channels | none | `run_as_admin` refuses; a password is never accepted in chat |
 | scheduled or delegated work | none | refuses |
+
+The executor refuses `run_as_admin` before an approval card exists when the
+turn has no protected prompt or runs in delegated work, so the owner is never
+asked to approve an elevation that could not proceed.
 
 ## Limits (what is not claimed)
 
 - The loopback API is trusted like every other local route; a process running
   as the owner, or a compromised renderer, could read what is typed.
-- The password exists in memory while it is used. LEO never persists,
-  records, logs or forwards it, and wipes its buffer after the command.
+- The password exists in memory while it is used. LEO wipes its own buffer
+  immediately after writing it to the PTY, but `sudo` itself holds it while it
+  authenticates - that window is unavoidable and short. LEO never persists,
+  records, logs or forwards it.
+- The PTY is the protected prompt's transport, not a sandbox: `sudo` still
+  decides the policy (and may be configured NOPASSWD).
 - The channel covers sudo on POSIX. Windows has no `sudo` equivalent here, so
   the tool refuses there.

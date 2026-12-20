@@ -1055,6 +1055,7 @@ class InteractiveTUI(ChatTUI):
 
     async def _secret_key(self, key: Key) -> None:
         from ..security.protected_input import (
+            MAX_SECRET_CHARS,
             ProtectedInputCancelled,
             SecretValue,
         )
@@ -1062,8 +1063,12 @@ class InteractiveTUI(ChatTUI):
         prompt = self._secret
         if prompt is None:
             return
-        if key.kind in {"text", "paste"} and not key.ctrl and not key.meta:
-            prompt.buffer += key.text
+        if key.kind in {"text", "paste"} and not key.ctrl and not key.alt:
+            # Bounded like the transport: a paste cannot grow the buffer past
+            # what the channel accepts (or raise inside the key handler).
+            room = MAX_SECRET_CHARS - len(prompt.buffer)
+            if room > 0:
+                prompt.buffer += key.text[:room]
             return
         if key.name in {"backspace", "delete"}:
             prompt.buffer = prompt.buffer[:-1]
@@ -1071,7 +1076,13 @@ class InteractiveTUI(ChatTUI):
         if key.name == "enter":
             value, prompt.buffer = prompt.buffer, ""
             if not prompt.future.done():
-                prompt.future.set_result(SecretValue(value))
+                if value:
+                    prompt.future.set_result(SecretValue(value))
+                else:
+                    # An empty answer is a decline, never a doomed sudo.
+                    prompt.future.set_exception(
+                        ProtectedInputCancelled(t("secret.cancelled"))
+                    )
             return
         if key.name == "esc" or (key.ctrl and key.name == "c"):
             prompt.buffer = ""

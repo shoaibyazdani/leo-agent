@@ -816,6 +816,61 @@ async def test_protected_requester_cancels_on_an_empty_answer() -> None:
         await task
 
 
+async def test_line_mode_refuses_protected_input_without_touching_the_queue() -> None:
+    import asyncio
+
+    from leo.interfaces.tui import ChatTUI
+    from leo.security.protected_input import ProtectedInputUnavailable
+
+    class FakeApp:
+        settings = None
+
+    tui = ChatTUI(FakeApp())
+    tui._lines = asyncio.Queue()
+    tui._lines.put_nowait("a queued ordinary message")
+    with pytest.raises(ProtectedInputUnavailable):
+        await tui._prompt_secret(prompt="sudo password")
+    # The competing interrupt watcher owns that queue; nothing was consumed.
+    assert tui._lines.get_nowait() == "a queued ordinary message"
+
+
+async def test_interactive_secret_prompt_is_bounded_and_empty_declines() -> None:
+    import asyncio
+    from types import SimpleNamespace
+
+    from leo.interfaces.tui_interactive import InteractiveTUI, _SecretPrompt
+    from leo.security.protected_input import (
+        MAX_SECRET_CHARS,
+        ProtectedInputCancelled,
+    )
+    from leo.tui.keys import Key
+
+    future = asyncio.get_running_loop().create_future()
+    stub = SimpleNamespace(_secret=_SecretPrompt(question="pw", future=future))
+    await InteractiveTUI._secret_key(
+        stub, Key(kind="paste", text="x" * (MAX_SECRET_CHARS + 100))
+    )
+    assert len(stub._secret.buffer) == MAX_SECRET_CHARS
+    await InteractiveTUI._secret_key(stub, Key(kind="key", name="enter"))
+    capped = await future
+    assert len(capped) == MAX_SECRET_CHARS
+    capped.destroy()
+
+    declined = asyncio.get_running_loop().create_future()
+    stub = SimpleNamespace(_secret=_SecretPrompt(question="pw", future=declined))
+    await InteractiveTUI._secret_key(stub, Key(kind="key", name="enter"))
+    with pytest.raises(ProtectedInputCancelled):
+        await declined
+
+    keep = asyncio.get_running_loop().create_future()
+    stub = SimpleNamespace(_secret=_SecretPrompt(question="pw", future=keep))
+    await InteractiveTUI._secret_key(stub, Key(kind="text", text="hunter2"))
+    await InteractiveTUI._secret_key(stub, Key(kind="key", name="enter"))
+    secret = await keep
+    assert bytes(secret.view()) == b"hunter2"
+    secret.destroy()
+
+
 async def test_rpc_model_catalog_and_select(
     client: httpx.AsyncClient,
     offline_app: LeoApp,

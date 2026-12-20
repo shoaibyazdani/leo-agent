@@ -32,7 +32,10 @@ SHELL_TOOL = "shell"
 # Starting a background process runs the same command line as the shell tool,
 # so it is subject to the same hardline floor, deny globs and risk tiers.
 PROCESS_TOOL = "process_start"
-_COMMAND_TOOLS = frozenset({SHELL_TOOL, PROCESS_TOOL})
+# Elevation runs the same command line under sudo: the hardline floor and deny
+# globs must be checked before its approval card, exactly like shell.
+ELEVATION_TOOL = "run_as_admin"
+_COMMAND_TOOLS = frozenset({SHELL_TOOL, PROCESS_TOOL, ELEVATION_TOOL})
 
 # Always-on floor, mirroring the reference hardline patterns. These deny regardless of
 # --yolo / mode: off and are not routed through the approval UI.

@@ -227,6 +227,21 @@ class _QuotaExceeded(Exception):
         super().__init__("tool call limit exceeded")
 
 
+def _operator_prompt_available(call: ToolCall) -> bool:
+    """Whether this turn can really show a protected prompt for the call.
+
+    Delegated work must never prompt the owner on its own behalf, and a
+    surface with no protected-input requester (chat channels, schedules,
+    blocking API calls) cannot collect a secret safely. Both are checked
+    before the approval gate so nobody approves an impossible elevation.
+    """
+    from ..security.protected_input import protected_requester_available
+
+    if int(getattr(call, "agent_depth", 0) or 0) > 0:
+        return False
+    return protected_requester_available()
+
+
 def redact_value(value: Any, patterns: list[re.Pattern[str]]) -> Any:
     """Recursively apply configured and intrinsic redaction to a string.
 
@@ -1013,6 +1028,20 @@ class ToolExecutorImpl:
                     decision = "denied"
                     error = policy_error
                     metadata["policy"] = "shell"
+                elif (
+                    getattr(registration.spec, "requires_operator_prompt", False)
+                    and not _operator_prompt_available(call)
+                ):
+                    # A protected prompt the turn cannot show is refused
+                    # before an approval card exists: nobody should approve a
+                    # sudo command that could only then be refused.
+                    decision = "denied"
+                    error = (
+                        "this tool needs the owner's protected prompt on a "
+                        "local operator surface; it is not available in this "
+                        "turn (no prompt, or delegated agent work)"
+                    )
+                    metadata["operator_prompt"] = "unavailable"
                 elif (
                     unattended_category := self._unattended_denial(
                         registration, risk, source

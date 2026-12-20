@@ -761,20 +761,23 @@
   // A secret (sudo password, credential) is typed into a masked field that
   // lives only in the composer zone. Its value is POSTed straight back to the
   // tool that asked; it never enters the thread, the transcript or a log.
-  let secretPromptNode = null;
+  // One slot per request: a second prompt is kept, never overwritten.
+  const secretPrompts = new Map();
 
-  function clearSecretPrompt() {
-    if (secretPromptNode) {
-      secretPromptNode.remove();
-      secretPromptNode = null;
+  function clearSecretPrompt(requestId) {
+    const ids = requestId ? [String(requestId)] : [...secretPrompts.keys()];
+    for (const id of ids) {
+      const node = secretPrompts.get(id);
+      if (node) node.remove();
+      secretPrompts.delete(id);
     }
   }
 
   function showSecretPrompt(event) {
-    clearSecretPrompt();
+    const requestId = String(event.request_id || '');
+    if (!requestId || secretPrompts.has(requestId)) return;
     const zone = document.querySelector('.chat-composer-zone');
     if (!zone) return;
-    const requestId = String(event.request_id || '');
     const form = document.createElement('form');
     form.className = 'chat-secret';
     form.setAttribute('role', 'group');
@@ -819,7 +822,7 @@
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({ request_id: requestId, secret: value }),
         });
-        clearSecretPrompt();
+        clearSecretPrompt(requestId);
       } catch (error) {
         // The server never echoes the value, so its message is safe to show.
         toast(error.message || 'The protected request failed', 'danger');
@@ -837,7 +840,7 @@
     });
 
     zone.insertBefore(form, zone.firstChild);
-    secretPromptNode = form;
+    secretPrompts.set(requestId, form);
     input.focus();
   }
 
@@ -1485,7 +1488,7 @@
       setTurnStatus('waiting for protected input');
       showSecretPrompt(event);
     } else if (event.type === 'secret.cancelled') {
-      clearSecretPrompt();
+      clearSecretPrompt(String(event.request_id || ''));
     } else if (event.type === 'thinking.state') {
       // Explicit per-segment verdict from the backend. A final state with
       // seen=true means reasoning existed even if its deltas were lost:

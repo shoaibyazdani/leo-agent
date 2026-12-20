@@ -70,8 +70,28 @@ def test_spec_is_a_gated_privilege_tool() -> None:
     assert SPEC.risk.value == "high"
     assert SPEC.consume_approval is True
     assert SPEC.secret_scan is True
+    assert SPEC.requires_operator_prompt is True
     assert "terminal:execute" in SPEC.permissions
     assert SPEC.timeout_seconds > 300
+
+
+def test_operator_prompt_gate_needs_a_requester_and_no_delegation() -> None:
+    from leo.contracts import ToolCall
+    from leo.tools.executor import _operator_prompt_available
+
+    call = ToolCall(name="run_as_admin")
+    assert _operator_prompt_available(call) is False
+
+    async def requester(*, prompt: str, purpose: str) -> SecretValue:
+        return SecretValue("x")
+
+    token = set_protected_requester(requester)
+    try:
+        assert _operator_prompt_available(call) is True
+        call.agent_depth = 1
+        assert _operator_prompt_available(call) is False
+    finally:
+        reset_protected_requester(token)
 
 
 @pytest.mark.skipif(os.name != "posix", reason="sudo elevation is POSIX only")

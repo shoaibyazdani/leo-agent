@@ -72,6 +72,17 @@ class SecretValue:
     def __bool__(self) -> bool:
         return bool(self._data) and not self._destroyed
 
+    # A secret has no durable form: neither a pickle nor a copy may mint a
+    # second plaintext object that escapes the consumer's cleanup.
+    def __reduce__(self):
+        raise TypeError("a SecretValue cannot be serialized")
+
+    def __copy__(self) -> "SecretValue":
+        raise TypeError("a SecretValue cannot be copied")
+
+    def __deepcopy__(self, memo: object) -> "SecretValue":
+        raise TypeError("a SecretValue cannot be copied")
+
     def __len__(self) -> int:
         return 0 if self._destroyed else len(self._data)
 

@@ -653,9 +653,10 @@ export default function ChatView() {
   }, [activeId]);
 
   const [pending, setPending] = useState<Pending[]>([]);
-  // A protected prompt from the turn (sudo password, credential). The value
-  // lives only in the input's local state and is POSTed straight back.
-  const [secretPrompt, setSecretPrompt] = useState<{ requestId: string; prompt: string } | null>(null);
+  // Protected prompts from the turn (sudo password, credential), in arrival
+  // order: the fields have one slot each, so a second prompt must queue, not
+  // overwrite the first. Values live only in the input's local state.
+  const [secretPrompts, setSecretPrompts] = useState<{ requestId: string; prompt: string }[]>([]);
   useEffect(() => {
     let closed = false;
     let timer: ReturnType<typeof setTimeout>;
@@ -1106,16 +1107,15 @@ export default function ChatView() {
         break;
       case 'secret.request':
         if (event?.request_id) {
-          setSecretPrompt({
-            requestId: String(event.request_id),
-            prompt: String(event?.prompt || 'Protected input requested'),
-          });
+          const requestId = String(event.request_id);
+          const prompt = String(event?.prompt || 'Protected input requested');
+          setSecretPrompts((list) =>
+            list.some((item) => item.requestId === requestId) ? list : [...list, { requestId, prompt }],
+          );
         }
         break;
       case 'secret.cancelled':
-        setSecretPrompt((current) =>
-          current && current.requestId === String(event?.request_id ?? '') ? null : current,
-        );
+        setSecretPrompts((list) => list.filter((item) => item.requestId !== String(event?.request_id ?? '')));
         break;
       case 'message.finished':
         finishMessage(event);
@@ -1140,7 +1140,7 @@ export default function ChatView() {
     setStreaming(false);
     streamingRef.current = false;
     // An orphaned protected prompt would otherwise outlive its turn.
-    setSecretPrompt(null);
+    setSecretPrompts([]);
     textareaRef.current?.focus();
   }, []);
 
@@ -1533,25 +1533,25 @@ export default function ChatView() {
           </div>
         )}
 
-        {secretPrompt && (
+        {secretPrompts.length > 0 && (
           <SecretPrompt
-            key={secretPrompt.requestId}
-            prompt={secretPrompt.prompt}
+            key={secretPrompts[0].requestId}
+            prompt={secretPrompts[0].prompt}
             onSubmit={async (value) => {
               await post('/secret/respond', {
-                request_id: secretPrompt.requestId,
+                request_id: secretPrompts[0].requestId,
                 secret: value,
               });
-              setSecretPrompt(null);
+              setSecretPrompts((list) => list.slice(1));
             }}
             onCancel={async () => {
               // An empty answer is the documented decline; a gone request is
               // already closed, so the prompt clears either way.
               await post('/secret/respond', {
-                request_id: secretPrompt.requestId,
+                request_id: secretPrompts[0].requestId,
                 secret: '',
               }).catch(() => undefined);
-              setSecretPrompt(null);
+              setSecretPrompts((list) => list.slice(1));
             }}
           />
         )}

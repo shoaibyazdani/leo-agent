@@ -63,6 +63,19 @@ def test_secret_value_has_no_renderable_form() -> None:
     secret.destroy()  # idempotent
 
 
+def test_secret_value_cannot_be_pickled_or_copied() -> None:
+    import copy
+    import pickle
+
+    secret = SecretValue("hunter2")
+    with pytest.raises(TypeError):
+        pickle.dumps(secret)
+    with pytest.raises(TypeError):
+        copy.copy(secret)
+    with pytest.raises(TypeError):
+        copy.deepcopy(secret)
+
+
 async def test_request_secret_fails_closed_without_a_channel() -> None:
     with pytest.raises(ProtectedInputUnavailable):
         await request_secret(prompt="password?")
@@ -96,6 +109,9 @@ async def test_elevated_command_runs_and_password_is_not_kept(fake_sudo: Path) -
         cwd=str(fake_sudo.parent),
         timeout=30,
     )
+    # The runner wipes the value as soon as it has written it.
+    assert len(secret) == 0
+    assert bool(secret) is False
     secret.destroy()
     assert result.exit_code == 0
     assert "ran as admin" in result.stdout
@@ -135,15 +151,63 @@ async def test_the_elevated_command_cannot_read_the_password(fake_sudo: Path) ->
 
 @pytest.mark.skipif(os.name != "posix", reason="sudo elevation is POSIX only")
 async def test_elevated_timeout_kills_the_command(fake_sudo: Path) -> None:
+    import time
+
     secret = SecretValue("correct-horse")
+    started = time.monotonic()
     try:
         with pytest.raises(TimeoutError):
             await asyncio.to_thread(
                 run_elevated,
-                "sleep 5",
+                "sleep 30",
                 secret,
                 cwd=str(fake_sudo.parent),
-                timeout=0.5,
+                timeout=1,
             )
     finally:
         secret.destroy()
+    assert time.monotonic() - started < 20
+
+
+@pytest.mark.skipif(os.name != "posix", reason="sudo elevation is POSIX only")
+async def test_output_is_capped_while_streaming(fake_sudo: Path) -> None:
+    from leo.security.elevation import MAX_OUTPUT_BYTES
+
+    secret = SecretValue("correct-horse")
+    result = await asyncio.to_thread(
+        run_elevated, "seq 1 200000", secret, cwd=str(fake_sudo.parent), timeout=60
+    )
+    assert result.exit_code == 0
+    assert result.truncated is True
+    assert len(result.stdout) <= MAX_OUTPUT_BYTES
+
+
+@pytest.mark.skipif(os.name != "posix", reason="sudo elevation is POSIX only")
+def test_echo_failure_refuses_the_elevation(
+    fake_sudo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from leo.security import elevation
+
+    class FakeTermios:
+        error = OSError
+        ECHO = 8
+        ECHONL = 64
+        TCSANOW = 0
+        VEOF = 5
+
+        @staticmethod
+        def tcgetattr(fd: int) -> list:
+            return [0, 0, 0, 0, 0, 0, [b"\x04"] * 32]
+
+        @staticmethod
+        def tcsetattr(fd: int, when: int, attrs: list) -> None:
+            raise OSError("cannot set terminal attributes")
+
+    monkeypatch.setattr(elevation, "termios", FakeTermios)
+    with pytest.raises(elevation.ElevationUnavailable):
+        run_elevated(
+            "true",
+            SecretValue("correct-horse"),
+            cwd=str(fake_sudo.parent),
+            timeout=10,
+        )

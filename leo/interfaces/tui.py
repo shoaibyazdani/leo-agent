@@ -363,38 +363,18 @@ class ChatTUI:
     async def _prompt_secret(
         self, *, prompt: str, purpose: str = "secret"
     ) -> Any:
-        """Line-mode protected prompt: echo off while the reader takes one line.
+        """Line mode has no protected prompt, so it refuses rather than leaks.
 
-        Only a real terminal can hide the input. Pipes and injected input
-        callables have no protected channel, so the request fails closed
-        instead of echoing the secret.
+        The reader thread and the interrupt watcher compete for the same line
+        queue here, so a password typed during a turn could be delivered to the
+        turn as an ordinary message. Only the full-screen TUI, which owns every
+        key while its modal is open, can collect a secret.
         """
-        import termios
+        from ..security.protected_input import ProtectedInputUnavailable
 
-        from ..security.protected_input import (
-            ProtectedInputCancelled,
-            ProtectedInputUnavailable,
-            SecretValue,
+        raise ProtectedInputUnavailable(
+            "line mode has no protected prompt; use the full-screen TUI"
         )
-
-        if not (sys.stdin.isatty() and self._input is input):
-            raise ProtectedInputUnavailable(
-                "line mode has no protected prompt; use the full-screen TUI"
-            )
-        self.console.print(Text(f"{prompt}: "), end="")
-        fd = sys.stdin.fileno()
-        original = termios.tcgetattr(fd)
-        masked = list(original)
-        masked[3] &= ~termios.ECHO
-        try:
-            termios.tcsetattr(fd, termios.TCSADRAIN, masked)
-            line = await self._next_line()
-        finally:
-            termios.tcsetattr(fd, termios.TCSADRAIN, original)
-            self.console.print()
-        if line is None:
-            raise ProtectedInputCancelled("the owner closed the prompt")
-        return SecretValue(line)
 
     async def _ask_events(self, text: str) -> AsyncIterator[dict[str, Any]]:
         """The engine's event stream for one turn, with card events overlaid.

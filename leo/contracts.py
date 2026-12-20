@@ -165,6 +165,10 @@ class ToolSpec(BaseRecord):
     # the call arguments before authorization, quota charging, handler dispatch
     # and durable recording; a refusal persists only a digest and category.
     secret_scan: bool = False
+    # The tool needs a live protected prompt (a secret the model must never
+    # see). The executor refuses it before any approval row when the turn has
+    # no protected-input requester or runs in delegated work.
+    requires_operator_prompt: bool = False
     input_schema: dict[str, Any] = Field(default_factory=lambda: {"type": "object", "properties": {}})
     output_schema: dict[str, Any] = Field(default_factory=dict)
 

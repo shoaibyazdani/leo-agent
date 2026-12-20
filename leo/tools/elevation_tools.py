@@ -28,7 +28,7 @@ from ..security.protected_input import (
     request_secret,
 )
 from .builtins import _safe_path
-from .shell_policy import assess_command, preflight as shell_preflight
+from .shell_policy import preflight as shell_preflight
 
 NAME = "run_as_admin"
 
@@ -50,11 +50,11 @@ async def run_as_admin(args: dict[str, Any], ctx: dict[str, Any]) -> Any:
             "administrator elevation is not available on this host"
         )
     # Same policy floor as the shell tool: this is a shell command, only its
-    # privilege is elevated. The executor's HIGH tier still requires approval.
-    violation = shell_preflight("shell", {"command": command}, settings)
+    # privilege is elevated. The executor checks this before the approval card;
+    # repeating it here keeps a direct handler call honest.
+    violation = shell_preflight("run_as_admin", {"command": command}, settings)
     if violation:
         raise PermissionError(violation)
-    assess_command(command, settings)
 
     if int(ctx.get("agent_depth") or 0) > 0:
         raise ElevationUnavailable(
@@ -140,6 +140,9 @@ SPEC = ToolSpec(
     consume_approval=True,
     # A password pasted into the command text is refused before it is recorded.
     secret_scan=True,
+    # The executor refuses this tool before the approval card on a surface
+    # that cannot show the owner's protected prompt.
+    requires_operator_prompt=True,
     input_schema=_schema(
         {
             "command": {"type": "string", "minLength": 1},

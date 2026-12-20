@@ -200,13 +200,16 @@ context-local, not a tool argument:
   (`secret_scan`) and refuses delegated work (`agent_depth > 0`).
 - **The password is written once to a PTY.** After approval the tool asks the
   owner through the protected prompt, then `leo/security/elevation.py`:
-  disables terminal echo, runs `sudo -k -S -p ''` (the `-k` drops any cached
-  timestamp first, so nothing is reused silently), writes exactly one password
-  line into the PTY, and runs the command through `/bin/sh` whose first
+  disables terminal echo (refusing the elevation if it cannot), runs
+  `sudo -k -S -p ''` (the `-k` drops any cached timestamp first, so nothing is
+  reused silently), writes exactly one password line into the PTY and wipes the
+  secret immediately, and runs the command through `/bin/sh` whose first
   statement is `exec 0</dev/null` - the elevated command can never read what
-  the terminal buffered. A wrong password runs nothing and reports only a
-  generic authentication failure. `sudo -k` runs again in `finally`, closing
-  the privilege window; the password is overwritten on the way out.
+  the terminal buffered. A root-side watchdog enforces the deadline by
+  signalling its process group (an unprivileged parent cannot reliably stop a
+  root child); output is drained under a hard cap. A wrong password runs
+  nothing and reports only a generic authentication failure. `sudo -k` runs
+  again in `finally`, closing the privilege window.
 - **Transport details.** The Ink TUI reuses the clarify envelope with
   `secret: true` and a masked overlay; the answer resolves only the awaiting
   future and is never published. The terminal TUI draws its own masked modal.
