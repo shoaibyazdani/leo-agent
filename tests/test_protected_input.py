@@ -211,3 +211,30 @@ def test_echo_failure_refuses_the_elevation(
             cwd=str(fake_sudo.parent),
             timeout=10,
         )
+
+
+@pytest.mark.skipif(os.name != "posix", reason="sudo elevation is POSIX only")
+def test_the_watchdog_is_killed_outright_after_a_normal_finish() -> None:
+    """It traps TERM, so the normal stop must be KILL (pid reuse would linger)."""
+    from leo.security.elevation import _elevated_script
+
+    script = _elevated_script(3600)
+    assert 'kill -KILL "$leo_watchdog"' in script
+    assert 'kill "$leo_watchdog"' not in script
+
+
+@pytest.mark.skipif(os.name != "posix", reason="sudo elevation is POSIX only")
+def test_the_elevated_script_runs_one_command_and_exits() -> None:
+    import subprocess
+
+    from leo.security.elevation import _elevated_script
+
+    script = _elevated_script(30)
+    proc = subprocess.run(
+        ["/bin/sh", "-c", script, "run_as_admin", "printf 'script ok'"],
+        capture_output=True,
+        timeout=20,
+        start_new_session=True,  # never let a misfire signal the test's group
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stdout == b"script ok"

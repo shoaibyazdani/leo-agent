@@ -46,8 +46,11 @@ administrator privileges:
      exhaust memory);
    - `sudo -k` again in `finally`.
 4. A wrong password runs nothing and yields a generic authentication failure.
-   Output is truncated to the shell cap and defensively redacted against the
-   password before it is returned.
+   Output is capped per stream. It is not redacted against the password
+   afterwards: LEO wipes the secret as soon as it is written, so there is
+   nothing left to redact with. The password cannot reach the output by
+   construction -- terminal echo is off, it is never in argv or the
+   environment, and the elevated command's stdin is `/dev/null`.
 
 One password, one command. There is no stored credential and no long-lived
 elevation.

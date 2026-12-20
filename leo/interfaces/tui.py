@@ -376,6 +376,16 @@ class ChatTUI:
             "line mode has no protected prompt; use the full-screen TUI"
         )
 
+    def _protected_prompt_available(self) -> bool:
+        """Whether this surface really can collect a secret.
+
+        Advertising a requester that can only refuse would let the executor's
+        protected-prompt gate pass and show a sudo approval card that is doomed
+        after the decision. Line mode therefore advertises nothing; the
+        interactive surface overrides this.
+        """
+        return False
+
     async def _ask_events(self, text: str) -> AsyncIterator[dict[str, Any]]:
         """The engine's event stream for one turn, with card events overlaid.
 
@@ -406,7 +416,9 @@ class ChatTUI:
         except (TypeError, ValueError):
             accepts_turn = False
         kwargs = {"turn": turn} if accepts_turn else {}
-        token = set_protected_requester(self._prompt_secret)
+        token = set_protected_requester(
+            self._prompt_secret if self._protected_prompt_available() else None
+        )
         try:
             async for event in self._card_event_stream(
                 ask(text, "cli", None, self.conversation_id, **kwargs)

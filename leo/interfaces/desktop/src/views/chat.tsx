@@ -1538,20 +1538,20 @@ export default function ChatView() {
             key={secretPrompts[0].requestId}
             prompt={secretPrompts[0].prompt}
             onSubmit={async (value) => {
-              await post('/secret/respond', {
-                request_id: secretPrompts[0].requestId,
-                secret: value,
-              });
-              setSecretPrompts((list) => list.slice(1));
+              const requestId = secretPrompts[0].requestId;
+              await post('/secret/respond', { request_id: requestId, secret: value });
+              // Remove by id, never by position: a cancellation event may
+              // already have shifted the queue while the POST was in flight.
+              setSecretPrompts((list) => list.filter((item) => item.requestId !== requestId));
             }}
             onCancel={async () => {
+              const requestId = secretPrompts[0].requestId;
               // An empty answer is the documented decline; a gone request is
               // already closed, so the prompt clears either way.
-              await post('/secret/respond', {
-                request_id: secretPrompts[0].requestId,
-                secret: '',
-              }).catch(() => undefined);
-              setSecretPrompts((list) => list.slice(1));
+              await post('/secret/respond', { request_id: requestId, secret: '' }).catch(
+                () => undefined,
+              );
+              setSecretPrompts((list) => list.filter((item) => item.requestId !== requestId));
             }}
           />
         )}

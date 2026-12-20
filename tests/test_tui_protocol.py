@@ -834,6 +834,27 @@ async def test_line_mode_refuses_protected_input_without_touching_the_queue() ->
     assert tui._lines.get_nowait() == "a queued ordinary message"
 
 
+async def test_line_mode_does_not_advertise_a_protected_prompt() -> None:
+    from leo.interfaces.tui import ChatTUI
+    from leo.security.protected_input import protected_requester_available
+
+    seen: list[bool] = []
+
+    class FakeApp:
+        settings = None
+
+        async def ask_stream(self, *args, **kwargs):
+            # The executor's protected-prompt gate reads this very check.
+            seen.append(protected_requester_available())
+            yield {"type": "run.finished", "status": "completed"}
+
+    tui = ChatTUI(FakeApp())
+    async for _event in tui._ask_events("hi"):
+        pass
+    assert seen == [False]
+    assert tui._protected_prompt_available() is False
+
+
 async def test_interactive_secret_prompt_is_bounded_and_empty_declines() -> None:
     import asyncio
     from types import SimpleNamespace

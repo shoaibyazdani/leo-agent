@@ -207,7 +207,9 @@ def _elevated_script(command_timeout: float) -> str:
         "leo_watchdog=$!\n"
         'wait "$leo_child"\n'
         "leo_status=$?\n"
-        'kill "$leo_watchdog" 2>/dev/null\n'
+        # The watchdog traps TERM, so a plain kill would be ignored; KILL is the
+        # only signal that reliably ends it on a normal finish.
+        'kill -KILL "$leo_watchdog" 2>/dev/null\n'
         'exit "$leo_status"\n'
     ).format(seconds=seconds)
 

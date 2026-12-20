@@ -183,6 +183,10 @@ class InteractiveTUI(ChatTUI):
     def _interactive(self) -> bool:
         return bool(self.terminal.interactive)
 
+    def _protected_prompt_available(self) -> bool:
+        """The full-screen surface owns every key while its modal is open."""
+        return self._interactive
+
     def _width(self) -> int:
         return self.terminal.size().width
 
