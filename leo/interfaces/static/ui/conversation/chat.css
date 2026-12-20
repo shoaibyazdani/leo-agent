@@ -399,3 +399,12 @@
   cursor: pointer;
 }
 .chat-picker span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* ---- protected input (sudo password, credentials) ------------------------ */
+/* The masked field lives only here; the value never reaches the thread. */
+.chat-secret { display: flex; flex-direction: column; gap: var(--space-2); margin: 0 var(--space-4) var(--space-2); padding: var(--space-3); border: 1px solid var(--warn); border-radius: var(--radius-sm); background: var(--bg-sunken); }
+.chat-secret__label { display: flex; flex-direction: column; gap: var(--space-1); }
+.chat-secret__prompt { color: var(--text); font-size: var(--text-sm); overflow-wrap: anywhere; }
+.chat-secret__input { width: 100%; }
+.chat-secret__actions { display: flex; gap: var(--space-2); }
+.chat-secret__hint { margin: 0; color: var(--text-muted); font-family: var(--font-mono); font-size: var(--text-2xs); }

@@ -757,6 +757,93 @@
     return el;
   }
 
+  // ---- protected input ---------------------------------------------------
+  // A secret (sudo password, credential) is typed into a masked field that
+  // lives only in the composer zone. Its value is POSTed straight back to the
+  // tool that asked; it never enters the thread, the transcript or a log.
+  // One slot per request: a second prompt is kept, never overwritten.
+  const secretPrompts = new Map();
+
+  function clearSecretPrompt(requestId) {
+    const ids = requestId ? [String(requestId)] : [...secretPrompts.keys()];
+    for (const id of ids) {
+      const node = secretPrompts.get(id);
+      if (node) node.remove();
+      secretPrompts.delete(id);
+    }
+  }
+
+  function showSecretPrompt(event) {
+    const requestId = String(event.request_id || '');
+    if (!requestId || secretPrompts.has(requestId)) return;
+    const zone = document.querySelector('.chat-composer-zone');
+    if (!zone) return;
+    const form = document.createElement('form');
+    form.className = 'chat-secret';
+    form.setAttribute('role', 'group');
+    form.setAttribute('aria-label', 'Protected input');
+
+    const label = document.createElement('label');
+    label.className = 'chat-secret__label';
+    const text = document.createElement('span');
+    text.className = 'chat-secret__prompt';
+    text.textContent = String(event.prompt || 'Protected input requested');
+    const input = document.createElement('input');
+    input.type = 'password';
+    input.className = 'input chat-secret__input';
+    input.autocomplete = 'off';
+    input.spellcheck = false;
+    input.setAttribute('aria-label', 'Protected value');
+    input.placeholder = 'Hidden as you type';
+    label.append(text, input);
+
+    const actions = document.createElement('div');
+    actions.className = 'chat-secret__actions';
+    const send = document.createElement('button');
+    send.type = 'submit';
+    send.className = 'btn btn--primary btn--sm';
+    send.textContent = 'Send';
+    const cancel = document.createElement('button');
+    cancel.type = 'button';
+    cancel.className = 'btn btn--secondary btn--sm';
+    cancel.textContent = 'Cancel';
+    actions.append(send, cancel);
+
+    const hint = document.createElement('p');
+    hint.className = 'chat-secret__hint';
+    hint.textContent = 'Protected input: it goes straight to the tool that asked, never into the chat or the transcript.';
+
+    form.append(label, actions, hint);
+
+    const respond = async (value) => {
+      try {
+        await api('/secret/respond', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ request_id: requestId, secret: value }),
+        });
+        clearSecretPrompt(requestId);
+      } catch (error) {
+        // The server never echoes the value, so its message is safe to show.
+        toast(error.message || 'The protected request failed', 'danger');
+      }
+    };
+    form.addEventListener('submit', (submitEvent) => {
+      submitEvent.preventDefault();
+      const value = input.value;
+      input.value = '';
+      void respond(value);
+    });
+    cancel.addEventListener('click', () => {
+      input.value = '';
+      void respond('');
+    });
+
+    zone.insertBefore(form, zone.firstChild);
+    secretPrompts.set(requestId, form);
+    input.focus();
+  }
+
   function updateMessageCount() {
     const count = threadEl().querySelectorAll('.chat-msg').length;
     $('chat-msg-count').textContent = `${count} message${count === 1 ? '' : 's'}`;
@@ -1397,6 +1484,11 @@
       // Tool names can differ from the action required by confirm_action.
       // Fetch the authoritative row even if the dashboard event arrived first.
       syncPendingApprovals();
+    } else if (event.type === 'secret.request') {
+      setTurnStatus('waiting for protected input');
+      showSecretPrompt(event);
+    } else if (event.type === 'secret.cancelled') {
+      clearSecretPrompt(String(event.request_id || ''));
     } else if (event.type === 'thinking.state') {
       // Explicit per-segment verdict from the backend. A final state with
       // seen=true means reasoning existed even if its deltas were lost:
@@ -1611,6 +1703,7 @@
       }
     } finally {
       state.running = false;
+      clearSecretPrompt();  // an orphaned prompt must not outlive its turn
       closeReasoning();  // latch the run before activeRun is cleared
       state.activeRun = null;
       state.abortController = null;

@@ -1,10 +1,17 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
-import { clarifyReserve } from "../dist/clarify.mjs";
+import { clarifyReserve, maskSecret } from "../dist/clarify.mjs";
 
 test("no clarify reserves nothing", () => {
   assert.equal(clarifyReserve(null, 80), 0);
+});
+
+test("a secret answer masks to one bullet per code point", () => {
+  assert.equal(maskSecret(""), "");
+  assert.equal(maskSecret("hunter2"), "•••••••");
+  assert.equal(maskSecret("pässwörd"), "••••••••");
+  assert.ok(!maskSecret("hunter2").includes("h"));
 });
 
 test("the reserve grows with wrapped question and answer", () => {

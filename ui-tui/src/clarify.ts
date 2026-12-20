@@ -16,6 +16,11 @@ export interface ClarifyReserveInput {
   note?: string;
 }
 
+/** What a protected answer shows: one bullet per code point, never the text. */
+export function maskSecret(text: string): string {
+  return "•".repeat(Array.from(text).length);
+}
+
 export function clarifyReserve(
   state: ClarifyReserveInput | null,
   width: number,

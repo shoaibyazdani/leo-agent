@@ -28,7 +28,7 @@ import {
 import { paletteFrom, type Palette } from "./theme";
 import { makeTranslator } from "./i18n";
 import { checkpointLine, pickCheckpoint } from "./checkpoints";
-import { clarifyReserve } from "./clarify";
+import { clarifyReserve, maskSecret } from "./clarify";
 import {
   filterSkills,
   isSelectableSkill,
@@ -198,6 +198,7 @@ export function App({
     options: string[];
     text: string;
     selected: number;
+    secret?: boolean;
     sending?: boolean;
     note?: string;
   } | null>(null);
@@ -402,6 +403,7 @@ export function App({
             options: Array.isArray(data.options)
               ? data.options.map((item) => String(item))
               : [],
+            secret: Boolean(data.secret),
             text: "",
             selected: 0,
           });
@@ -1127,7 +1129,7 @@ export function App({
       ? {
           question: clarify.question,
           options: clarifyWindow.rows,
-          text: clarify.text,
+          text: clarify.secret ? maskSecret(clarify.text) : clarify.text,
           note: clarify.note,
         }
       : null,
@@ -1757,7 +1759,9 @@ export function App({
           paddingX={1}
         >
           <Text color={palette.warn} bold>
-            {tr("ink.clarify.title")}
+            {clarify.secret
+              ? tr("ink.clarify.secret_title")
+              : tr("ink.clarify.title")}
           </Text>
           <Text wrap="wrap">{oneLine(clarify.question, 1000)}</Text>
           {clarify.options.length ? (
@@ -1775,7 +1779,7 @@ export function App({
             })
           ) : (
             <Text>
-              {clarify.text}
+              {clarify.secret ? maskSecret(clarify.text) : clarify.text}
               <Text color={palette.accent}>▌</Text>
             </Text>
           )}
@@ -1783,9 +1787,11 @@ export function App({
             <Text color={palette.error}>{clarify.note}</Text>
           ) : null}
           <Text color={palette.muted}>
-            {clarify.options.length
-              ? tr("ink.clarify.options_hint")
-              : tr("ink.clarify.hint")}
+            {clarify.secret
+              ? tr("ink.clarify.secret_hint")
+              : clarify.options.length
+                ? tr("ink.clarify.options_hint")
+                : tr("ink.clarify.hint")}
           </Text>
         </Box>
       ) : null}

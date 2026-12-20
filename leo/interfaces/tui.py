@@ -360,6 +360,32 @@ class ChatTUI:
         self.console.print(Text(t("stop.requested"), style=self.theme.style("warn")))
 
     # ---------------------------------------------------------------- turns
+    async def _prompt_secret(
+        self, *, prompt: str, purpose: str = "secret"
+    ) -> Any:
+        """Line mode has no protected prompt, so it refuses rather than leaks.
+
+        The reader thread and the interrupt watcher compete for the same line
+        queue here, so a password typed during a turn could be delivered to the
+        turn as an ordinary message. Only the full-screen TUI, which owns every
+        key while its modal is open, can collect a secret.
+        """
+        from ..security.protected_input import ProtectedInputUnavailable
+
+        raise ProtectedInputUnavailable(
+            "line mode has no protected prompt; use the full-screen TUI"
+        )
+
+    def _protected_prompt_available(self) -> bool:
+        """Whether this surface really can collect a secret.
+
+        Advertising a requester that can only refuse would let the executor's
+        protected-prompt gate pass and show a sudo approval card that is doomed
+        after the decision. Line mode therefore advertises nothing; the
+        interactive surface overrides this.
+        """
+        return False
+
     async def _ask_events(self, text: str) -> AsyncIterator[dict[str, Any]]:
         """The engine's event stream for one turn, with card events overlaid.
 
@@ -367,6 +393,11 @@ class ChatTUI:
         older engine stubs. Both the line surface and the interactive surface
         consume this same generator, so they cannot drift.
         """
+        from ..security.protected_input import (
+            reset_protected_requester,
+            set_protected_requester,
+        )
+
         # The terminal is a card-capable surface even though the transport
         # channel is named "cli". Never let the channel name downgrade it.
         turn = TurnContext(
@@ -385,10 +416,21 @@ class ChatTUI:
         except (TypeError, ValueError):
             accepts_turn = False
         kwargs = {"turn": turn} if accepts_turn else {}
-        async for event in self._card_event_stream(
-            ask(text, "cli", None, self.conversation_id, **kwargs)
-        ):
-            yield event
+        token = set_protected_requester(
+            self._prompt_secret if self._protected_prompt_available() else None
+        )
+        try:
+            async for event in self._card_event_stream(
+                ask(text, "cli", None, self.conversation_id, **kwargs)
+            ):
+                yield event
+        finally:
+            try:
+                reset_protected_requester(token)
+            except ValueError:
+                # The generator was finalized in another context; there is no
+                # outer requester to restore, so clear the slot instead.
+                set_protected_requester(None)
 
     async def turn(self, text: str) -> dict[str, Any]:
         """Stream one turn; returns the final event payload (or an error dict)."""

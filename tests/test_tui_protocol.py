@@ -664,6 +664,7 @@ async def test_clarify_respond_resolves_a_pending_request(
     )
     assert reply["ok"], reply
     assert await future == "yes"
+    assert "yes" not in json.dumps(reply["result"])
 
     long_future = asyncio.get_running_loop().create_future()
     connection.requests["req_long"] = long_future
@@ -749,9 +750,146 @@ async def test_operator_requester_publishes_cancellation() -> None:
         await task
     assert (
         "clarify.cancelled",
-        {"request_id": request_id, "reason": "turn_cancelled"},
+        {"request_id": request_id, "reason": "turn_cancelled", "secret": False},
     ) in connection.published
     assert request_id not in connection.requests
+
+
+async def test_protected_requester_uses_the_masked_clarify_envelope() -> None:
+    import asyncio
+
+    from leo.interfaces import tui_routes
+    from leo.security.protected_input import SecretValue
+
+    class FakeConnection:
+        def __init__(self) -> None:
+            self.requests: dict = {}
+            self.conversation_id = "conv_secret"
+            self.closed = False
+            self.published: list[tuple[str, dict]] = []
+
+        def publish(self, op, data=None, **kwargs):  # noqa: ANN001
+            self.published.append((op, dict(data or {})))
+
+    connection = FakeConnection()
+    requester = tui_routes._protected_requester(connection, "run_s")
+    task = asyncio.create_task(requester(prompt="sudo password", purpose="sudo"))
+    await asyncio.sleep(0)
+    op, data = connection.published[0]
+    assert op == "clarify.request"
+    assert data["secret"] is True
+    assert data["options"] == []
+    assert "sudo password" in data["question"]
+    request_id = data["request_id"]
+    connection.requests[request_id].set_result("hunter2")
+    secret = await task
+    assert isinstance(secret, SecretValue)
+    assert bytes(secret.view()) == b"hunter2"
+    secret.destroy()
+    # Nothing published ever carried the answer.
+    assert "hunter2" not in repr(connection.published)
+
+
+async def test_protected_requester_cancels_on_an_empty_answer() -> None:
+    import asyncio
+
+    from leo.interfaces import tui_routes
+    from leo.security.protected_input import ProtectedInputCancelled
+
+    class FakeConnection:
+        def __init__(self) -> None:
+            self.requests: dict = {}
+            self.conversation_id = None
+            self.closed = False
+            self.published: list[tuple[str, dict]] = []
+
+        def publish(self, op, data=None, **kwargs):  # noqa: ANN001
+            self.published.append((op, dict(data or {})))
+
+    connection = FakeConnection()
+    requester = tui_routes._protected_requester(connection, "run_s")
+    task = asyncio.create_task(requester(prompt="password", purpose="sudo"))
+    await asyncio.sleep(0)
+    request_id = connection.published[0][1]["request_id"]
+    connection.requests[request_id].set_result("")
+    with pytest.raises(ProtectedInputCancelled):
+        await task
+
+
+async def test_line_mode_refuses_protected_input_without_touching_the_queue() -> None:
+    import asyncio
+
+    from leo.interfaces.tui import ChatTUI
+    from leo.security.protected_input import ProtectedInputUnavailable
+
+    class FakeApp:
+        settings = None
+
+    tui = ChatTUI(FakeApp())
+    tui._lines = asyncio.Queue()
+    tui._lines.put_nowait("a queued ordinary message")
+    with pytest.raises(ProtectedInputUnavailable):
+        await tui._prompt_secret(prompt="sudo password")
+    # The competing interrupt watcher owns that queue; nothing was consumed.
+    assert tui._lines.get_nowait() == "a queued ordinary message"
+
+
+async def test_line_mode_does_not_advertise_a_protected_prompt() -> None:
+    from leo.interfaces.tui import ChatTUI
+    from leo.security.protected_input import protected_requester_available
+
+    seen: list[bool] = []
+
+    class FakeApp:
+        settings = None
+
+        async def ask_stream(self, *args, **kwargs):
+            # The executor's protected-prompt gate reads this very check.
+            seen.append(protected_requester_available())
+            yield {"type": "run.finished", "status": "completed"}
+
+    tui = ChatTUI(FakeApp())
+    async for _event in tui._ask_events("hi"):
+        pass
+    assert seen == [False]
+    assert tui._protected_prompt_available() is False
+
+
+async def test_interactive_secret_prompt_is_bounded_and_empty_declines() -> None:
+    import asyncio
+    from types import SimpleNamespace
+
+    from leo.interfaces.tui_interactive import InteractiveTUI, _SecretPrompt
+    from leo.security.protected_input import (
+        MAX_SECRET_CHARS,
+        ProtectedInputCancelled,
+    )
+    from leo.tui.keys import Key
+
+    future = asyncio.get_running_loop().create_future()
+    stub = SimpleNamespace(_secret=_SecretPrompt(question="pw", future=future))
+    await InteractiveTUI._secret_key(
+        stub, Key(kind="paste", text="x" * (MAX_SECRET_CHARS + 100))
+    )
+    assert len(stub._secret.buffer) == MAX_SECRET_CHARS
+    await InteractiveTUI._secret_key(stub, Key(kind="key", name="enter"))
+    capped = await future
+    assert len(capped) == MAX_SECRET_CHARS
+    capped.destroy()
+
+    declined = asyncio.get_running_loop().create_future()
+    stub = SimpleNamespace(_secret=_SecretPrompt(question="pw", future=declined))
+    await InteractiveTUI._secret_key(stub, Key(kind="key", name="enter"))
+    with pytest.raises(ProtectedInputCancelled):
+        await declined
+
+    keep = asyncio.get_running_loop().create_future()
+    stub = SimpleNamespace(_secret=_SecretPrompt(question="pw", future=keep))
+    await InteractiveTUI._secret_key(stub, Key(kind="text", text="hunter2"))
+    await InteractiveTUI._secret_key(stub, Key(kind="key", name="enter"))
+    secret = await keep
+    assert bytes(secret.view()) == b"hunter2"
+    secret.destroy()
 
 
 async def test_rpc_model_catalog_and_select(

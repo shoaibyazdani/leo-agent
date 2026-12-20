@@ -645,12 +645,19 @@ async def _run_turn(
     attachments: list[dict[str, Any]],
     turn: TurnContext,
 ) -> None:
+    from ..security.protected_input import (
+        reset_protected_requester,
+        set_protected_requester,
+    )
     from ..tools.operator_request_tools import (
         reset_operator_requester,
         set_operator_requester,
     )
 
     requester_token = set_operator_requester(_operator_requester(connection, run_id))
+    protected_token = set_protected_requester(
+        _protected_requester(connection, run_id)
+    )
     finished = False
     try:
         async for event in app.ask_stream(
@@ -684,6 +691,7 @@ async def _run_turn(
         )
     finally:
         reset_operator_requester(requester_token)
+        reset_protected_requester(protected_token)
         if not finished and not connection.closed:
             connection.publish(
                 TuiEventOp.RUN_FINISHED.value,
@@ -934,60 +942,107 @@ def _clarify_respond(
     return {"request_id": request_id, "delivered": True}
 
 
-def _operator_requester(
-    connection: _Connection, run_id: str
-) -> Any:
-    """The requester the ask_operator tool sees for this turn."""
+async def _request_input(
+    connection: _Connection,
+    run_id: str,
+    *,
+    question: str,
+    options: list[str],
+    secret: bool = False,
+) -> str:
+    """One server -> client question over this connection, bounded and cancellable.
 
-    async def request(*, question: str, options: list[str]) -> str:
-        from ..tools.operator_request_tools import (
-            REQUEST_TIMEOUT_SECONDS,
-            OperatorRequestUnavailable,
+    A ``secret`` request is the same envelope with a masking flag: the answer is
+    delivered only to the awaiting future and is never published, logged or
+    stored, so the Ink overlay can collect a credential without it entering
+    the transcript.
+    """
+    from ..tools.operator_request_tools import (
+        REQUEST_TIMEOUT_SECONDS,
+        OperatorRequestUnavailable,
+    )
+
+    if connection.requests:
+        # One question at a time: the Ink overlay has one slot, and a
+        # second request would make the first unreachable.
+        raise OperatorRequestUnavailable(
+            "another operator request is already pending"
         )
+    request_id = f"opreq_{uuid.uuid4().hex[:16]}"
+    future: asyncio.Future[str] = asyncio.get_running_loop().create_future()
+    connection.requests[request_id] = future
+    connection.publish(
+        TuiEventOp.CLARIFY_REQUEST.value,
+        {
+            "request_id": request_id,
+            "question": question,
+            "options": list(options),
+            "secret": bool(secret),
+        },
+        run_id=run_id,
+        conversation_id=connection.conversation_id,
+    )
 
-        if connection.requests:
-            # One question at a time: the Ink overlay has one slot, and a
-            # second request would make the first unreachable.
-            raise OperatorRequestUnavailable(
-                "another operator request is already pending"
-            )
-        request_id = f"opreq_{uuid.uuid4().hex[:16]}"
-        future: asyncio.Future[str] = asyncio.get_running_loop().create_future()
-        connection.requests[request_id] = future
+    def cancelled(reason: str) -> None:
         connection.publish(
-            TuiEventOp.CLARIFY_REQUEST.value,
-            {
-                "request_id": request_id,
-                "question": question,
-                "options": list(options),
-            },
+            TuiEventOp.CLARIFY_CANCELLED.value,
+            {"request_id": request_id, "reason": reason, "secret": bool(secret)},
             run_id=run_id,
             conversation_id=connection.conversation_id,
         )
 
-        def cancelled(reason: str) -> None:
-            connection.publish(
-                TuiEventOp.CLARIFY_CANCELLED.value,
-                {"request_id": request_id, "reason": reason},
-                run_id=run_id,
-                conversation_id=connection.conversation_id,
-            )
+    try:
+        return await asyncio.wait_for(future, timeout=REQUEST_TIMEOUT_SECONDS)
+    except asyncio.TimeoutError:
+        cancelled("timeout")
+        return ""
+    except asyncio.CancelledError:
+        cancelled("disconnected" if connection.closed else "turn_cancelled")
+        raise
+    except OperatorRequestUnavailable:
+        cancelled("disconnected")
+        return ""
+    finally:
+        connection.requests.pop(request_id, None)
 
+
+def _operator_requester(connection: _Connection, run_id: str) -> Any:
+    """The requester the ask_operator tool sees for this turn."""
+
+    async def request(*, question: str, options: list[str]) -> str:
+        return await _request_input(
+            connection, run_id, question=question, options=options
+        )
+
+    return request
+
+
+def _protected_requester(connection: _Connection, run_id: str) -> Any:
+    """The protected prompt a tool sees for this turn (secrets only)."""
+    from ..security.protected_input import (
+        MAX_SECRET_CHARS,
+        ProtectedInputCancelled,
+        ProtectedInputUnavailable,
+        SecretValue,
+    )
+    from ..tools.operator_request_tools import OperatorRequestUnavailable
+
+    async def request(*, prompt: str, purpose: str = "secret") -> Any:
         try:
-            return await asyncio.wait_for(
-                future, timeout=REQUEST_TIMEOUT_SECONDS
+            answer = await _request_input(
+                connection,
+                run_id,
+                question=prompt,
+                options=[],
+                secret=True,
             )
-        except asyncio.TimeoutError:
-            cancelled("timeout")
-            return ""
-        except asyncio.CancelledError:
-            cancelled("disconnected" if connection.closed else "turn_cancelled")
-            raise
-        except OperatorRequestUnavailable:
-            cancelled("disconnected")
-            return ""
-        finally:
-            connection.requests.pop(request_id, None)
+        except OperatorRequestUnavailable as exc:
+            raise ProtectedInputUnavailable(str(exc)) from exc
+        if not answer:
+            raise ProtectedInputCancelled("the owner declined the protected prompt")
+        if len(answer) > MAX_SECRET_CHARS:
+            raise ProtectedInputCancelled("the protected answer is too long")
+        return SecretValue(answer)
 
     return request
 

@@ -124,6 +124,10 @@ STRINGS: dict[str, str] = {
     "status.off": "",
     # -- approvals -------------------------------------------------------
     "approval.title": "Approval needed",
+    "secret.title": "Protected input",
+    "secret.hint": "hidden as you type · enter submits · esc cancels",
+    "secret.cancelled": "protected input cancelled",
+    "secret.unavailable": "this surface has no protected prompt for secrets",
     "approval.card_title": "⏰ {title}",
     "approval.expires": "expires in {seconds}s",
     "approval.expired": "expired",
@@ -430,6 +434,8 @@ STRINGS: dict[str, str] = {
     "ink.clarify.title": "operator input",
     "ink.clarify.hint": "enter answers · esc declines",
     "ink.clarify.options_hint": "↑/↓ choose · enter answers · esc declines",
+    "ink.clarify.secret_title": "protected input",
+    "ink.clarify.secret_hint": "hidden as you type · enter submits · esc declines",
     "ink.clarify.cancelled": "operator input cancelled: {reason}",
 }
 

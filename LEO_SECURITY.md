@@ -179,6 +179,54 @@ Evidence: `tests/test_approval_notifier.py`, `tests/test_schedule_callbacks.py`,
 `tests/test_whatsapp_messages.py`, `tests/test_schedule_service.py`,
 `tests/test_schedule_batch.py` and [docs/SCHEDULES.md](docs/SCHEDULES.md).
 
+## Protected input and sudo elevation (2026-12-20)
+
+Some work needs a credential the model must never see - the owner's `sudo`
+password is the first case. One channel serves every surface, and it is
+context-local, not a tool argument:
+
+- **One requester, installed per turn.** `leo/security/protected_input.py`
+  exposes `request_secret()` to tool code. Only a surface that can actually
+  draw a protected prompt installs a requester around its turn: the Ink TUI,
+  the terminal TUI and the web/Electron chat stream. Chat channels (WhatsApp,
+  Telegram), scheduled runs and delegated subagent work have none, so the
+  request fails closed instead of falling back to plaintext. `SecretValue`
+  renders as `[REDACTED]` through `str`/`repr`/format, holds its bytes in a
+  buffer that is overwritten after use, and is never placed in a tool result,
+  an event payload, the transcript, a log line or the memory store.
+- **`run_as_admin` is an ordinary gated tool.** It is HIGH risk, requires the
+  normal approval card (which names the command, never a credential), is
+  one-shot (`consume_approval`), refuses credential-shaped command text
+  (`secret_scan`) and refuses delegated work (`agent_depth > 0`).
+- **The password is written once to a PTY.** After approval the tool asks the
+  owner through the protected prompt, then `leo/security/elevation.py`:
+  disables terminal echo (refusing the elevation if it cannot), runs
+  `sudo -k -S -p ''` (the `-k` drops any cached timestamp first, so nothing is
+  reused silently), writes exactly one password line into the PTY and wipes the
+  secret immediately, and runs the command through `/bin/sh` whose first
+  statement is `exec 0</dev/null` - the elevated command can never read what
+  the terminal buffered. A root-side watchdog enforces the deadline by
+  signalling its process group (an unprivileged parent cannot reliably stop a
+  root child); output is drained under a hard cap. A wrong password runs
+  nothing and reports only a generic authentication failure. `sudo -k` runs
+  again in `finally`, closing the privilege window.
+- **Transport details.** The Ink TUI reuses the clarify envelope with
+  `secret: true` and a masked overlay; the answer resolves only the awaiting
+  future and is never published. The terminal TUI draws its own masked modal.
+  The web/Electron stream emits `secret.request` and accepts the answer at
+  `POST /secret/respond`, which is origin-guarded, limited to the `local`/
+  `api-token` principals, one-shot, capped (8 pending requests process-wide)
+  and never echoes the value in a reply or validation error.
+- **What this does not claim.** The local API transport is trusted exactly
+  like every other loopback route; a compromised renderer or process running
+  as the owner could read the typed value. The password necessarily exists in
+  memory while it is used - the guarantee is that LEO never persists it,
+  records it, logs it or hands it to the model, and wipes its buffer after.
+
+Evidence: `tests/test_protected_input.py`, `tests/test_elevation_tool.py`,
+`tests/test_secret_channel.py`, `tests/test_tui_protocol.py` and
+[docs/PROTECTED_INPUT.md](docs/PROTECTED_INPUT.md).
+
 ## Residual risks
 
 - **Browser is not uniformly BLOCKED**: the persistent per-actor browser
