@@ -47,15 +47,15 @@ def glass_browser():
             browser.close()
 
 
-def _open_dashboard(browser, *, with_renderer=False, media_feature=None):
+def _open_dashboard(browser, *, with_renderer=False, media_feature=None, routes=None, desktop=False):
     client = TestClient(api)
-    if with_renderer and client.head("/desktop/assets/app/main.js").status_code != 200:
+    if (desktop or with_renderer) and client.head("/desktop/assets/app/main.js").status_code != 200:
         _glass_browser_unavailable("Build the renderer to exercise the shared React view")
     page = browser.new_page(reduced_motion="reduce")
 
     def serve(route):
         path = urlsplit(route.request.url).path
-        if not with_renderer and path.startswith("/desktop/assets/app/"):
+        if not (desktop or with_renderer) and path.startswith("/desktop/assets/app/"):
             return route.fulfill(status=404)
         if path in ("/", "/desktop") or path.startswith(("/assets/", "/desktop/assets/")):
             res = client.request(route.request.method, path)
@@ -65,6 +65,10 @@ def _open_dashboard(browser, *, with_renderer=False, media_feature=None):
         return route.fulfill(status=200, content_type="application/json", body="{}")
 
     page.route("**/*", serve)
+    for path, handler in (routes or {}).items():
+        page.route("**" + path, handler)
+    if desktop:
+        page.add_init_script("localStorage.setItem('leo_chat_conversation', 'demo')")
     if media_feature:
         feature, value = media_feature
         # Set the preference before the first paint, not while CSS transitions
@@ -74,7 +78,7 @@ def _open_dashboard(browser, *, with_renderer=False, media_feature=None):
             {"name": feature, "value": value},
             {"name": "prefers-reduced-motion", "value": "reduce"},
         ]})
-    page.goto("http://leo.test/", wait_until="networkidle")
+    page.goto("http://leo.test/desktop" if desktop else "http://leo.test/", wait_until="networkidle")
     return page
 
 
@@ -146,3 +150,99 @@ def test_browser_glass_toast_preserves_severity_edge(glass_browser):
     for width, actual_color, expected_color in edges:
         assert width == "3px"
         assert actual_color == expected_color
+
+
+def test_chat_model_picker(glass_browser):
+    from playwright.sync_api import expect
+
+    health = {"default_provider": "current", "model": "Original", "catalog": [
+        {"name": "current", "model": "Original"},
+        {"name": "first", "model": "Alpha", "provider": "Local"},
+        {"name": "second", "model": "Beta", "provider": "Local"},
+        {"name": "disabled", "model": "Beta Plus", "provider": "Local", "enabled": False},
+    ]}
+    changes = []
+
+    def apply(route):
+        changes.append((route.request.method, route.request.post_data_json))
+        if len(changes) == 1:
+            return route.fulfill(status=503, json={"detail": "Try later"})
+        health.update(default_provider="second", model="Beta")
+        route.fulfill(json={"model": "Beta", "persisted": True})
+
+    page = _open_dashboard(glass_browser, routes={
+        "/health": lambda route: route.fulfill(json=health),
+        "/models/default": apply,
+    })
+    page.locator("#chat-picker").click()
+    dialog = page.locator("dialog.leo-picker")
+    search = dialog.get_by_role("searchbox")
+    rows = dialog.locator("section button")
+    submit = dialog.locator("footer button")
+    expect(submit).to_be_disabled()
+    search.fill("LOCAL")
+    expect(rows).to_have_count(2)
+    search.press("ArrowDown")
+    expect(rows.first).to_be_focused()
+    page.keyboard.press("ArrowDown")
+    expect(rows.last).to_be_focused()
+    page.keyboard.press("ArrowUp")
+    page.keyboard.press("Enter")
+    expect(rows.first).to_have_attribute("aria-pressed", "true")
+    search.fill("beta local")
+    expect(rows).to_have_count(1)
+    search.press("Enter")
+    expect(submit).to_be_focused()
+    assert changes == []
+    submit.click()
+    expect(submit).to_have_text("Retry")
+    expect(dialog.locator("footer span")).to_contain_text("Try later")
+    search.fill("Beta")
+    expect(dialog.locator("footer span")).to_have_text("Default for all chats and channels")
+    expect(submit).to_have_text("Set default")
+    expect(submit).to_be_disabled()
+    search.press("Enter")
+    submit.click()
+    expect(dialog).to_have_count(0)
+    expect(page.locator("#chat-picker-label")).to_have_text("Beta")
+    assert changes == [("POST", {"provider": "second"})] * 2
+
+
+@pytest.mark.parametrize("desktop", [False, True])
+def test_chat_schedule_poll_preserves_selection(glass_browser, desktop):
+    from playwright.sync_api import expect
+
+    rows = []
+    cards = []
+
+    def add_schedule(key, metadata):
+        rows.append({"id": key, "conversation_id": "demo", "kind": "schedule_create",
+                     "metadata": metadata})
+        cards.append({"approval_id": key, "kind": "schedule_create", "title": "Interview",
+                      "body": "Runs at 6 PM", "choices": ["once", "deny"],
+                      "proposal_digest": key, "jobs": [{"index": 1, "name": "One"},
+                                                       {"index": 2, "name": "Two"}]})
+
+    if desktop:
+        add_schedule("one", {"tier": "T2"})
+    page = _open_dashboard(glass_browser, desktop=desktop, routes={
+        "/approvals": lambda route: route.fulfill(json={"approvals": rows, "cards": cards}),
+        "/conversations/demo": lambda route: route.fulfill(json={"messages": []}),
+    })
+    if not desktop:
+        # Deliver the first request after the empty chat finishes booting.
+        add_schedule("one", {"tier": "T2"})
+        page.evaluate("window.LEO.refreshApprovals()")
+    selector = ".schedule-consent" if desktop else ".chat-approval-card"
+    first = page.locator(selector + '[data-approval-id="one"]')
+    expect(first.get_by_text("Schedule selected", exact=True)).to_be_visible()
+    choice = first.locator('[data-job-index="1"]')
+    choice.uncheck()
+    # A second card proves a fresh poll was committed, without sleeping.
+    add_schedule("two", '{"tier":"T2"}')
+    if not desktop:
+        page.evaluate("window.LEO.refreshApprovals()")
+    expect(page.locator(selector)).to_have_count(2, timeout=8000)
+    expect(choice).not_to_be_checked()
+    expect(page.locator(".schedule-review")).to_have_count(0)
+    expect(page.locator(".cv-approval, .chat-approval")).to_have_count(0)

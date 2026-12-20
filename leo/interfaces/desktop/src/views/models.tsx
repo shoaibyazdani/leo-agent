@@ -70,6 +70,7 @@ export default function ModelsView() {
         headers: { 'X-LEO-Operator': 'chatgpt' },
       });
       health.reload();
+      window.dispatchEvent(new Event('leo:models-changed'));
       toast(action === 'logout' ? 'Disconnected' : result.models.length
         ? 'Choose a ChatGPT model under Default model.' : 'No eligible models available.', { kind: 'info' });
     } catch (err) {
@@ -92,6 +93,7 @@ export default function ModelsView() {
       });
       usage.reload();
       health.reload();
+      window.dispatchEvent(new Event('leo:models-changed'));
     } catch (err) {
       const e = err as { detail?: unknown; message?: string };
       toast(detailText(e?.detail) || e?.message || 'The default model could not be changed.', { kind: 'danger' });

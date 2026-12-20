@@ -1,0 +1,59 @@
+/* Shared by the React desktop thread and the web conversation. */
+.chat-msg { color-scheme: dark; }
+
+.cv-thread .cv-msg, .chat-thread .chat-msg {
+  gap: 7px;
+  min-width: 0;
+}
+.cv-thread .cv-msg { max-width: var(--cv-thread-max); }
+.cv-msg--assistant, .chat-msg--assistant { align-items: flex-start; }
+
+:is(.cv-msg, .chat-msg) :is(.cv-msg__head, .chat-msg__head) {
+  flex-direction: column-reverse;
+  align-items: flex-start;
+  gap: 5px;
+  text-transform: none;
+  letter-spacing: normal;
+}
+.cv-msg .cv-msg__head { flex-direction: column; }
+:is(.cv-msg__time, .chat-msg .chat-msg__meta) {
+  font: 500 12px/1.4 system-ui, sans-serif;
+  color: light-dark(#695476, #c6afd6);
+}
+:is(.cv-msg--user, .chat-msg--user) :is(.cv-msg__role, .chat-msg__role) {
+  position: absolute;
+  clip-path: inset(50%);
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+}
+:is(.cv-msg--assistant, .chat-msg--assistant) :is(.cv-msg__role, .chat-msg__role) {
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  font: 700 13px/1.4 system-ui, sans-serif;
+  letter-spacing: .07em;
+  color: light-dark(#532973, #efd9ff);
+}
+:is(.cv-msg--assistant, .chat-msg--assistant) :is(.cv-msg__role, .chat-msg__role)::before {
+  content: "";
+  width: 26px;
+  height: 19px;
+  background: url("/assets/brand/leo.svg") center / contain no-repeat;
+}
+
+:is(.cv-msg, .chat-msg) :is(.cv-msg__content, .chat-msg__content) {
+  box-sizing: border-box;
+  width: fit-content;
+  max-width: 100%;
+  padding: 10px 17px;
+  border-radius: 18px;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+.cv-msg--user .cv-msg__content, .chat-thread .chat-msg--user .chat-msg__content {
+  font-weight: 550;
+}
+.cv-msg--user .cv-msg__content { max-width: 88%; }
+.chat-msg--assistant .chat-msg__content > :first-child { margin-top: 0; }
+.chat-msg--assistant .chat-msg__content > :last-child { margin-bottom: 0; }

@@ -1,0 +1,37 @@
+dialog.leo-picker {
+  --ink: light-dark(#251e34, #faf7ff);
+  --soft: light-dark(#655b72, #bdb5ce);
+  --line: light-dark(#ded6ed, #393349);
+  --accent: light-dark(#65359c, #d7b5ff);
+  box-sizing: border-box;
+  position: fixed;
+  margin: auto;
+  width: min(440px, 94vw);
+  max-height: 88dvh;
+  padding: 16px;
+  background: light-dark(#fff, #16141e);
+  color: var(--ink);
+  border: 1px solid var(--line);
+  border-radius: 22px;
+  box-shadow: 0 20px 72px #0006;
+  font: 14px/1.4 system-ui, sans-serif;
+}
+.leo-picker[open] { display: flex; flex-direction: column; gap: 12px; }
+.leo-picker::backdrop { background: #07061287; backdrop-filter: blur(4px); }
+.leo-picker :is(header,footer) { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.leo-picker strong { font-size: 17px; }
+.leo-picker button { font: inherit; color: inherit; border: 0; background: transparent; cursor: pointer; }
+.leo-picker header button { font-size: 22px; color: var(--soft); padding: 0 7px; }
+.leo-picker input { flex: none; width: 100%; padding: 11px 13px; border: 1px solid var(--line); border-radius: 12px; background: #9983cb11; color: inherit; font: inherit; }
+.leo-picker :focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.leo-picker section { height: min(360px, 49dvh); min-height: 0; overflow-y: auto; overscroll-behavior: contain; color: var(--soft); }
+.leo-picker section button { width: 100%; display: grid; grid-template-columns: minmax(0,1fr) auto; align-items: center; padding: 10px 12px; border-radius: 12px; text-align: left; overflow-wrap: anywhere; color: var(--ink); font-weight: 550; }
+.leo-picker section button:hover { background: #ab91f31a; }
+.leo-picker section button[aria-pressed=true] { background: #b385ff2b; color: var(--accent); }
+.leo-picker small, .leo-picker footer span { color: var(--soft); font-size: 12px; font-weight: 400; }
+.leo-picker b { grid-column: 2; grid-row: 1 / 3; margin-left: 8px; font-size: 12px; color: var(--accent); }
+.leo-picker [aria-pressed=false] b { visibility: hidden; }
+.leo-picker footer { padding-top: 12px; border-top: 1px solid var(--line); }
+.leo-picker footer button { padding: 9px 15px; white-space: nowrap; background: #d6b1ff; color: #241133; border-radius: 12px; font-weight: 650; }
+.leo-picker footer button:disabled { opacity: .48; cursor: default; }
+.leo-picker input::placeholder { color: var(--soft); opacity: 1; }

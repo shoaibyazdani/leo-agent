@@ -6,6 +6,8 @@
  * index.html, not imported here: Tailwind 4 compiles it through its own CLI.
  */
 
+import '../../static/ui/approvals.js';
+import '../../static/ui/conversation/model-picker.js';
 import { createRoot } from 'react-dom/client';
 import { Shell } from '@/shell/Shell';
 
