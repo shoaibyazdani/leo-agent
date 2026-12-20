@@ -389,6 +389,38 @@ def test_apply_spawns_standalone_supervisor_then_restart(root, home, tmp_path, m
     assert "systemctl" in text and "restart" in text
 
 
+def test_apply_restarts_through_the_desktop_shell_on_windows(root, home, tmp_path, monkeypatch):
+    """The desktop-managed backend is a restart target too, not just systemd."""
+    from leo import service_control
+
+    database = _make_db(tmp_path / "leo.db")
+    spawns: list[tuple[list[str], int]] = []
+    monkeypatch.setenv("LEO_HOME", str(tmp_path))
+    monkeypatch.delenv("LEO_SERVICE_MANAGER", raising=False)
+    (tmp_path / "desktop-backend.json").write_text(
+        '{"pid": %d, "port": 8765}' % os.getpid(), encoding="utf-8"
+    )
+    manager = UpdateManager(_deps(
+        root, home, _git_map({
+            ("rev-list", "--count", "HEAD..origin/main"): (0, "1"),
+            ("log", "--oneline", "-n", "8", "HEAD..origin/main"): (0, "one"),
+            ("diff", "--name-only", "HEAD..origin/main"): (0, "leo/core/app.py"),
+        }),
+        db_path=lambda: database,
+        restart_targets=lambda: (["LEO desktop backend"], "desktop shell"),
+        spawn_restart=lambda units, delay: spawns.append((units, delay)) or True,
+        which=lambda name: None,
+        popen=lambda argv, **kwargs: _Process(4242),
+        restart_delay=lambda: 3,
+    ))
+
+    monkeypatch.setattr(service_control.sys, "platform", "win32")
+    report = manager.apply()
+
+    assert report.data["restarted"] is True
+    assert spawns == [(["LEO desktop backend"], 3)]
+
+
 def test_apply_refuses_when_another_updater_holds_the_lock(root, home):
     lock = UpdateLock(lock_path(root, home))
     lock.acquire()
@@ -525,6 +557,98 @@ def test_supervisor_rolls_back_at_deadline(tmp_path):
     assert final["verified"] is False
     assert any(step["name"] == "rollback" for step in final["steps"])
     assert "STILL DOWN" not in final["steps"][-1]["detail"]
+
+
+def test_supervisor_rollback_restarts_through_launchd(tmp_path):
+    """A rolled-back macOS install must be restarted, not left down."""
+    import json
+    import shutil
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    import threading
+
+    if shutil.which("git") is None:
+        pytest.skip("git is not installed")
+
+    repo = tmp_path / "install"
+    repo.mkdir()
+
+    def git(*args: str) -> str:
+        return subprocess.run(
+            ["git", *args], cwd=repo, capture_output=True, text=True, check=True,
+        ).stdout.strip()
+
+    git("init", "-q")
+    git("config", "user.email", "test@example.invalid")
+    git("config", "user.name", "test")
+    (repo / "code.py").write_text("good\n")
+    git("add", ".")
+    git("commit", "-qm", "good")
+    pre = git("rev-parse", "HEAD")
+
+    # A fake launchctl on PATH records what the supervisor asks it to do.
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    calls = tmp_path / "launchctl-calls.txt"
+    launchctl = bin_dir / "launchctl"
+    launchctl.write_text(f'#!/bin/sh\necho "$@" >> "{calls}"\nexit 0\n')
+    launchctl.chmod(0o755)
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):  # noqa: N802 - stdlib naming
+            body = b'{"ok": true, "pid": 1234}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *_args):
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        receipts = tmp_path / "home" / "update-receipts"
+        receipts.mkdir(parents=True)
+        rid = "deadbeef"
+        receipt_path = receipts / f"20261207T000000Z-{rid}.json"
+        latest_path = receipts / "latest.json"
+        data = {
+            "id": rid, "started_at": "2026-12-07T00:00:00+00:00",
+            "finished_at": None, "from_commit": pre, "to_commit": pre,
+            "branch": "main", "outcome": "running", "steps": [], "followups": [],
+            "deps_ok": None, "restarted": True, "verified": False,
+            "rolled_back": False, "pid": 99999999, "supervisor_pid": None,
+        }
+        receipt_path.write_text(json.dumps(data))
+        latest_path.write_text(json.dumps(data))
+        script = verify.write_supervisor_script(receipts, rid)
+        env = {
+            **os.environ,
+            "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+            "LEO_SERVICE_MANAGER": "launchd",
+        }
+        done = subprocess.run(
+            [sys.executable, str(script),
+             "--install-root", str(repo), "--pre-commit", pre,
+             "--receipt", str(receipt_path), "--latest", str(latest_path),
+             "--receipt-id", rid,
+             "--health-url", f"http://127.0.0.1:{server.server_port}/health",
+             "--timeout", "2", "--restart-delay", "0",
+             "--unit", "com.leo.agent"],
+            capture_output=True, text=True, timeout=60, check=False,
+            env=env,
+        )
+        final = json.loads(receipt_path.read_text())
+        recorded = calls.read_text() if calls.exists() else ""
+    finally:
+        server.shutdown()
+
+    assert done.returncode == 0, done.stderr
+    assert final["rolled_back"] is True
+    assert "kickstart -k gui/" in recorded and "com.leo.agent" in recorded
+    rollback = [step for step in final["steps"] if step["name"] == "rollback"][-1]
+    assert "service restarted" in rollback["detail"]
 
 
 def test_desktop_build_failure_stops_restart(root, home, monkeypatch):

@@ -131,7 +131,9 @@ def _desktop_pid_file() -> "Path | None":
     """The desktop shell's pid file under LEO_HOME, when it exists.
 
     LEO_HOME is the same directory the shell was handed, so the backend and
-    the shell agree on one path without any extra configuration.
+    the shell agree on one path without any extra configuration. Existence is
+    all this checks; liveness is decided by the caller (``_pid_alive``), which
+    needs the recorded pid.
     """
     from pathlib import Path
 
@@ -196,8 +198,10 @@ def resolve_target(platform: str | None = None) -> ServiceTarget:
         return ServiceTarget("launchd", _launchd_label())
     if platform == "win32":
         # Windows ships no service supervisor: the desktop shell is the only
-        # thing that manages the backend, and only when it left its pid file.
-        if _desktop_pid_file() is not None:
+        # thing that manages the backend, and only while it is actually alive
+        # (a crash can leave the pid file behind).
+        record = _read_desktop_record()
+        if record is not None and _pid_alive(record["pid"]):
             return ServiceTarget("desktop", _desktop_pid_name())
     return ServiceTarget("none", "")
 
@@ -668,6 +672,13 @@ def _stop_desktop(runner: Runner, target: ServiceTarget, timeout: float) -> tupl
     record = _read_desktop_record()
     if record is None:
         return False, "desktop backend pid file is missing or unreadable"
+    if not _pid_alive(record["pid"]):
+        # A crash can leave the pid file behind: nobody would consume the
+        # request and the shell would reject the pid anyway, so say so instead
+        # of claiming a restart that cannot happen.
+        return False, (
+            f"the desktop backend recorded in the pid file (pid {record['pid']}) is not running"
+        )
     file = _desktop_reload_file()
     payload = {
         "pid": record["pid"],

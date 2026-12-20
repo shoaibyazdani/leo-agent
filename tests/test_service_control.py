@@ -158,6 +158,24 @@ def test_windows_uses_the_desktop_shell_when_it_supervises(
     assert snapshot.pid == os.getpid()
 
 
+def test_a_stale_desktop_pid_file_is_not_treated_as_a_supervisor(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A crash leaves the pid file behind; a dead pid must not read as desktop."""
+    monkeypatch.delenv("LEO_SERVICE_MANAGER", raising=False)
+    monkeypatch.setenv("LEO_HOME", str(tmp_path))
+    # A pid that cannot be alive: the kernel's max pid is far below this.
+    (tmp_path / "desktop-backend.json").write_text(
+        '{"pid": 999999999, "port": 8765}', encoding="utf-8"
+    )
+
+    assert service_control.resolve_target("win32").manager == "none"
+    report = service_control.restart(platform="win32")
+    assert report["restarted"] is False
+    # Nothing was written: nobody would consume it.
+    assert not (tmp_path / "desktop-reload.json").exists()
+
+
 def test_desktop_restart_writes_a_reload_request(
     tmp_path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

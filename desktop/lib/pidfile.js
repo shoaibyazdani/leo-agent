@@ -177,7 +177,12 @@ function reloadFilePath(leoHome) {
 }
 
 /**
- * Ask the desktop shell to restart its backend (called by the backend).
+ * Ask the desktop shell to restart its backend.
+ *
+ * Symmetry, not a production path: the backend writes this marker from Python
+ * (leo/service_control.py `_stop_desktop`) because the backend, not the shell,
+ * decides to restart. Kept here so the format is defined next to its reader
+ * (takeReloadRequest) and the tests exercise the exact shape the shell parses.
  * The record names the requester so a stale request is never acted on later.
  * @param {string} file
  * @param {{pid: number, requestedAt?: string}} record
@@ -213,7 +218,10 @@ function takeReloadRequest(file, {
   const pid = Number(data.pid);
   if (!Number.isInteger(pid) || pid <= 0) return null;
   const requested = Date.parse(String(data.requestedAt || ''));
-  if (!Number.isFinite(requested) || now() - requested > maxAgeMs) return null;
+  const age = now() - requested;
+  // Bound both directions: a clock skew that dates the request in the future
+  // must not keep it fresh forever.
+  if (!Number.isFinite(requested) || age > maxAgeMs || age < -maxAgeMs) return null;
   // The requester is the backend we are about to replace; it must still be
   // the child we are running, not an unrelated process that reused the pid.
   if (!isAlive(pid)) return null;

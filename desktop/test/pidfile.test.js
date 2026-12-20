@@ -180,6 +180,14 @@ test('a stale or dead-requester reload request is discarded', () => {
   assert.equal(takeReloadRequest(file, { isAlive: () => false, now: () => 1000 }), null);
 });
 
+test('a future-dated reload request is discarded too', () => {
+  const home = tempHome();
+  const file = reloadFilePath(home);
+  // Clock skew must not keep a request fresh forever: bound both directions.
+  requestReload(file, { pid: 4321, requestedAt: new Date(10 * 60_000).toISOString() });
+  assert.equal(takeReloadRequest(file, { isAlive: () => true, now: () => 0 }), null);
+});
+
 test('requestReload writes atomically with owner-only permissions', () => {
   const home = tempHome();
   const file = reloadFilePath(home);

@@ -222,13 +222,17 @@ class UpdateManager:
         return (self.deps.which or shutil.which)(name)
 
     def _can_restart(self) -> bool:
-        """True if this host's supervisor (systemd or launchd) is available."""
+        """True if this host's supervisor (systemd, launchd or the desktop shell)."""
         from leo.service_control import resolve_target
         target = resolve_target()
         if target.manager == "launchd":
             return self._which("launchctl") is not None
         if target.manager == "systemd":
             return self._which("systemctl") is not None
+        if target.manager == "desktop":
+            # resolve_target only names it when the shell's pid file exists;
+            # the backend asks the shell to restart it by writing a marker.
+            return True
         return False
 
     def _lock(self) -> UpdateLock:

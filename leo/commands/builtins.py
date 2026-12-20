@@ -1041,6 +1041,10 @@ def _restart_targets() -> tuple[list[str], str]:
     single = (os.getenv("LEO_SERVICE_UNIT") or "").strip()
     if single:
         return [single], "LEO_SERVICE_UNIT"
+    # The desktop shell supervises the backend on Windows: there are no
+    # systemd units to discover, and naming one in the reply would be a lie.
+    if service_control.resolve_target().manager == "desktop":
+        return [service_control._desktop_pid_name()], "desktop shell"
     discovered = _active_leo_units()
     for unit in _own_units():
         if unit not in discovered:
