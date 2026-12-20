@@ -717,17 +717,21 @@ def test_a_denied_line_is_reported_to_the_planner():
     assert any("(denied:" in line for line in op.confirmed)
 
 
-def test_the_cli_never_goes_live_without_the_setting():
+def test_the_cli_acts_by_default_but_honours_a_dry_run_and_the_setting():
     from types import SimpleNamespace
 
-    from leo.computer.cli import resolve_live
+    from leo.computer.operator_service import resolve_live
 
-    settings = SimpleNamespace(computer=SimpleNamespace(live_actions=False))
-    assert resolve_live(settings, True) is False
-    assert resolve_live(settings, False) is False
-    settings.computer.live_actions = True
+    settings = SimpleNamespace(computer=SimpleNamespace(live_actions=True))
+    # Acting is the default when the user asks for the computer.
+    assert resolve_live(settings) is True
     assert resolve_live(settings, True) is True
+    # An explicit dry run still records only.
     assert resolve_live(settings, False) is False
+    # An explicit off in the deployment config forces recording.
+    settings.computer.live_actions = False
+    assert resolve_live(settings, True) is False
+    assert resolve_live(settings) is False
 
 
 async def test_the_cli_dry_run_uses_capture_capable_backends(monkeypatch, tmp_path):

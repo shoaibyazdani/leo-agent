@@ -168,7 +168,11 @@ def test_production_computer_operator_is_dry_run_without_explicit_flag(
     operator_tools._computer_operator(ctx)
     ctx["dry_run"] = True
     operator_tools._computer_operator(ctx)
-    assert captured == [True, True, False, True]
+    # An explicit off in the config forces recording even when asked to go live.
+    ctx["dry_run"] = False
+    ctx["settings"] = SimpleNamespace(computer=SimpleNamespace(live_actions=False))
+    operator_tools._computer_operator(ctx)
+    assert captured == [False, True, False, True, True]
 
 
 @pytest.mark.asyncio

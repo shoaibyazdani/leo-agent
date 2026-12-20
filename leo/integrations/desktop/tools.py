@@ -78,15 +78,25 @@ def _session(ctx: dict[str, Any], *, need_frame: bool = False) -> DesktopSession
         if entry is None:
             # Created under the lock too: two concurrent calls for the same
             # key must not each start a live session and leak one.
-            display = pick_display(0)
             if live:
+                # A live session reads displays, taps input and captures the
+                # screen: it needs the platform dependencies and permissions.
+                display = pick_display(0)
                 backends: PlatformBackends = live_backends(display)
-            elif need_frame:
-                # Screen capture is read-only: a dry session may capture, while
-                # its input stays on the recording backend.
-                backends = capture_backends(display)
             else:
-                backends = dry_run_backends(display)
+                # A dry session only records events: no display lookup (Quartz
+                # is not importable everywhere, e.g. a bare macOS venv) and no
+                # capture unless a frame was asked for.
+                from ...computer.types import DisplayGeometry
+
+                display = DisplayGeometry(0, 0.0, 0.0, 1280.0, 800.0, 1.0)
+                if need_frame:
+                    display = pick_display(0)
+                    # Screen capture is read-only: a dry session may capture,
+                    # while its input stays on the recording backend.
+                    backends = capture_backends(display)
+                else:
+                    backends = dry_run_backends(display)
             session = DesktopSession(backends, live=live, capture=capture).start()
             entry = (session, now)
         # Refresh under the lock: the reaper checks `used` under it, so it can
@@ -269,7 +279,10 @@ COMPUTER_SPECS: list[tuple[ToolSpec, Any]] = [
                 "required": ["text"],
                 "additionalProperties": False,
             },
-            RiskLevel.HIGH,
+            # MEDIUM, like the other desktop tools: it runs and is audited,
+            # without an approval for every keystroke. The operator's safety
+            # gate still asks for risky targets (send/delete/pay/credentials).
+            RiskLevel.MEDIUM,
         ),
         lambda args, ctx: _act(
             Command("type", {"text": str(args["text"])}, raw='type "<text>"'), ctx

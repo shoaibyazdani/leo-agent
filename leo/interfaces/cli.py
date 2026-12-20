@@ -1787,7 +1787,10 @@ def _root(
 @computer_app.command("run")
 def computer_run(
     task: str = typer.Argument(..., help="what to do on the desktop"),
-    live: bool = typer.Option(False, "--live", help="act for real (also needs computer.live_actions)"),
+    live: bool = typer.Option(
+        True, "--live/--dry-run",
+        help="act on the computer (default) or only plan and record",
+    ),
     decider: str = typer.Option("model", "--decider", help="model | local"),
     max_turns: int = typer.Option(24, "--max-turns", min=1, max=200),
     read_screen: bool = typer.Option(True, "--read-screen/--no-read-screen", help="read the screen with the vision model when the client has no accessibility table"),

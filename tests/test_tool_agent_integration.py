@@ -333,22 +333,29 @@ async def test_every_toolset_executes_through_real_executor(
     # relaxed for this coverage run only (writing a throwaway config).
     high_risk_backup = app.settings.security.high_risk_requires_approval
     app.settings.security.high_risk_requires_approval = False
-    seen_modules: set[str] = set()
-    outputs: dict[str, dict] = {}
-    for module, name, arguments in calls:
-        assert name in app.tool_roster[module], (module, name)
-        result = await app.executor.execute(
-            ToolCall(
-                name=name, arguments=arguments, actor="integration-test",
-                task_id=f"toolset-{module}", correlation_id=f"toolset-{module}",
+    # Desktop tools call with dry_run=False; this run must not post real input
+    # (and needs no Quartz), so live actions stay off here whatever the default.
+    live_actions_backup = app.settings.computer.live_actions
+    app.settings.computer.live_actions = False
+    try:
+        seen_modules: set[str] = set()
+        outputs: dict[str, dict] = {}
+        for module, name, arguments in calls:
+            assert name in app.tool_roster[module], (module, name)
+            result = await app.executor.execute(
+                ToolCall(
+                    name=name, arguments=arguments, actor="integration-test",
+                    task_id=f"toolset-{module}", correlation_id=f"toolset-{module}",
+                )
             )
-        )
-        assert result.decision == "allowed", f"{module}/{name}: {result.error}"
-        assert result.error is None, f"{module}/{name}: {result.error}"
-        assert result.success is True, f"{module}/{name}: {result.error}"
-        outputs[module] = result.output
-        seen_modules.add(module)
-    app.settings.security.high_risk_requires_approval = high_risk_backup
+            assert result.decision == "allowed", f"{module}/{name}: {result.error}"
+            assert result.error is None, f"{module}/{name}: {result.error}"
+            assert result.success is True, f"{module}/{name}: {result.error}"
+            outputs[module] = result.output
+            seen_modules.add(module)
+    finally:
+        app.settings.security.high_risk_requires_approval = high_risk_backup
+        app.settings.computer.live_actions = live_actions_backup
     assert len(seen_modules) == 38 + (1 if sys.platform in ("darwin", "win32") else 0)
     # The added toolsets really ran: a value decoded from the fetched HTTP
     # response, the process-local preview table's close handler, and a real
@@ -415,10 +422,13 @@ async def test_operator_risk_and_live_action_gating(app: LeoApp) -> None:
 
     shot = next(spec for spec in app.registry.list_specs() if spec.name == "browser_screenshot")
     assert shot.risk is RiskLevel.MEDIUM
-    # A platform or explicit dry_run=False never implies desktop consent.
-    assert _live_computer_enabled(app.settings) is False
-    app.settings.computer.live_actions = True
+    # Live actions are allowed by default, and can be turned off.
     assert _live_computer_enabled(app.settings) is True
+    app.settings.computer.live_actions = False
+    assert _live_computer_enabled(app.settings) is False
+    # This coverage run executes desktop_tools/computer_move with dry_run=False
+    # but must not post real input (and needs no Quartz): keep live off here.
+    assert app.settings.computer.live_actions is False
 
 
 async def test_operator_approval_resolution_is_privileged_not_model_callable(app: LeoApp) -> None:

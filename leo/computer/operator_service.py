@@ -39,11 +39,16 @@ DECIDERS = ("model", "local")
 _RUN_LOCK = threading.Lock()
 
 
-def resolve_live(settings: Any, requested: bool) -> bool:
-    """Live only when the caller asked AND the deployment allows it."""
-    return bool(requested) and bool(
-        getattr(getattr(settings, "computer", None), "live_actions", False)
-    )
+def resolve_live(settings: Any, requested: bool | None = None) -> bool:
+    """Live unless the caller asked for a dry run or the deployment turned it off.
+
+    Acting is the default: a user who asks LEO to use the computer expects it to
+    use it. ``requested=False`` (an explicit dry run) still records only, and
+    ``computer.live_actions: false`` in the config forces recording only.
+    """
+    if requested is False:
+        return False
+    return bool(getattr(getattr(settings, "computer", None), "live_actions", False))
 
 
 class OperatorServiceError(RuntimeError):
@@ -60,7 +65,7 @@ class OperatorService:
         app: Any,
         *,
         actor: str = "local",
-        live: bool = False,
+        live: bool | None = None,
         decider_spec: str = "model",
         read_screen: bool = True,
         max_turns: int = 24,

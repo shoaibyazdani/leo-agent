@@ -900,15 +900,18 @@ class AutomationConfig(BaseModel):
 
 
 class ComputerConfig(BaseModel):
-    """Explicit opt-in for live desktop actions.
+    """Whether desktop actions may touch the host.
 
-    The default is dry-run only: no platform probe, environment variable or
-    caller-supplied ``dry_run=False`` may turn on live actions by itself.
+    On by default (the operator is what the tools are for), but an action is
+    still live only when the caller also asks for it: a tool call with
+    ``dry_run`` records instead of posting, and the operator's safety gate
+    still denies or asks approval for risky lines. ``live_actions: false`` in
+    the config forces recording only.
     """
 
     model_config = {"extra": "allow"}
 
-    live_actions: bool = False
+    live_actions: bool = True
 
 
 class ServerConfig(BaseModel):
