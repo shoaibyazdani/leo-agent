@@ -66,8 +66,10 @@
     // produced by other clients (API, channels, another tab) appear without a
     // refresh. Incremental fetches resume after the last rendered row id.
     lastMessageId: 0,
+    renderedMessageIds: new Set(),  // guard against a refetch re-appending a row
     eventSource: null,
     eventRetryTimer: null,
+    eventStreamLost: false,  // set on error; the next open catches up on missed rows
     scrollPinned: true,
     panelHidden: sessionStorage.getItem('leo_chat_panel_hidden') === '1',
     // Slash-command palette: the backend's chat-surface catalog, fetched once
@@ -856,6 +858,14 @@
   // row represents an incomplete assistant turn.
   function appendHistoryMessage(message, thread) {
     const host = thread || threadEl();
+    const messageId = Number(message?.id);
+    const hasId = Number.isFinite(messageId) && messageId > 0;
+    if (hasId) {
+      // A reconnect catch-up and a late bus refetch can both fetch the same
+      // row; the rendered-id set keeps one history row to one node.
+      if (state.renderedMessageIds.has(messageId)) return false;
+      state.renderedMessageIds.add(messageId);
+    }
     let historyIncomplete = false;
     if (message.role === 'user') {
       const node = messageNode({ role: 'user', content: message.content, time: timeAgo(message.created_at) });
@@ -894,8 +904,8 @@
       setToolResult(tool, result);
       appendTool(host, tool);
     }
-    if (Number.isFinite(Number(message.id))) {
-      state.lastMessageId = Math.max(state.lastMessageId || 0, Number(message.id));
+    if (hasId) {
+      state.lastMessageId = Math.max(state.lastMessageId || 0, messageId);
     }
     return historyIncomplete;
   }
@@ -959,6 +969,14 @@
       if (SCHEDULE_CARD_KINDS.has(String(payload.kind || ''))) rewriteScheduleCard(payload);
       return;
     }
+    if (event.topic === 'restart.announced') {
+      const payload = event.payload || {};
+      const conversationId = payload.conversation_id || '';
+      if (!conversationId || conversationId !== state.activeId) return;
+      if (state.running) return;  // the local turn renders live; never double-render
+      appendNewMessages().catch(() => {});
+      return;
+    }
     if (event.topic !== 'chat.completed') return;
     const payload = event.payload || {};
     // The sidebar counters follow every conversation, including channels.
@@ -990,6 +1008,14 @@
         `/events/stream?token=${encodeURIComponent(token)}&max_seconds=900`,
       );
       state.eventSource = source;
+      source.onopen = () => {
+        // Reconnected after the server restarted (e.g. /restart): the feed
+        // resumes at the current tail, so rows written while it was down
+        // (the boot's restart notice) must be fetched explicitly.
+        if (!state.eventStreamLost) return;
+        state.eventStreamLost = false;
+        if (state.activeId && !state.running) appendNewMessages().catch(() => {});
+      };
       source.onmessage = (e) => {
         let event = null;
         try { event = JSON.parse(e.data); } catch { return; }
@@ -998,6 +1024,7 @@
       source.onerror = () => {
         source.close();
         state.eventSource = null;
+        state.eventStreamLost = true;
         scheduleEventStreamRetry();
       };
     }).catch(scheduleEventStreamRetry);
@@ -1057,6 +1084,7 @@
     state.pendingApprovals.clear();
     state.approvalCalls.clear();
     state.scheduleCards.clear();
+    state.renderedMessageIds.clear();
     updateMessageCount();
     if (!id) { renderEmpty(); maybeScroll(true); return; }
     if (!silent) setChatStatus('live', 'Loading…');

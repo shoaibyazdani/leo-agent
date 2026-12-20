@@ -1612,7 +1612,8 @@ async def restart_command(ctx: CommandContext) -> CommandResult:
         )
     if target is not None:
         await mark_restart_pending(
-            str(target["channel"] or ""), str(target["subject"] or ""), units=units
+            str(target["channel"] or ""), str(target["subject"] or ""), units=units,
+            conversation_id=ctx.conversation_id,
         )
     if not _spawn_restart(units, delay):
         return _summary(

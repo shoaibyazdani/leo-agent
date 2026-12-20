@@ -643,6 +643,10 @@ export default function ChatView() {
   const saveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const streamingRef = useRef(false);
   const conversationIdRef = useRef<string | null>(null);
+  const restartPoll = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // Highest durable message id rendered for the active conversation: the
+  // baseline that tells a fresh boot notice from an older one in the thread.
+  const latestHistoryId = useRef(0);
 
   useEffect(() => {
     streamingRef.current = streaming;
@@ -752,6 +756,7 @@ export default function ChatView() {
       }
       setActiveId(id || null);
       conversationIdRef.current = id || null;
+      latestHistoryId.current = 0;
       setHistoryError(null);
       setEntries([]);
       if (!id) {
@@ -779,7 +784,7 @@ export default function ChatView() {
     [toast],
   );
 
-  type HistoryMessage = { role?: string; content?: unknown; created_at?: string; metadata?: Record<string, any> };
+  type HistoryMessage = { id?: number; role?: string; content?: unknown; created_at?: string; metadata?: Record<string, any> };
 
   /** Render a stored transcript; a turn that never completed is marked as such. */
   function renderHistory(payload: { messages?: HistoryMessage[] }) {
@@ -791,6 +796,10 @@ export default function ChatView() {
     let incomplete = false;
     const next: Entry[] = [];
     for (const message of messages) {
+      const messageId = Number(message?.id);
+      if (Number.isFinite(messageId)) {
+        latestHistoryId.current = Math.max(latestHistoryId.current, messageId);
+      }
       const role = String(message?.role || '');
       const time = message?.created_at ? relativeTime(message.created_at) : '';
       if (role === 'user') {
@@ -831,6 +840,54 @@ export default function ChatView() {
       pushEntry({ key: key(), kind: 'notice', text: 'This conversation contains an incomplete turn.', tone: 'warning' });
     }
     scrollToBottom(true);
+  }
+
+  // ---- restart announcement ------------------------------------------------
+
+  function stopRestartPoll() {
+    if (restartPoll.current) {
+      clearTimeout(restartPoll.current);
+      restartPoll.current = null;
+    }
+  }
+
+  /** Poll the conversation until the server's boot notice lands in it. */
+  function watchRestartAnnouncement(conversationId: string | null) {
+    stopRestartPoll();
+    if (!conversationId) return;
+    // Anything already in the transcript — including a previous restart's
+    // notice — cannot confirm this restart; only a notice with a newer id can.
+    const baseline = latestHistoryId.current;
+    let attempts = 0;
+    const poll = async () => {
+      restartPoll.current = null;
+      if (disposed.current) return;
+      attempts += 1;
+      try {
+        const payload = await get<{ messages?: HistoryMessage[] }>(
+          `/conversations/${encodeURIComponent(conversationId)}`,
+        );
+        if (disposed.current) return;
+        const messages = Array.isArray(payload?.messages) ? payload.messages : [];
+        const announced = messages.some((message) => {
+          if (message?.metadata?.restart_notice !== true) return false;
+          const id = Number(message?.id);
+          return Number.isFinite(id) && id > baseline;
+        });
+        if (announced && conversationIdRef.current === conversationId && !streamingRef.current) {
+          setHistoryError(null);
+          renderHistory(payload);
+          void loadConversations();
+          return;
+        }
+        // Found while another turn is streaming (or another conversation is
+        // active): keep polling instead of giving up, and render once clear.
+      } catch {
+        /* the backend is down while it restarts; try again */
+      }
+      if (attempts < 60) restartPoll.current = setTimeout(() => void poll(), 1000);
+    };
+    restartPoll.current = setTimeout(() => void poll(), 1000);
   }
 
   // ---- live run ------------------------------------------------------------
@@ -1021,6 +1078,11 @@ export default function ChatView() {
     const sealed = sealRun(next, status === 'completed' && !pending ? 'done' : 'incomplete');
     run.current = sealed;
     sealEntries(sealed);
+    // A scheduled restart is confirmed by the boot notice the server writes
+    // into this conversation once the service is back; poll for it.
+    if (event?.command === 'restart' && event?.command_result?.data?.scheduled === true) {
+      watchRestartAnnouncement(conversationIdRef.current);
+    }
   }
 
   function handleErrorEvent(event: { message?: unknown }) {
@@ -1050,6 +1112,7 @@ export default function ChatView() {
   function applyEvent(event: Record<string, any>) {
     if (event.conversation_id && !conversationIdRef.current) {
       conversationIdRef.current = String(event.conversation_id);
+      latestHistoryId.current = 0;
       setActiveId(String(event.conversation_id));
       scheduleConversationSave(String(event.conversation_id));
     }
@@ -1409,6 +1472,7 @@ export default function ChatView() {
       controller.current = null;
       if (saveTimer.current) clearTimeout(saveTimer.current);
       saveTimer.current = null;
+      stopRestartPoll();
     };
   }, []);
 
