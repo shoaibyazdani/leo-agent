@@ -37,6 +37,13 @@
     "gatekeeperAssess": false,
     "entitlements": "build/entitlements.mac.plist",
     "entitlementsInherit": "build/entitlements.mac.plist",
+    "extendInfo": {
+      "NSDesktopFolderUsageDescription": "LEO Agent needs access to your Desktop folder when you ask it to read, search, or edit files there.",
+      "NSDocumentsFolderUsageDescription": "LEO Agent needs access to your Documents folder when you ask it to read, search, or edit files there.",
+      "NSDownloadsFolderUsageDescription": "LEO Agent needs access to your Downloads folder when you ask it to read, search, or edit files there.",
+      "NSNetworkVolumesUsageDescription": "LEO Agent needs access to network volumes when you ask it to work with files stored there.",
+      "NSRemovableVolumesUsageDescription": "LEO Agent needs access to removable volumes when you ask it to work with files stored there."
+    },
     "artifactName": "LEO-Agent-${version}-mac-${arch}.${ext}"
   },
   "win": {
