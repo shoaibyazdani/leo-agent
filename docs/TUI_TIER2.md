@@ -48,10 +48,18 @@ Client operations:
 | `prompt.cancel` | `run_id` | `status: cancelling` |
 | `approval.list` | — | raw approval rows plus projected cards |
 | `approval.resolve` | `approval_id` plus the card's binding fields | the same decision body as the HTTP route |
+| `approval.tell` | `approval_id`, `instruction`, bound conversation | steers the held turn, then denies the card |
+| `clarify.respond` | `request_id`, optional `answer` | answers the pending operator question |
 | `session.list` | optional `limit` | recent conversations |
 | `session.resume` | `conversation_id` | conversation row plus a bounded transcript tail (200 newest messages); binds the connection |
 | `session.feed` | `conversation_id`, optional `after_id`, `limit` | oldest-first transcript page with `next_cursor` and `has_more`, for live paging |
 | `commands.catalog` | — | slash catalog for this surface |
+| `models.catalog` | — | provider rows, live default, effort vocabulary |
+| `models.select` | `provider`, optional `reasoning_effort` | switches the live default (and effort), persisting the provider |
+| `skills.list` | — | registered skills with category, description and enabled state |
+| `plugins.list` | — | loaded declarative plugin manifests and manifest problems |
+| `agents.tree` | optional `limit` | recent agent runs with task lineage for the rollup tree |
+| `tasks.plan` | bound conversation | newest task plan, current step and status |
 | `complete.slash` | `query` | ranked command completions |
 | `complete.path` | `query` | filesystem names only (no content) |
 | `checkpoint.list` | conversation bound, optional `limit` | saved message boundaries, newest first |
@@ -78,16 +86,39 @@ and `leo --tui`, a seed-derived theme engine (WCAG-checked tokens shared by
 the rich TUI and the Ink frontend), and a minimal Ink screen with transcript,
 composer, completion popup, session switcher overlay (`ctrl+x`), approval
 overlay (including explicit per-job
-`include` selection on batched cards), collapsible thinking/tool trails with
-counts (`ctrl+y` / `ctrl+t`), width-aware status rule, and an i18n catalog
+`include` selection on batched cards and `t` to tell LEO what to do instead
+before denying), turn separators with a sticky `↳` prompt line, collapsible
+thinking/tool trails with
+counts (`ctrl+y` / `ctrl+t`), a scrollable transcript with a scrollbar
+(`pageup`/`pagedown`, `home`/`end`), width-aware status rule, and an i18n catalog
 bridge: the Python catalog is the single source of prose, shipped to Ink over
-the protocol with per-key English fallback. Checkpoint browsing and
+the protocol with per-key English fallback. Assistant replies render as
+streaming Markdown blocks with stable boundaries (paragraph, heading, fence,
+list, quote, rule; the last block stays live while it grows). Checkpoint
+browsing and
 non-destructive rewind (`/checkpoints`, `/checkpoint`, `/rewind N`) reuse the
-Tier-1 fork service through the protocol.
+Tier-1 fork service through the protocol. The 3-stage model picker
+(`ctrl+o`: provider → endpoint → reasoning effort) selects through the same
+service as `POST /models/default`. `/skills` opens a filterable skills hub that
+inserts the chosen slash command into the composer (it never runs a skill by
+itself), and `/plugins` opens a read-only manifest hub with the selected
+plugin's grants and any load problems. `/agents` rolls recent agent runs into
+a tree with descendant and running counts, derived from the durable task
+lineage. The todo panel rides above the composer with the active task's plan
+window (`✓` done, `▸` active, `○` pending), refreshed when a turn finishes.
+The `ask_operator` tool raises a server→client `clarify.request` (short
+question, optional choice list) and the turn resumes with the operator's
+`clarify.respond` answer; unattended surfaces simply report the tool as
+unavailable.
 `/resume N` rehydrates a session through the protocol; a launch-time
 `LEO_TUI_CONVERSATION` hydrates the same way.
 
-Not yet: subagent rollups. That remains tracked on the Tier-2 issue.
+Not yet: `sudo` elevation. It needs a real PTY and a privilege boundary, not a
+text prompt. `secret` requests are deferred too: there is no protected channel
+yet that keeps a credential out of the transcript and tool records, so the
+clarify tool does not solicit credentials.
+Markdown rendering is block-level by design: inline emphasis/code/links and
+tables still render literally.
 
 The connection registry is in-process, so the local API must run as one
 worker (the default). Scaling the API across workers would need a shared

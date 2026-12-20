@@ -42,6 +42,8 @@ class TuiOp(str, Enum):
     PROMPT_CANCEL = "prompt.cancel"
     APPROVAL_LIST = "approval.list"
     APPROVAL_RESOLVE = "approval.resolve"
+    APPROVAL_TELL = "approval.tell"
+    CLARIFY_RESPOND = "clarify.respond"
     SESSION_LIST = "session.list"
     SESSION_RESUME = "session.resume"
     SESSION_FEED = "session.feed"
@@ -49,6 +51,12 @@ class TuiOp(str, Enum):
     CHECKPOINT_SAVE = "checkpoint.save"
     CHECKPOINT_REWIND = "checkpoint.rewind"
     COMMANDS_CATALOG = "commands.catalog"
+    MODELS_CATALOG = "models.catalog"
+    MODELS_SELECT = "models.select"
+    SKILLS_LIST = "skills.list"
+    PLUGINS_LIST = "plugins.list"
+    AGENTS_TREE = "agents.tree"
+    TASKS_PLAN = "tasks.plan"
     COMPLETE_SLASH = "complete.slash"
     COMPLETE_PATH = "complete.path"
 
@@ -66,6 +74,8 @@ class TuiEventOp(str, Enum):
     TOOL_COMPLETE = "tool.complete"
     APPROVAL_REQUEST = "approval.request"
     APPROVAL_RESOLVED = "approval.resolved"
+    CLARIFY_REQUEST = "clarify.request"
+    CLARIFY_CANCELLED = "clarify.cancelled"
     COMMAND_PROGRESS = "command.progress"
     ERROR = "error"
     RUN_FINISHED = "run.finished"
@@ -78,9 +88,12 @@ REQUIRED_PARAMS: dict[str, tuple[str, ...]] = {
     TuiOp.PROMPT_SUBMIT.value: ("message",),
     TuiOp.PROMPT_CANCEL.value: ("run_id",),
     TuiOp.APPROVAL_RESOLVE.value: ("approval_id",),
+    TuiOp.APPROVAL_TELL.value: ("approval_id", "instruction"),
+    TuiOp.CLARIFY_RESPOND.value: ("request_id",),
     TuiOp.SESSION_RESUME.value: ("conversation_id",),
     TuiOp.SESSION_FEED.value: ("conversation_id",),
     TuiOp.CHECKPOINT_REWIND.value: ("checkpoint_id",),
+    TuiOp.MODELS_SELECT.value: ("provider",),
     TuiOp.COMPLETE_SLASH.value: ("query",),
     TuiOp.COMPLETE_PATH.value: ("query",),
 }

@@ -67,6 +67,9 @@ _MUTATING_OPS = frozenset(
         TuiOp.PROMPT_SUBMIT.value,
         TuiOp.PROMPT_CANCEL.value,
         TuiOp.APPROVAL_RESOLVE.value,
+        TuiOp.APPROVAL_TELL.value,
+        TuiOp.CLARIFY_RESPOND.value,
+        TuiOp.MODELS_SELECT.value,
     }
 )
 
@@ -82,6 +85,7 @@ class _Connection:
         self.seq = 0
         self.tasks: dict[str, asyncio.Task[None]] = {}
         self.engine_runs: dict[str, str] = {}
+        self.requests: dict[str, asyncio.Future[str]] = {}
         self.conversation_id: str | None = None
         self.streaming = False
         self.closed = False
@@ -147,6 +151,13 @@ class _Connection:
 
     def close(self) -> None:
         self.closed = True
+        from ..tools.operator_request_tools import OperatorRequestUnavailable
+
+        for future in list(self.requests.values()):
+            if not future.done():
+                future.set_exception(
+                    OperatorRequestUnavailable("the tui connection closed")
+                )
         try:
             self.queue.put_nowait(None)
         except asyncio.QueueFull:
@@ -427,6 +438,12 @@ async def _dispatch(
     if op is TuiOp.APPROVAL_RESOLVE:
         return await _resolve_approval(app, connection, params, http_request)
 
+    if op is TuiOp.APPROVAL_TELL:
+        return await _tell_approval(app, connection, params, http_request)
+
+    if op is TuiOp.CLARIFY_RESPOND:
+        return _clarify_respond(connection, params)
+
     if op is TuiOp.SESSION_LIST:
         limit = params.get("limit", 10)
         return {"sessions": await _sessions(int(limit) if str(limit).isdigit() else 10)}
@@ -457,6 +474,91 @@ async def _dispatch(
 
     if op is TuiOp.COMMANDS_CATALOG:
         return {"commands": await _catalog(app)}
+
+    if op is TuiOp.MODELS_CATALOG:
+        from .model_actions import model_catalog
+
+        conversation_id = str(
+            params.get("conversation_id")
+            or (connection.conversation_id if connection is not None else "")
+            or ""
+        ) or None
+        return await model_catalog(app, conversation_id)
+
+    if op is TuiOp.MODELS_SELECT:
+        from .model_actions import ModelActionError, select_model
+
+        conversation_id = str(
+            params.get("conversation_id")
+            or (connection.conversation_id if connection is not None else "")
+            or ""
+        ) or None
+        try:
+            if "reasoning_effort" in params:
+                return await select_model(
+                    app,
+                    str(params["provider"]),
+                    params.get("reasoning_effort"),
+                    conversation_id=conversation_id,
+                )
+            return await select_model(
+                app, str(params["provider"]), conversation_id=conversation_id
+            )
+        except ModelActionError as exc:
+            raise TuiProtocolError(
+                "model_error",
+                str(exc.detail),
+                status=exc.status,
+                detail=exc.detail,
+            )
+
+    if op is TuiOp.SKILLS_LIST:
+        skills = await app.skills.list()
+        # The hub only paints these fields; keeping the protocol row curated
+        # avoids shipping schemas, provenance and documentation to every client.
+        return {
+            "skills": [
+                {
+                    "name": skill.name,
+                    "description": skill.description,
+                    "category": skill.category,
+                    "enabled": bool(getattr(skill, "enabled", True)),
+                    "status": str(getattr(skill, "status", "") or ""),
+                }
+                for skill in skills
+            ]
+        }
+
+    if op is TuiOp.PLUGINS_LIST:
+        plugins = list(getattr(app, "plugins", []) or [])
+        raw_problems = [str(item) for item in (getattr(app, "plugin_problems", []) or [])]
+        warnings = [item for item in raw_problems if item.startswith("warning: ")]
+        problems = [item for item in raw_problems if not item.startswith("warning: ")]
+        settings = getattr(app, "settings", None)
+        return {
+            "enabled": bool(getattr(getattr(settings, "plugins", None), "enabled", False)),
+            "plugins": [
+                {
+                    "name": plugin.name,
+                    "version": plugin.version,
+                    "description": plugin.description,
+                    "risk": plugin.risk,
+                    "tools": list(plugin.resolved_tools or plugin.tools),
+                    "channels": list(plugin.channels),
+                    "mcp_servers": list(plugin.mcp_servers),
+                    "path": str(plugin.path),
+                }
+                for plugin in plugins
+            ],
+            "problems": problems,
+            "warnings": warnings,
+        }
+
+    if op is TuiOp.AGENTS_TREE:
+        return await _agents_tree(params)
+
+    if op is TuiOp.TASKS_PLAN:
+        return await _tasks_plan(connection, params)
 
     if op is TuiOp.CHECKPOINT_LIST:
         return await _checkpoint_list(connection, params)
@@ -543,6 +645,12 @@ async def _run_turn(
     attachments: list[dict[str, Any]],
     turn: TurnContext,
 ) -> None:
+    from ..tools.operator_request_tools import (
+        reset_operator_requester,
+        set_operator_requester,
+    )
+
+    requester_token = set_operator_requester(_operator_requester(connection, run_id))
     finished = False
     try:
         async for event in app.ask_stream(
@@ -575,6 +683,7 @@ async def _run_turn(
             conversation_id=connection.conversation_id,
         )
     finally:
+        reset_operator_requester(requester_token)
         if not finished and not connection.closed:
             connection.publish(
                 TuiEventOp.RUN_FINISHED.value,
@@ -638,6 +747,54 @@ async def _resolve_approval(
             TuiEventOp.APPROVAL_RESOLVED.value,
             {"approval_id": params["approval_id"], "result": result},
             conversation_id=connection.conversation_id,
+        )
+    return result
+
+
+async def _tell_approval(
+    app: Any,
+    connection: _Connection | None,
+    params: Mapping[str, Any],
+    http_request: Request,
+) -> dict[str, Any]:
+    from .approval_actions import ApprovalActionError, deny_with_instruction
+
+    conversation_id = str(
+        params.get("conversation_id")
+        or (connection.conversation_id if connection is not None else "")
+        or ""
+    )
+    if not conversation_id:
+        raise TuiProtocolError(
+            "conversation_required",
+            "approval.tell needs a conversation bound to the connection",
+        )
+    principal = str(getattr(http_request.state, "principal", "local") or "local")
+    try:
+        result = await deny_with_instruction(
+            app,
+            str(params["approval_id"]),
+            principal=principal,
+            conversation_id=conversation_id,
+            instruction=str(params["instruction"]),
+            confirm_action=params.get("confirm_action"),
+            confirm_proposal_digest=params.get("confirm_proposal_digest"),
+        )
+    except ApprovalActionError as exc:
+        raise TuiProtocolError(
+            "approval_error",
+            str(exc.detail),
+            status=exc.status,
+            detail=exc.detail,
+        )
+    if connection is not None:
+        connection.publish(
+            TuiEventOp.APPROVAL_RESOLVED.value,
+            {
+                "approval_id": params["approval_id"],
+                "result": result.get("approval"),
+            },
+            conversation_id=conversation_id,
         )
     return result
 
@@ -754,6 +911,178 @@ async def _checkpoint_rewind(
         "conversation_id": forked,
         "forked_from": conversation_id,
         "checkpoint": asdict(target),
+    }
+
+
+def _clarify_respond(
+    connection: _Connection | None, params: Mapping[str, Any]
+) -> dict[str, Any]:
+    if connection is None:
+        raise TuiProtocolError(
+            "connection_required", "clarify.respond needs an open tui connection"
+        )
+    request_id = str(params["request_id"])
+    future = connection.requests.get(request_id)
+    if future is None or future.done():
+        raise TuiProtocolError("not_found", "no pending operator request")
+    answer = str(params.get("answer") or "")
+    if len(answer) > 4000:
+        raise TuiProtocolError(
+            "answer_too_long", "answer must be at most 4000 characters"
+        )
+    future.set_result(answer)
+    return {"request_id": request_id, "delivered": True}
+
+
+def _operator_requester(
+    connection: _Connection, run_id: str
+) -> Any:
+    """The requester the ask_operator tool sees for this turn."""
+
+    async def request(*, question: str, options: list[str]) -> str:
+        from ..tools.operator_request_tools import (
+            REQUEST_TIMEOUT_SECONDS,
+            OperatorRequestUnavailable,
+        )
+
+        if connection.requests:
+            # One question at a time: the Ink overlay has one slot, and a
+            # second request would make the first unreachable.
+            raise OperatorRequestUnavailable(
+                "another operator request is already pending"
+            )
+        request_id = f"opreq_{uuid.uuid4().hex[:16]}"
+        future: asyncio.Future[str] = asyncio.get_running_loop().create_future()
+        connection.requests[request_id] = future
+        connection.publish(
+            TuiEventOp.CLARIFY_REQUEST.value,
+            {
+                "request_id": request_id,
+                "question": question,
+                "options": list(options),
+            },
+            run_id=run_id,
+            conversation_id=connection.conversation_id,
+        )
+
+        def cancelled(reason: str) -> None:
+            connection.publish(
+                TuiEventOp.CLARIFY_CANCELLED.value,
+                {"request_id": request_id, "reason": reason},
+                run_id=run_id,
+                conversation_id=connection.conversation_id,
+            )
+
+        try:
+            return await asyncio.wait_for(
+                future, timeout=REQUEST_TIMEOUT_SECONDS
+            )
+        except asyncio.TimeoutError:
+            cancelled("timeout")
+            return ""
+        except asyncio.CancelledError:
+            cancelled("disconnected" if connection.closed else "turn_cancelled")
+            raise
+        except OperatorRequestUnavailable:
+            cancelled("disconnected")
+            return ""
+        finally:
+            connection.requests.pop(request_id, None)
+
+    return request
+
+
+async def _agents_tree(params: Mapping[str, Any]) -> dict[str, Any]:
+    """Recent agent runs with the task lineage the engine records.
+
+    The owning task's ``metadata.parent_task_id`` is the durable parent link;
+    the frontend folds runs by task and computes descendant/running counts.
+    """
+    import json
+
+    from .. import db
+
+    limit = max(1, min(_int_param(params.get("limit"), 100) or 100, 500))
+    rows = await db.fetchall(
+        "SELECT ar.id, ar.agent_id, ar.task_id, ar.status AS run_status, "
+        "ar.started_at, ar.finished_at, t.objective, t.status AS task_status, "
+        "t.metadata AS task_metadata "
+        "FROM agent_runs ar LEFT JOIN tasks t ON t.id = ar.task_id "
+        "ORDER BY ar.started_at DESC, ar.id DESC LIMIT ?",
+        (limit,),
+    )
+    nodes = []
+    for row in rows:
+        try:
+            metadata = json.loads(row["task_metadata"] or "{}")
+        except (TypeError, ValueError):
+            metadata = {}
+        if not isinstance(metadata, dict):
+            metadata = {}
+        nodes.append(
+            {
+                "id": row["id"],
+                "task_id": str(row["task_id"] or ""),
+                "parent_task_id": str(metadata.get("parent_task_id") or ""),
+                "agent_id": str(row["agent_id"] or ""),
+                "label": str(row["objective"] or row["agent_id"] or "agent"),
+                "status": str(row["run_status"] or ""),
+                "task_status": str(row["task_status"] or ""),
+                "started_at": str(row["started_at"] or ""),
+                "finished_at": str(row["finished_at"] or ""),
+            }
+        )
+    return {"nodes": nodes, "total": len(nodes)}
+
+
+async def _tasks_plan(
+    connection: _Connection | None, params: Mapping[str, Any]
+) -> dict[str, Any]:
+    """The newest task plan bound to this conversation, or null.
+
+    The task engine records ``correlation_id`` (and some callers
+    ``conversation_id``) in task metadata; both are checked. A plan is a list of
+    step strings with ``current_step`` pointing at the active one.
+    """
+    import json
+
+    from .. import db
+
+    conversation_id = str(
+        params.get("conversation_id")
+        or (connection.conversation_id if connection is not None else "")
+        or ""
+    )
+    if not conversation_id:
+        raise TuiProtocolError(
+            "conversation_required", "tasks.plan needs a conversation"
+        )
+    row = await db.fetchone(
+        "SELECT id,objective,status,plan,current_step,updated_at FROM tasks "
+        "WHERE (json_extract(metadata,'$.correlation_id')=? "
+        "OR json_extract(metadata,'$.conversation_id')=? "
+        "OR json_extract(metadata,'$.origin.conversation_id')=?) "
+        "AND status IN ('created','planning','ready','running','waiting','blocked','verifying') "
+        "ORDER BY updated_at DESC, rowid DESC LIMIT 1",
+        (conversation_id, conversation_id, conversation_id),
+    )
+    if row is None:
+        return {"task": None}
+    try:
+        plan = json.loads(row["plan"] or "[]")
+    except (TypeError, ValueError):
+        plan = []
+    if not isinstance(plan, list):
+        plan = []
+    return {
+        "task": {
+            "id": row["id"],
+            "objective": str(row["objective"] or ""),
+            "status": str(row["status"] or ""),
+            "current_step": int(row["current_step"] or 0),
+            "plan": [str(step) for step in plan],
+            "updated_at": str(row["updated_at"] or ""),
+        }
     }
 
 

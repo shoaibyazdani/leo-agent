@@ -9,13 +9,26 @@ backend owns all credentials, tools and filesystem access; the renderer has
 cd desktop && npm install && npm start
 ```
 
-Set `LEO_API_URL` to connect to an already running backend, or
-`LEO_EXTERNAL_API=1` to skip spawning the local backend. Port 8765 on
-`127.0.0.1` is used by default.
+## Shared CLI service
+
+On launch, a packaged desktop app checks for a running LEO service on
+`127.0.0.1:8765`. It reuses the service when its health response points to
+the current user's installed CLI database at `~/.local/share/leo-agent/.leo/data/leo.db`
+and the desktop page is accessible. The service owns provider keys and
+conversations and continues running when the window closes. The desktop
+profile stays separate. No data is copied or merged. Desktop update checks
+stay enabled on eligible builds. If the CLI is offline, the app starts its
+bundled backend and keeps your saved preference for the next launch.
+An unreadable or invalid preference also falls back to the bundled backend.
+
+To keep using a separate profile, uncheck **LEO Agent → Use Installed LEO
+Service** and reopen the app. For a custom service set `LEO_EXTERNAL_API=1`
+and `LEO_API_URL`, with `LEO_API_TOKEN` if needed. Explicit home or API
+settings take precedence over discovery.
 
 ## Managed backend and data paths
 
-In an installed app the shell starts the bundled backend
+When discovery is disabled or no matching service is ready, the shell starts the bundled backend
 (`<resources>/backend/leo-backend/leo-backend[.exe]`) on `127.0.0.1` with a
 random per-launch bearer token and loads the UI only after `/health` identifies
 the LEO backend and an authenticated route accepts that token. If the preferred

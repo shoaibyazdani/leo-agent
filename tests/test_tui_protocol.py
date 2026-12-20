@@ -144,7 +144,9 @@ async def test_connect_exposes_the_merged_ink_catalog(
     assert unknown["i18n"]["language"] == "en"
 
 
-async def test_rpc_discovery_ops(client: httpx.AsyncClient) -> None:
+async def test_rpc_discovery_ops(
+    client: httpx.AsyncClient, offline_app: LeoApp
+) -> None:
     ping = await rpc(client, "ping")
     assert ping["ok"] and ping["result"]["protocol"] == TUI_PROTOCOL_VERSION
 
@@ -159,6 +161,53 @@ async def test_rpc_discovery_ops(client: httpx.AsyncClient) -> None:
     completions = await rpc(client, "complete.slash", {"query": "/he"})
     assert completions["ok"]
     assert any(item["name"] == "help" for item in completions["result"]["items"])
+
+    skills = await rpc(client, "skills.list")
+    assert skills["ok"]
+    rows = skills["result"]["skills"]
+    assert rows, "native skills are seeded, so the hub cannot be empty"
+    assert {"name", "category", "description", "enabled", "status"} <= set(rows[0])
+    assert all(isinstance(row["name"], str) and row["name"] for row in rows)
+
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    offline_app.settings.plugins.enabled = True
+    offline_app.plugins = [
+        SimpleNamespace(
+            name="demo",
+            version="1.0.0",
+            description="Demo plugin",
+            risk="low",
+            tools=(),
+            resolved_tools=("demo_tool",),
+            channels=("telegram",),
+            mcp_servers=("demo_mcp",),
+            path=Path("/tmp/demo-plugin"),
+        )
+    ]
+    offline_app.plugin_problems = [
+        "warning: older manifest",
+        "rejected: bad digest",
+    ]
+    plugins = await rpc(client, "plugins.list")
+    assert plugins["ok"]
+    body = plugins["result"]
+    assert body["enabled"] is True
+    assert body["warnings"] == ["warning: older manifest"]
+    assert body["problems"] == ["rejected: bad digest"]
+    assert body["plugins"] == [
+        {
+            "name": "demo",
+            "version": "1.0.0",
+            "description": "Demo plugin",
+            "risk": "low",
+            "tools": ["demo_tool"],
+            "channels": ["telegram"],
+            "mcp_servers": ["demo_mcp"],
+            "path": "/tmp/demo-plugin",
+        }
+    ]
 
 
 async def test_complete_path_lists_names_only(
@@ -263,6 +312,26 @@ async def test_connect_and_mutating_rpc_reject_cross_site(
     )
     assert blocked_turn.status_code == 403
 
+    blocked_select = await client.post(
+        "/tui/rpc",
+        json={
+            "id": "guard-2",
+            "op": "models.select",
+            "params": {"provider": "mock"},
+        },
+        headers={
+            "x-tui-connection": connection,
+            "origin": "http://evil.example",
+        },
+    )
+    assert blocked_select.status_code == 403
+    open_catalog = await client.post(
+        "/tui/rpc",
+        json={"id": "guard-3", "op": "models.catalog", "params": {}},
+        headers={"origin": "http://evil.example"},
+    )
+    assert open_catalog.status_code == 200
+
 
 async def test_rpc_resolves_command_approval_with_binding(
     client: httpx.AsyncClient, offline_app: LeoApp
@@ -329,6 +398,154 @@ async def test_rpc_schedule_choice_requires_shown_digest(
     assert no_digest["ok"] is False
     assert no_digest["error"]["detail"]["status"] == 409
     assert "choice and confirm_proposal_digest" in no_digest["error"]["message"]
+
+
+async def test_rpc_approval_tell_steers_then_denies(
+    client: httpx.AsyncClient, offline_app: LeoApp
+) -> None:
+    from leo import db
+    from leo.contracts import RiskLevel
+
+    decision = await offline_app.permissions.authorize(
+        "learning:engine",
+        "learning.note",
+        None,
+        RiskLevel.HIGH,
+        conversation_id="conv_tell",
+    )
+    approval_id = decision.approval_id
+
+    wrong = await rpc(
+        client,
+        "approval.tell",
+        {
+            "approval_id": approval_id,
+            "instruction": "use a safer command",
+            "conversation_id": "conv_tell",
+            "confirm_action": "not-the-action",
+        },
+    )
+    assert wrong["ok"] is False
+    assert wrong["error"]["detail"]["status"] == 409
+    assert await db.fetchone(
+        "SELECT 1 FROM turn_steers WHERE conversation_id=?", ("conv_tell",)
+    ) is None, "a refused tell must not queue a steer"
+
+    mismatch = await rpc(
+        client,
+        "approval.tell",
+        {
+            "approval_id": approval_id,
+            "instruction": "use a safer command",
+            "conversation_id": "conv_other",
+            "confirm_action": "learning.note",
+        },
+    )
+    assert mismatch["ok"] is False
+    assert mismatch["error"]["detail"]["status"] == 409
+
+    told = await rpc(
+        client,
+        "approval.tell",
+        {
+            "approval_id": approval_id,
+            "instruction": "use a safer command",
+            "conversation_id": "conv_tell",
+            "confirm_action": "learning.note",
+        },
+    )
+    assert told["ok"], told
+    assert told["result"]["steer"]["ok"] is True
+    steer = await db.fetchone(
+        "SELECT content FROM turn_steers WHERE conversation_id=? "
+        "ORDER BY created_at DESC LIMIT 1",
+        ("conv_tell",),
+    )
+    assert steer["content"] == "use a safer command"
+    row = await db.fetchone("SELECT status FROM approvals WHERE id=?", (approval_id,))
+    assert row["status"] == "denied"
+
+    again = await rpc(
+        client,
+        "approval.tell",
+        {
+            "approval_id": approval_id,
+            "instruction": "again",
+            "conversation_id": "conv_tell",
+            "confirm_action": "learning.note",
+        },
+    )
+    assert again["ok"] is False
+    assert again["error"]["detail"]["status"] == 409
+    count = await db.fetchone(
+        "SELECT COUNT(*) AS count FROM turn_steers WHERE conversation_id=?",
+        ("conv_tell",),
+    )
+    assert count["count"] == 1, "an already-denied card must not steer again"
+
+    empty = await rpc(
+        client,
+        "approval.tell",
+        {"approval_id": approval_id, "instruction": "   ", "conversation_id": "c"},
+    )
+    assert empty["ok"] is False
+    assert empty["error"]["code"] == "missing_params"
+
+
+async def test_rpc_approval_tell_on_a_schedule_card(
+    client: httpx.AsyncClient, offline_app: LeoApp
+) -> None:
+    from leo import db
+
+    card = await offline_app.permissions.create_schedule_card(
+        kind="schedule_create",
+        body='Schedule "Water" (every day at 8am): Drink water.',
+        proposal_digest="tell-digest",
+        requested_by="chat:web",
+        conversation_id="conv_tell_sched",
+    )
+    no_digest = await rpc(
+        client,
+        "approval.tell",
+        {
+            "approval_id": card.approval_id,
+            "instruction": "not at 8am",
+            "conversation_id": "conv_tell_sched",
+        },
+    )
+    assert no_digest["ok"] is False
+    assert no_digest["error"]["detail"]["status"] == 409
+    assert await db.fetchone(
+        "SELECT 1 FROM turn_steers WHERE conversation_id=?",
+        ("conv_tell_sched",),
+    ) is None, "the digest check must happen before steering"
+
+    await offline_app.permissions.present_schedule_card(
+        card.approval_id, surface="tui"
+    )
+    await offline_app.permissions.acknowledge_schedule_card(
+        card.approval_id, surface="tui"
+    )
+    told = await rpc(
+        client,
+        "approval.tell",
+        {
+            "approval_id": card.approval_id,
+            "instruction": "not at 8am",
+            "conversation_id": "conv_tell_sched",
+            "confirm_proposal_digest": "tell-digest",
+        },
+    )
+    assert told["ok"], told
+    row = await db.fetchone(
+        "SELECT status FROM approvals WHERE id=?", (card.approval_id,)
+    )
+    assert row["status"] == "denied"
+    steer = await db.fetchone(
+        "SELECT content FROM turn_steers WHERE conversation_id=?",
+        ("conv_tell_sched",),
+    )
+    assert steer["content"] == "not at 8am"
 
 
 async def test_rpc_cancels_a_live_run(
@@ -425,6 +642,271 @@ async def test_session_resume_hydrates_a_bounded_feed(
     )
     assert missing["ok"] is False
     assert missing["error"]["code"] == "not_found"
+
+
+async def test_clarify_respond_resolves_a_pending_request(
+    client: httpx.AsyncClient,
+) -> None:
+    import asyncio
+
+    from leo.interfaces import tui_routes
+
+    connection_id = (await client.post("/tui/connect")).json()["connection_id"]
+    connection = tui_routes._HUB.get(connection_id)
+    assert connection is not None
+    future = asyncio.get_running_loop().create_future()
+    connection.requests["req_1"] = future
+    reply = await rpc(
+        client,
+        "clarify.respond",
+        {"request_id": "req_1", "answer": "yes"},
+        connection=connection_id,
+    )
+    assert reply["ok"], reply
+    assert await future == "yes"
+
+    long_future = asyncio.get_running_loop().create_future()
+    connection.requests["req_long"] = long_future
+    too_long = await rpc(
+        client,
+        "clarify.respond",
+        {"request_id": "req_long", "answer": "x" * 4001},
+        connection=connection_id,
+    )
+    assert too_long["ok"] is False
+    assert too_long["error"]["code"] == "answer_too_long"
+    assert long_future.done() is False
+    connection.requests.pop("req_long", None)
+
+    missing = await rpc(
+        client,
+        "clarify.respond",
+        {"request_id": "req_1"},
+        connection=connection_id,
+    )
+    assert missing["ok"] is False
+    assert missing["error"]["code"] == "not_found"
+
+
+async def test_ask_operator_tool_uses_the_turn_requester() -> None:
+    from leo.tools.operator_request_tools import (
+        ask_operator,
+        reset_operator_requester,
+        set_operator_requester,
+    )
+
+    unavailable = await ask_operator({"question": "which?"})
+    assert unavailable["success"] is False
+
+    seen: dict = {}
+
+    async def requester(*, question: str, options: list[str]) -> str:
+        seen.update(question=question, options=options)
+        return "the answer"
+
+    token = set_operator_requester(requester)
+    try:
+        result = await ask_operator(
+            {"question": "which?", "options": ["a", "b"]}
+        )
+    finally:
+        reset_operator_requester(token)
+    assert result == {"success": True, "answer": "the answer"}
+    assert seen == {"question": "which?", "options": ["a", "b"]}
+
+
+def test_operator_request_deadline_exceeds_the_request_timeout() -> None:
+    from leo.tools.operator_request_tools import REQUEST_TIMEOUT_SECONDS, SPEC
+
+    assert SPEC.timeout_seconds > REQUEST_TIMEOUT_SECONDS
+
+
+async def test_operator_requester_publishes_cancellation() -> None:
+    import asyncio
+
+    from leo.interfaces import tui_routes
+
+    class FakeConnection:
+        def __init__(self) -> None:
+            self.requests: dict = {}
+            self.conversation_id = "conv_tell"
+            self.closed = False
+            self.published: list[tuple[str, dict]] = []
+
+        def publish(self, op, data=None, **kwargs):  # noqa: ANN001
+            self.published.append((op, dict(data or {})))
+
+    connection = FakeConnection()
+    requester = tui_routes._operator_requester(connection, "run_1")
+    task = asyncio.create_task(requester(question="pick one", options=[]))
+    await asyncio.sleep(0)
+    assert connection.published[0][0] == "clarify.request"
+    request_id = connection.published[0][1]["request_id"]
+    assert request_id in connection.requests
+
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert (
+        "clarify.cancelled",
+        {"request_id": request_id, "reason": "turn_cancelled"},
+    ) in connection.published
+    assert request_id not in connection.requests
+
+
+async def test_rpc_model_catalog_and_select(
+    client: httpx.AsyncClient,
+    offline_app: LeoApp,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    config = tmp_path / "leo.yaml"
+    config.write_text("models:\n  default: mock\n", encoding="utf-8")
+    monkeypatch.setenv("LEO_CONFIG", str(config))
+
+    catalog = await rpc(client, "models.catalog")
+    assert catalog["ok"], catalog
+    body = catalog["result"]
+    assert body["current"] == "mock"
+    assert body["providers"]["mock"]["model"] == "mock-1"
+    assert any(row["members"] == ["mock"] for row in body["rows"])
+    assert "medium" in body["efforts"]
+
+    chosen = await rpc(
+        client,
+        "models.select",
+        {"provider": "mock", "reasoning_effort": "high"},
+    )
+    assert chosen["ok"], chosen
+    assert chosen["result"]["default_provider"] == "mock"
+    assert chosen["result"]["persisted"] is True
+    selection = await offline_app.reasoning_selection(None)
+    assert selection["effort"] == "high"
+    assert selection["effort_source"] == "global"
+    assert "default: mock" in config.read_text(encoding="utf-8")
+
+    # A per-provider config effort must not silently outrank the picker: the
+    # session override is what the turn request actually carries.
+    offline_app.settings.models.providers["mock"].reasoning_effort = "low"
+    session_pick = await rpc(
+        client,
+        "models.select",
+        {
+            "provider": "mock",
+            "reasoning_effort": "high",
+            "conversation_id": "conv_picker",
+        },
+    )
+    assert session_pick["ok"], session_pick
+    session = await offline_app.reasoning_selection("conv_picker")
+    assert session["effort"] == "high"
+    assert session["effort_source"] == "session"
+    reopened = await rpc(
+        client, "models.catalog", {"conversation_id": "conv_picker"}
+    )
+    entry = reopened["result"]["providers"]["mock"]
+    assert entry["effective_effort"] == "high"
+    assert entry["effective_source"] == "session"
+
+    cleared = await rpc(
+        client,
+        "models.select",
+        {
+            "provider": "mock",
+            "reasoning_effort": "default",
+            "conversation_id": "conv_picker",
+        },
+    )
+    assert cleared["ok"], cleared
+    after = await offline_app.reasoning_selection("conv_picker")
+    assert after["effort_source"] != "session"
+    reopened_after = await rpc(
+        client, "models.catalog", {"conversation_id": "conv_picker"}
+    )
+    # "default (inherit)" clears only the session scope; the status line now
+    # reports what remains, and the reopened catalog highlights it.
+    remaining = reopened_after["result"]["providers"]["mock"]
+    assert remaining["effective_effort"] == "high"
+    assert remaining["effective_source"] == "global"
+
+    bad_effort = await rpc(
+        client, "models.select", {"provider": "mock", "reasoning_effort": "nope"}
+    )
+    assert bad_effort["ok"] is False
+    assert bad_effort["error"]["detail"]["status"] == 400
+
+    missing = await rpc(client, "models.select", {"provider": "no-such-model"})
+    assert missing["ok"] is False
+    assert missing["error"]["detail"]["status"] == 404
+
+
+async def test_rpc_tasks_plan_for_a_conversation(
+    client: httpx.AsyncClient, offline_app: LeoApp
+) -> None:
+    from leo import db
+    from leo.tools import task_tools
+
+    created = await task_tools._create(
+        {"objective": "Ship it", "plan": ["read", "edit", "test"]},
+        {
+            "services": {"tasks": offline_app.tasks},
+            "origin_context": {
+                "channel": "cli",
+                "target": "",
+                "conversation_id": "conv_plan",
+            },
+        },
+    )
+    task_id = created["task_id"]
+    reply = await rpc(client, "tasks.plan", {"conversation_id": "conv_plan"})
+    assert reply["ok"], reply
+    task = reply["result"]["task"]
+    assert task["id"] == task_id
+    assert task["plan"] == ["read", "edit", "test"]
+    assert task["status"] == "created"
+
+    # A finished task is a receipt, not a live panel.
+    await db.execute("UPDATE tasks SET status='completed' WHERE id=?", (task_id,))
+    empty = await rpc(client, "tasks.plan", {"conversation_id": "conv_plan"})
+    assert empty["result"]["task"] is None
+
+    unbound = await rpc(client, "tasks.plan")
+    assert unbound["ok"] is False
+    assert unbound["error"]["code"] == "conversation_required"
+
+
+async def test_rpc_agents_tree_links_task_lineage(client: httpx.AsyncClient) -> None:
+    from leo import db
+    from leo.contracts import utcnow
+
+    stamp = utcnow()
+    for task_id, parent in (("t_root", ""), ("t_child", "t_root")):
+        await db.execute(
+            "INSERT INTO tasks(id,objective,status,owner_agent,created_at,updated_at,metadata) "
+            "VALUES(?,?,?,?,?,?,?)",
+            (
+                task_id,
+                f"job {task_id}",
+                "running",
+                "planner",
+                stamp,
+                stamp,
+                json.dumps({"parent_task_id": parent} if parent else {}),
+            ),
+        )
+    for run_id, task_id in (("r_root", "t_root"), ("r_child", "t_child")):
+        await db.execute(
+            "INSERT INTO agent_runs(id,agent_id,task_id,status,started_at,metadata) "
+            "VALUES(?,?,?,?,?,?)",
+            (run_id, "planner", task_id, "completed", stamp, "{}"),
+        )
+
+    tree = await rpc(client, "agents.tree", {"limit": 10})
+    assert tree["ok"], tree
+    nodes = {node["id"]: node for node in tree["result"]["nodes"]}
+    assert nodes["r_root"]["task_id"] == "t_root"
+    assert nodes["r_root"]["label"] == "job t_root"
+    assert nodes["r_child"]["parent_task_id"] == "t_root"
 
 
 async def test_rpc_checkpoints_save_list_and_fork(

@@ -41,7 +41,58 @@ const { isTreeAlive } = require('./lib/process-tree');
 const { createManagedBackend } = require('./lib/managed-backend');
 const { detectSourceDatabase, migrateDatabase } = require('./lib/home-import');
 
-const DEFAULT_API_URL = 'http://127.0.0.1:8765';
+const { installedOrigin: DEFAULT_API_URL, installedServiceReady, canChooseProfile } = require('./lib/installed-service');
+const allowProfileChoice = canChooseProfile(process.env);
+
+function profileFile() {
+  return path.join(app.getPath('userData'), 'use-installed-service');
+}
+
+// Keep the saved menu preference separate from this launch's connection.
+// Discovery must never set LEO_EXTERNAL_API: explicit external configurations
+// opt out of packaged updates, whereas an installed CLI connection does not.
+let installedServiceSelected = false;
+let installedServiceChecked = false;
+
+function usesExternalBackend() {
+  return installedServiceSelected || process.env.LEO_EXTERNAL_API === '1';
+}
+
+async function selectInstalledService() {
+  if (!allowProfileChoice) return;
+  let preference;
+  try {
+    preference = fs.readFileSync(profileFile(), 'utf8').trim();
+    if (preference !== '1') return; // saved opt-out or malformed preference
+    installedServiceChecked = true;
+  } catch (error) {
+    if (error.code !== 'ENOENT') return;
+  }
+  try {
+    installedServiceSelected = await installedServiceReady(app.getPath('home'));
+    if (preference === undefined) installedServiceChecked = installedServiceSelected;
+  } catch {
+    // A failed probe must not prevent the bundled backend from starting.
+    installedServiceSelected = false;
+  }
+}
+
+async function chooseInstalledService(item) {
+  const previous = !item.checked;
+  try {
+    if (item.checked && !await installedServiceReady(app.getPath('home'))) {
+      throw new Error('Start the installed LEO service on port 8765 first.');
+    }
+    fs.writeFileSync(profileFile(), item.checked ? '1' : '0', { mode: 0o600 });
+  } catch (error) {
+    item.checked = previous;
+    dialog.showErrorBox('Could not switch LEO profiles', error.message);
+    return;
+  }
+  await dialog.showMessageBox({ message: 'Quit and reopen LEO to switch profiles.',
+    detail: 'Your conversations and credentials stay in their original profiles.' });
+}
+
 // Mutable: the managed backend may land on a different loopback port when the
 // preferred one is busy. Everything reads these at request time.
 let API_URL = process.env.LEO_API_URL || DEFAULT_API_URL;
@@ -215,7 +266,7 @@ async function loadShellPage(health) {
 function resolveApiToken() {
   const fromEnv = String(process.env.LEO_API_TOKEN || '');
   if (fromEnv) return { value: fromEnv, source: 'environment' };
-  if (process.env.LEO_EXTERNAL_API === '1') return { value: '', source: 'none' };
+  if (usesExternalBackend()) return { value: '', source: 'none' };
   return { value: generateToken(), source: 'launch' };
 }
 
@@ -345,7 +396,7 @@ function healthSummary(health) {
 
 async function reloadShell() {
   if (!managedBackend) {
-    if (process.env.LEO_EXTERNAL_API === '1') {
+    if (usesExternalBackend()) {
       await showSplash(healthResult('starting'));
       const health = await waitForHealth();
       startupState = health;
@@ -398,10 +449,12 @@ async function importExistingHome() {
   if (importingHome) return;
   importingHome = true; // held for the whole flow, including the restart
   try {
-    if (process.env.LEO_EXTERNAL_API === '1' || !managedBackend) {
+    if (usesExternalBackend() || !managedBackend) {
       dialog.showErrorBox(
         'Import unavailable',
-        'Importing existing LEO data requires the bundled managed backend. Start LEO from the installed app (not an external API) and try again.',
+        installedServiceSelected
+          ? 'LEO is already using the installed CLI service. To import into a separate desktop profile, uncheck Use Installed LEO Service and reopen the app.'
+          : 'Importing existing LEO data requires the bundled managed backend. Start LEO from the installed app (not an external API) and try again.',
       );
       return;
     }
@@ -515,7 +568,7 @@ function apiStatus() {
     ok: true,
     apiPort: apiPort(),
     apiOrigin: API_ORIGIN,
-    external: process.env.LEO_EXTERNAL_API === '1',
+    external: usesExternalBackend(),
     tokenConfigured: Boolean(API_TOKEN),
     tokenSource: API_TOKEN_SOURCE,
     backendState: managedBackend ? managedBackend.getState().state : 'external',
@@ -646,6 +699,9 @@ function buildApplicationMenu() {
       { label: 'Settings…', accelerator: 'CmdOrCtrl+,', click: () => menuSettings() },
       { label: 'Check Health', accelerator: 'CmdOrCtrl+Shift+H', click: () => { void refreshHealth(); } },
       { label: 'Reload Backend', accelerator: 'CmdOrCtrl+R', click: () => { void reloadShell(); } },
+      { label: 'Use Installed LEO Service (localhost:8765)', type: 'checkbox', visible: app.isPackaged,
+        checked: installedServiceChecked, enabled: allowProfileChoice,
+        click: chooseInstalledService },
       { label: 'Import Existing LEO Data…', click: () => { void importExistingHome(); } },
       { type: 'separator' },
       { role: 'quit', accelerator: 'CmdOrCtrl+Q' },
@@ -774,9 +830,11 @@ if (!hasSingleInstanceLock) {
   app.whenReady().then(async () => {
     if (quitting) return;
     if (!app.isPackaged) app.dock?.setIcon(APP_ICON);
+    if (app.isPackaged) await selectInstalledService();
+    if (quitting) return;
     installContentSecurityPolicy();
     buildApplicationMenu();
-    if (process.env.LEO_EXTERNAL_API === '1') await startExternalBackend();
+    if (usesExternalBackend()) await startExternalBackend();
     else await startManagedBackend();
     if (quitting) return;
     try { startPackagedUpdates(); } catch { /* optional updater cannot block startup */ }

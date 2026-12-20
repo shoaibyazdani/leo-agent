@@ -28,17 +28,56 @@ import {
 import { paletteFrom, type Palette } from "./theme";
 import { makeTranslator } from "./i18n";
 import { checkpointLine, pickCheckpoint } from "./checkpoints";
+import { clarifyReserve } from "./clarify";
+import {
+  filterSkills,
+  isSelectableSkill,
+  skillInsertText,
+  skillLine,
+  skillState,
+  type SkillRow,
+} from "./skills";
+import {
+  filterPlugins,
+  pluginDetail,
+  pluginLine,
+  type PluginRow,
+} from "./plugins";
+import {
+  agentLine,
+  buildAgentTree,
+  filterAgents,
+  type AgentNode,
+  type AgentRollup,
+} from "./agents";
+import { todoLines, todoSummary, type TodoTask } from "./todo";
 import { moveSelection, pickAt, windowAround, clampIndex } from "./picker";
+import {
+  backFrom,
+  defaultEffortIndex,
+  endpointRows,
+  enterProvider,
+  effortOptions,
+  providerRows,
+  type ModelCatalog,
+  type ModelPickerState,
+  type ModelRow,
+} from "./modelPicker";
 import {
   DEFAULT_TRAILS,
   buildTrails,
-  tailDisplay,
+  flattenDisplay,
+  lastUserPrompt,
+  rowPrefix,
   toggleTrails,
+  totalHeight,
   trailSummary,
+  withTurnSeparators,
   type Row,
   type RowKind,
   type TrailState,
 } from "./transcript";
+import { scrollBy, scrollbar, sliceLines, viewport } from "./scroll";
 import {
   formatElapsed,
   oneLine,
@@ -64,29 +103,16 @@ interface PendingApproval {
   kind?: string;
   selected: number;
   note?: string;
-  stage?: "choice" | "jobs";
+  stage?: "choice" | "jobs" | "tell";
   batchNumbers?: number[];
   included?: number[];
   jobCursor?: number;
+  tellText?: string;
+  sending?: boolean;
 }
 
 const FACES = ["◐", "◓", "◑", "◒"];
 const VERBS = ["thinking", "composing", "working", "checking"];
-
-function rowPrefix(kind: RowKind): string {
-  switch (kind) {
-    case "user":
-      return "● ";
-    case "assistant":
-      return "LEO ";
-    case "thinking":
-      return "· ";
-    case "tool":
-      return "  ";
-    default:
-      return "  ";
-  }
-}
 
 function rowColor(kind: RowKind, palette: Palette): string | undefined {
   switch (kind) {
@@ -148,6 +174,7 @@ export function App({
     columns: stdout.columns || 100,
     rows: stdout.rows || 30,
   });
+  const width = size.columns;
   const [rows, setRows] = useState<Row[]>(() => feedRows(initialFeed));
   const [input, setInput] = useState("");
   const [busy, setBusy] = useState(false);
@@ -165,13 +192,47 @@ export function App({
     null,
   );
   const [pending, setPending] = useState<PendingApproval | null>(null);
+  const [clarify, setClarify] = useState<{
+    requestId: string;
+    question: string;
+    options: string[];
+    text: string;
+    selected: number;
+    sending?: boolean;
+    note?: string;
+  } | null>(null);
   const [sessionPicker, setSessionPicker] = useState<{ index: number } | null>(
     null,
   );
+  const [modelPicker, setModelPicker] = useState<ModelPickerState | null>(null);
+  const [modelCatalog, setModelCatalog] = useState<ModelCatalog | null>(null);
+  const [skillsHub, setSkillsHub] = useState<{
+    index: number;
+    filter: string;
+    rows: SkillRow[];
+  } | null>(null);
+  const [pluginsHub, setPluginsHub] = useState<{
+    index: number;
+    filter: string;
+    rows: PluginRow[];
+    problems: string[];
+    warnings: string[];
+    enabled: boolean;
+  } | null>(null);
+  const [agentsHub, setAgentsHub] = useState<{
+    index: number;
+    filter: string;
+    rows: AgentRollup[];
+  } | null>(null);
+  const [scrollOffset, setScrollOffset] = useState(0);
+  const [pinnedToBottom, setPinnedToBottom] = useState(true);
+  const [todoTask, setTodoTask] = useState<TodoTask | null>(null);
   const [trails, setTrails] = useState<TrailState>(DEFAULT_TRAILS);
 
   const streamRow = useRef<string | null>(null);
   const toolRows = useRef(new Map<string, string>());
+  const conversationRef = useRef(conversationId);
+  conversationRef.current = conversationId;
   const runId = useRef<string | null>(null);
   const history = useRef<string[]>([]);
   const historyIndex = useRef(-1);
@@ -190,6 +251,26 @@ export function App({
       { id: nextRowId(kind), kind, text },
     ]);
   }, [nextRowId]);
+
+  const refreshTodo = useCallback(async () => {
+    const requested = conversationId;
+    if (!requested) {
+      setTodoTask(null);
+      return;
+    }
+    try {
+      const result = await client.rpc<{ task: TodoTask | null }>(
+        "tasks.plan",
+        { conversation_id: requested },
+      );
+      // A slow reply for a conversation the operator already left must not
+      // overwrite the new one's panel.
+      if (conversationRef.current !== requested) return;
+      setTodoTask(result.task);
+    } catch {
+      // The panel is advisory; a failed read must not break the turn.
+    }
+  }, [client, conversationId]);
 
   const appendStream = useCallback(
     (kind: "assistant" | "thinking", delta: string) => {
@@ -314,6 +395,30 @@ export function App({
         case "approval.request":
           if (data.approval_id) void openApproval(String(data.approval_id));
           break;
+        case "clarify.request":
+          setClarify({
+            requestId: String(data.request_id ?? ""),
+            question: String(data.question ?? ""),
+            options: Array.isArray(data.options)
+              ? data.options.map((item) => String(item))
+              : [],
+            text: "",
+            selected: 0,
+          });
+          break;
+        case "clarify.cancelled":
+          setClarify((current) =>
+            current && current.requestId === String(data.request_id)
+              ? null
+              : current,
+          );
+          pushRow(
+            "system",
+            tr("ink.clarify.cancelled", {
+              reason: oneLine(data.reason ?? "cancelled", 80),
+            }),
+          );
+          break;
         case "message.complete":
           finishStream();
           break;
@@ -321,6 +426,8 @@ export function App({
           finishStream();
           setBusy(false);
           runId.current = null;
+          setClarify(null);
+          void refreshTodo();
           break;
         case "error":
           pushRow(
@@ -330,6 +437,7 @@ export function App({
             }),
           );
           setBusy(false);
+          void refreshTodo();
           break;
         case "status":
           setStatus(oneLine(data.message ?? data.status ?? "", 120));
@@ -347,7 +455,7 @@ export function App({
       }
       if (event.conversation_id) setConversationId(event.conversation_id);
     },
-    [appendStream, finishStream, nextRowId, openApproval, pushRow, tr],
+    [appendStream, finishStream, nextRowId, openApproval, pushRow, refreshTodo, tr],
   );
 
   // Full-screen alternate buffer: Ink keeps drawing as usual, but into the
@@ -389,6 +497,17 @@ export function App({
     const timer = setInterval(() => setNow(Date.now()), 250);
     return () => clearInterval(timer);
   }, [busy]);
+
+  // A replaced transcript starts at its newest line: a stale offset from the
+  // previous conversation must not leave the new one scrolled mid-history.
+  useEffect(() => {
+    setPinnedToBottom(true);
+    setScrollOffset(0);
+  }, [conversationId]);
+
+  useEffect(() => {
+    void refreshTodo();
+  }, [refreshTodo]);
 
   // Slash completion is server-ranked; path completion covers shell mode and
   // any token that looks like a filesystem path.
@@ -463,6 +582,8 @@ export function App({
       }>("session.resume", { conversation_id: id });
       setConversationId(id);
       setRows(feedRows(resumed.feed));
+      setPinnedToBottom(true);
+      setScrollOffset(0);
       setSessions((current) => {
         const target = current.find((item) => item.id === id);
         return target
@@ -494,6 +615,66 @@ export function App({
     }
   }, [client, pushRow, tr]);
 
+  const openModelPicker = useCallback(async () => {
+    try {
+      const catalog = await client.rpc<ModelCatalog>("models.catalog", {
+        conversation_id: conversationId,
+      });
+      setModelCatalog(catalog);
+      const current = providerRows(catalog).findIndex((row) =>
+        row.members.includes(catalog.current),
+      );
+      setModelPicker({ stage: "provider", index: Math.max(0, current) });
+    } catch (error) {
+      pushRow("system", String(error));
+    }
+  }, [client, conversationId, pushRow]);
+
+  const openSkillsHub = useCallback(async () => {
+    try {
+      const listed = await client.rpc<{ skills: SkillRow[] }>("skills.list");
+      setSkillsHub({ index: 0, filter: "", rows: listed.skills || [] });
+    } catch (error) {
+      pushRow("system", String(error));
+    }
+  }, [client, pushRow]);
+
+  const openPluginsHub = useCallback(async () => {
+    try {
+      const listed = await client.rpc<{
+        plugins: PluginRow[];
+        problems: string[];
+        warnings: string[];
+        enabled: boolean;
+      }>("plugins.list");
+      setPluginsHub({
+        index: 0,
+        filter: "",
+        rows: listed.plugins || [],
+        problems: listed.problems || [],
+        warnings: listed.warnings || [],
+        enabled: Boolean(listed.enabled),
+      });
+    } catch (error) {
+      pushRow("system", String(error));
+    }
+  }, [client, pushRow]);
+
+  const openAgentsHub = useCallback(async () => {
+    try {
+      const tree = await client.rpc<{ nodes: AgentNode[] }>("agents.tree", {
+        limit: 100,
+      });
+      setAgentsHub({
+        index: 0,
+        filter: "",
+        rows: buildAgentTree(tree.nodes || []),
+      });
+    } catch (error) {
+      pushRow("system", String(error));
+    }
+  }, [client, pushRow]);
+
   const submit = useCallback(async () => {
     const text = input.trim();
     if (!text) return;
@@ -509,11 +690,15 @@ export function App({
     }
     if (text === "/clear") {
       setRows([]);
+      setPinnedToBottom(true);
+      setScrollOffset(0);
       return;
     }
     if (text === "/new") {
       setConversationId(null);
       setRows([]);
+      setPinnedToBottom(true);
+      setScrollOffset(0);
       setStatus(tr("ink.status.new_conversation"));
       return;
     }
@@ -622,6 +807,8 @@ export function App({
         });
         setConversationId(rewound.conversation_id);
         setRows(feedRows(resumed.feed));
+        setPinnedToBottom(true);
+        setScrollOffset(0);
         setStatus(
           tr("ink.checkpoint.rewound", {
             label: target.label || target.id,
@@ -633,6 +820,23 @@ export function App({
       return;
     }
 
+    if (text === "/skills") {
+      await openSkillsHub();
+      return;
+    }
+
+    if (text === "/plugins") {
+      await openPluginsHub();
+      return;
+    }
+
+    if (text === "/agents") {
+      await openAgentsHub();
+      return;
+    }
+
+    setPinnedToBottom(true);
+    setScrollOffset(0);
     pushRow("user", text);
     setBusy(true);
     setStartedAt(Date.now());
@@ -652,7 +856,7 @@ export function App({
       setBusy(false);
       runId.current = null;
     }
-  }, [client, conversationId, exit, input, pushRow, resumeSession, sessions, tr]);
+  }, [client, conversationId, exit, input, openAgentsHub, openPluginsHub, openSkillsHub, pushRow, resumeSession, sessions, tr]);
 
   const cancel = useCallback(async () => {
     const id = runId.current;
@@ -664,6 +868,41 @@ export function App({
       setStatus(String(error));
     }
   }, [client, tr]);
+
+  const handleCtrlC = useCallback(() => {
+    if (busy) {
+      void cancel();
+      lastCtrlC.current = Date.now();
+      return;
+    }
+    if (Date.now() - lastCtrlC.current < 2000) {
+      exit();
+      return;
+    }
+    lastCtrlC.current = Date.now();
+    setStatus(tr("ink.status.press_again"));
+  }, [busy, cancel, exit, tr]);
+
+  const answerClarify = useCallback(
+    async (value: string) => {
+      const current = clarify;
+      if (!current || current.sending) return;
+      setClarify({ ...current, sending: true, note: undefined });
+      try {
+        await client.rpc("clarify.respond", {
+          request_id: current.requestId,
+          answer: value,
+        });
+        setClarify(null);
+      } catch (error) {
+        // A failed answer is normally a stale request (turn gone, request
+        // cancelled); keeping the overlay open would leave no way out.
+        setClarify(null);
+        pushRow("system", String(error));
+      }
+    },
+    [clarify, client, pushRow],
+  );
 
   const resolveApproval = useCallback(
     async (
@@ -702,15 +941,65 @@ export function App({
         return?: boolean;
         upArrow?: boolean;
         downArrow?: boolean;
+        backspace?: boolean;
+        delete?: boolean;
+        ctrl?: boolean;
+        meta?: boolean;
       },
     ) => {
       if (!pending) return;
       const card = pending.card;
       if (key.escape) {
-        if (pending.stage === "jobs") {
+        if (pending.stage === "jobs" || pending.stage === "tell") {
           setPending({ ...pending, stage: "choice", note: undefined });
         } else {
           setPending(null);
+        }
+        return;
+      }
+
+      if (pending.stage === "tell") {
+        if (pending.sending) return;
+        if (key.backspace || key.delete) {
+          setPending({
+            ...pending,
+            tellText: (pending.tellText || "").slice(0, -1),
+          });
+          return;
+        }
+        if (key.return) {
+          const instruction = (pending.tellText || "").trim();
+          if (!instruction) {
+            setPending({ ...pending, note: tr("ink.approval.tell.empty") });
+            return;
+          }
+          void (async () => {
+            setPending({ ...pending, sending: true, note: undefined });
+            try {
+              await client.rpc("approval.tell", {
+                approval_id: pending.approvalId,
+                instruction,
+                conversation_id: conversationId,
+                confirm_action: pending.action,
+                confirm_proposal_digest: card?.proposal_digest,
+              });
+              setPending(null);
+              setStatus(tr("ink.approval.tell.sent"));
+            } catch (error) {
+              setPending((current) =>
+                current
+                  ? { ...current, sending: false, note: String(error) }
+                  : current,
+              );
+            }
+          })();
+          return;
+        }
+        if (chunk && !key.ctrl && !key.meta) {
+          setPending({
+            ...pending,
+            tellText: (pending.tellText || "") + chunk,
+          });
         }
         return;
       }
@@ -766,6 +1055,10 @@ export function App({
         return;
       }
 
+      if (chunk === "t") {
+        setPending({ ...pending, stage: "tell", tellText: "" });
+        return;
+      }
       const digit = Number.parseInt(chunk, 10);
       if (card && Number.isInteger(digit) && digit >= 1 && digit <= card.choices.length) {
         setPending({ ...pending, selected: digit - 1, note: undefined });
@@ -797,26 +1090,173 @@ export function App({
     [pending, resolveApproval, tr],
   );
 
+  const modelPickerRows = useMemo(() => {
+    if (!modelPicker || !modelCatalog) return [] as ModelRow[];
+    if (modelPicker.stage === "provider") return providerRows(modelCatalog);
+    if (modelPicker.stage === "endpoint") {
+      return endpointRows(modelCatalog, modelPicker.group || "");
+    }
+    return effortOptions(modelCatalog, modelPicker.provider || "").map(
+      (value) => ({
+        key: value,
+        label: value === "default" ? tr("ink.model.effort.default") : value,
+        description: "",
+        members: [] as string[],
+      }),
+    );
+  }, [modelPicker, modelCatalog, tr]);
+  const modelWindow = modelPicker
+    ? windowAround(
+        modelPickerRows,
+        modelPicker.index,
+        Math.min(8, Math.max(3, size.rows - 18)),
+      )
+    : { rows: [] as ModelRow[], offset: 0 };
+  const modelStageLabel = modelPicker
+    ? modelPicker.stage === "provider"
+      ? tr("ink.model.stage.provider")
+      : modelPicker.stage === "endpoint"
+        ? tr("ink.model.stage.endpoint")
+        : tr("ink.model.stage.effort")
+    : "";
+  const clarifyWindow = clarify
+    ? windowAround(clarify.options, clarify.selected, 8)
+    : { rows: [] as string[], offset: 0 };
+  const clarifyHeight = clarifyReserve(
+    clarify
+      ? {
+          question: clarify.question,
+          options: clarifyWindow.rows,
+          text: clarify.text,
+          note: clarify.note,
+        }
+      : null,
+    width,
+  );
+  const skillRows = useMemo(
+    () => (skillsHub ? filterSkills(skillsHub.rows, skillsHub.filter) : []),
+    [skillsHub],
+  );
+  const skillWindow = skillsHub
+    ? windowAround(
+        skillRows,
+        skillsHub.index,
+        Math.min(8, Math.max(3, size.rows - 18)),
+      )
+    : { rows: [] as SkillRow[], offset: 0 };
+  const pluginRows = useMemo(
+    () =>
+      pluginsHub ? filterPlugins(pluginsHub.rows, pluginsHub.filter) : [],
+    [pluginsHub],
+  );
+  const pluginWindow = pluginsHub
+    ? windowAround(
+        pluginRows,
+        pluginsHub.index,
+        Math.min(8, Math.max(3, size.rows - 18)),
+      )
+    : { rows: [] as PluginRow[], offset: 0 };
+  const agentRows = useMemo(
+    () => (agentsHub ? filterAgents(agentsHub.rows, agentsHub.filter) : []),
+    [agentsHub],
+  );
+  const agentWindow = agentsHub
+    ? windowAround(
+        agentRows,
+        agentsHub.index,
+        Math.min(8, Math.max(3, size.rows - 18)),
+      )
+    : { rows: [] as AgentRollup[], offset: 0 };
+
+  const lastPrompt = lastUserPrompt(rows);
+  const todo = useMemo(() => todoLines(todoTask, 5), [todoTask]);
+  const reserved =
+    8 +
+    (completions.length ? Math.min(8, completions.length) : 0) +
+    (pending ? 10 : 0) +
+    (sessionPicker ? 12 : 0) +
+    (modelPicker ? 12 : 0) +
+    (skillsHub ? 12 : 0) +
+    (pluginsHub ? 12 : 0) +
+    (agentsHub ? 12 : 0) +
+    clarifyHeight +
+    (todo.length ? todo.length + 1 : 0) +
+    (busy && lastPrompt ? 1 : 0);
+  const viewHeight = Math.max(3, size.rows - reserved);
+  const { flatLines, totalLines } = useMemo(() => {
+    const entries = withTurnSeparators(buildTrails(rows, trails));
+    let lines = flattenDisplay(entries, width);
+    let total = totalHeight(lines);
+    if (total > viewHeight) {
+      // The scrollbar takes one column; re-wrap so a line near the edge does
+      // not paint one terminal line more than its budgeted height.
+      lines = flattenDisplay(entries, Math.max(1, width - 1));
+      total = totalHeight(lines);
+    }
+    return { flatLines: lines, totalLines: total };
+  }, [rows, trails, width, viewHeight]);
+  const view = viewport(totalLines, viewHeight, scrollOffset);
+  const effectiveOffset = pinnedToBottom ? view.maxOffset : view.offset;
+  const visibleLines = sliceLines(flatLines, effectiveOffset, viewHeight);
+  const bar = scrollbar(totalLines, viewHeight, effectiveOffset);
+
   useInput((chunk, key) => {
+    // Approval owns input while a gate is open: it is the decision the turn
+    // is actually blocked on, and a clarify must not make it unreachable.
     if (pending) {
       handleApprovalKey(chunk, key);
       return;
     }
+    if (clarify) {
+      if (key.ctrl && chunk.toLowerCase() === "c") {
+        handleCtrlC();
+        return;
+      }
+      if (clarify.sending) return;
+      if (key.escape) {
+        void answerClarify("");
+        return;
+      }
+      if (clarify.options.length) {
+        if (key.upArrow) {
+          setClarify({
+            ...clarify,
+            selected: moveSelection(clarify.selected, -1, clarify.options.length),
+          });
+          return;
+        }
+        if (key.downArrow) {
+          setClarify({
+            ...clarify,
+            selected: moveSelection(clarify.selected, 1, clarify.options.length),
+          });
+          return;
+        }
+        if (key.return) {
+          void answerClarify(clarify.options[clarify.selected] ?? "");
+          return;
+        }
+        return;
+      }
+      if (key.return) {
+        void answerClarify(clarify.text);
+        return;
+      }
+      if (key.backspace || key.delete) {
+        setClarify({ ...clarify, text: clarify.text.slice(0, -1) });
+        return;
+      }
+      if (chunk && !key.ctrl && !key.meta && !key.tab) {
+        setClarify({ ...clarify, text: clarify.text + chunk });
+      }
+      return;
+    }
     if (key.ctrl && chunk.toLowerCase() === "c") {
-      if (busy) {
-        void cancel();
-        lastCtrlC.current = Date.now();
-        return;
-      }
-      if (Date.now() - lastCtrlC.current < 2000) {
-        exit();
-        return;
-      }
-      lastCtrlC.current = Date.now();
-      setStatus(tr("ink.status.press_again"));
+      handleCtrlC();
       return;
     }
     if (key.ctrl && chunk.toLowerCase() === "x") {
+      if (modelPicker || skillsHub || pluginsHub || agentsHub) return;
       if (sessionPicker) setSessionPicker(null);
       else if (busy) setStatus(tr("ink.picker.busy"));
       else void openSessionPicker();
@@ -860,6 +1300,250 @@ export function App({
         setStatus(tr("ink.picker.sessions.delete"));
         return;
       }
+      return;
+    }
+    if (key.ctrl && chunk.toLowerCase() === "o") {
+      if (sessionPicker || skillsHub || pluginsHub || agentsHub) return;
+      if (busy) {
+        setStatus(tr("ink.picker.busy"));
+        return;
+      }
+      if (modelPicker) setModelPicker(null);
+      else void openModelPicker();
+      return;
+    }
+    if (modelPicker) {
+      if (key.escape) {
+        setModelPicker(modelCatalog ? backFrom(modelPicker, modelCatalog) : null);
+        return;
+      }
+      if (key.upArrow || chunk === "k") {
+        setModelPicker({
+          ...modelPicker,
+          index: moveSelection(modelPicker.index, -1, modelPickerRows.length),
+        });
+        return;
+      }
+      if (key.downArrow || chunk === "j") {
+        setModelPicker({
+          ...modelPicker,
+          index: moveSelection(modelPicker.index, 1, modelPickerRows.length),
+        });
+        return;
+      }
+      if (key.return) {
+        const row = modelPickerRows[modelPicker.index];
+        if (!row || !modelCatalog) return;
+        if (modelPicker.stage === "provider") {
+          setModelPicker(enterProvider(modelCatalog, row as ModelRow));
+          return;
+        }
+        if (modelPicker.stage === "endpoint") {
+          setModelPicker({
+            stage: "effort",
+            index: defaultEffortIndex(modelCatalog, row.key),
+            provider: row.key,
+          });
+          return;
+        }
+        const provider = modelPicker.provider;
+        if (!provider) return;
+        const effort = row.key;
+        void (async () => {
+          try {
+            const selected = await client.rpc<{
+              default_provider: string;
+              model: string;
+              warning?: string | null;
+              reasoning?: {
+                effort?: string | null;
+                effort_source?: string;
+              } | null;
+            }>("models.select", {
+              provider,
+              reasoning_effort: effort,
+              conversation_id: conversationId,
+            });
+            setModel(selected.model);
+            setModelPicker(null);
+            const effortValue = selected.reasoning?.effort;
+            setStatus(
+              selected.warning
+                ? tr("ink.model.warning", {
+                    provider: selected.default_provider,
+                    model: selected.model,
+                    warning: selected.warning,
+                  })
+                : effortValue
+                  ? tr("ink.model.selected_effort", {
+                      provider: selected.default_provider,
+                      model: selected.model,
+                      effort: effortValue,
+                      source: selected.reasoning?.effort_source || "unset",
+                    })
+                  : tr("ink.model.selected", {
+                      provider: selected.default_provider,
+                      model: selected.model,
+                    }),
+            );
+          } catch (error) {
+            pushRow("system", String(error));
+          }
+        })();
+        return;
+      }
+      return;
+    }
+    if (skillsHub) {
+      if (key.escape) {
+        setSkillsHub(null);
+        return;
+      }
+      if (key.upArrow) {
+        setSkillsHub({
+          ...skillsHub,
+          index: moveSelection(skillsHub.index, -1, skillRows.length),
+        });
+        return;
+      }
+      if (key.downArrow) {
+        setSkillsHub({
+          ...skillsHub,
+          index: moveSelection(skillsHub.index, 1, skillRows.length),
+        });
+        return;
+      }
+      if (key.backspace || key.delete) {
+        setSkillsHub({
+          ...skillsHub,
+          filter: skillsHub.filter.slice(0, -1),
+          index: 0,
+        });
+        return;
+      }
+      if (key.return) {
+        const target = pickAt(skillRows, skillsHub.index);
+        if (!target) return;
+        if (!isSelectableSkill(target)) {
+          setStatus(tr("ink.skills.unavailable", { name: target.name }));
+          return;
+        }
+        setSkillsHub(null);
+        setInput(skillInsertText(target));
+        return;
+      }
+      if (chunk && !key.ctrl && !key.meta && !key.tab) {
+        setSkillsHub({
+          ...skillsHub,
+          filter: skillsHub.filter + chunk,
+          index: 0,
+        });
+      }
+      return;
+    }
+    if (pluginsHub) {
+      if (key.escape) {
+        setPluginsHub(null);
+        return;
+      }
+      if (key.upArrow) {
+        setPluginsHub({
+          ...pluginsHub,
+          index: moveSelection(pluginsHub.index, -1, pluginRows.length),
+        });
+        return;
+      }
+      if (key.downArrow) {
+        setPluginsHub({
+          ...pluginsHub,
+          index: moveSelection(pluginsHub.index, 1, pluginRows.length),
+        });
+        return;
+      }
+      if (key.backspace || key.delete) {
+        setPluginsHub({
+          ...pluginsHub,
+          filter: pluginsHub.filter.slice(0, -1),
+          index: 0,
+        });
+        return;
+      }
+      if (key.return) return; // read-only: Enter is not filter text
+      if (chunk && !key.ctrl && !key.meta && !key.tab) {
+        setPluginsHub({
+          ...pluginsHub,
+          filter: pluginsHub.filter + chunk,
+          index: 0,
+        });
+      }
+      return;
+    }
+    if (agentsHub) {
+      if (key.escape) {
+        setAgentsHub(null);
+        return;
+      }
+      if (key.upArrow) {
+        setAgentsHub({
+          ...agentsHub,
+          index: moveSelection(agentsHub.index, -1, agentRows.length),
+        });
+        return;
+      }
+      if (key.downArrow) {
+        setAgentsHub({
+          ...agentsHub,
+          index: moveSelection(agentsHub.index, 1, agentRows.length),
+        });
+        return;
+      }
+      if (key.backspace || key.delete) {
+        setAgentsHub({
+          ...agentsHub,
+          filter: agentsHub.filter.slice(0, -1),
+          index: 0,
+        });
+        return;
+      }
+      if (key.return) return; // read-only
+      if (chunk && !key.ctrl && !key.meta && !key.tab) {
+        setAgentsHub({
+          ...agentsHub,
+          filter: agentsHub.filter + chunk,
+          index: 0,
+        });
+      }
+      return;
+    }
+    if (key.pageUp) {
+      const next = scrollBy(
+        totalLines,
+        viewHeight,
+        effectiveOffset,
+        -viewHeight,
+      );
+      setScrollOffset(next);
+      setPinnedToBottom(next >= view.maxOffset);
+      return;
+    }
+    if (key.pageDown) {
+      const next = scrollBy(
+        totalLines,
+        viewHeight,
+        effectiveOffset,
+        viewHeight,
+      );
+      setScrollOffset(next);
+      setPinnedToBottom(next >= view.maxOffset);
+      return;
+    }
+    if (key.home) {
+      setScrollOffset(0);
+      setPinnedToBottom(view.maxOffset === 0);
+      return;
+    }
+    if (key.end) {
+      setPinnedToBottom(true);
       return;
     }
     if (key.ctrl && chunk.toLowerCase() === "y") {
@@ -938,7 +1622,6 @@ export function App({
     () => paletteFrom(bootstrap.theme?.styles, bootstrap.theme?.dark),
     [bootstrap.theme],
   );
-  const width = size.columns;
   const elapsed = busy && startedAt ? formatElapsed(now - startedAt) : "";
   const face = FACES[Math.floor(now / 120) % FACES.length];
   const verb = busy
@@ -960,11 +1643,6 @@ export function App({
     return [all[0]];
   }, [busyText, model, shortId, status, tr, width]);
 
-  const reserved =
-    8 +
-    (completions.length ? Math.min(8, completions.length) : 0) +
-    (pending ? 10 : 0) +
-    (sessionPicker ? 12 : 0);
   const sessionWindow = sessionPicker
     ? windowAround(
         sessions,
@@ -972,8 +1650,11 @@ export function App({
         Math.min(8, Math.max(3, size.rows - 16)),
       )
     : { rows: [] as SessionRow[], offset: 0 };
-  const displayRows = buildTrails(rows, trails);
-  const visibleRows = tailDisplay(displayRows, Math.max(3, size.rows - reserved));
+  const selectedPlugin = pluginsHub
+    ? pluginWindow.rows.find(
+        (_row, offset) => pluginWindow.offset + offset === pluginsHub.index,
+      )
+    : undefined;
 
   return (
     <Box flexDirection="column" height={size.rows} width={size.columns}>
@@ -987,41 +1668,300 @@ export function App({
       </Box>
       <Text color={palette.muted}>{"─".repeat(Math.max(0, width))}</Text>
 
-      <Box flexDirection="column" flexGrow={1} overflow="hidden">
-        {visibleRows.map((entry) =>
-          entry.type === "trail" ? (
-            <React.Fragment key={`trail-${entry.id}`}>
+      <Box flexDirection="row" flexGrow={1} overflow="hidden">
+        <Box flexDirection="column" flexGrow={1}>
+          {visibleLines.map((line) => {
+            if (line.type === "separator") {
+              return (
+                <Text key={line.id} color={palette.muted}>
+                  {"─".repeat(Math.max(0, width - (bar ? 1 : 0)))}
+                </Text>
+              );
+            }
+            if (line.type === "trailHeader") {
+              return (
+                <Text
+                  key={line.id}
+                  color={
+                    line.trail.kind === "thinking"
+                      ? palette.thinking
+                      : palette.tool
+                  }
+                  dimColor
+                >
+                  {trailSummary(line.trail)}
+                </Text>
+              );
+            }
+            if (line.type === "markdown") {
+              const block = line.block;
+              const color =
+                block.kind === "code"
+                  ? palette.muted
+                  : block.kind === "quote"
+                    ? palette.thinking
+                    : block.kind === "heading"
+                      ? palette.primary
+                      : undefined;
+              const body =
+                block.kind === "rule"
+                  ? "─".repeat(Math.max(0, width - (bar ? 1 : 0)))
+                  : line.text;
+              return (
+                <Text
+                  key={line.id}
+                  color={color}
+                  bold={block.kind === "heading"}
+                  wrap="wrap"
+                >
+                  {body}
+                  {block.live && line.last ? (
+                    <Text color={palette.accent}>▌</Text>
+                  ) : null}
+                </Text>
+              );
+            }
+            if (line.type === "blank") {
+              return <Text key={line.id}> </Text>;
+            }
+            return (
               <Text
-                color={entry.kind === "thinking" ? palette.thinking : palette.tool}
-                dimColor
+                key={line.id}
+                color={rowColor(line.row.kind, palette)}
+                wrap="wrap"
               >
-                {trailSummary(entry)}
+                {line.text}
               </Text>
-              {entry.collapsed
-                ? null
-                : entry.rows.map((row) => (
-                    <Text
-                      key={row.id}
-                      color={rowColor(row.kind, palette)}
-                      wrap="wrap"
-                    >
-                      {rowPrefix(row.kind)}
-                      {row.text}
-                    </Text>
-                  ))}
-            </React.Fragment>
-          ) : (
-            <Text
-              key={entry.row.id}
-              color={rowColor(entry.row.kind, palette)}
-              wrap="wrap"
-            >
-              {rowPrefix(entry.row.kind)}
-              {entry.row.text}
-            </Text>
-          ),
-        )}
+            );
+          })}
+        </Box>
+        {bar ? (
+          <Box flexDirection="column" width={1}>
+            {Array.from({ length: bar.track }).map((_, index) => (
+              <Text key={index} color={palette.muted}>
+                {index >= bar.thumbStart &&
+                index < bar.thumbStart + bar.thumbSize
+                  ? "█"
+                  : "│"}
+              </Text>
+            ))}
+          </Box>
+        ) : null}
       </Box>
+
+      {clarify ? (
+        <Box
+          borderStyle="round"
+          borderColor={palette.warn}
+          flexDirection="column"
+          paddingX={1}
+        >
+          <Text color={palette.warn} bold>
+            {tr("ink.clarify.title")}
+          </Text>
+          <Text wrap="wrap">{oneLine(clarify.question, 1000)}</Text>
+          {clarify.options.length ? (
+            clarifyWindow.rows.map((option, position) => {
+              const index = clarifyWindow.offset + position;
+              return (
+                <Text
+                  key={`${option}-${index}`}
+                  inverse={index === clarify.selected}
+                  color={index === clarify.selected ? palette.primary : undefined}
+                >
+                  {index + 1}. {oneLine(option, 80)}
+                </Text>
+              );
+            })
+          ) : (
+            <Text>
+              {clarify.text}
+              <Text color={palette.accent}>▌</Text>
+            </Text>
+          )}
+          {clarify.note ? (
+            <Text color={palette.error}>{clarify.note}</Text>
+          ) : null}
+          <Text color={palette.muted}>
+            {clarify.options.length
+              ? tr("ink.clarify.options_hint")
+              : tr("ink.clarify.hint")}
+          </Text>
+        </Box>
+      ) : null}
+
+      {agentsHub ? (
+        <Box
+          borderStyle="round"
+          borderColor={palette.border}
+          flexDirection="column"
+          paddingX={1}
+        >
+          <Text color={palette.primary} bold>
+            {tr("ink.agents.title")}
+            {agentsHub.filter ? ` · ${agentsHub.filter}` : ""}
+          </Text>
+          {agentWindow.rows.length ? (
+            agentWindow.rows.map((row, offset) => {
+              const index = agentWindow.offset + offset;
+              const selected = index === agentsHub.index;
+              return (
+                <Text
+                  key={row.id}
+                  inverse={selected}
+                  color={selected ? palette.primary : undefined}
+                >
+                  {agentLine(row)}
+                </Text>
+              );
+            })
+          ) : (
+            <Text color={palette.muted}>
+              {agentsHub.filter
+                ? tr("ink.agents.no_matches")
+                : tr("ink.agents.empty")}
+            </Text>
+          )}
+          <Text color={palette.muted}>{tr("ink.agents.hint")}</Text>
+        </Box>
+      ) : null}
+
+      {pluginsHub ? (
+        <Box
+          borderStyle="round"
+          borderColor={palette.border}
+          flexDirection="column"
+          paddingX={1}
+        >
+          <Text color={palette.primary} bold>
+            {tr("ink.plugins.title")}
+            {pluginsHub.filter ? ` · ${pluginsHub.filter}` : ""}
+          </Text>
+          {!pluginsHub.enabled ? (
+            <Text color={palette.muted}>{tr("ink.plugins.disabled")}</Text>
+          ) : pluginWindow.rows.length ? (
+            pluginWindow.rows.map((row, offset) => {
+              const index = pluginWindow.offset + offset;
+              const selected = index === pluginsHub.index;
+              return (
+                <Text
+                  key={row.name}
+                  inverse={selected}
+                  color={selected ? palette.primary : undefined}
+                >
+                  {pluginLine(row)}
+                </Text>
+              );
+            })
+          ) : (
+            <Text color={palette.muted}>
+              {pluginsHub.filter
+                ? tr("ink.plugins.no_matches")
+                : tr("ink.plugins.empty")}
+            </Text>
+          )}
+          {selectedPlugin ? (
+            <Text color={palette.muted} wrap="wrap">
+              {oneLine(pluginDetail(selectedPlugin), 300)}
+            </Text>
+          ) : null}
+          {pluginsHub.warnings.length ? (
+            <Text color={palette.warn}>
+              {tr("ink.plugins.warnings", {
+                count: pluginsHub.warnings.length,
+              })}
+            </Text>
+          ) : null}
+          {pluginsHub.problems.length ? (
+            <Text color={palette.error}>
+              {tr("ink.plugins.problems", {
+                count: pluginsHub.problems.length,
+              })}
+            </Text>
+          ) : null}
+          <Text color={palette.muted}>{tr("ink.plugins.hint")}</Text>
+        </Box>
+      ) : null}
+
+      {skillsHub ? (
+        <Box
+          borderStyle="round"
+          borderColor={palette.border}
+          flexDirection="column"
+          paddingX={1}
+        >
+          <Text color={palette.primary} bold>
+            {tr("ink.skills.title")}
+            {skillsHub.filter ? ` · ${skillsHub.filter}` : ""}
+          </Text>
+          {skillWindow.rows.length ? (
+            skillWindow.rows.map((row, offset) => {
+              const index = skillWindow.offset + offset;
+              const selected = index === skillsHub.index;
+              const state = skillState(row);
+              return (
+                <Text
+                  key={row.name}
+                  inverse={selected}
+                  color={selected ? palette.primary : undefined}
+                >
+                  {skillLine(row)}
+                  {state ? (
+                    <Text color={palette.warn}>
+                      {" · "}
+                      {state === "archived"
+                        ? tr("ink.skills.archived")
+                        : tr("ink.skills.disabled")}
+                    </Text>
+                  ) : null}
+                  {row.description ? (
+                    <Text color={palette.muted}>
+                      {" "}
+                      {oneLine(row.description, 50)}
+                    </Text>
+                  ) : null}
+                </Text>
+              );
+            })
+          ) : (
+            <Text color={palette.muted}>{tr("ink.skills.empty")}</Text>
+          )}
+          <Text color={palette.muted}>{tr("ink.skills.hint")}</Text>
+        </Box>
+      ) : null}
+
+      {modelPicker ? (
+        <Box
+          borderStyle="round"
+          borderColor={palette.border}
+          flexDirection="column"
+          paddingX={1}
+        >
+          <Text color={palette.primary} bold>
+            {tr("ink.model.title", { stage: modelStageLabel })}
+          </Text>
+          {modelWindow.rows.map((item, offset) => {
+            const index = modelWindow.offset + offset;
+            const selected = index === modelPicker.index;
+            return (
+              <Text
+                key={`${item.key}-${index}`}
+                inverse={selected}
+                color={selected ? palette.primary : undefined}
+              >
+                {item.label}
+                {item.description ? (
+                  <Text color={palette.muted}>
+                    {" "}
+                    {oneLine(item.description, 50)}
+                  </Text>
+                ) : null}
+              </Text>
+            );
+          })}
+          <Text color={palette.muted}>{tr("ink.model.hint")}</Text>
+        </Box>
+      ) : null}
 
       {sessionPicker ? (
         <Box
@@ -1072,7 +2012,18 @@ export function App({
           {pending.card?.body ? (
             <Text wrap="wrap">{oneLine(pending.card.body, 1000)}</Text>
           ) : null}
-          {pending.stage === "jobs" ? (
+          {pending.stage === "tell" ? (
+            <>
+              <Text color={palette.muted}>
+                {tr("ink.approval.tell.prompt")}
+              </Text>
+              <Text>
+                {pending.tellText || ""}
+                <Text color={palette.accent}>▌</Text>
+              </Text>
+              <Text color={palette.muted}>{tr("ink.approval.tell.hint")}</Text>
+            </>
+          ) : pending.stage === "jobs" ? (
             <>
               <Text color={palette.muted}>
                 {tr("ink.approval.jobs.hint")}
@@ -1143,7 +2094,25 @@ export function App({
         </Box>
       ) : null}
 
+      {todo.length ? (
+        <Box flexDirection="column">
+          <Text color={palette.muted}>{oneLine(todoSummary(todoTask), width)}</Text>
+          {todo.map((item) => (
+            <Text
+              key={item.index}
+              color={item.mark === "▸" ? palette.primary : palette.muted}
+            >
+              {item.mark} {oneLine(item.text, Math.max(8, width - 4))}
+            </Text>
+          ))}
+        </Box>
+      ) : null}
       <Text color={palette.muted}>{"─".repeat(Math.max(0, width))}</Text>
+      {busy && lastPrompt && width > 8 ? (
+        <Text color={palette.muted}>
+          ↳ {oneLine(lastPrompt, width - 4)}
+        </Text>
+      ) : null}
       <Box>
         <Text color={palette.primary}>{busy ? "… " : "› "}</Text>
         <Text wrap="wrap">

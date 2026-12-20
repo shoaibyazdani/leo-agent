@@ -24,6 +24,7 @@ function setup() {
     startManagedBackend: () => new Promise((resolve) => { startResolve = resolve; }),
     installContentSecurityPolicy() {},
     buildApplicationMenu() {},
+    usesExternalBackend: () => false,
     dialog: { showErrorBox: () => calls.push('dialog') },
     process: { env: {} },
     quitting: false,

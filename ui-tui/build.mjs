@@ -57,6 +57,54 @@ const configs = [
     entryPoints: ["src/picker.ts"],
     outfile: "dist/picker.mjs",
   },
+  {
+    // 3-stage model picker rows/defaults, tested without Ink.
+    ...base,
+    entryPoints: ["src/modelPicker.ts"],
+    outfile: "dist/modelPicker.mjs",
+  },
+  {
+    // Markdown block parsing, tested without Ink.
+    ...base,
+    entryPoints: ["src/markdown.ts"],
+    outfile: "dist/markdown.mjs",
+  },
+  {
+    // Clarify overlay height, tested without Ink.
+    ...base,
+    entryPoints: ["src/clarify.ts"],
+    outfile: "dist/clarify.mjs",
+  },
+  {
+    // Skills hub filtering, tested without Ink.
+    ...base,
+    entryPoints: ["src/skills.ts"],
+    outfile: "dist/skills.mjs",
+  },
+  {
+    // Plugins hub filtering, tested without Ink.
+    ...base,
+    entryPoints: ["src/plugins.ts"],
+    outfile: "dist/plugins.mjs",
+  },
+  {
+    // Viewport/scrollbar math, tested without Ink.
+    ...base,
+    entryPoints: ["src/scroll.ts"],
+    outfile: "dist/scroll.mjs",
+  },
+  {
+    // Subagent tree rollups, tested without Ink.
+    ...base,
+    entryPoints: ["src/agents.ts"],
+    outfile: "dist/agents.mjs",
+  },
+  {
+    // Todo panel step window, tested without Ink.
+    ...base,
+    entryPoints: ["src/todo.ts"],
+    outfile: "dist/todo.mjs",
+  },
 ];
 
 if (watch) {
