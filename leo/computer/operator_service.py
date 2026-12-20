@@ -5,8 +5,9 @@ reports the operator's events as they happen (a callback for the CLI, an async
 queue for SSE). The safety rules are the same on every surface and are enforced
 here, not by callers:
 
-* a run is live only when asked AND ``settings.computer.live_actions`` allows
-  (:func:`resolve_live` is applied in the constructor);
+* a run acts by default; it is a dry run only when the caller asked for one
+  (``live=False``) or the deployment set ``settings.computer.live_actions``
+  false (:func:`resolve_live` is applied in the constructor);
 * a live run's gate is LEO's approval protocol; a dry run's gate never asks;
 * a dry run still captures the screen (read-only) so the planner can see it;
 * only one run at a time in a process: a second one is refused with 409, so

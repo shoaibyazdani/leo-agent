@@ -1795,7 +1795,7 @@ def computer_run(
     max_turns: int = typer.Option(24, "--max-turns", min=1, max=200),
     read_screen: bool = typer.Option(True, "--read-screen/--no-read-screen", help="read the screen with the vision model when the client has no accessibility table"),
 ) -> None:
-    """Plan and run one desktop task (dry-run unless --live)."""
+    """Run one desktop task (acts by default; --dry-run plans and records only)."""
     from ..computer.cli import DECIDERS, _run
 
     decider = decider.strip().lower()

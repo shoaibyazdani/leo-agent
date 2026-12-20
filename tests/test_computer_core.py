@@ -810,3 +810,26 @@ async def test_the_cli_dry_run_uses_capture_capable_backends(monkeypatch, tmp_pa
     )
     assert picked == ["capture"]
     assert result.status == "done"
+
+
+def test_the_cli_command_acts_by_default_and_honours_dry_run(monkeypatch):
+    from types import SimpleNamespace
+
+    from typer.testing import CliRunner
+
+    from leo import interfaces
+    from leo.computer import cli as computer_cli
+    from leo.interfaces import cli as interface_cli
+
+    seen: list[bool] = []
+
+    async def fake_run(app, task, *, live, decider_spec, max_turns, read_screen):
+        seen.append(live)
+        return SimpleNamespace(status="done", summary="ok")
+
+    monkeypatch.setattr(computer_cli, "_run", fake_run)
+    monkeypatch.setattr(interface_cli, "ready", lambda: object())
+    runner = CliRunner()
+    assert runner.invoke(interface_cli.cli, ["computer", "run", "t"]).exit_code == 0
+    assert runner.invoke(interface_cli.cli, ["computer", "run", "t", "--dry-run"]).exit_code == 0
+    assert seen == [True, False]

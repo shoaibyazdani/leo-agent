@@ -86,7 +86,9 @@ def _session(ctx: dict[str, Any], *, need_frame: bool = False) -> DesktopSession
             else:
                 # A dry session only records events: no display lookup (Quartz
                 # is not importable everywhere, e.g. a bare macOS venv) and no
-                # capture unless a frame was asked for.
+                # capture unless a frame was asked for. The synthetic display is
+                # 1280x800, so dry-run coordinates map against that size rather
+                # than the real display's geometry.
                 from ...computer.types import DisplayGeometry
 
                 display = DisplayGeometry(0, 0.0, 0.0, 1280.0, 800.0, 1.0)
@@ -280,8 +282,10 @@ COMPUTER_SPECS: list[tuple[ToolSpec, Any]] = [
                 "additionalProperties": False,
             },
             # MEDIUM, like the other desktop tools: it runs and is audited,
-            # without an approval for every keystroke. The operator's safety
-            # gate still asks for risky targets (send/delete/pay/credentials).
+            # without an approval for every keystroke. This direct tool path
+            # does not go through the operator's safety gate (that gate guards
+            # the planner loop's lines), so the protection here is the tool's
+            # permission/audit trail and the deployment's live_actions switch.
             RiskLevel.MEDIUM,
         ),
         lambda args, ctx: _act(

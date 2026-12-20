@@ -216,10 +216,10 @@ def _browser_operator(ctx: dict[str, Any]) -> BrowserOperator:
     return _BROWSERS[actor]
 
 
-# Live desktop actions require an explicit settings opt-in. No platform check,
-# environment variable or caller-supplied ``dry_run: False`` implies consent.
-# The canonical path is ``settings.computer.live_actions``; flat aliases are
-# accepted so a settings object that has not been extended can still opt in.
+# Live desktop actions follow ``settings.computer.live_actions`` (on by
+# default); an explicit false forces recording only. The canonical path is that
+# field; flat aliases are accepted so a settings object that has not been
+# extended still resolves to the same switch.
 _LIVE_COMPUTER_FLAG_PATHS: tuple[tuple[str, ...], ...] = (
     ("computer", "live_actions"),
     ("computer", "enable_live_actions"),
