@@ -122,6 +122,33 @@ async def test_full_tool_roster_is_registered_once(app: LeoApp) -> None:
     assert "approval_resolve" not in names and "webhook_sign" not in names
 
 
+async def test_elevation_is_denied_before_approval_without_a_protected_prompt(
+    app: LeoApp,
+) -> None:
+    from leo.security.protected_input import (
+        reset_protected_requester,
+        set_protected_requester,
+    )
+
+    token = set_protected_requester(None)
+    try:
+        result = await app.executor.execute(
+            ToolCall(
+                name="run_as_admin",
+                arguments={"command": "true"},
+                actor="integration-test",
+                task_id="prompt-gate",
+                correlation_id="prompt-gate",
+            )
+        )
+    finally:
+        reset_protected_requester(token)
+    assert result.decision == "denied", result
+    assert "protected prompt" in (result.error or "")
+    # Nothing was executed and no approval was even offered.
+    assert result.success is False
+
+
 async def test_all_twenty_specialists_loaded_with_callable_handlers(app: LeoApp) -> None:
     specs = await app.agent_registry.list()
     # The original twelve core roles plus at least the eight executable
