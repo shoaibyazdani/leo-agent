@@ -36,17 +36,26 @@ RESTART_WINDOW = timedelta(minutes=15)
 # A boot this soon after the previous one is a crash loop, not a restart the
 # operator asked for: one notice is enough.
 CRASH_LOOP_FLOOR = timedelta(seconds=60)
+# Channels served by LEO's own local clients (the desktop app, the web
+# dashboard, the TUI/CLI, the HTTP API). None of them has a gateway adapter to
+# push a message through: the notice is written into the conversation
+# transcript the client already reads.
+LOCAL_CHANNELS = frozenset({"desktop", "dashboard", "web", "cli", "tui", "api", "local"})
 
 
 async def mark_restart_pending(
     channel: str, subject: str, *, units: list[str] | None = None, at: str | None = None,
+    conversation_id: str | None = None,
 ) -> None:
     """Remember who asked for the restart, so the next boot can answer them.
 
     ``at`` keeps the original request time when a claim is put back after a
     failed send, so the freshness window measures the restart, not the retry.
+    ``conversation_id`` is the local transcript a non-adapter surface (desktop
+    app, web dashboard) reads its messages from: those conversations have no
+    chat address to store as the subject, so the id is what names who asked.
     """
-    if not channel or not subject:
+    if not channel or (not subject and not conversation_id):
         return
     payload = {
         "channel": str(channel),
@@ -54,6 +63,8 @@ async def mark_restart_pending(
         "units": list(units or []),
         "at": at or datetime.now(timezone.utc).isoformat(),
     }
+    if conversation_id:
+        payload["conversation_id"] = str(conversation_id)
     await db.execute(
         "INSERT INTO kv(key, value, updated_at) VALUES(?,?,?) "
         "ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
@@ -105,6 +116,7 @@ async def _restore_marker(payload: dict[str, Any]) -> None:
         str(payload.get("subject") or ""),
         units=list(payload.get("units") or []),
         at=str(payload.get("at") or "") or None,
+        conversation_id=str(payload.get("conversation_id") or "") or None,
     )
 
 
@@ -293,6 +305,68 @@ async def _last_chat(app: Any) -> tuple[str, str] | None:
     return str(row["channel"] or ""), str(row["subject"] or "")
 
 
+async def _announce_in_conversation(
+    app: Any, payload: dict[str, Any], channel: str, stored: dict[str, Any] | None,
+) -> str | None:
+    """Deliver the notice into a local conversation's transcript.
+
+    The desktop app, the web dashboard and the TUI read the messages table
+    over ``/conversations/{id}``; there is no messaging adapter to push
+    through. Writing the notice as an assistant message makes it part of the
+    history the client already loads, and ``chat.completed`` lets a live
+    client refetch the transcript.
+    """
+    conversation_id = str(payload.get("conversation_id") or "")
+    if not conversation_id:
+        _LOG.info(
+            "restart announcement skipped: marker names no conversation",
+            extra={"channel": channel},
+        )
+        return None
+    exists = await db.fetchone("SELECT id FROM conversations WHERE id=?", (conversation_id,))
+    if exists is None:
+        _LOG.info(
+            "restart announcement skipped: conversation not found",
+            extra={"channel": channel, "conversation_id": conversation_id},
+        )
+        return None
+    if stored is not None:
+        claimed = await _take_marker(stored)
+        if claimed is None:
+            _LOG.info("restart announcement skipped: claimed elsewhere", extra={"channel": channel})
+            return None
+    now = datetime.now(timezone.utc).isoformat()
+    await db.execute(
+        "INSERT INTO messages(conversation_id,role,content,metadata,created_at) "
+        "VALUES(?,?,?,?,?)",
+        (
+            conversation_id,
+            "assistant",
+            RESTART_ANNOUNCEMENT,
+            json.dumps({
+                "provider": "system", "model": "", "run_status": "completed",
+                "tool_calls": [], "tool_calls_pending": [], "restart_notice": True,
+            }, default=str),
+            now,
+        ),
+    )
+    await db.execute("UPDATE conversations SET updated_at=? WHERE id=?", (now, conversation_id))
+    events = getattr(app, "events", None)
+    if events is not None:
+        try:
+            await events.emit(
+                "chat.completed", conversation_id=conversation_id, channel=channel,
+                provider="system", restart_notice=True,
+            )
+        except Exception:  # noqa: BLE001 - the transcript row is already durable
+            _LOG.debug("restart notice event failed", exc_info=True)
+    _LOG.info(
+        "restart announced in conversation",
+        extra={"channel": channel, "conversation_id": conversation_id},
+    )
+    return RESTART_ANNOUNCEMENT
+
+
 async def announce_restart_if_pending(
     app: Any, *, wait_seconds: float = 0.0, poll_seconds: float = 1.0,
     restarted: bool | None = None, previous_boot_age: float | None = None,
@@ -373,6 +447,8 @@ async def announce_restart_if_pending(
         subject = subject.split(marker, 1)[0]
     if only_marker_channel is not None and channel != only_marker_channel:
         return None
+    if channel in LOCAL_CHANNELS:
+        return await _announce_in_conversation(app, payload, channel, stored)
 
     def _adapter() -> Any:
         return getattr(getattr(app, "gateway", None), "adapters", {}).get(channel)

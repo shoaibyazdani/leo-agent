@@ -643,6 +643,7 @@ export default function ChatView() {
   const saveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const streamingRef = useRef(false);
   const conversationIdRef = useRef<string | null>(null);
+  const restartPoll = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
     streamingRef.current = streaming;
@@ -833,6 +834,46 @@ export default function ChatView() {
     scrollToBottom(true);
   }
 
+  // ---- restart announcement ------------------------------------------------
+
+  function stopRestartPoll() {
+    if (restartPoll.current) {
+      clearTimeout(restartPoll.current);
+      restartPoll.current = null;
+    }
+  }
+
+  /** Poll the conversation until the server's boot notice lands in it. */
+  function watchRestartAnnouncement(conversationId: string | null) {
+    stopRestartPoll();
+    if (!conversationId) return;
+    let attempts = 0;
+    const poll = async () => {
+      restartPoll.current = null;
+      if (disposed.current) return;
+      attempts += 1;
+      try {
+        const payload = await get<{ messages?: HistoryMessage[] }>(
+          `/conversations/${encodeURIComponent(conversationId)}`,
+        );
+        if (disposed.current) return;
+        const messages = Array.isArray(payload?.messages) ? payload.messages : [];
+        if (messages.some((message) => message?.metadata?.restart_notice === true)) {
+          if (conversationIdRef.current === conversationId && !streamingRef.current) {
+            setHistoryError(null);
+            renderHistory(payload);
+            void loadConversations();
+          }
+          return;
+        }
+      } catch {
+        /* the backend is down while it restarts; try again */
+      }
+      if (attempts < 60) restartPoll.current = setTimeout(() => void poll(), 1000);
+    };
+    restartPoll.current = setTimeout(() => void poll(), 1000);
+  }
+
   // ---- live run ------------------------------------------------------------
 
   /** Keep the run ref and the rendered entries in step. */
@@ -1021,6 +1062,11 @@ export default function ChatView() {
     const sealed = sealRun(next, status === 'completed' && !pending ? 'done' : 'incomplete');
     run.current = sealed;
     sealEntries(sealed);
+    // A scheduled restart is confirmed by the boot notice the server writes
+    // into this conversation once the service is back; poll for it.
+    if (event?.command === 'restart' && event?.command_result?.data?.scheduled === true) {
+      watchRestartAnnouncement(conversationIdRef.current);
+    }
   }
 
   function handleErrorEvent(event: { message?: unknown }) {
@@ -1409,6 +1455,7 @@ export default function ChatView() {
       controller.current = null;
       if (saveTimer.current) clearTimeout(saveTimer.current);
       saveTimer.current = null;
+      stopRestartPoll();
     };
   }, []);
 

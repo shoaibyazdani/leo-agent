@@ -68,6 +68,7 @@
     lastMessageId: 0,
     eventSource: null,
     eventRetryTimer: null,
+    eventStreamLost: false,  // set on error; the next open catches up on missed rows
     scrollPinned: true,
     panelHidden: sessionStorage.getItem('leo_chat_panel_hidden') === '1',
     // Slash-command palette: the backend's chat-surface catalog, fetched once
@@ -967,8 +968,9 @@
     if (!conversationId || conversationId !== state.activeId) return;
     if (state.running) return;  // the local turn renders live; never double-render
     // Our own dashboard channel: the stream already rendered it. Foreign
-    // channels (api, whatsapp, telegram...) are the reason this feed exists.
-    if (payload.channel === 'dashboard') { syncLastMessageId(); return; }
+    // channels (api, whatsapp, telegram...) and the boot's restart notice
+    // (written by the server, never streamed) are the reason this feed exists.
+    if (payload.channel === 'dashboard' && !payload.restart_notice) { syncLastMessageId(); return; }
     appendNewMessages().catch(() => {});
   }
 
@@ -990,6 +992,14 @@
         `/events/stream?token=${encodeURIComponent(token)}&max_seconds=900`,
       );
       state.eventSource = source;
+      source.onopen = () => {
+        // Reconnected after the server restarted (e.g. /restart): the feed
+        // resumes at the current tail, so rows written while it was down
+        // (the boot's restart notice) must be fetched explicitly.
+        if (!state.eventStreamLost) return;
+        state.eventStreamLost = false;
+        if (state.activeId && !state.running) appendNewMessages().catch(() => {});
+      };
       source.onmessage = (e) => {
         let event = null;
         try { event = JSON.parse(e.data); } catch { return; }
@@ -998,6 +1008,7 @@
       source.onerror = () => {
         source.close();
         state.eventSource = null;
+        state.eventStreamLost = true;
         scheduleEventStreamRetry();
       };
     }).catch(scheduleEventStreamRetry);

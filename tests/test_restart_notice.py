@@ -585,3 +585,109 @@ def test_system_prompt_carries_the_boot_line_when_boot_info_exists() -> None:
     assert "AFTER the config file was written" in prompt
 
 
+
+
+# ---------------------------------------------------------------------------
+# local surfaces (desktop app, web dashboard): no gateway adapter to push
+# through, so the notice is written into the conversation transcript
+
+
+class _Events:
+    def __init__(self) -> None:
+        self.emitted: list[tuple[str, dict[str, Any]]] = []
+
+    async def emit(self, topic: str, **payload: Any) -> None:
+        self.emitted.append((topic, payload))
+
+
+async def _add_conversation_row(conversation_id: str, channel: str) -> None:
+    stamp = datetime.now(timezone.utc).isoformat()
+    await db.execute(
+        "INSERT INTO conversations(id, channel, subject, created_at, updated_at) "
+        "VALUES(?,?,?,?,?)",
+        (conversation_id, channel, None, stamp, stamp),
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_desktop_restart_is_announced_in_the_conversation(notice_db) -> None:
+    """The desktop app has no gateway adapter: the notice joins its transcript."""
+    await _add_conversation_row("conv_desktop", "desktop")
+    events = _Events()
+    app = SimpleNamespace(gateway=SimpleNamespace(adapters={}), events=events)
+    await mark_restart_pending(
+        "desktop", "", units=["com.leo.agent"], conversation_id="conv_desktop",
+    )
+
+    text = await announce_restart_if_pending(app)
+
+    assert text == RESTART_ANNOUNCEMENT
+    rows = await db.fetchall(
+        "SELECT role, content, metadata FROM messages WHERE conversation_id=?",
+        ("conv_desktop",),
+    )
+    assert len(rows) == 1
+    assert rows[0]["role"] == "assistant"
+    assert rows[0]["content"] == RESTART_ANNOUNCEMENT
+    assert json.loads(rows[0]["metadata"])["restart_notice"] is True
+    assert not await _marker_exists()
+    assert [topic for topic, _ in events.emitted] == ["chat.completed"]
+    assert events.emitted[0][1]["conversation_id"] == "conv_desktop"
+    assert events.emitted[0][1]["restart_notice"] is True
+    # one boot answers once
+    assert await announce_restart_if_pending(app) is None
+    rows = await db.fetchall("SELECT 1 FROM messages WHERE conversation_id=?", ("conv_desktop",))
+    assert len(rows) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_local_restart_marker_for_an_unknown_conversation_is_not_written(notice_db) -> None:
+    await mark_restart_pending("desktop", "", conversation_id="conv_missing")
+    app = SimpleNamespace(gateway=SimpleNamespace(adapters={}))
+
+    assert await announce_restart_if_pending(app) is None
+    row = await db.fetchone("SELECT 1 FROM messages WHERE conversation_id=?", ("conv_missing",))
+    assert row is None
+
+
+@pytest.mark.asyncio
+async def test_a_gateway_channel_still_announces_through_its_adapter(notice_db) -> None:
+    """Carrying a conversation id must not reroute a real channel's notice."""
+    adapter = _Adapter()
+    await _add_conversation_row("conv_tg", "telegram")
+    await mark_restart_pending(
+        "telegram", "525083981", units=["leo-agent"], conversation_id="conv_tg",
+    )
+
+    text = await announce_restart_if_pending(_app(adapter))
+
+    assert text == RESTART_ANNOUNCEMENT
+    assert adapter.sent == [("525083981", RESTART_ANNOUNCEMENT)]
+    rows = await db.fetchall("SELECT 1 FROM messages WHERE conversation_id=?", ("conv_tg",))
+    assert rows == []
+
+
+@pytest.mark.asyncio
+async def test_restart_command_records_the_conversation_for_a_local_surface(
+    monkeypatch, notice_db,
+) -> None:
+    from leo.commands import builtins
+    from leo.commands.registry import CommandContext, CommandRegistry
+
+    await _add_conversation_row("conv_desktop", "desktop")
+    monkeypatch.setattr(builtins, "_restart_targets", lambda: (["LEO desktop backend"], "test"))
+    monkeypatch.setattr(builtins, "_can_restart_on", lambda platform=None: (True, "desktop"))
+    monkeypatch.setattr(builtins, "_spawn_restart", lambda units, delay: True)
+    ctx = CommandContext(
+        app=None, principal="chat", surface="chat", channel="desktop",
+        argv=[], raw="/restart", registry=CommandRegistry(), conversation_id="conv_desktop",
+    )
+
+    result = await builtins.restart_command(ctx)
+
+    assert result.data["scheduled"] is True
+    row = await db.fetchone("SELECT value FROM kv WHERE key=?", (RESTART_MARKER_KEY,))
+    assert row is not None
+    payload = json.loads(str(row["value"]))
+    assert payload["channel"] == "desktop"
+    assert payload["conversation_id"] == "conv_desktop"
