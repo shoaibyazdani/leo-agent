@@ -184,6 +184,13 @@ test('requestReload writes atomically with owner-only permissions', () => {
   const home = tempHome();
   const file = reloadFilePath(home);
   requestReload(file, { pid: 4321 });
-  const mode = fs.statSync(file).mode & 0o777;
-  assert.equal(mode, 0o600);
+  // No leftover temp file: the write is temp + rename, not in place.
+  assert.deepEqual(
+    fs.readdirSync(home).filter((name) => name !== path.basename(file)),
+    [],
+  );
+  // Windows has no POSIX mode bits, so the permission claim is POSIX-only.
+  if (process.platform !== 'win32') {
+    assert.equal(fs.statSync(file).mode & 0o777, 0o600);
+  }
 });
