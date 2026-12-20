@@ -170,6 +170,21 @@ def _alive(pid):
         return False
     if pid <= 0:
         return False
+    if sys.platform == "win32":
+        # os.kill(pid, 0) is TerminateProcess on Windows (it kills the
+        # process). Probe with OpenProcess/GetExitCodeProcess instead.
+        import ctypes
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.OpenProcess(0x1000, False, pid)
+        if not handle:
+            return False
+        try:
+            code = ctypes.c_ulong()
+            if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                return False
+            return code.value == 259  # STILL_ACTIVE
+        finally:
+            kernel32.CloseHandle(handle)
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
@@ -218,11 +233,16 @@ def _main_pid(unit):
     except (OSError, subprocess.TimeoutExpired):
         return None
     if manager == "launchd":
+        # `launchctl list <label>` prints a plist-style dict: lines look like
+        # `"PID" = 1234;` (quoted key, trailing semicolon).
         for line in (done.stdout or "").splitlines():
-            key, _, value = line.partition("=")
-            if key.strip() == "PID":
+            key, sep, value = line.partition("=")
+            if not sep:
+                continue
+            if key.strip().strip('"').strip() == "PID":
+                raw = value.strip().rstrip(";").strip().strip('"')
                 try:
-                    return int(value.strip() or 0) or None
+                    return int(raw or 0) or None
                 except ValueError:
                     return None
         return None
@@ -368,7 +388,7 @@ def main(argv=None):
     if args.unit:
         code, out = _restart_units(args.unit)
         if code == 0:
-            restart_note = "service restarted (%s)" % out
+            restart_note = "service restarted" + (" (%s)" % out if out else "")
         else:
             restart_note = "restart FAILED: %s" % out[:200]
             problems.append(restart_note)

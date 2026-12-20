@@ -182,7 +182,17 @@ async def test_apply_fast_forwards_and_restarts(repo, monkeypatch, argv):
         ("log", "--oneline", "-n", "8", "HEAD..origin/main"): (0, "ccc new feature"),
         ("diff", "--name-only", "HEAD..origin/main"): (0, "leo/core/app.py"),
     }, git_calls))
-    monkeypatch.setattr(builtins.shutil, "which", lambda _n: "/usr/bin/systemctl")
+    # Pin the supervisor so the spawned command is systemctl regardless of the
+    # host running the tests (macOS would resolve to launchd).
+    import shutil
+
+    monkeypatch.setattr(shutil, "which", lambda _n: "/usr/bin/systemctl")
+    monkeypatch.setattr(
+        builtins.service_control, "resolve_target",
+        lambda _platform=None: builtins.service_control.ServiceTarget(
+            "systemd", "leo-agent.service", False,
+        ),
+    )
     spawned: list[list[str]] = []
     monkeypatch.setattr(builtins.subprocess, "Popen", _fake_popen(spawned))
     registry = CommandRegistry()

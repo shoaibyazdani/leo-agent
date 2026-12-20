@@ -585,12 +585,20 @@ def test_supervisor_rollback_restarts_through_launchd(tmp_path):
     git("commit", "-qm", "good")
     pre = git("rev-parse", "HEAD")
 
-    # A fake launchctl on PATH records what the supervisor asks it to do.
+    # A fake launchctl on PATH records what the supervisor asks it to do and
+    # answers `list` with the plist-style output the real one prints.
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     calls = tmp_path / "launchctl-calls.txt"
     launchctl = bin_dir / "launchctl"
-    launchctl.write_text(f'#!/bin/sh\necho "$@" >> "{calls}"\nexit 0\n')
+    launchctl.write_text(
+        "#!/bin/sh\n"
+        f'echo "$@" >> "{calls}"\n'
+        'if [ "$1" = "list" ]; then\n'
+        "  printf '{\\n\\t\"Label\" = \"com.leo.agent\";\\n\\t\"PID\" = 4242;\\n}\\n'\n"
+        "fi\n"
+        "exit 0\n"
+    )
     launchctl.chmod(0o755)
 
     class Handler(BaseHTTPRequestHandler):
@@ -647,8 +655,64 @@ def test_supervisor_rollback_restarts_through_launchd(tmp_path):
     assert done.returncode == 0, done.stderr
     assert final["rolled_back"] is True
     assert "kickstart -k gui/" in recorded and "com.leo.agent" in recorded
+    assert "list com.leo.agent" in recorded  # the pid baseline was queried
     rollback = [step for step in final["steps"] if step["name"] == "rollback"][-1]
     assert "service restarted" in rollback["detail"]
+
+
+def _load_supervisor(tmp_path, rid):
+    import importlib.util
+
+    script = verify.write_supervisor_script(tmp_path / "receipts", rid)
+    spec = importlib.util.spec_from_file_location(f"leo_verify_{rid}", script)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_supervisor_parses_launchctl_pid_output(tmp_path, monkeypatch):
+    """`launchctl list <label>` prints `"PID" = 4321;` — parse the real shape."""
+    module = _load_supervisor(tmp_path, "launchpid")
+    monkeypatch.setenv("LEO_SERVICE_MANAGER", "launchd")
+
+    class Done:
+        stdout = '{\n\t"Label" = "com.leo.agent";\n\t"PID" = 4321;\n}\n'
+
+    monkeypatch.setattr(module.subprocess, "run", lambda *a, **k: Done())
+    assert module._main_pid("com.leo.agent") == 4321
+
+
+def test_supervisor_alive_uses_windows_process_probe(tmp_path, monkeypatch):
+    """os.kill(pid, 0) kills on Windows: the probe must use OpenProcess instead."""
+    import ctypes
+    import types
+
+    module = _load_supervisor(tmp_path, "winprobe")
+    monkeypatch.setattr(module.sys, "platform", "win32")
+    kills: list[tuple] = []
+    monkeypatch.setattr(module.os, "kill", lambda *a, **k: kills.append(a))
+
+    class Kernel:
+        def OpenProcess(self, access, inherit, pid):
+            assert access == 0x1000 and pid == 4321
+            return 1234
+
+        def GetExitCodeProcess(self, handle, code_ref):
+            code_ref._obj.value = 259  # STILL_ACTIVE
+            return 1
+
+        def CloseHandle(self, handle):
+            return 1
+
+    fake_ctypes = types.SimpleNamespace(
+        windll=types.SimpleNamespace(kernel32=Kernel()),
+        c_ulong=ctypes.c_ulong,
+        byref=ctypes.byref,
+    )
+    monkeypatch.setitem(sys.modules, "ctypes", fake_ctypes)
+
+    assert module._alive(4321) is True
+    assert kills == []
 
 
 def test_desktop_build_failure_stops_restart(root, home, monkeypatch):
