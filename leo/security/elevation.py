@@ -23,13 +23,18 @@ is switched off before the password is written.
 from __future__ import annotations
 
 import os
-import pty
 import shutil
 import signal
 import subprocess
-import termios
 from dataclasses import dataclass, field
 from typing import Mapping
+
+if os.name == "posix":  # pty/termios do not exist on Windows
+    import pty
+    import termios
+else:  # pragma: no cover - Windows refuses before using them
+    pty = None  # type: ignore[assignment]
+    termios = None  # type: ignore[assignment]
 
 from .protected_input import REDACTED, SecretValue
 
