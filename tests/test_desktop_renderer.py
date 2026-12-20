@@ -302,6 +302,61 @@ def test_format_helpers() -> None:
     assert out["rel"] == "just now"
 
 
+@needs_node
+def test_activity_helpers_describe_tools_and_approvals_in_plain_english() -> None:
+    script = (
+        "import { describeApproval, describeToolCall } from './src/lib/activity.ts';\n"
+        "const tools = {\n"
+        "  shell: describeToolCall('shell', JSON.stringify({ command: 'pytest -q tests/' })),\n"
+        "  read: describeToolCall('read_file', { path: 'leo/config.py' }),\n"
+        "  copy: describeToolCall('file_copy', { source: 'a.txt', destination: 'b.txt' }),\n"
+        "  unknown: describeToolCall('mystery_tool', { path: 'leo/x.py' }),\n"
+        "  truncated: describeToolCall('shell', '{\\\"command\\\": \\\"echo hi'),\n"
+        "};\n"
+        "const approvals = {\n"
+        "  shell: describeApproval({\n"
+        "    action: 'tool:shell', risk: 'high', resource: '/Users/me/.local/share/leo-agent',\n"
+        "    reason: 'high-risk action requires explicit approval',\n"
+        "    metadata: JSON.stringify({ command: 'rm -rf build', risk_reason: 'deletes files' }),\n"
+        "  }),\n"
+        "  live: describeApproval({ name: 'shell', reason: 'approval required' }),\n"
+        "  patch: describeApproval({\n"
+        "    action: 'tool:patch', risk: 'high', resource: 'leo/config.py',\n"
+        "    reason: 'high-risk action requires explicit approval',\n"
+        "  }),\n"
+        "  computer: describeApproval({ action: 'computer_click', risk: 'high' }),\n"
+        "  preview: describeApproval({\n"
+        "    action: 'tool:shell', resource: 'whatsapp:+92300',\n"
+        "    metadata: { command_preview: 'rm -rf build' },\n"
+        "  }),\n"
+        "};\n"
+        "process.stdout.write(JSON.stringify({ tools, approvals }));\n"
+    )
+    out = json.loads(run_node(script))
+    tools = out["tools"]
+    assert tools["shell"] == {"label": "Run", "detail": "pytest -q tests/", "code": True}
+    assert tools["read"] == {"label": "Read", "detail": "leo/config.py"}
+    assert tools["copy"] == {"label": "Copy", "detail": "a.txt → b.txt"}
+    assert tools["unknown"] == {"label": "Mystery tool", "detail": "leo/x.py"}
+    assert tools["truncated"] == {"label": "Shell"}
+
+    approvals = out["approvals"]
+    assert approvals["shell"]["sentence"] == "LEO wants to run a shell command in /Users/me/.local/share/leo-agent."
+    assert approvals["shell"]["command"] == "rm -rf build"
+    assert approvals["shell"]["why"] == "deletes files"
+    assert approvals["shell"]["risk"] == "high"
+    assert approvals["shell"]["toolLabel"] == "Shell command"
+    assert "commandPreview" not in approvals["shell"]
+    assert approvals["preview"]["commandPreview"] is True, "a stored preview is labelled as one"
+    assert approvals["preview"]["sentence"] == "LEO wants to run a shell command in whatsapp:+92300."
+    assert approvals["live"]["sentence"] == "LEO wants to run a shell command."
+    assert "why" not in approvals["live"] and "command" not in approvals["live"]
+    assert approvals["patch"]["sentence"] == "LEO wants to change leo/config.py."
+    assert "why" not in approvals["patch"], "the generic approval reason is never shown as a human reason"
+    assert approvals["computer"]["sentence"] == "LEO wants to control your computer."
+    assert approvals["computer"]["risk"] == "high"
+
+
 def test_chat_navigation_approvals_tools_and_images():
     """Run the shipped React UI with deterministic API fixtures and no provider."""
     import base64
@@ -316,8 +371,8 @@ def test_chat_navigation_approvals_tools_and_images():
     png = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/mZkAAAAASUVORK5CYII=")
     sent = []
     history = [
-        {"role": "tool", "content": json.dumps({"approval_required": "blocked"})},
-        {"role": "tool", "content": json.dumps({"success": False})},
+        {"role": "tool", "content": json.dumps({"approval_required": "blocked"}), "metadata": {"name": "shell", "arguments": {"command": "rm -rf build"}}},
+        {"role": "tool", "content": json.dumps({"success": False}), "metadata": {"name": "read_file", "arguments": {"path": "leo/config.py"}}},
     ]
 
     def route(req):
@@ -356,7 +411,10 @@ def test_chat_navigation_approvals_tools_and_images():
         page.goto("http://leo.test/desktop")
         pw.expect(page.locator(".cv-approval")).to_have_count(1)
         pw.expect(page.locator('[data-approval-id="42"]')).to_contain_text("high")
+        pw.expect(page.locator('[data-approval-id="42"]')).to_contain_text("LEO wants to control your computer.")
         pw.expect(page.locator(".cv-tool-group > summary")).to_contain_text("2 calls · 1 blocked · 1 failed")
+        pw.expect(page.locator(".cv-tool-group")).to_contain_text("Run rm -rf build")
+        pw.expect(page.locator(".cv-tool-group")).to_contain_text("Read leo/config.py")
         composer = page.get_by_role("textbox", name="Message")
         composer.fill("draft")
         composer.evaluate("e => window.originalComposer = e")

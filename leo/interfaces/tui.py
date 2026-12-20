@@ -29,6 +29,7 @@ from typing import Any, AsyncIterator, Callable
 from rich.console import Console
 from rich.text import Text
 
+from ..activity import describe_approval, tool_summary
 from ..contracts import TurnContext, surface_capabilities
 from ..tui import errors as tui_errors
 from ..tui.safety import clean
@@ -137,15 +138,11 @@ def install_completer(names: list[str]) -> None:
 
 
 def tool_line(name: str, arguments: Any, limit: int = 120) -> str:
-    """One compact line for a tool call, safe for any argument shape."""
-    name = clean(name)
-    if arguments is None:
-        return f"{name}()"
-    rendered = arguments if isinstance(arguments, str) else json.dumps(arguments, default=str)
-    rendered = " ".join(clean(rendered).split())
-    if len(rendered) > limit:
-        rendered = rendered[:limit] + "…"
-    return f"{name}({rendered})" if rendered else f"{name}()"
+    """One compact plain-English line for a tool call, safe for any shape."""
+    summary = clean(tool_summary(name, arguments))
+    if len(summary) > limit:
+        summary = summary[:limit] + "…"
+    return summary
 
 
 class ChatTUI:
@@ -439,6 +436,7 @@ class ChatTUI:
         started = time.monotonic()
         final: dict[str, Any] = {}
         error: dict[str, Any] | None = None
+        tool_labels: dict[str, str] = {}
         async for event in self._ask_events(text):
             kind = event.get("type")
             if kind == "run.started":
@@ -459,25 +457,67 @@ class ChatTUI:
                     self._streamed_text = True
                     self.console.print(Text(clean(delta)), end="")
             elif kind == "tool.started":
+                call_id = str(event.get("tool_call_id") or "")
+                label = tool_line(str(event.get("name") or "tool"), event.get("arguments"))
+                if call_id:
+                    tool_labels[call_id] = label
                 self.console.print(Text(
-                    f"  ⚙ {tool_line(str(event.get('name') or 'tool'), event.get('arguments'))}",
+                    f"  ⚙ {label}",
                     style=self.theme.style("muted"),
                 ))
             elif kind == "tool.finished":
                 ok = not event.get("is_error") and event.get("success", True) is not False
                 mark, style = ("✓", self.theme.style("ok")) if ok else ("✗", self.theme.style("error"))
                 detail = "" if ok else first_line(event.get("result"))
+                call_id = str(event.get("tool_call_id") or "")
+                label = tool_labels.pop(call_id, "") or tool_line(
+                    str(event.get("name") or "tool"), None
+                )
                 self.console.print(Text(
-                    f"  {mark} {clean(event.get('name') or 'tool')}"
+                    f"  {mark} {label}"
                     f"{(' — ' + detail) if detail else ''}",
                     style=style,
                 ))
             elif kind == "approval.required":
+                info = describe_approval(
+                    action=event.get("action"),
+                    name=event.get("name"),
+                    risk=event.get("risk"),
+                    reason=event.get("reason"),
+                    resource=event.get("resource"),
+                    metadata=event.get("metadata"),
+                    command=event.get("command"),
+                )
                 self.console.print(Text(
-                    t("approval.required", name=clean(event.get("name")),
-                      reason=clean(event.get("reason"))),
+                    t("approval.needed", sentence=clean(info.sentence)),
                     style=self.theme.style("warn"),
                 ))
+                if info.command:
+                    self.console.print(Text(
+                        "    " + t("approval.command", command=clean(info.command)),
+                        style=self.theme.style("warn"),
+                    ))
+                    if info.command_preview:
+                        self.console.print(Text(
+                            "    " + t("approval.preview"),
+                            style=self.theme.style("warn", dim=True),
+                        ))
+                for fact in info.facts:
+                    self.console.print(Text(
+                        "    " + t("approval.fact", fact=clean(fact)),
+                        style=self.theme.style("warn"),
+                    ))
+                if info.why:
+                    self.console.print(Text(
+                        "    " + t("approval.why", why=clean(info.why)),
+                        style=self.theme.style("warn"),
+                    ))
+                if info.risk:
+                    self.console.print(Text(
+                        "    " + t("approval.meta", risk=clean(info.risk),
+                                  tool=clean(info.tool_label)),
+                        style=self.theme.style("warn", dim=True),
+                    ))
                 self.console.print(Text(
                     "    " + t("approval.how", id=event.get("approval_id")),
                     style=self.theme.style("warn", dim=True),

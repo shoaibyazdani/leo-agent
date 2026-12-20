@@ -203,6 +203,7 @@ def test_command_approval_in_chat_and_dashboard() -> None:
         card.get_by_text("Approve", exact=True).wait_for()
         assert page.locator(".chat-approval").count() == 2
         assert "echo <example>" in card.inner_text()
+        assert "LEO wants to run a shell command" in card.inner_text()
         assert page.locator("#approval-list .approval").count() == 3
         card.get_by_text("Approve", exact=True).click()
         card.get_by_text("Approved", exact=True).wait_for()

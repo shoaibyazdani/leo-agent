@@ -8,6 +8,7 @@ modal output, truthful task labels and live config data.
 
 from __future__ import annotations
 
+import json
 import re
 import shutil
 import subprocess
@@ -78,8 +79,9 @@ def test_pending_approvals_rehydrate_and_reconcile() -> None:
     "needle",
     [
         "const HISTORY_RESULT_LIMIT = 4000",
-        "message.metadata?.arguments ?? parsed.arguments ?? {}",
-        "toolCallId: message.metadata?.tool_call_id || ''",
+        "message.metadata?.arguments",
+        "storedCall.arguments",
+        "toolCallId: callId,",
         "boundedText(argsText || '{}')",
         "tool.resultPre.textContent = boundedText(",
         "tool.statusText.textContent = 'blocked'",
@@ -646,11 +648,46 @@ def test_onboarding_javascript_passes_node_check() -> None:
 
 
 @pytest.mark.skipif(shutil.which("node") is None, reason="node is not installed")
-@pytest.mark.parametrize("script", ["app.js", "onboarding.js"])
+@pytest.mark.parametrize("script", ["activity.js", "app.js", "onboarding.js"])
 def test_shipped_javascript_parses(script: str) -> None:
     path = STATIC / "ui" / script
     result = subprocess.run(["node", "--check", str(path)], capture_output=True, text=True)
     assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node is not installed")
+def test_activity_helper_describes_tools_and_approvals_in_plain_english() -> None:
+    script = (
+        "globalThis.window = {};\n"
+        "await import('file://" + str((STATIC / "ui" / "activity.js").resolve()) + "');\n"
+        "const A = globalThis.window.LEO_ACTIVITY;\n"
+        "const tool = A.describeToolCall('shell', JSON.stringify({ command: 'pytest -q' }));\n"
+        "const copy = A.describeToolCall('file_copy', { source: 'a.txt', destination: 'b.txt' });\n"
+        "const copyTo = A.describeToolCall('file_copy', { destination: 'b.txt' });\n"
+        "const move = A.describeToolCall('file_move', { source: 'a.txt', destination: 'b.txt' });\n"
+        "const diff = A.describeToolCall('file_diff', { left: 'a.txt', right: 'b.txt' });\n"
+        "const approval = A.describeApproval({\n"
+        "  action: 'tool:shell', risk: 'high', resource: '/Users/me/.local/share/leo-agent',\n"
+        "  reason: 'high-risk action requires explicit approval',\n"
+        "  metadata: JSON.stringify({ command_preview: 'rm -rf build', risk_reason: 'deletes files' }),\n"
+        "});\n"
+        "process.stdout.write(JSON.stringify({ tool, copy, copyTo, move, diff, approval }));\n"
+    )
+    result = subprocess.run(
+        ["node", "--input-type=module", "-e", script], capture_output=True, text=True,
+    )
+    assert result.returncode == 0, result.stderr
+    out = json.loads(result.stdout)
+    assert out["tool"] == {"label": "Run", "detail": "pytest -q", "code": True}
+    # Paired tools keep BOTH sides: the destination is the fact that matters.
+    assert out["copy"]["detail"] == "a.txt → b.txt"
+    assert out["copyTo"]["detail"] == "to b.txt"
+    assert out["move"]["detail"] == "a.txt → b.txt"
+    assert out["diff"]["detail"] == "a.txt ↔ b.txt"
+    assert out["approval"]["sentence"] == "LEO wants to run a shell command in /Users/me/.local/share/leo-agent."
+    assert out["approval"]["command"] == "rm -rf build"
+    assert out["approval"]["why"] == "deletes files"
+    assert out["approval"]["risk"] == "high"
 
 
 def test_slash_palette_is_fed_by_the_chat_surface_catalog() -> None:

@@ -52,6 +52,9 @@
     reasoningClosedRuns: new Set(),
     turnNodes: [],  // assistant messages of this turn, for one-line bookkeeping
     turnTools: new Map(),  // tool_call_id -> { name, headStatus, resultNode }
+    // Stored assistant tool_calls (id -> { name, arguments }) so history tool
+    // rows can name what ran even when the result row carries no arguments.
+    historyCalls: new Map(),
     elapsedTimer: null,
     turnStart: 0,
     // Command decisions are shared with the dashboard's Approvals view.
@@ -477,7 +480,11 @@
   }
 
   function toolNode({ name, risk, arguments: args, status = 'running', toolCallId = '' }) {
-    const toolName = name || 'tool';
+    const rawName = name || 'tool';
+    const activity = window.LEO_ACTIVITY
+      ? window.LEO_ACTIVITY.describeToolCall(rawName, args)
+      : { label: rawName };
+    const toolName = activity.detail ? `${activity.label} ${activity.detail}` : activity.label;
     const card = document.createElement('div');
     card.className = `chat-tool chat-tool--${status === 'running' ? 'running' : 'idle'}`;
     if (toolCallId) card.dataset.toolCallId = toolCallId;
@@ -566,8 +573,15 @@
     }
   }
 
-  function approvalNode({ approval_id, name, reason, tool_call_id = '', preview, risk }) {
+  function approvalNode({ approval_id, name, reason, tool_call_id = '', risk, resource, metadata, command }) {
     const id = String(approval_id || '');
+    // ``command`` is a command (stored exact or preview) and ``resource`` is
+    // the target: never pass a path as the command when no preview exists.
+    const info = window.LEO_ACTIVITY
+      ? window.LEO_ACTIVITY.describeApproval({
+          action: name, risk, reason, resource, metadata, command,
+        })
+      : { sentence: reason || 'A tool call needs your decision.', toolLabel: name || '', risk: risk || '' };
     const card = document.createElement('div');
     card.className = 'chat-approval chat-approval--blocked';
     card.dataset.approvalId = id;
@@ -575,14 +589,49 @@
     if (tool_call_id) card.dataset.toolCallId = tool_call_id;
     const title = document.createElement('div');
     title.className = 'chat-approval__title';
-    title.innerHTML = `${ico('alert', 'icon icon--sm')}<span>Tool blocked — approval required</span>`;
+    title.innerHTML = `${ico('alert', 'icon icon--sm')}<span>Approval required</span>`;
     const body = document.createElement('div');
     body.className = 'chat-approval__reason';
-    body.textContent = [name, preview, reason].filter(Boolean).join('\n');
+    const sentence = document.createElement('p');
+    sentence.className = 'chat-approval__sentence';
+    sentence.textContent = info.sentence;
+    body.appendChild(sentence);
+    if (info.command) {
+      const pre = document.createElement('pre');
+      pre.className = 'chat-approval__command';
+      pre.textContent = info.command;
+      body.appendChild(pre);
+      if (info.commandPreview) {
+        const note = document.createElement('p');
+        note.className = 'chat-approval__why';
+        note.textContent = 'Stored preview — the full command is not kept on this approval.';
+        body.appendChild(note);
+      }
+    }
+    if (info.facts && info.facts.length) {
+      const facts = document.createElement('ul');
+      facts.className = 'chat-approval__facts';
+      for (const fact of info.facts) {
+        const item = document.createElement('li');
+        item.textContent = fact;
+        facts.appendChild(item);
+      }
+      body.appendChild(facts);
+    }
+    if (info.why) {
+      const why = document.createElement('p');
+      why.className = 'chat-approval__why';
+      why.textContent = `Why: ${info.why}`;
+      body.appendChild(why);
+    }
     const meta = document.createElement('div');
     meta.className = 'chat-approval__meta';
-    meta.textContent = [risk, tool_call_id ? `tool_call_id ${tool_call_id}` : '', `approval ${id || 'unknown'}`]
-      .filter(Boolean).join(' · ');
+    meta.textContent = [
+      info.risk ? `${info.risk} risk` : '',
+      info.toolLabel || '',
+      tool_call_id ? `tool_call_id ${tool_call_id}` : '',
+      `approval ${id || 'unknown'}`,
+    ].filter(Boolean).join(' · ');
     const actions = document.createElement('div');
     actions.className = 'chat-approval__actions';
     actions.append(...window.LEO.commandApprovalButtons({ id, action: name }));
@@ -742,7 +791,8 @@
         approval_id: id,
         name: record.action,
         risk: record.risk,
-        preview: meta.command_preview || record.resource,
+        resource: record.resource,
+        metadata: meta,
         reason: meta.risk_reason || record.reason,
         tool_call_id: meta.tool_call_id || record.tool_call_id || state.approvalCalls.get(id) || tools.get(id)?.dataset.toolCallId || '',
       });
@@ -876,6 +926,16 @@
       const meta = [message.metadata?.provider, message.metadata?.model].filter(Boolean).join('/');
       const pending = Array.isArray(message.metadata?.tool_calls_pending)
         ? message.metadata.tool_calls_pending : [];
+      const calls = Array.isArray(message.metadata?.tool_calls) ? message.metadata.tool_calls : [];
+      for (const call of calls) {
+        const cid = String(call?.id || call?.tool_call_id || '');
+        if (!cid) continue;
+        const fn = call?.function && typeof call.function === 'object' ? call.function : {};
+        state.historyCalls.set(cid, {
+          name: call?.name || fn.name || '',
+          arguments: call?.arguments ?? fn.arguments ?? {},
+        });
+      }
       historyIncomplete = message.metadata?.run_status === 'incomplete' || pending.length > 0;
       host.appendChild(messageNode({ role: 'assistant', content: message.content, meta, time: timeAgo(message.created_at) }));
       if (historyIncomplete) {
@@ -886,12 +946,18 @@
       try { parsed = JSON.parse(message.content || '{}'); } catch { parsed = {}; }
       const blocked = Boolean(parsed.approval_required);
       const failed = Boolean(parsed.error) || parsed.success === false || blocked;
-      const args = message.metadata?.arguments ?? parsed.arguments ?? {};
+      const callId = String(message.metadata?.tool_call_id || '');
+      const storedCall = state.historyCalls.get(callId) || {};
+      const args = message.metadata?.arguments
+        ?? message.metadata?.tool_call?.arguments
+        ?? parsed.arguments
+        ?? storedCall.arguments
+        ?? {};
       const tool = toolNode({
-        name: message.metadata?.name || parsed.name || 'tool',
+        name: message.metadata?.name || parsed.name || parsed.tool || storedCall.name || 'tool',
         arguments: args,
         status: failed ? 'failed' : 'done',
-        toolCallId: message.metadata?.tool_call_id || '',
+        toolCallId: callId,
       });
       if (blocked) {
         tool.card.dataset.approvalId = parsed.approval_required;
@@ -1082,6 +1148,7 @@
     state.reasoningClosedRuns = new Set();
     state.turnNodes = [];
     state.pendingApprovals.clear();
+    state.historyCalls.clear();
     state.approvalCalls.clear();
     state.scheduleCards.clear();
     state.renderedMessageIds.clear();

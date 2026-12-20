@@ -21,6 +21,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ApiError, get, isAbortError, post } from '@/lib/api';
 import { relativeTime, statusTone } from '@/lib/format';
 import { Icon } from '@/lib/icons';
+import { describeApproval } from '@/lib/activity';
 import { Badge, ErrorState, SkeletonRows, ViewSection } from '@/shell/primitives';
 
 /* -------------------------------------------------------------- types */
@@ -32,6 +33,8 @@ type ApprovalRow = {
   action?: string;
   risk?: string;
   reason?: string;
+  resource?: string;
+  metadata?: string | Record<string, unknown>;
   created_at?: string;
 };
 
@@ -544,23 +547,39 @@ function CommandCard({
   onDeny: () => void;
 }) {
   const action = String(row.action || '');
-  const reason = String(row.reason || '').trim();
+  const info = describeApproval({
+    action: row.action,
+    risk: row.risk,
+    reason: row.reason,
+    resource: row.resource,
+    metadata: row.metadata,
+  });
   const loadingClass = busy ? ' is-loading' : '';
   return (
     <article className="approvals__card" data-approval-id={String(row.id)}>
-      <CardHead row={row} kindLabel="Command" now={now} />
-      {/* The exact action, monospace and selectable - the text the human is
-          authorising and the text that must be echoed back. */}
-      <pre className="approvals__action">{action}</pre>
-      {reason && <p className="approvals__reason">{reason}</p>}
+      <CardHead row={row} kindLabel={info.toolLabel} now={now} />
+      {/* Plain-English sentence first; the exact command below is what the
+          human is authorising and what must be echoed back. */}
+      <p className="approvals__sentence">{info.sentence}</p>
+      {info.command && <pre className="approvals__action">{info.command}</pre>}
+      {info.commandPreview && (
+        <p className="approvals__reason">Stored preview — the full command is not kept on this approval.</p>
+      )}
+      {info.facts && info.facts.length > 0 && (
+        <ul className="approvals__facts">
+          {info.facts.map((fact, index) => <li key={`${index}-${fact}`}>{fact}</li>)}
+        </ul>
+      )}
+      {info.why && <p className="approvals__reason">Why: {info.why}</p>}
       <MessageLine message={message} />
 
-      {/* Explicit confirm step: echo the action text and require a press. The
-          prompt sits directly above the buttons it explains. */}
+      {/* Explicit confirm step: echo what will be authorised and require a
+          press. A preview is labelled as one; it is never called exact. */}
       {confirming && (
         <p className="approvals__confirm">
-          <span>Approve this command? It will authorise exactly:</span>
-          <code className="approvals__confirm-action">{action}</code>
+          <span>Approve this action? It will authorise:</span>
+          <code className="approvals__confirm-action">{info.command || action}</code>
+          {info.commandPreview && <span>This is the stored preview, not the full command.</span>}
         </p>
       )}
 

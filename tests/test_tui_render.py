@@ -273,20 +273,18 @@ def test_duration_formats_seconds_minutes_and_hours() -> None:
 # --------------------------------------------------------------------------- #
 def test_tool_started_carries_the_spinner_and_arguments() -> None:
     row = tool_started("read", {"path": "leo/tui/render.py"}, THEME)
-    assert row.plain.startswith("⠋ ")
-    assert "read" in row.plain
-    assert "path=leo/tui/render.py" in row.plain
+    assert row.plain == "⠋ Read leo/tui/render.py"
     assert "⚙" not in row.plain
     assert any(span.style == THEME.style("tool") for span in row.spans)
     assert row.spans[0].style == THEME.style("busy")
 
 
 def test_tool_started_without_arguments_and_custom_frame() -> None:
-    assert tool_started("shell", None, THEME).plain == "⠋ shell"
-    assert tool_started("shell", {}, THEME).plain == "⠋ shell"
+    assert tool_started("shell", None, THEME).plain == "⠋ Shell"
+    assert tool_started("shell", {}, THEME).plain == "⠋ Shell"
     custom = tool_started("shell", None, THEME, frame="X")
     assert custom.plain.startswith("X ")
-    assert "shell" in custom.plain
+    assert "Shell" in custom.plain
 
 
 def test_tool_finished_success_prints_the_duration() -> None:

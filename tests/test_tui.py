@@ -41,10 +41,12 @@ def test_parse_command_recognizes_slash_forms() -> None:
 
 
 def test_tool_line_is_one_bounded_line_for_any_shape() -> None:
-    assert tui_mod.tool_line("read_file", '{"path": "a.txt"}') == 'read_file({"path": "a.txt"})'
-    assert tui_mod.tool_line("t", {"a": 1}) == 't({"a": 1})'
-    assert tui_mod.tool_line("t", None) == "t()"
-    long = tui_mod.tool_line("t", "x" * 500)
+    assert tui_mod.tool_line("read_file", '{"path": "a.txt"}') == "Read a.txt"
+    assert tui_mod.tool_line("shell", {"command": "pytest -q"}) == "Run pytest -q"
+    assert tui_mod.tool_line("t", {"a": 1}) == "T"
+    assert tui_mod.tool_line("t", None) == "T"
+    assert tui_mod.tool_line("shell", None) == "Shell"
+    long = tui_mod.tool_line("shell", {"command": "x" * 500})
     assert len(long) <= 135 and "…" in long
 
 

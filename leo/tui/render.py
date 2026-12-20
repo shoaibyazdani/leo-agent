@@ -27,6 +27,7 @@ from .statusbar import context_token, format_tokens
 from .safety import clean
 from .strings import PUPPY, t
 from .theme import Theme
+from ..activity import tool_summary
 
 
 __all__ = [
@@ -331,12 +332,8 @@ def tool_started(
     name: str, arguments: Any, theme: Theme, *, frame: str = "⠋"
 ) -> Text:
     """The live row for a running tool, led by the spinner frame."""
-    args = clean(_format_arguments(arguments))
-    label = (
-        t("tool.running_with_args", name=clean(name), args=args)
-        if args
-        else t("tool.running", name=clean(name))
-    )
+    summary = clean(tool_summary(name, arguments))
+    label = t("tool.running", name=summary)
     # The catalog's static gear is replaced by the live frame so the row has
     # exactly one leading symbol that actually spins.
     label = label.replace(_TOOL_GEAR, "", 1)
@@ -356,31 +353,33 @@ def tool_finished(
     seconds: float | None,
     detail: str = "",
     theme: Theme,
+    arguments: Any = None,
 ) -> Text:
-    """The settled row: a check or cross, the tool name and its duration."""
+    """The settled row: a check or cross, the tool summary and its duration."""
+    label_name = clean(tool_summary(name, arguments)) if arguments is not None else clean(name)
     elapsed = duration(seconds) if seconds is not None else ""
     if ok:
         if seconds is None:
-            label = t("tool.ok", name=name, duration="").rstrip(" —")
+            label = t("tool.ok", name=label_name, duration="").rstrip(" —")
         else:
-            label = t("tool.ok", name=name, duration=elapsed)
+            label = t("tool.ok", name=label_name, duration=elapsed)
         token = "toolOk"
     else:
         first = _first_line(clean(detail), 140)
         if first:
             if seconds is None:
-                label = t("tool.error", name=name, detail=first)
+                label = t("tool.error", name=label_name, detail=first)
             else:
                 label = t(
                     "tool.error_with_duration",
-                    name=name,
+                    name=label_name,
                     detail=first,
                     duration=elapsed,
                 )
         elif seconds is not None:
-            label = t("tool.error", name=name, detail=elapsed)
+            label = t("tool.error", name=label_name, detail=elapsed)
         else:
-            label = t("tool.error", name=name, detail="").rstrip(" —")
+            label = t("tool.error", name=label_name, detail="").rstrip(" —")
         token = "toolError"
     return Text(clean(label), style=theme.style(token))
 

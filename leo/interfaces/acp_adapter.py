@@ -33,6 +33,7 @@ import json
 import logging
 from typing import Any
 
+from ..activity import tool_summary
 from ..contracts import new_id, utcnow
 
 _LOG = logging.getLogger("leo.acp")
@@ -195,10 +196,20 @@ class ACPSession:
                         {"content": {"type": "text", "text": delta}},
                     ))
             elif kind == "tool.started":
+                # The arguments are already redacted by the engine; scrub
+                # preview credentials once more because an editor is an
+                # external surface, and bound the title.
+                summary = tool_summary(event.get("name") or "tool", event.get("arguments"))
+                try:
+                    from ..tools.conversation_tools import redact_preview_text
+
+                    summary = redact_preview_text(summary)
+                except Exception:  # noqa: BLE001 - the title must not fail a turn
+                    pass
                 await notify(self._update(
                     session_id, "tool_call",
                     {"toolCallId": str(event.get("tool_call_id") or new_id("tool")),
-                     "title": str(event.get("name") or "tool"),
+                     "title": str(summary)[:200],
                      "status": "pending"},
                 ))
             elif kind == "tool.finished":

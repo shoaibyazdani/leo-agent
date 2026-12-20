@@ -26,6 +26,7 @@ import {
   toggleIncluded,
 } from "./approval";
 import { paletteFrom, type Palette } from "./theme";
+import { describeApproval, describeToolCall } from "./activity";
 import { makeTranslator } from "./i18n";
 import { checkpointLine, pickCheckpoint } from "./checkpoints";
 import { clarifyReserve, maskSecret } from "./clarify";
@@ -94,11 +95,16 @@ interface RawApproval {
   id: string;
   kind?: string;
   action?: string;
+  risk?: string;
+  resource?: string;
+  reason?: string;
+  metadata?: string | Record<string, unknown>;
 }
 
 interface PendingApproval {
   approvalId: string;
   card?: CardView;
+  row?: RawApproval;
   action?: string;
   kind?: string;
   selected: number;
@@ -129,13 +135,72 @@ function rowColor(kind: RowKind, palette: Palette): string | undefined {
   }
 }
 
-function toolRowText(content: string): string {
+/** Friendly one-line label for a tool call: "Run pytest -q", "Read a.txt". */
+function toolLabel(name: unknown, args: unknown): string {
+  const activity = describeToolCall(name, args);
+  return activity.detail ? `${activity.label} ${activity.detail}` : activity.label;
+}
+
+type ToolCallInfo = { name?: string; arguments?: unknown };
+
+function approvalInfo(row?: RawApproval) {
+  if (!row) return null;
+  return describeApproval({
+    action: row.action,
+    risk: row.risk,
+    reason: row.reason,
+    resource: row.resource,
+    metadata: row.metadata,
+  });
+}
+
+function approvalLabel(row?: RawApproval): string {
+  const info = approvalInfo(row);
+  if (!info) return "";
+  return info.sentence.replace(/^LEO wants to /, "").replace(/\.$/, "");
+}
+
+/** One text body for the approval overlay: the frozen card, or plain facts.
+ *
+ * The command and each fact are bounded on their own, never by clipping the
+ * joined line: a long command must not push the preview label, facts or risk
+ * off the end and out of sight.
+ */
+function approvalBody(pending: PendingApproval): string {
+  if (pending.card?.body) return oneLine(pending.card.body, 1000);
+  const info = approvalInfo(pending.row);
+  if (!info) return "";
+  const parts = [oneLine(info.sentence, 300)];
+  if (info.command) parts.push(`Command: ${oneLine(info.command, 500)}`);
+  if (info.commandPreview) parts.push("(stored preview; the full command is not kept)");
+  for (const fact of info.facts || []) parts.push(oneLine(fact, 200));
+  if (info.why) parts.push(`Why: ${oneLine(info.why, 300)}`);
+  if (info.risk) parts.push(`${info.risk} risk · ${info.toolLabel}`);
+  return parts.join(" · ");
+}
+
+function toolRowText(
+  content: string,
+  metadata?: Record<string, unknown>,
+  callInfo?: ToolCallInfo,
+): string {
   try {
     const parsed = JSON.parse(content) as Record<string, unknown>;
-    const name = String(parsed.name || parsed.tool || "tool");
-    const mark =
-      parsed.success === false || parsed.error ? "✗" : "✓";
-    return `${mark} ${name}`;
+    const rawToolCall = metadata?.tool_call;
+    const storedCall =
+      rawToolCall && typeof rawToolCall === "object"
+        ? (rawToolCall as Record<string, unknown>)
+        : {};
+    const name = String(
+      metadata?.name || parsed.name || parsed.tool || storedCall.name || callInfo?.name || "tool",
+    );
+    const args =
+      metadata?.arguments ??
+      storedCall.arguments ??
+      parsed.arguments ??
+      callInfo?.arguments;
+    const mark = parsed.success === false || parsed.error ? "✗" : "✓";
+    return `${mark} ${toolLabel(name, args)}`;
   } catch {
     return oneLine(content, 200);
   }
@@ -145,15 +210,36 @@ function toolRowText(content: string): string {
 function feedRows(feed?: ConversationFeed | null): Row[] {
   if (!feed?.messages?.length) return [];
   const rows: Row[] = [];
+  const calls = new Map<string, ToolCallInfo>();
   for (const [index, message] of feed.messages.entries()) {
     const id = `feed-${message.id}-${index}`;
     const content = String(message.content ?? "");
     if (message.role === "user") {
       rows.push({ id, kind: "user", text: content });
     } else if (message.role === "assistant") {
+      const toolCalls = Array.isArray(message.metadata?.tool_calls)
+        ? (message.metadata?.tool_calls as Array<Record<string, unknown>>)
+        : [];
+      for (const call of toolCalls) {
+        const callId = String(call?.id || call?.tool_call_id || "");
+        if (!callId) continue;
+        const fn =
+          call?.function && typeof call.function === "object"
+            ? (call.function as Record<string, unknown>)
+            : {};
+        calls.set(callId, {
+          name: String(call?.name || fn.name || ""),
+          arguments: call?.arguments ?? fn.arguments,
+        });
+      }
       rows.push({ id, kind: "assistant", text: content, done: true });
     } else if (message.role === "tool") {
-      rows.push({ id, kind: "tool", text: toolRowText(content) });
+      const callId = String(message.metadata?.tool_call_id || "");
+      rows.push({
+        id,
+        kind: "tool",
+        text: toolRowText(content, message.metadata, calls.get(callId)),
+      });
     }
   }
   return rows;
@@ -232,6 +318,7 @@ export function App({
 
   const streamRow = useRef<string | null>(null);
   const toolRows = useRef(new Map<string, string>());
+  const toolLabels = useRef(new Map<string, string>());
   const conversationRef = useRef(conversationId);
   conversationRef.current = conversationId;
   const runId = useRef<string | null>(null);
@@ -326,6 +413,7 @@ export function App({
             ? {
                 ...current,
                 card,
+                row,
                 action: row?.action,
                 kind: row?.kind,
                 selected: 0,
@@ -363,33 +451,43 @@ export function App({
           break;
         case "tool.start": {
           finishStream();
-          const name = oneLine(data.name ?? "tool", 80);
+          const label = oneLine(toolLabel(data.name ?? "tool", data.arguments), 120);
           const callId = String(data.tool_call_id ?? "");
           const id = nextRowId("tool");
-          if (callId) toolRows.current.set(callId, id);
+          if (callId) {
+            toolRows.current.set(callId, id);
+            toolLabels.current.set(callId, label);
+          }
           setRows((previous) => [
             ...previous,
-            { id, kind: "tool", text: tr("ink.tool.running", { name }) },
+            { id, kind: "tool", text: tr("ink.tool.running", { name: label }) },
           ]);
           break;
         }
         case "tool.complete": {
           finishStream();
-          const name = oneLine(data.name ?? "tool", 80);
-          const mark = data.success === false || data.is_error ? "✗" : "✓";
           const callId = String(data.tool_call_id ?? "");
+          const stored = toolLabels.current.get(callId);
+          const label = oneLine(
+            stored ?? (data.arguments !== undefined
+              ? toolLabel(data.name ?? "tool", data.arguments)
+              : String(data.name ?? "tool")),
+            120,
+          );
+          const mark = data.success === false || data.is_error ? "✗" : "✓";
           const rowId = callId ? toolRows.current.get(callId) : undefined;
           if (rowId) {
             toolRows.current.delete(callId);
+            toolLabels.current.delete(callId);
             setRows((previous) =>
               previous.map((row) =>
                 row.id === rowId
-                  ? { ...row, text: tr("ink.tool.done", { mark, name }), done: true }
+                  ? { ...row, text: tr("ink.tool.done", { mark, name: label }), done: true }
                   : row,
               ),
             );
           } else {
-            pushRow("tool", tr("ink.tool.done", { mark, name }));
+            pushRow("tool", tr("ink.tool.done", { mark, name: label }));
           }
           break;
         }
@@ -2012,11 +2110,11 @@ export function App({
         >
           <Text color={palette.warn} bold>
             {tr("ink.approval.title", {
-              title: pending.card?.title || pending.approvalId,
+              title: pending.card?.title || approvalLabel(pending.row) || pending.approvalId,
             })}
           </Text>
-          {pending.card?.body ? (
-            <Text wrap="wrap">{oneLine(pending.card.body, 1000)}</Text>
+          {approvalBody(pending) ? (
+            <Text wrap="wrap">{approvalBody(pending)}</Text>
           ) : null}
           {pending.stage === "tell" ? (
             <>
