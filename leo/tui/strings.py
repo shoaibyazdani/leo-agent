@@ -144,6 +144,8 @@ STRINGS: dict[str, str] = {
     "approval.tell_queued": "instruction queued for the next model step",
     "approval.tell_unavailable": "no running turn to steer; denying only",
     "approval.required": "⚠ approval required for {name}: {reason}",
+    "approval.needed": "⚠ {sentence}",
+    "approval.command": "Command: {command}",
     "approval.how": "/approve {id}   or   /deny {id}",
     "approval.how_choice": "/approve {id} <choice>   or   /deny {id}",
     "approval.card_unavailable": "{id}  {action}  risk={risk}  (card body unavailable)",

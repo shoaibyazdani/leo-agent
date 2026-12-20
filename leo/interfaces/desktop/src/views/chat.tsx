@@ -33,6 +33,7 @@ import {
 } from '@/lib/format';
 import { MarkdownLite } from '@/lib/markdown';
 import { Icon, type IconName } from '@/lib/icons';
+import { describeApproval, describeToolCall } from '@/lib/activity';
 import { useApi } from '@/lib/useApi';
 import { useShell } from '@/shell/ViewContext';
 import { GlassButton } from '@/components/liquid-glass';
@@ -92,7 +93,7 @@ type Entry =
   | { key: number; kind: 'notice'; text: string; tone: 'info' | 'warning' | 'danger'; retry?: boolean }
   | { key: number; kind: 'reasoning'; text: string; state: string }
   | { key: number; kind: 'tool'; toolCallId: string; name: string; risk: string; args: string; state: ToolHandle['state']; result: string; hasResult: boolean; open: boolean }
-  | { key: number; kind: 'approval'; approvalId: string; name: string; reason: string };
+  | { key: number; kind: 'approval'; approvalId: string; name: string; action?: string; risk?: string; reason: string; resource?: string; metadata?: unknown };
 
 // ---------------------------------------------------------------------------
 // Pure helpers (testable without React)
@@ -361,11 +362,17 @@ function ReasoningPanel({ text, state }: { text: string; state: string }) {
 
 function ToolRow({ entry }: { entry: Extract<Entry, { kind: 'tool' }> }) {
   const tone = entry.state === 'done' ? 'success' : entry.state === 'blocked' ? 'warning' : entry.state === 'failed' ? 'danger' : 'info';
+  const activity = describeToolCall(entry.name, entry.args);
   return (
     <details className="cv-tool" data-tool-call-id={entry.toolCallId} data-state={entry.state}>
       <summary className="cv-tool__summary" title={entry.name + " · " + entry.state}>
         <IconSpan name="tools" />
-        <span className="cv-tool__name">{entry.name}</span>
+        <span className="cv-tool__action">{activity.label}</span>{' '}
+        {activity.detail && (
+          <span className={`cv-tool__detail${activity.code ? ' cv-tool__detail--code' : ''}`} title={activity.detail}>
+            {truncate(activity.detail, 72)}
+          </span>
+        )}
         {entry.risk && <span className={`badge ${badgeModifier(statusTone(entry.risk))}`}>{entry.risk}</span>}
         <span className={`cv-tool__status badge ${badgeModifier(tone)}`}>{entry.state}</span>
       </summary>
@@ -388,8 +395,13 @@ function ToolRow({ entry }: { entry: Extract<Entry, { kind: 'tool' }> }) {
 type ScheduleView = { approval_id: string; kind: string; proposal_digest?: string };
 type Pending = {
   id: string; action: string; reason: string; resource?: string; risk: string;
-  kind?: string; conversation_id?: string; metadata?: string | Record<string,string>;
+  kind?: string; conversation_id?: string; metadata?: string | Record<string, unknown>;
   schedule?: ScheduleView;
+};
+
+type ApprovalRequest = {
+  id: string; action?: string; name?: string; risk?: string;
+  reason?: string; resource?: string; metadata?: unknown;
 };
 declare global {
   interface Window {
@@ -419,14 +431,22 @@ function ScheduleConsent({ row }: { row: Pending }) {
     : <p role="status">Schedule details unavailable. Review the request in Approvals.</p>;
 }
 
-function ApprovalCard({ approvalId, name, reason }: { approvalId: string; name: string; reason: string }) {
+function ApprovalCard({ approval }: { approval: ApprovalRequest }) {
   const { toast } = useShell();
   const [state, setState] = useState<'pending' | 'approved' | 'denied'>('pending');
   const [note, setNote] = useState('');
   const [noteTone, setNoteTone] = useState<'approved' | 'denied' | ''>('');
   const [busy, setBusy] = useState(false);
-  const id = approvalId;
-  const meta = [name ? `tool ${name}` : '', id ? `approval ${id}` : ''].filter(Boolean).join(' · ');
+  const id = approval.id;
+  const info = describeApproval({
+    action: approval.action,
+    name: approval.name,
+    risk: approval.risk,
+    reason: approval.reason,
+    resource: approval.resource,
+    metadata: approval.metadata,
+  });
+  const meta = [info.risk ? `${info.risk} risk` : '', info.toolLabel, id ? `approval ${id}` : ''].filter(Boolean).join(' · ');
 
   function setResolved(label: string, tone: 'approved' | 'denied') {
     setState(tone);
@@ -467,7 +487,9 @@ function ApprovalCard({ approvalId, name, reason }: { approvalId: string; name: 
         <span className="cv-approval__title">Approval required</span>
         <span className="badge badge--warning">blocked</span>
       </div>
-      <p className="cv-approval__body">{reason || 'A tool call needs your decision.'}</p>
+      <p className="cv-approval__body">{info.sentence}</p>
+      {info.command && <pre className="cv-approval__command">{info.command}</pre>}
+      {info.why && <p className="cv-approval__why">Why: {info.why}</p>}
       {meta && <p className="cv-approval__meta">{meta}</p>}
       {state === 'pending' && (
         <div className="cv-approval__actions">
@@ -706,6 +728,7 @@ export default function ChatView() {
     }
     let incomplete = false;
     const next: Entry[] = [];
+    const callInfo = new Map<string, { name?: string; arguments?: unknown }>();
     for (const message of messages) {
       const role = String(message?.role || '');
       const time = message?.created_at ? relativeTime(message.created_at) : '';
@@ -714,6 +737,13 @@ export default function ChatView() {
       } else if (role === 'assistant') {
         const meta = [message?.metadata?.provider, message?.metadata?.model].filter(Boolean).join(' / ');
         const pending = pendingCount(message?.metadata?.tool_calls_pending);
+        const calls = Array.isArray(message?.metadata?.tool_calls) ? message.metadata.tool_calls : [];
+        for (const call of calls) {
+          const id = String(call?.id || call?.tool_call_id || '');
+          if (!id) continue;
+          const fn = call?.function && typeof call.function === 'object' ? call.function : {};
+          callInfo.set(id, { name: call?.name || fn.name, arguments: call?.arguments ?? fn.arguments });
+        }
         if (message?.metadata?.run_status === 'incomplete' || pending) incomplete = true;
         next.push({ key: key(), kind: 'message', role: 'assistant', content: String(message.content ?? ''), meta, time, files: message.metadata?.attachments });
       } else if (role === 'tool') {
@@ -726,13 +756,19 @@ export default function ChatView() {
         const blocked = Boolean(parsed?.approval_required);
         const failed = blocked || Boolean(parsed?.error) || parsed?.success === false;
         const result = parsed?.result !== undefined ? parsed.result : parsed?.output !== undefined ? parsed.output : message.content;
+        const callId = String(message?.metadata?.tool_call_id || '');
+        const stored = callInfo.get(callId);
+        const args = message?.metadata?.arguments
+          ?? message?.metadata?.tool_call?.arguments
+          ?? parsed?.arguments
+          ?? stored?.arguments;
         next.push({
           key: key(),
           kind: 'tool',
-          toolCallId: String(message?.metadata?.tool_call_id || ''),
-          name: String(message?.metadata?.name || parsed?.name || 'tool'),
+          toolCallId: callId,
+          name: String(message?.metadata?.name || parsed?.name || parsed?.tool || stored?.name || 'tool'),
           risk: '',
-          args: message?.metadata?.arguments !== undefined && message?.metadata?.arguments !== null ? toText(message.metadata.arguments) : toText(parsed?.arguments) || '(no arguments)',
+          args: args !== undefined && args !== null ? toText(args) : '(no arguments)',
           state: finishedToolState({ success: !failed, isError: failed, blocked }),
           result: toText(result) || '(no output)',
           hasResult: true,
@@ -1018,7 +1054,14 @@ export default function ChatView() {
           kind: 'approval',
           approvalId: String(event?.approval_id || ''),
           name: String(event?.name || ''),
-          reason: [event.risk, event.reason].filter(Boolean).join(' · '),
+          action: String(event?.action || ''),
+          risk: String(event?.risk || ''),
+          reason: String(event?.reason || ''),
+          resource: String(event?.resource || ''),
+          metadata: event?.metadata ?? {
+            command: event?.command,
+            risk_reason: event?.risk_reason,
+          },
         });
         break;
       case 'message.finished':
@@ -1408,16 +1451,18 @@ export default function ChatView() {
                 const running = entry.some(tool => tool.state === 'running');
                 const failed = entry.filter(tool => tool.state === 'failed').length;
                 const blocked = entry.filter(tool => tool.state === 'blocked').length;
+                const activeTool = [...entry].reverse().find(tool => tool.state === 'running') || latest;
+                const active = describeToolCall(activeTool.name, activeTool.args);
+                const doing = active.detail ? `${active.label} ${truncate(active.detail, 48)}` : active.label;
                 return <details key={entry[0].key} className="cv-tool-group">
-                  <summary title={latest.name}>{running ? 'Working' : 'Tool activity'} · {entry.length} {entry.length === 1 ? 'call' : 'calls'}{blocked ? ' · ' + blocked + ' blocked' : ''}{failed > 0 && <span className="tool-failures"> · {failed} failed</span>}</summary>
+                  <summary title={latest.name}>{running ? `Working · ${doing}` : 'Tool activity'} · {entry.length} {entry.length === 1 ? 'call' : 'calls'}{blocked ? ' · ' + blocked + ' blocked' : ''}{failed > 0 && <span className="tool-failures"> · {failed} failed</span>}</summary>
                   {entry.map(tool => <ToolRow key={tool.key} entry={tool} />)}
                 </details>;
               }
               if (entry.kind === 'approval') {
                 const row = pending.find(item => item.id === entry.approvalId);
                 if (row?.schedule || row?.kind?.startsWith('schedule_') || /^schedule[:_](create|edit)$/.test(entry.name)) return null;
-                if (row) return <ApprovalCard key={entry.key} approvalId={row.id} name={row.action}
-                  reason={[row.risk, row.reason, row.resource].filter(Boolean).join(' · ')} />;
+                if (row) return <ApprovalCard key={entry.key} approval={row} />;
               }
               return <ThreadEntry key={entry.key} entry={entry} onRetry={retryLastTurn} />;
             })
@@ -1425,7 +1470,7 @@ export default function ChatView() {
         {pending.filter(row => row.schedule || row.kind?.startsWith('schedule_') ||
           !entries.some(e => e.kind === 'approval' && e.approvalId === row.id)).map(row => row.schedule || row.kind?.startsWith('schedule_') || row.action?.startsWith('schedule:')
           ? <ScheduleConsent key={row.id} row={row} />
-          : <ApprovalCard key={row.id} approvalId={row.id} name={row.action} reason={[row.risk, row.reason, row.resource].filter(Boolean).join(' · ')} />)}
+          : <ApprovalCard key={row.id} approval={row} />)}
         </div>
 
         {runStatus && (
@@ -1622,7 +1667,7 @@ function ThreadEntry({ entry, onRetry }: { entry: Entry; onRetry: () => void }) 
     case 'tool':
       return <ToolRow entry={entry} />;
     case 'approval':
-      return <ApprovalCard approvalId={entry.approvalId} name={entry.name} reason={entry.reason} />;
+      return <ApprovalCard approval={{ id: entry.approvalId, name: entry.name, action: entry.action, risk: entry.risk, reason: entry.reason, resource: entry.resource, metadata: entry.metadata }} />;
     default:
       return null;
   }

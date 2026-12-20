@@ -147,6 +147,12 @@
   color: var(--color-text-secondary);
 }
 
+.approvals__sentence {
+  margin: 0;
+  font: var(--font-body);
+  color: var(--color-text);
+}
+
 .approvals__deadline {
   margin: 0;
   font: var(--font-footnote);

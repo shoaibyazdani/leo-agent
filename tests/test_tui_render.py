@@ -273,9 +273,7 @@ def test_duration_formats_seconds_minutes_and_hours() -> None:
 # --------------------------------------------------------------------------- #
 def test_tool_started_carries_the_spinner_and_arguments() -> None:
     row = tool_started("read", {"path": "leo/tui/render.py"}, THEME)
-    assert row.plain.startswith("⠋ ")
-    assert "read" in row.plain
-    assert "path=leo/tui/render.py" in row.plain
+    assert row.plain == "⠋ Read leo/tui/render.py"
     assert "⚙" not in row.plain
     assert any(span.style == THEME.style("tool") for span in row.spans)
     assert row.spans[0].style == THEME.style("busy")

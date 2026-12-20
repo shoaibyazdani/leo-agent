@@ -515,12 +515,36 @@
       const row = document.createElement('div');
       row.className = 'approval';
       const info = document.createElement('span');
+      const approvalInfo = window.LEO_ACTIVITY
+        ? window.LEO_ACTIVITY.describeApproval({
+            action: item.action, risk: item.risk, reason: item.reason,
+            resource: item.resource, metadata: item.metadata,
+          })
+        : null;
       const label = document.createElement('strong');
-      label.textContent = item.action || '';
+      label.textContent = approvalInfo ? approvalInfo.sentence : (item.action || '');
+      info.append(label);
+      if (approvalInfo?.command) {
+        const cmd = document.createElement('pre');
+        cmd.className = 'approval__command';
+        cmd.textContent = approvalInfo.command;
+        info.append(cmd);
+      }
+      if (approvalInfo?.why) {
+        const why = document.createElement('span');
+        why.className = 'row__meta';
+        why.textContent = `Why: ${approvalInfo.why}`;
+        info.append(document.createElement('br'), why);
+      }
       const meta = document.createElement('span');
       meta.className = 'row__meta';
-      meta.textContent = `${item.id || ''} · ${item.risk || ''} · ${item.actor || ''}`;
-      info.append(label, document.createElement('br'), meta);
+      meta.textContent = [
+        approvalInfo?.risk ? `${approvalInfo.risk} risk` : (item.risk || ''),
+        approvalInfo?.toolLabel || '',
+        item.id || '',
+        item.actor || '',
+      ].filter(Boolean).join(' · ');
+      info.append(document.createElement('br'), meta);
       const actions = document.createElement('span');
       actions.className = 'approval__actions';
       const conversation = approvalConversation(item, cards.get(item.id));

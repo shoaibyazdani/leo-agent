@@ -7926,10 +7926,43 @@ class LeoApp:
                             continue
                         if isinstance(outcome, ApprovalRequired):
                             result_content = json.dumps({"approval_required": outcome.approval_id, "reason": outcome.reason})
+                            # Carry the decision facts with the stream event:
+                            # every surface can then say what LEO wants to do
+                            # (and show the exact command) without waiting for
+                            # a /approvals poll. Presentation only; the durable
+                            # row remains the sole authority.
+                            approval_event: dict[str, Any] = {}
+                            if outcome.approval_id:
+                                try:
+                                    approval_row = await db.fetchone(
+                                        "SELECT action, resource, risk, metadata FROM approvals WHERE id=?",
+                                        (outcome.approval_id,),
+                                    )
+                                except Exception:  # noqa: BLE001 - cosmetic enrichment
+                                    approval_row = None
+                                if approval_row is not None:
+                                    try:
+                                        raw_meta = approval_row["metadata"] or "{}"
+                                        row_meta = json.loads(raw_meta) if isinstance(raw_meta, str) else raw_meta
+                                    except (TypeError, ValueError):
+                                        row_meta = {}
+                                    row_meta = row_meta if isinstance(row_meta, Mapping) else {}
+                                    approval_event = {
+                                        "action": str(approval_row["action"] or ""),
+                                        "resource": str(approval_row["resource"] or ""),
+                                        "risk": str(approval_row["risk"] or ""),
+                                        "command": str(
+                                            row_meta.get("command")
+                                            or row_meta.get("command_preview")
+                                            or ""
+                                        ),
+                                        "risk_reason": str(row_meta.get("risk_reason") or ""),
+                                    }
                             yield ev(
                                 type="approval.required", tool_call_id=call_id, name=name,
                                 approval_id=outcome.approval_id, reason=self._redact(outcome.reason),
                                 choices=["approve", "deny"],
+                                **approval_event,
                             )
                         elif isinstance(outcome, (KeyError, ValueError)):
                             result_content = json.dumps({"error": self._redact(str(outcome))})

@@ -39,6 +39,7 @@ from rich.console import Console, Group
 from rich.text import Text
 
 from .. import db
+from ..activity import describe_approval
 from ..tui import approval as approval_mod
 from ..tui import checkpoints as checkpoints_mod
 from ..tui import completion as completion_mod
@@ -84,7 +85,7 @@ class _ToolRow:
             )
         return render_mod.tool_finished(
             self.name, ok=self.ok, seconds=self.finished - self.started,
-            detail=self.detail, theme=theme,
+            detail=self.detail, theme=theme, arguments=self.arguments,
         )
 
 
@@ -1024,6 +1025,19 @@ class InteractiveTUI(ChatTUI):
         if payload is None:
             body = clean(event.get("reason") or "")
             deadline = None
+            if row is None:
+                info = describe_approval(
+                    action=event.get("action"),
+                    name=event.get("name"),
+                    risk=event.get("risk"),
+                    reason=event.get("reason"),
+                    resource=event.get("resource"),
+                    metadata=event.get("metadata"),
+                    command=event.get("command"),
+                )
+                body = clean(info.sentence)
+                if info.command:
+                    body += "\n\n" + t("approval.command", command=clean(info.command))
             if row is not None:
                 metadata = _json_dict(
                     row["metadata"] if "metadata" in row.keys() else ""

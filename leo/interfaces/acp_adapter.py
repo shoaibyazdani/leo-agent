@@ -33,6 +33,7 @@ import json
 import logging
 from typing import Any
 
+from ..activity import tool_summary
 from ..contracts import new_id, utcnow
 
 _LOG = logging.getLogger("leo.acp")
@@ -198,7 +199,7 @@ class ACPSession:
                 await notify(self._update(
                     session_id, "tool_call",
                     {"toolCallId": str(event.get("tool_call_id") or new_id("tool")),
-                     "title": str(event.get("name") or "tool"),
+                     "title": tool_summary(event.get("name") or "tool", event.get("arguments")),
                      "status": "pending"},
                 ))
             elif kind == "tool.finished":
