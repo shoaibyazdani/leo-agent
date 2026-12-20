@@ -13,12 +13,17 @@ window.openLeoModelPicker = function (catalog, current, apply) {
   const input = dialog.querySelector('input');
   const list = dialog.querySelector('section');
   const submit = dialog.querySelector('footer button');
+  const footer = dialog.querySelector('footer span');
+  const hint = footer.textContent;
+  const applyLabel = submit.textContent;
   const models = catalog.filter(m => m.name && m.model && m.enabled !== false)
     .sort((a, b) => Number(b.name === current) - Number(a.name === current)
       || a.model.localeCompare(b.model, undefined, { numeric: true }));
   let selected = current;
   let saving = false;
   function select(name) {
+    footer.textContent = hint;
+    submit.textContent = applyLabel;
     selected = name;
     for (const row of list.querySelectorAll('button')) {
       row.setAttribute('aria-pressed', String(row.dataset.provider === selected));
@@ -76,7 +81,7 @@ window.openLeoModelPicker = function (catalog, current, apply) {
       await apply(selected);
       dialog.close();
     } catch (error) {
-      dialog.querySelector('footer span').textContent = error.message || 'Could not switch models.';
+      footer.textContent = error.message || 'Could not switch models.';
       submit.textContent = 'Retry';
       submit.disabled = input.disabled = list.inert = false;
     } finally { saving = false; }

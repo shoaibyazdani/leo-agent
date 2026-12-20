@@ -720,19 +720,18 @@
     for (const record of pending) {
       const id = String(record?.id || '');
       if (!id || shown.has(id) || state.pendingApprovals.has(id)) continue;
+      let meta = record.metadata;
+      try { if (typeof meta === 'string') meta = JSON.parse(meta); } catch { meta = {}; }
+      if (!meta || typeof meta !== 'object') meta = {};
       if (SCHEDULE_CARD_KINDS.has(String(record.kind || ''))) {
         const view = views.find((item) => String(item?.approval_id || '') === id);
         if (view && (!state.activeId || !view.conversation_id || view.conversation_id === state.activeId)) {
-          let metadata = record.metadata;
-          try { if (typeof metadata === 'string') metadata = JSON.parse(metadata); } catch { metadata = {}; }
-          scheduleCardNode(view, thread, metadata);
+          scheduleCardNode(view, thread, meta);
           state.scheduleCards.set(`${id}:card`, view);
           shown.add(id);
         }
         continue;
       }
-      let meta = {};
-      try { meta = typeof record.metadata === 'string' ? JSON.parse(record.metadata) : record.metadata || {}; } catch { meta = {}; }
       const owner = record.conversation_id || meta.origin_conversation_id || meta.conversation_id;
       const linked = tools.has(id) || state.approvalCalls.has(id);
       if (!conversation || (owner ? String(owner) !== String(conversation)
@@ -1940,6 +1939,7 @@
         method: 'POST',
         body: JSON.stringify({ provider: name }),
       });
+      state.health ??= health;
       Object.assign(state.health, {
         default_provider: name,
         model: result.model || name,
