@@ -488,7 +488,19 @@ function ApprovalCard({ approval }: { approval: ApprovalRequest }) {
         <span className="badge badge--warning">blocked</span>
       </div>
       <p className="cv-approval__body">{info.sentence}</p>
-      {info.command && <pre className="cv-approval__command">{info.command}</pre>}
+      {info.command && (
+        <>
+          <pre className="cv-approval__command">{info.command}</pre>
+          {info.commandPreview && (
+            <p className="cv-approval__meta">Stored preview — the full command is not kept on this approval.</p>
+          )}
+        </>
+      )}
+      {info.facts && info.facts.length > 0 && (
+        <ul className="cv-approval__facts">
+          {info.facts.map((fact) => <li key={fact}>{fact}</li>)}
+        </ul>
+      )}
       {info.why && <p className="cv-approval__why">Why: {info.why}</p>}
       {meta && <p className="cv-approval__meta">{meta}</p>}
       {state === 'pending' && (

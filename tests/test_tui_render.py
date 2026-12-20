@@ -280,11 +280,11 @@ def test_tool_started_carries_the_spinner_and_arguments() -> None:
 
 
 def test_tool_started_without_arguments_and_custom_frame() -> None:
-    assert tool_started("shell", None, THEME).plain == "⠋ shell"
-    assert tool_started("shell", {}, THEME).plain == "⠋ shell"
+    assert tool_started("shell", None, THEME).plain == "⠋ Shell"
+    assert tool_started("shell", {}, THEME).plain == "⠋ Shell"
     custom = tool_started("shell", None, THEME, frame="X")
     assert custom.plain.startswith("X ")
-    assert "shell" in custom.plain
+    assert "Shell" in custom.plain
 
 
 def test_tool_finished_success_prints_the_duration() -> None:

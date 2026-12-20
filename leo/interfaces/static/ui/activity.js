@@ -133,7 +133,10 @@
 
   function collapse(text, max) {
     const limit = max || 300;
-    const flat = String(text || '').replace(/\s+/g, ' ').trim();
+    // C0/C1 control characters never ride a label into a renderer.
+    const flat = String(text || '')
+      .replace(/[\u0000-\u001f\u007f-\u009f]/g, ' ')
+      .replace(/\s+/g, ' ').trim();
     if (flat.length <= limit) return flat;
     return flat.slice(0, limit - 1).trimEnd() + '…';
   }
@@ -143,26 +146,37 @@
     return words || 'tool';
   }
 
+  function title(text) {
+    return text ? text.charAt(0).toUpperCase() + text.slice(1) : text;
+  }
+
   function describeToolCall(name, args) {
     const toolName = String(name || '').trim();
     const rule = TOOL_RULES[toolName];
     const parsed = parseObject(args);
     if (rule) {
+      const values = (rule.keys || [])
+        .map((key) => [key, argText(parsed[key])])
+        .filter(([, value]) => value);
       let detail = '';
-      if (rule.keys && rule.keys.length) {
-        const values = rule.keys.map((key) => argText(parsed[key])).filter(Boolean);
-        if (values.length) detail = collapse(values.join(rule.separator || ' '));
+      if (rule.pair && values.length === 2) {
+        detail = collapse(values[0][1] + (rule.separator || ' ') + values[1][1]);
+      } else if (rule.pair && values.length === 1 && rule.keys && values[0][0] === rule.keys[1]) {
+        detail = collapse(((rule.separator || '').trim() === '→' ? 'to ' : '') + values[0][1]);
+      } else if (values.length) {
+        detail = collapse(values[0][1]);
       }
-      return Object.assign({ label: rule.label }, detail ? { detail, code: Boolean(rule.code) } : {});
+      if (detail) return Object.assign({ label: rule.label }, { detail }, rule.code ? { code: true } : {});
+      if (rule.keys && rule.keys.length) return { label: title(humanize(toolName)) };
+      return { label: rule.label };
     }
     let detail = '';
     for (const key of FALLBACK_KEYS) {
       const value = argText(parsed[key]);
       if (value) { detail = collapse(value); break; }
     }
-    const label = humanize(toolName);
     return Object.assign(
-      { label: label.charAt(0).toUpperCase() + label.slice(1) },
+      { label: title(humanize(toolName)) },
       detail ? { detail } : {},
     );
   }
@@ -191,21 +205,37 @@
     if (rawAction) action = rawAction;
     else if (rawName) action = /[:.]/.test(rawName) ? rawName : 'tool:' + rawName;
     const rule = actionRule(action);
-    const resource = String(source.resource || '').trim();
+    const resource = collapse(String(source.resource || '').trim());
     const meta = parseObject(source.metadata);
 
+    // The target is kept whole: a basename or a channel prefix cannot be
+    // judged the way the real workspace or recipient can.
+    let usedTarget = false;
     let sentence = 'LEO wants to ' + rule.phrase + '.';
     if (resource && rule.target === 'file' && rule.verb) {
       sentence = 'LEO wants to ' + rule.verb + ' ' + resource + '.';
+      usedTarget = true;
     } else if (resource && rule.target === 'workspace') {
-      sentence = 'LEO wants to ' + rule.phrase + ' in ' + baseName(resource) + '.';
+      sentence = 'LEO wants to ' + rule.phrase + ' in ' + resource + '.';
+      usedTarget = true;
     } else if (resource && rule.target === 'channel') {
-      const channel = resource.split(':')[0].trim();
-      if (channel) sentence = 'LEO wants to ' + rule.phrase + ' to ' + channel + '.';
+      sentence = 'LEO wants to ' + rule.phrase + ' to ' + resource + '.';
+      usedTarget = true;
     }
 
-    const rawCommand = argText(meta.command) || argText(meta.command_preview) || argText(source.command);
-    const command = rawCommand.length > 500 ? rawCommand.slice(0, 499).trimEnd() + '…' : rawCommand;
+    const metaCommand = argText(meta.command);
+    const metaPreview = argText(meta.command_preview);
+    const passedCommand = argText(source.command);
+    const command = metaCommand || metaPreview || passedCommand;
+    const commandPreview = Boolean(command) && !metaCommand;
+
+    const facts = [];
+    if (resource && !usedTarget) facts.push('Target: ' + resource);
+    [['action_class', 'Action'], ['title', 'Request'], ['content_preview', 'Content']]
+      .forEach(([key, label]) => {
+        const value = argText(meta[key]);
+        if (value) facts.push(label + ': ' + collapse(value, 200));
+      });
 
     let why = '';
     for (const candidate of [meta.risk_reason, source.reason]) {
@@ -216,6 +246,8 @@
     const risk = String(source.risk || '').trim().toLowerCase();
     const info = { sentence, toolLabel: rule.label };
     if (command) info.command = command;
+    if (commandPreview) info.commandPreview = true;
+    if (facts.length) info.facts = facts;
     if (why) info.why = why;
     if (risk) info.risk = risk;
     return info;

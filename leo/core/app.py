@@ -2881,6 +2881,44 @@ class LeoApp:
             text = re.sub(pattern, "[REDACTED]", text)
         return text
 
+    async def _approval_stream_fields(self, approval_id: str) -> dict[str, Any]:
+        """Decision facts for a live ``approval.required`` event.
+
+        Only what the approval row already shows a human: action, resource,
+        risk and the stored command/risk reason. Every free-text field is
+        redacted and bounded like the reason, so a clipboard write, a memory
+        note or a very long command can never become an unbounded headline on
+        an SSE stream or an editor surface. Presentation only; the durable row
+        remains the sole authority.
+        """
+        if not approval_id:
+            return {}
+        try:
+            approval_row = await db.fetchone(
+                "SELECT action, resource, risk, metadata FROM approvals WHERE id=?",
+                (approval_id,),
+            )
+        except Exception:  # noqa: BLE001 - cosmetic enrichment must not fail a turn
+            approval_row = None
+        if approval_row is None:
+            return {}
+        try:
+            raw_meta = approval_row["metadata"] or "{}"
+            row_meta = json.loads(raw_meta) if isinstance(raw_meta, str) else raw_meta
+        except (TypeError, ValueError):
+            row_meta = {}
+        row_meta = row_meta if isinstance(row_meta, Mapping) else {}
+        command_text = str(
+            row_meta.get("command") or row_meta.get("command_preview") or ""
+        )
+        return {
+            "action": str(approval_row["action"] or ""),
+            "resource": self._redact(str(approval_row["resource"] or ""))[:500],
+            "risk": str(approval_row["risk"] or ""),
+            "command": self._redact(command_text)[:500],
+            "risk_reason": self._redact(str(row_meta.get("risk_reason") or ""))[:300],
+        }
+
     async def sync_reasoning_defaults(self) -> str | None:
         """Push the persisted global reasoning effort into live providers.
 
@@ -7931,33 +7969,10 @@ class LeoApp:
                             # (and show the exact command) without waiting for
                             # a /approvals poll. Presentation only; the durable
                             # row remains the sole authority.
-                            approval_event: dict[str, Any] = {}
-                            if outcome.approval_id:
-                                try:
-                                    approval_row = await db.fetchone(
-                                        "SELECT action, resource, risk, metadata FROM approvals WHERE id=?",
-                                        (outcome.approval_id,),
-                                    )
-                                except Exception:  # noqa: BLE001 - cosmetic enrichment
-                                    approval_row = None
-                                if approval_row is not None:
-                                    try:
-                                        raw_meta = approval_row["metadata"] or "{}"
-                                        row_meta = json.loads(raw_meta) if isinstance(raw_meta, str) else raw_meta
-                                    except (TypeError, ValueError):
-                                        row_meta = {}
-                                    row_meta = row_meta if isinstance(row_meta, Mapping) else {}
-                                    approval_event = {
-                                        "action": str(approval_row["action"] or ""),
-                                        "resource": str(approval_row["resource"] or ""),
-                                        "risk": str(approval_row["risk"] or ""),
-                                        "command": str(
-                                            row_meta.get("command")
-                                            or row_meta.get("command_preview")
-                                            or ""
-                                        ),
-                                        "risk_reason": str(row_meta.get("risk_reason") or ""),
-                                    }
+                            approval_event = (
+                                await self._approval_stream_fields(outcome.approval_id)
+                                if outcome.approval_id else {}
+                            )
                             yield ev(
                                 type="approval.required", tool_call_id=call_id, name=name,
                                 approval_id=outcome.approval_id, reason=self._redact(outcome.reason),

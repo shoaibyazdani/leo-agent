@@ -562,15 +562,24 @@ function CommandCard({
           human is authorising and what must be echoed back. */}
       <p className="approvals__sentence">{info.sentence}</p>
       {info.command && <pre className="approvals__action">{info.command}</pre>}
+      {info.commandPreview && (
+        <p className="approvals__reason">Stored preview — the full command is not kept on this approval.</p>
+      )}
+      {info.facts && info.facts.length > 0 && (
+        <ul className="approvals__facts">
+          {info.facts.map((fact) => <li key={fact}>{fact}</li>)}
+        </ul>
+      )}
       {info.why && <p className="approvals__reason">Why: {info.why}</p>}
       <MessageLine message={message} />
 
-      {/* Explicit confirm step: echo the command and require a press. The
-          prompt sits directly above the buttons it explains. */}
+      {/* Explicit confirm step: echo what will be authorised and require a
+          press. A preview is labelled as one; it is never called exact. */}
       {confirming && (
         <p className="approvals__confirm">
-          <span>Approve this action? It will authorise exactly:</span>
+          <span>Approve this action? It will authorise:</span>
           <code className="approvals__confirm-action">{info.command || action}</code>
+          {info.commandPreview && <span>This is the stored preview, not the full command.</span>}
         </p>
       )}
 

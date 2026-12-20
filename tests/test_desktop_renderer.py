@@ -317,7 +317,7 @@ def test_activity_helpers_describe_tools_and_approvals_in_plain_english() -> Non
         "  shell: describeApproval({\n"
         "    action: 'tool:shell', risk: 'high', resource: '/Users/me/.local/share/leo-agent',\n"
         "    reason: 'high-risk action requires explicit approval',\n"
-        "    metadata: JSON.stringify({ command_preview: 'rm -rf build', risk_reason: 'deletes files' }),\n"
+        "    metadata: JSON.stringify({ command: 'rm -rf build', risk_reason: 'deletes files' }),\n"
         "  }),\n"
         "  live: describeApproval({ name: 'shell', reason: 'approval required' }),\n"
         "  patch: describeApproval({\n"
@@ -325,23 +325,30 @@ def test_activity_helpers_describe_tools_and_approvals_in_plain_english() -> Non
         "    reason: 'high-risk action requires explicit approval',\n"
         "  }),\n"
         "  computer: describeApproval({ action: 'computer_click', risk: 'high' }),\n"
+        "  preview: describeApproval({\n"
+        "    action: 'tool:shell', resource: 'whatsapp:+92300',\n"
+        "    metadata: { command_preview: 'rm -rf build' },\n"
+        "  }),\n"
         "};\n"
         "process.stdout.write(JSON.stringify({ tools, approvals }));\n"
     )
     out = json.loads(run_node(script))
     tools = out["tools"]
     assert tools["shell"] == {"label": "Run", "detail": "pytest -q tests/", "code": True}
-    assert tools["read"] == {"label": "Read", "detail": "leo/config.py", "code": False}
-    assert tools["copy"] == {"label": "Copy", "detail": "a.txt → b.txt", "code": False}
+    assert tools["read"] == {"label": "Read", "detail": "leo/config.py"}
+    assert tools["copy"] == {"label": "Copy", "detail": "a.txt → b.txt"}
     assert tools["unknown"] == {"label": "Mystery tool", "detail": "leo/x.py"}
-    assert tools["truncated"] == {"label": "Run"}
+    assert tools["truncated"] == {"label": "Shell"}
 
     approvals = out["approvals"]
-    assert approvals["shell"]["sentence"] == "LEO wants to run a shell command in leo-agent."
+    assert approvals["shell"]["sentence"] == "LEO wants to run a shell command in /Users/me/.local/share/leo-agent."
     assert approvals["shell"]["command"] == "rm -rf build"
     assert approvals["shell"]["why"] == "deletes files"
     assert approvals["shell"]["risk"] == "high"
     assert approvals["shell"]["toolLabel"] == "Shell command"
+    assert "commandPreview" not in approvals["shell"]
+    assert approvals["preview"]["commandPreview"] is True, "a stored preview is labelled as one"
+    assert approvals["preview"]["sentence"] == "LEO wants to run a shell command in whatsapp:+92300."
     assert approvals["live"]["sentence"] == "LEO wants to run a shell command."
     assert "why" not in approvals["live"] and "command" not in approvals["live"]
     assert approvals["patch"]["sentence"] == "LEO wants to change leo/config.py."

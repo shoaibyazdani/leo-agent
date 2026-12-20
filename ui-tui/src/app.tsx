@@ -26,7 +26,7 @@ import {
   toggleIncluded,
 } from "./approval";
 import { paletteFrom, type Palette } from "./theme";
-import { describeToolCall } from "./activity";
+import { describeApproval, describeToolCall } from "./activity";
 import { makeTranslator } from "./i18n";
 import { checkpointLine, pickCheckpoint } from "./checkpoints";
 import { clarifyReserve } from "./clarify";
@@ -95,11 +95,16 @@ interface RawApproval {
   id: string;
   kind?: string;
   action?: string;
+  risk?: string;
+  resource?: string;
+  reason?: string;
+  metadata?: string | Record<string, unknown>;
 }
 
 interface PendingApproval {
   approvalId: string;
   card?: CardView;
+  row?: RawApproval;
   action?: string;
   kind?: string;
   selected: number;
@@ -137,6 +142,37 @@ function toolLabel(name: unknown, args: unknown): string {
 }
 
 type ToolCallInfo = { name?: string; arguments?: unknown };
+
+function approvalInfo(row?: RawApproval) {
+  if (!row) return null;
+  return describeApproval({
+    action: row.action,
+    risk: row.risk,
+    reason: row.reason,
+    resource: row.resource,
+    metadata: row.metadata,
+  });
+}
+
+function approvalLabel(row?: RawApproval): string {
+  const info = approvalInfo(row);
+  if (!info) return "";
+  return info.sentence.replace(/^LEO wants to /, "").replace(/\.$/, "");
+}
+
+/** One text body for the approval overlay: the frozen card, or plain facts. */
+function approvalBody(pending: PendingApproval): string {
+  if (pending.card?.body) return oneLine(pending.card.body, 1000);
+  const info = approvalInfo(pending.row);
+  if (!info) return "";
+  const parts = [info.sentence];
+  if (info.command) parts.push(`Command: ${info.command}`);
+  if (info.commandPreview) parts.push("(stored preview; the full command is not kept)");
+  if (info.facts?.length) parts.push(...info.facts);
+  if (info.why) parts.push(`Why: ${info.why}`);
+  if (info.risk) parts.push(`${info.risk} risk · ${info.toolLabel}`);
+  return oneLine(parts.join(" · "), 1000);
+}
 
 function toolRowText(
   content: string,
@@ -371,6 +407,7 @@ export function App({
             ? {
                 ...current,
                 card,
+                row,
                 action: row?.action,
                 kind: row?.kind,
                 selected: 0,
@@ -2062,11 +2099,11 @@ export function App({
         >
           <Text color={palette.warn} bold>
             {tr("ink.approval.title", {
-              title: pending.card?.title || pending.approvalId,
+              title: pending.card?.title || approvalLabel(pending.row) || pending.approvalId,
             })}
           </Text>
-          {pending.card?.body ? (
-            <Text wrap="wrap">{oneLine(pending.card.body, 1000)}</Text>
+          {approvalBody(pending) ? (
+            <Text wrap="wrap">{approvalBody(pending)}</Text>
           ) : null}
           {pending.stage === "tell" ? (
             <>

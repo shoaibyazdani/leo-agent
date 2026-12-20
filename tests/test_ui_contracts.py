@@ -675,7 +675,7 @@ def test_activity_helper_describes_tools_and_approvals_in_plain_english() -> Non
     assert result.returncode == 0, result.stderr
     out = json.loads(result.stdout)
     assert out["tool"] == {"label": "Run", "detail": "pytest -q", "code": True}
-    assert out["approval"]["sentence"] == "LEO wants to run a shell command in leo-agent."
+    assert out["approval"]["sentence"] == "LEO wants to run a shell command in /Users/me/.local/share/leo-agent."
     assert out["approval"]["command"] == "rm -rf build"
     assert out["approval"]["why"] == "deletes files"
     assert out["approval"]["risk"] == "high"

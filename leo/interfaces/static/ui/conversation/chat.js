@@ -571,11 +571,13 @@
     }
   }
 
-  function approvalNode({ approval_id, name, reason, tool_call_id = '', preview, risk, resource, metadata, command }) {
+  function approvalNode({ approval_id, name, reason, tool_call_id = '', risk, resource, metadata, command }) {
     const id = String(approval_id || '');
+    // ``command`` is a command (stored exact or preview) and ``resource`` is
+    // the target: never pass a path as the command when no preview exists.
     const info = window.LEO_ACTIVITY
       ? window.LEO_ACTIVITY.describeApproval({
-          action: name, risk, reason, resource, metadata, command: command || preview,
+          action: name, risk, reason, resource, metadata, command,
         })
       : { sentence: reason || 'A tool call needs your decision.', toolLabel: name || '', risk: risk || '' };
     const card = document.createElement('div');
@@ -597,6 +599,22 @@
       pre.className = 'chat-approval__command';
       pre.textContent = info.command;
       body.appendChild(pre);
+      if (info.commandPreview) {
+        const note = document.createElement('p');
+        note.className = 'chat-approval__why';
+        note.textContent = 'Stored preview — the full command is not kept on this approval.';
+        body.appendChild(note);
+      }
+    }
+    if (info.facts && info.facts.length) {
+      const facts = document.createElement('ul');
+      facts.className = 'chat-approval__facts';
+      for (const fact of info.facts) {
+        const item = document.createElement('li');
+        item.textContent = fact;
+        facts.appendChild(item);
+      }
+      body.appendChild(facts);
     }
     if (info.why) {
       const why = document.createElement('p');
@@ -773,7 +791,6 @@
         risk: record.risk,
         resource: record.resource,
         metadata: meta,
-        preview: meta.command_preview || record.resource,
         reason: meta.risk_reason || record.reason,
         tool_call_id: meta.tool_call_id || record.tool_call_id || state.approvalCalls.get(id) || tools.get(id)?.dataset.toolCallId || '',
       });

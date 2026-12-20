@@ -455,6 +455,27 @@ class ChatTUI:
                         "    " + t("approval.command", command=clean(info.command)),
                         style=self.theme.style("warn"),
                     ))
+                    if info.command_preview:
+                        self.console.print(Text(
+                            "    " + t("approval.preview"),
+                            style=self.theme.style("warn", dim=True),
+                        ))
+                for fact in info.facts:
+                    self.console.print(Text(
+                        "    " + t("approval.fact", fact=clean(fact)),
+                        style=self.theme.style("warn"),
+                    ))
+                if info.why:
+                    self.console.print(Text(
+                        "    " + t("approval.why", why=clean(info.why)),
+                        style=self.theme.style("warn"),
+                    ))
+                if info.risk:
+                    self.console.print(Text(
+                        "    " + t("approval.meta", risk=clean(info.risk),
+                                  tool=clean(info.tool_label)),
+                        style=self.theme.style("warn", dim=True),
+                    ))
                 self.console.print(Text(
                     "    " + t("approval.how", id=event.get("approval_id")),
                     style=self.theme.style("warn", dim=True),

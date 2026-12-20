@@ -191,6 +191,7 @@
 .chat-approval__sentence { margin: 0; color: var(--text-primary); }
 .chat-approval__command { margin: 0; padding: var(--space-2) var(--space-3); border: 1px solid var(--border-subtle); border-radius: var(--radius-xs); background: var(--surface-2); font-family: var(--font-mono); font-size: var(--text-xs); color: var(--text-primary); white-space: pre-wrap; overflow-wrap: anywhere; max-height: 160px; overflow: auto; }
 .chat-approval__why { margin: 0; font-size: var(--text-xs); color: var(--text-secondary); }
+.chat-approval__facts { margin: 0; padding-left: var(--space-4); font-size: var(--text-xs); color: var(--text-secondary); overflow-wrap: anywhere; }
 .chat-approval__meta { font-family: var(--font-mono); font-size: var(--text-2xs); color: var(--text-muted); overflow-wrap: anywhere; }
 .chat-approval__actions { display: flex; gap: var(--space-2); flex-wrap: wrap; }
 .chat-approval--blocked { border-style: dashed; }

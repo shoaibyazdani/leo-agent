@@ -1,12 +1,10 @@
 /* Plain-English descriptions for tool calls and approval requests.
  *
- * The chat thread used to show only a tool's registry name ("shell") and an
- * approval row's raw fields ("high · high-risk action requires explicit
- * approval · /path"). A reader could not tell what LEO was about to do.
+ * Mirrors leo/activity.py (and activity.js in the web dashboard): a tool row
+ * says what LEO is doing ("Run pytest -q"), an approval says what it wants to
+ * do, where, and with which exact command. Keep the copies in step.
  *
- * These pure helpers turn the same data into the sentence a person needs
- * before approving: the action, its target, and the exact command when there
- * is one. No DOM, so they are unit-testable with node.
+ * Pure functions, no DOM: unit-testable with node.
  */
 
 export type ToolActivity = {
@@ -21,21 +19,28 @@ export type ToolActivity = {
 export type ApprovalInfo = {
   /** One plain-English sentence: what LEO wants to do. */
   sentence: string;
-  /** The exact command behind a shell approval, when one was stored. */
+  /** Short label for the kind of action: "Shell command", "File change". */
+  toolLabel: string;
+  /** The command behind a shell approval, when one was stored. */
   command?: string;
+  /** True when `command` is the stored preview, not the exact command. */
+  commandPreview?: boolean;
+  /** Decision facts the sentence does not already carry (target, request…). */
+  facts?: string[];
   /** The human risk explanation, when the row carries one. */
   why?: string;
   /** Normalised risk level ("high", "medium", "low"), when present. */
   risk?: string;
-  /** Short label for the kind of action: "Shell command", "File change". */
-  toolLabel: string;
 };
 
 type ToolRule = {
   label: string;
   keys?: string[];
-  code?: boolean;
   separator?: string;
+  /** Keys are one target split in parts (source → destination), not aliases. */
+  pair?: boolean;
+  /** The detail is shell/code text, rendered in a code chip. */
+  code?: boolean;
 };
 
 const TOOL_RULES: Record<string, ToolRule> = {
@@ -44,9 +49,9 @@ const TOOL_RULES: Record<string, ToolRule> = {
   read_file: { label: 'Read', keys: ['path'] },
   write_file: { label: 'Write', keys: ['path'] },
   patch: { label: 'Edit', keys: ['path'] },
-  file_copy: { label: 'Copy', keys: ['source', 'destination'], separator: ' → ' },
-  file_move: { label: 'Move', keys: ['source', 'destination'], separator: ' → ' },
-  file_diff: { label: 'Compare', keys: ['left', 'right'], separator: ' ↔ ' },
+  file_copy: { label: 'Copy', keys: ['source', 'destination'], separator: ' → ', pair: true },
+  file_move: { label: 'Move', keys: ['source', 'destination'], separator: ' → ', pair: true },
+  file_diff: { label: 'Compare', keys: ['left', 'right'], separator: ' ↔ ', pair: true },
   file_hash: { label: 'Hash', keys: ['path'] },
   list_files: { label: 'List files', keys: ['path'] },
   dir_tree: { label: 'Show folder tree', keys: ['path'] },
@@ -109,80 +114,15 @@ const TOOL_RULES: Record<string, ToolRule> = {
   webhook_deliveries: { label: 'Read webhook deliveries' },
 };
 
-/** Parse a tool's arguments whether they arrived as JSON text or an object. */
-export function parseToolArgs(args: unknown): Record<string, unknown> {
-  if (args && typeof args === 'object' && !Array.isArray(args)) {
-    return args as Record<string, unknown>;
-  }
-  if (typeof args !== 'string') return {};
-  const text = args.trim();
-  if (!text || text === '(no arguments)') return {};
-  try {
-    const parsed = JSON.parse(text);
-    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
-      ? (parsed as Record<string, unknown>)
-      : {};
-  } catch {
-    return {};
-  }
-}
-
-function argText(value: unknown): string {
-  if (typeof value === 'string') return value.trim();
-  if (typeof value === 'number' || typeof value === 'boolean') return String(value);
-  return '';
-}
-
-function collapse(text: string, max = 300): string {
-  const flat = text.replace(/\s+/g, ' ').trim();
-  if (flat.length <= max) return flat;
-  return `${flat.slice(0, max - 1).trimEnd()}…`;
-}
-
-function humanizeTool(name: string): string {
-  const words = name.replace(/[._:]+/g, ' ').trim();
-  return words || 'tool';
-}
-
-/** Turn a tool name + arguments into a one-line description for the thread. */
-export function describeToolCall(name: unknown, args: unknown): ToolActivity {
-  const toolName = String(name || '').trim();
-  const rule = TOOL_RULES[toolName];
-  const parsed = parseToolArgs(args);
-  if (rule) {
-    let detail = '';
-    if (rule.keys?.length) {
-      const values = rule.keys.map((key) => argText(parsed[key])).filter(Boolean);
-      if (values.length) detail = collapse(values.join(rule.separator || ' '));
-    }
-    return { label: rule.label, ...(detail ? { detail, code: Boolean(rule.code) } : {}) };
-  }
-  // Unknown tool: say its humanised name, and surface the first argument that
-  // looks like a target so the row still says something specific.
-  const fallbackKeys = ['command', 'path', 'url', 'query', 'pattern', 'objective', 'question', 'text', 'message', 'name', 'selector'];
-  let detail = '';
-  for (const key of fallbackKeys) {
-    const value = argText(parsed[key]);
-    if (value) {
-      detail = collapse(value);
-      break;
-    }
-  }
-  const label = humanizeTool(toolName);
-  return {
-    label: label.charAt(0).toUpperCase() + label.slice(1),
-    ...(detail ? { detail } : {}),
-  };
-}
-
-/* ----------------------------------------------------------- approvals */
+const FALLBACK_KEYS = [
+  'command', 'path', 'url', 'query', 'pattern', 'objective',
+  'question', 'text', 'message', 'name', 'selector',
+];
 
 type ActionRule = {
   phrase: string;
   label: string;
-  /** What the resource names: a file path, the workspace, a channel, or nothing. */
   target?: 'file' | 'workspace' | 'channel';
-  /** Verb used when a file target is named ("change leo/config.py"). */
   verb?: string;
 };
 
@@ -213,33 +153,25 @@ const GENERIC_REASONS = new Set([
   'approval required',
 ]);
 
-function actionRule(action: string): ActionRule {
-  if (ACTION_RULES[action]) return ACTION_RULES[action];
-  const bare = action.startsWith('tool:') ? action.slice(5) : action;
-  if (ACTION_RULES[`tool:${bare}`]) return ACTION_RULES[`tool:${bare}`];
-  if (bare.startsWith('computer_')) return { phrase: 'control your computer', label: 'Computer' };
-  if (bare.startsWith('browser_')) return { phrase: 'use the browser', label: 'Browser' };
-  if (bare.startsWith('schedule_')) return { phrase: 'change a schedule', label: 'Schedule' };
-  const human = humanizeTool(bare);
-  return {
-    phrase: `use ${human}`,
-    label: human.charAt(0).toUpperCase() + human.slice(1),
-  };
-}
-
-function baseName(path: string): string {
-  const parts = path.replace(/\\/g, '/').split('/').filter(Boolean);
-  return parts[parts.length - 1] || path;
+/** Parse a tool's arguments whether they arrived as JSON text or an object. */
+export function parseToolArgs(args: unknown): Record<string, unknown> {
+  return parseObject(args);
 }
 
 /** Parse an approval row's metadata whether it arrived as JSON text or an object. */
 export function parseMetadata(metadata: unknown): Record<string, unknown> {
-  if (metadata && typeof metadata === 'object' && !Array.isArray(metadata)) {
-    return metadata as Record<string, unknown>;
+  return parseObject(metadata);
+}
+
+function parseObject(value: unknown): Record<string, unknown> {
+  if (value && typeof value === 'object' && !Array.isArray(value)) {
+    return value as Record<string, unknown>;
   }
-  if (typeof metadata !== 'string' || !metadata.trim()) return {};
+  if (typeof value !== 'string') return {};
+  const text = value.trim();
+  if (!text || text === '(no arguments)') return {};
   try {
-    const parsed = JSON.parse(metadata);
+    const parsed = JSON.parse(text);
     return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
       ? (parsed as Record<string, unknown>)
       : {};
@@ -248,12 +180,87 @@ export function parseMetadata(metadata: unknown): Record<string, unknown> {
   }
 }
 
+function argText(value: unknown): string {
+  if (typeof value === 'string') return value.trim();
+  if (typeof value === 'number' || typeof value === 'boolean') return String(value);
+  return '';
+}
+
+function collapse(text: string, max = 300): string {
+  // C0/C1 control characters never ride a label into a renderer.
+  const flat = String(text || '').replace(/[\u0000-\u001f\u007f-\u009f]/g, ' ').replace(/\s+/g, ' ').trim();
+  if (flat.length <= max) return flat;
+  return `${flat.slice(0, max - 1).trimEnd()}…`;
+}
+
+function humanize(name: string): string {
+  const words = String(name || '').replace(/[._:]+/g, ' ').trim();
+  return words || 'tool';
+}
+
+function title(text: string): string {
+  return text ? text.charAt(0).toUpperCase() + text.slice(1) : text;
+}
+
+function ruleDetail(rule: ToolRule, parsed: Record<string, unknown>): string {
+  const values = (rule.keys || [])
+    .map((key) => [key, argText(parsed[key])] as const)
+    .filter(([, value]) => value);
+  if (!values.length) return '';
+  if (rule.pair && values.length === 2) {
+    return collapse(values[0][1] + (rule.separator || ' ') + values[1][1]);
+  }
+  if (rule.pair && values.length === 1 && rule.keys && values[0][0] === rule.keys[1]) {
+    const prefix = (rule.separator || '').trim() === '→' ? 'to ' : '';
+    return collapse(prefix + values[0][1]);
+  }
+  return collapse(values[0][1]);
+}
+
+/** Turn a tool name + arguments into a one-line description for the thread. */
+export function describeToolCall(name: unknown, args: unknown): ToolActivity {
+  const toolName = String(name || '').trim();
+  const rule = TOOL_RULES[toolName];
+  const parsed = parseObject(args);
+  if (rule) {
+    const detail = ruleDetail(rule, parsed);
+    if (detail) return { label: rule.label, detail, ...(rule.code ? { code: true } : {}) };
+    // A bare verb ("Run") says less than the tool's own name.
+    if (rule.keys && rule.keys.length) return { label: title(humanize(toolName)) };
+    return { label: rule.label };
+  }
+  for (const key of FALLBACK_KEYS) {
+    const value = argText(parsed[key]);
+    if (value) return { label: title(humanize(toolName)), detail: collapse(value) };
+  }
+  return { label: title(humanize(toolName)) };
+}
+
+function actionRule(action: string): ActionRule {
+  if (ACTION_RULES[action]) return ACTION_RULES[action];
+  const bare = action.indexOf('tool:') === 0 ? action.slice(5) : action;
+  if (ACTION_RULES['tool:' + bare]) return ACTION_RULES['tool:' + bare];
+  if (bare.indexOf('computer_') === 0) return { phrase: 'control your computer', label: 'Computer' };
+  if (bare.indexOf('browser_') === 0) return { phrase: 'use the browser', label: 'Browser' };
+  if (bare.indexOf('schedule_') === 0) return { phrase: 'change a schedule', label: 'Schedule' };
+  const human = humanize(bare);
+  return { phrase: 'use ' + human, label: title(human) };
+}
+
+function normalizedAction(action: unknown, name: unknown): string {
+  const rawAction = String(action || '').trim();
+  if (rawAction) return rawAction;
+  const rawName = String(name || '').trim();
+  if (!rawName) return '';
+  return /[:.]/.test(rawName) ? rawName : 'tool:' + rawName;
+}
+
 /**
  * Describe an approval request in plain English.
  *
  * Accepts either an approvals row (`action: "tool:shell"`) or a live stream
- * event (`name: "shell"`). Metadata carries the exact command and the
- * classifier's risk reason, which are what a person needs to judge the ask.
+ * event (`name: "shell"`). The target is kept whole: an approval that hides
+ * the real workspace or recipient cannot be judged.
  */
 export function describeApproval(input: {
   action?: unknown;
@@ -262,41 +269,56 @@ export function describeApproval(input: {
   reason?: unknown;
   resource?: unknown;
   metadata?: unknown;
+  command?: unknown;
 }): ApprovalInfo {
-  const rawAction = String(input.action || '').trim();
-  const rawName = String(input.name || '').trim();
-  const action = rawAction || (rawName ? (rawName.includes(':') ? rawName : `tool:${rawName}`) : '');
-  const rule = actionRule(action);
-  const resource = String(input.resource || '').trim();
-  const meta = parseMetadata(input.metadata);
+  const source = input && typeof input === 'object' ? input : {};
+  const rule = actionRule(normalizedAction(source.action, source.name));
+  const target = collapse(String(source.resource || '').trim());
+  const meta = parseObject(source.metadata);
 
+  let usedTarget = false;
   let sentence = `LEO wants to ${rule.phrase}.`;
-  if (resource && rule.target === 'file' && rule.verb) {
-    sentence = `LEO wants to ${rule.verb} ${resource}.`;
-  } else if (resource && rule.target === 'workspace') {
-    sentence = `LEO wants to ${rule.phrase} in ${baseName(resource)}.`;
-  } else if (resource && rule.target === 'channel') {
-    const channel = resource.split(':', 1)[0].trim();
-    if (channel) sentence = `LEO wants to ${rule.phrase} to ${channel}.`;
+  if (target && rule.target === 'file' && rule.verb) {
+    sentence = `LEO wants to ${rule.verb} ${target}.`;
+    usedTarget = true;
+  } else if (target && rule.target === 'workspace') {
+    sentence = `LEO wants to ${rule.phrase} in ${target}.`;
+    usedTarget = true;
+  } else if (target && rule.target === 'channel') {
+    sentence = `LEO wants to ${rule.phrase} to ${target}.`;
+    usedTarget = true;
   }
 
-  const rawCommand = argText(meta.command) || argText(meta.command_preview);
-  const command = rawCommand.length > 500 ? `${rawCommand.slice(0, 499).trimEnd()}…` : rawCommand;
+  const metaCommand = argText(meta.command);
+  const metaPreview = argText(meta.command_preview);
+  const passedCommand = argText(source.command);
+  const command = metaCommand || metaPreview || passedCommand;
+  const commandPreview = Boolean(command) && !metaCommand;
+
+  const facts: string[] = [];
+  if (target && !usedTarget) facts.push(`Target: ${target}`);
+  for (const [key, label] of [
+    ['action_class', 'Action'],
+    ['title', 'Request'],
+    ['content_preview', 'Content'],
+  ] as const) {
+    const value = argText(meta[key]);
+    if (value) facts.push(`${label}: ${collapse(value, 200)}`);
+  }
 
   let why = '';
-  for (const candidate of [meta.risk_reason, input.reason]) {
-    const text = collapse(argText(candidate), 300);
-    if (text && !GENERIC_REASONS.has(text.toLowerCase())) {
-      why = text;
-      break;
-    }
+  for (const candidate of [meta.risk_reason, source.reason]) {
+    const text = collapse(argText(candidate));
+    if (text && !GENERIC_REASONS.has(text.toLowerCase())) { why = text; break; }
   }
 
-  const risk = String(input.risk || '').trim().toLowerCase();
+  const risk = String(source.risk || '').trim().toLowerCase();
   return {
     sentence,
     toolLabel: rule.label,
     ...(command ? { command } : {}),
+    ...(commandPreview ? { commandPreview } : {}),
+    ...(facts.length ? { facts } : {}),
     ...(why ? { why } : {}),
     ...(risk ? { risk } : {}),
   };

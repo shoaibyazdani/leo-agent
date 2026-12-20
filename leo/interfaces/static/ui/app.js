@@ -529,6 +529,22 @@
         cmd.className = 'approval__command';
         cmd.textContent = approvalInfo.command;
         info.append(cmd);
+        if (approvalInfo.commandPreview) {
+          const note = document.createElement('span');
+          note.className = 'row__meta';
+          note.textContent = 'Stored preview — the full command is not kept on this approval.';
+          info.append(document.createElement('br'), note);
+        }
+      }
+      if (approvalInfo?.facts?.length) {
+        const facts = document.createElement('ul');
+        facts.className = 'approval__facts';
+        for (const fact of approvalInfo.facts) {
+          const item = document.createElement('li');
+          item.textContent = fact;
+          facts.appendChild(item);
+        }
+        info.append(facts);
       }
       if (approvalInfo?.why) {
         const why = document.createElement('span');
