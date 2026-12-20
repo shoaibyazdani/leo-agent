@@ -567,7 +567,7 @@ function CommandCard({
       )}
       {info.facts && info.facts.length > 0 && (
         <ul className="approvals__facts">
-          {info.facts.map((fact) => <li key={fact}>{fact}</li>)}
+          {info.facts.map((fact, index) => <li key={`${index}-${fact}`}>{fact}</li>)}
         </ul>
       )}
       {info.why && <p className="approvals__reason">Why: {info.why}</p>}

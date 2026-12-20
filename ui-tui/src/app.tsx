@@ -160,18 +160,23 @@ function approvalLabel(row?: RawApproval): string {
   return info.sentence.replace(/^LEO wants to /, "").replace(/\.$/, "");
 }
 
-/** One text body for the approval overlay: the frozen card, or plain facts. */
+/** One text body for the approval overlay: the frozen card, or plain facts.
+ *
+ * The command and each fact are bounded on their own, never by clipping the
+ * joined line: a long command must not push the preview label, facts or risk
+ * off the end and out of sight.
+ */
 function approvalBody(pending: PendingApproval): string {
   if (pending.card?.body) return oneLine(pending.card.body, 1000);
   const info = approvalInfo(pending.row);
   if (!info) return "";
-  const parts = [info.sentence];
-  if (info.command) parts.push(`Command: ${info.command}`);
+  const parts = [oneLine(info.sentence, 300)];
+  if (info.command) parts.push(`Command: ${oneLine(info.command, 500)}`);
   if (info.commandPreview) parts.push("(stored preview; the full command is not kept)");
-  if (info.facts?.length) parts.push(...info.facts);
-  if (info.why) parts.push(`Why: ${info.why}`);
+  for (const fact of info.facts || []) parts.push(oneLine(fact, 200));
+  if (info.why) parts.push(`Why: ${oneLine(info.why, 300)}`);
   if (info.risk) parts.push(`${info.risk} risk · ${info.toolLabel}`);
-  return oneLine(parts.join(" · "), 1000);
+  return parts.join(" · ");
 }
 
 function toolRowText(

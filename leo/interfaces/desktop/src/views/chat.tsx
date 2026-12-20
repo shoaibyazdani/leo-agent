@@ -498,7 +498,7 @@ function ApprovalCard({ approval }: { approval: ApprovalRequest }) {
       )}
       {info.facts && info.facts.length > 0 && (
         <ul className="cv-approval__facts">
-          {info.facts.map((fact) => <li key={fact}>{fact}</li>)}
+          {info.facts.map((fact, index) => <li key={`${index}-${fact}`}>{fact}</li>)}
         </ul>
       )}
       {info.why && <p className="cv-approval__why">Why: {info.why}</p>}

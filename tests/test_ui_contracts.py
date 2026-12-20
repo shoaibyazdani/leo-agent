@@ -662,12 +662,16 @@ def test_activity_helper_describes_tools_and_approvals_in_plain_english() -> Non
         "await import('file://" + str((STATIC / "ui" / "activity.js").resolve()) + "');\n"
         "const A = globalThis.window.LEO_ACTIVITY;\n"
         "const tool = A.describeToolCall('shell', JSON.stringify({ command: 'pytest -q' }));\n"
+        "const copy = A.describeToolCall('file_copy', { source: 'a.txt', destination: 'b.txt' });\n"
+        "const copyTo = A.describeToolCall('file_copy', { destination: 'b.txt' });\n"
+        "const move = A.describeToolCall('file_move', { source: 'a.txt', destination: 'b.txt' });\n"
+        "const diff = A.describeToolCall('file_diff', { left: 'a.txt', right: 'b.txt' });\n"
         "const approval = A.describeApproval({\n"
         "  action: 'tool:shell', risk: 'high', resource: '/Users/me/.local/share/leo-agent',\n"
         "  reason: 'high-risk action requires explicit approval',\n"
         "  metadata: JSON.stringify({ command_preview: 'rm -rf build', risk_reason: 'deletes files' }),\n"
         "});\n"
-        "process.stdout.write(JSON.stringify({ tool, approval }));\n"
+        "process.stdout.write(JSON.stringify({ tool, copy, copyTo, move, diff, approval }));\n"
     )
     result = subprocess.run(
         ["node", "--input-type=module", "-e", script], capture_output=True, text=True,
@@ -675,6 +679,11 @@ def test_activity_helper_describes_tools_and_approvals_in_plain_english() -> Non
     assert result.returncode == 0, result.stderr
     out = json.loads(result.stdout)
     assert out["tool"] == {"label": "Run", "detail": "pytest -q", "code": True}
+    # Paired tools keep BOTH sides: the destination is the fact that matters.
+    assert out["copy"]["detail"] == "a.txt → b.txt"
+    assert out["copyTo"]["detail"] == "to b.txt"
+    assert out["move"]["detail"] == "a.txt → b.txt"
+    assert out["diff"]["detail"] == "a.txt ↔ b.txt"
     assert out["approval"]["sentence"] == "LEO wants to run a shell command in /Users/me/.local/share/leo-agent."
     assert out["approval"]["command"] == "rm -rf build"
     assert out["approval"]["why"] == "deletes files"
