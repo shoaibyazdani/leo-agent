@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import copy
 import hmac
 import json
@@ -46,6 +47,7 @@ from .conversation_feed import (
     load_conversation_feed,
     sanitize_conversation_feed,
 )
+from .protected_channel import ProtectedChannel, resolve_secret
 from ..tools.conversation_tools import (
     ExportStorageError,
     redact_message_content,
@@ -851,7 +853,10 @@ async def chat_stream(request: Request, req: ChatStreamRequest) -> StreamingResp
     """Server-sent events for a live chat turn.
 
     Each event is a JSON object in an SSE ``data:`` line. The stream closes
-    with ``run.finished`` (or ``error`` followed by ``run.finished``).
+    with ``run.finished`` (or ``error`` followed by ``run.finished``). A
+    ``secret.request`` frame asks the frontend for a protected value: the
+    answer comes back through ``POST /secret/respond`` and is handed only to
+    the tool that asked, never to this stream.
     """
     if not req.message.strip() and not req.attachments and not req.attachment_ids:
         raise HTTPException(400, "empty message")
@@ -869,7 +874,25 @@ async def chat_stream(request: Request, req: ChatStreamRequest) -> StreamingResp
     if tracked:
         app._active_conversations.add(conversation_id)
 
-    async def generate():
+    outbox: asyncio.Queue[tuple[str, Any]] = asyncio.Queue(maxsize=1024)
+
+    def _emit_secret(payload: dict[str, Any]) -> None:
+        # A protected prompt must never be dropped by a slow consumer: evict
+        # the oldest engine event instead (the durable transcript keeps it).
+        try:
+            outbox.put_nowait(("secret", payload))
+        except asyncio.QueueFull:
+            try:
+                outbox.get_nowait()
+            except asyncio.QueueEmpty:  # pragma: no cover - race-free here
+                pass
+            outbox.put_nowait(("secret", payload))
+
+    channel = ProtectedChannel(emit=_emit_secret)
+    outcome: dict[str, Any] = {}
+
+    async def pump() -> None:
+        """Run the turn and feed both engine events and protected prompts out."""
         try:
             combined = list(req.attachments) + [{"id": item} for item in req.attachment_ids]
             # The authenticated web/Electron stream is the capable dashboard
@@ -885,14 +908,52 @@ async def chat_stream(request: Request, req: ChatStreamRequest) -> StreamingResp
                 req.message, req.channel, req.subject, req.conversation_id,
                 combined, turn=turn, memory_recall=req.memory_recall,
             ):
-                # tool.finished echoes tool results, which can contain a live
-                # preview URL. A browser without the API token must not be able
-                # to lift the bearer token out of the live stream either.
-                payload = sanitize_message_payload(event, request)
-                yield "data: " + json.dumps(payload, default=str, ensure_ascii=False) + "\n\n"
+                await outbox.put(("event", event))
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - re-raised by the generator
+            outcome["error"] = exc
         finally:
+            try:
+                outbox.put_nowait(("done", None))
+            except asyncio.QueueFull:  # pragma: no cover - consumer gone
+                pass
+
+    async def generate():
+        from ..security.protected_input import (
+            reset_protected_requester,
+            set_protected_requester,
+        )
+
+        token = set_protected_requester(channel.request)
+        task = asyncio.create_task(pump())
+        try:
+            while True:
+                kind, payload = await outbox.get()
+                if kind == "done":
+                    break
+                if kind == "event":
+                    # tool.finished echoes tool results, which can contain a live
+                    # preview URL. A browser without the API token must not be able
+                    # to lift the bearer token out of the live stream either.
+                    data = sanitize_message_payload(payload, request)
+                else:
+                    data = payload
+                yield "data: " + json.dumps(data, default=str, ensure_ascii=False) + "\n\n"
+        finally:
+            try:
+                reset_protected_requester(token)
+            except ValueError:  # pragma: no cover - generator finalized elsewhere
+                set_protected_requester(None)
+            channel.cancel_all()
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await task
             if tracked:
                 app._active_conversations.discard(conversation_id)
+        error = outcome.get("error")
+        if error is not None:
+            raise error
 
     return StreamingResponse(
         generate(),
@@ -903,6 +964,36 @@ async def chat_stream(request: Request, req: ChatStreamRequest) -> StreamingResp
             "Connection": "keep-alive",
         },
     )
+
+
+@api.post("/secret/respond")
+async def secret_respond(request: Request) -> dict[str, Any]:
+    """Deliver one protected value to the tool that asked for it.
+
+    The body is read by hand so a malformed request can never echo the value
+    through a validation error. The value is not logged, stored or returned.
+    """
+    from ..security.protected_input import MAX_SECRET_CHARS
+
+    _require_decision_origin(request)
+    principal = str(getattr(request.state, "principal", "") or "")
+    if principal not in ("local", "api-token"):
+        raise HTTPException(403, "protected input requires an operator surface")
+    try:
+        payload = await request.json()
+    except Exception:  # noqa: BLE001 - malformed JSON is a client error
+        raise HTTPException(400, "request body must be JSON")
+    if not isinstance(payload, dict):
+        raise HTTPException(400, "request body must be a JSON object")
+    request_id = str(payload.get("request_id") or "")
+    value = payload.get("secret")
+    if not request_id or not isinstance(value, str):
+        raise HTTPException(400, "request_id and secret are required")
+    if len(value) > MAX_SECRET_CHARS:
+        raise HTTPException(400, "secret is too long")
+    if not resolve_secret(request_id, value):
+        raise HTTPException(404, "no pending protected request")
+    return {"request_id": request_id, "delivered": True}
 
 
 @api.post("/runs/{run_id}/cancel")

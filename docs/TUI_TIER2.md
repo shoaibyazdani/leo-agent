@@ -49,7 +49,7 @@ Client operations:
 | `approval.list` | — | raw approval rows plus projected cards |
 | `approval.resolve` | `approval_id` plus the card's binding fields | the same decision body as the HTTP route |
 | `approval.tell` | `approval_id`, `instruction`, bound conversation | steers the held turn, then denies the card |
-| `clarify.respond` | `request_id`, optional `answer` | answers the pending operator question |
+| `clarify.respond` | `request_id`, optional `answer` | answers the pending operator question; a `secret: true` request delivers the value only to the tool, and nothing echoes it |
 | `session.list` | optional `limit` | recent conversations |
 | `session.resume` | `conversation_id` | conversation row plus a bounded transcript tail (200 newest messages); binds the connection |
 | `session.feed` | `conversation_id`, optional `after_id`, `limit` | oldest-first transcript page with `next_cursor` and `has_more`, for live paging |
@@ -113,10 +113,11 @@ unavailable.
 `/resume N` rehydrates a session through the protocol; a launch-time
 `LEO_TUI_CONVERSATION` hydrates the same way.
 
-Not yet: `sudo` elevation. It needs a real PTY and a privilege boundary, not a
-text prompt. `secret` requests are deferred too: there is no protected channel
-yet that keeps a credential out of the transcript and tool records, so the
-clarify tool does not solicit credentials.
+`sudo` elevation and `secret` requests now share one protected-input channel:
+the owner types the password into a masked prompt (Ink overlay, terminal
+modal, or the web/Electron field), it is used for exactly one approved `sudo`
+command and is never recorded; chat channels have no such prompt and refuse.
+See [PROTECTED_INPUT.md](PROTECTED_INPUT.md).
 Markdown rendering is block-level by design: inline emphasis/code/links and
 tables still render literally.
 

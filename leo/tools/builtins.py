@@ -662,6 +662,9 @@ async def terminal(args: dict[str, Any], ctx: dict[str, Any]) -> Any:
     process = await asyncio.create_subprocess_exec(
         *parts,
         cwd=str(cwd),
+        # No tool command may read the owner's terminal: sudo and friends then
+        # fail cleanly instead of harvesting a password typed into the TUI.
+        stdin=asyncio.subprocess.DEVNULL,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
     )
@@ -727,6 +730,9 @@ async def shell(args: dict[str, Any], ctx: dict[str, Any]) -> Any:
     process = await asyncio.create_subprocess_exec(
         *argv,
         cwd=str(cwd),
+        # Same rule as the terminal tool: a shell command never gets the
+        # owner's terminal as stdin (sudo must use run_as_admin).
+        stdin=asyncio.subprocess.DEVNULL,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
         env=child_env,

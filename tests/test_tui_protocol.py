@@ -664,6 +664,7 @@ async def test_clarify_respond_resolves_a_pending_request(
     )
     assert reply["ok"], reply
     assert await future == "yes"
+    assert "yes" not in json.dumps(reply["result"])
 
     long_future = asyncio.get_running_loop().create_future()
     connection.requests["req_long"] = long_future
@@ -749,9 +750,70 @@ async def test_operator_requester_publishes_cancellation() -> None:
         await task
     assert (
         "clarify.cancelled",
-        {"request_id": request_id, "reason": "turn_cancelled"},
+        {"request_id": request_id, "reason": "turn_cancelled", "secret": False},
     ) in connection.published
     assert request_id not in connection.requests
+
+
+async def test_protected_requester_uses_the_masked_clarify_envelope() -> None:
+    import asyncio
+
+    from leo.interfaces import tui_routes
+    from leo.security.protected_input import SecretValue
+
+    class FakeConnection:
+        def __init__(self) -> None:
+            self.requests: dict = {}
+            self.conversation_id = "conv_secret"
+            self.closed = False
+            self.published: list[tuple[str, dict]] = []
+
+        def publish(self, op, data=None, **kwargs):  # noqa: ANN001
+            self.published.append((op, dict(data or {})))
+
+    connection = FakeConnection()
+    requester = tui_routes._protected_requester(connection, "run_s")
+    task = asyncio.create_task(requester(prompt="sudo password", purpose="sudo"))
+    await asyncio.sleep(0)
+    op, data = connection.published[0]
+    assert op == "clarify.request"
+    assert data["secret"] is True
+    assert data["options"] == []
+    assert "sudo password" in data["question"]
+    request_id = data["request_id"]
+    connection.requests[request_id].set_result("hunter2")
+    secret = await task
+    assert isinstance(secret, SecretValue)
+    assert bytes(secret.view()) == b"hunter2"
+    secret.destroy()
+    # Nothing published ever carried the answer.
+    assert "hunter2" not in repr(connection.published)
+
+
+async def test_protected_requester_cancels_on_an_empty_answer() -> None:
+    import asyncio
+
+    from leo.interfaces import tui_routes
+    from leo.security.protected_input import ProtectedInputCancelled
+
+    class FakeConnection:
+        def __init__(self) -> None:
+            self.requests: dict = {}
+            self.conversation_id = None
+            self.closed = False
+            self.published: list[tuple[str, dict]] = []
+
+        def publish(self, op, data=None, **kwargs):  # noqa: ANN001
+            self.published.append((op, dict(data or {})))
+
+    connection = FakeConnection()
+    requester = tui_routes._protected_requester(connection, "run_s")
+    task = asyncio.create_task(requester(prompt="password", purpose="sudo"))
+    await asyncio.sleep(0)
+    request_id = connection.published[0][1]["request_id"]
+    connection.requests[request_id].set_result("")
+    with pytest.raises(ProtectedInputCancelled):
+        await task
 
 
 async def test_rpc_model_catalog_and_select(

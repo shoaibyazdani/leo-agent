@@ -11,6 +11,7 @@ import sys
 
 import asyncio
 import json
+import os
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -73,21 +74,21 @@ async def test_full_tool_roster_is_registered_once(app: LeoApp) -> None:
     # desktop_tools has a backend on macOS and Windows only; elsewhere it
     # registers nothing and is not part of the roster.
     desktop_tools = 1 if sys.platform in ("darwin", "win32") else 0
-    assert len(app.tool_roster) == 39 + desktop_tools, (
-        "expected the live 39-module tool roster including preview_tools, "
+    assert len(app.tool_roster) == 40 + desktop_tools, (
+        "expected the live 40-module tool roster including preview_tools, "
         f"http_tools, conversation_tools, edit_tools, vision_tools, "
         f"skill_manage_tools, web_search_tools, transcript_search_tools, "
         f"goal_tools, speech_tools, policy_tools, service_tools and process_tools "
         f"(and desktop_tools on macOS/Windows); got {sorted(app.tool_roster)}"
     )
     registrars = {key: value for key, value in app.tool_roster.items() if key != "operator_tools"}
-    assert len(registrars) == 38 + desktop_tools, sorted(registrars)
+    assert len(registrars) == 39 + desktop_tools, sorted(registrars)
     assert {
         "preview_tools", "http_tools", "conversation_tools", "edit_tools",
         "vision_tools", "memory_propose_tools", "skill_manage_tools",
         "web_search_tools", "goal_tools", "speech_tools", "policy_tools",
         "artifact_tools", "idea_tools", "service_tools", "process_tools",
-        "operator_request_tools",
+        "operator_request_tools", "elevation_tools",
     } <= set(registrars)
     assert "ask_operator" in names
     # Intentional roster update: 92 advertised non-operator specs -> 96 with
@@ -96,7 +97,7 @@ async def test_full_tool_roster_is_registered_once(app: LeoApp) -> None:
     # -> 102 with artifact_tools and idea_tools, -> 111 with service_tools'
     # owner trio, process_tools' bounded process tools and the durable-counter
     # and config additions.
-    assert sum(len(value) for value in registrars.values()) == 113 + 5 * desktop_tools
+    assert sum(len(value) for value in registrars.values()) == 114 + 5 * desktop_tools
     # The operator registrar declares 9 specs, but four of them drive the macOS
     # desktop through osascript/screencapture/pbcopy and are only registered on
     # darwin - on any other platform they would be advertised and then fail at
@@ -105,7 +106,7 @@ async def test_full_tool_roster_is_registered_once(app: LeoApp) -> None:
     # computer tools can actually run.
     operator_specs = 9 if sys.platform == "darwin" else 5
     assert len(app.tool_roster["operator_tools"]) == operator_specs
-    assert len(names) == 122 + operator_specs + 5 * desktop_tools
+    assert len(names) == 123 + operator_specs + 5 * desktop_tools
     assert "json_query" not in names  # operator/offline only, never model-callable
     assert all(app.tool_roster.values())
     for roster_names in app.tool_roster.values():
@@ -277,6 +278,29 @@ async def test_every_toolset_executes_through_real_executor(
     # Reset without a Token: pytest finalizers can run in a different context.
     request.addfinalizer(lambda: set_operator_requester(None))
 
+    # The elevation probe needs a protected prompt and a sudo that never asks
+    # the real owner for a password: a stand-in binary on PATH answers the -k
+    # and -S protocol and runs nothing.
+    from leo.security.protected_input import SecretValue, set_protected_requester
+
+    async def _probe_secret(*, prompt: str, purpose: str) -> SecretValue:
+        return SecretValue("integration-probe")
+
+    set_protected_requester(_probe_secret)
+    request.addfinalizer(lambda: set_protected_requester(None))
+    fake_sudo = tmp_path / "sudo"
+    fake_sudo.write_text(
+        "#!/bin/sh\n"
+        'if [ "$#" -eq 1 ] && [ "$1" = "-k" ]; then exit 0; fi\n'
+        "IFS= read -r pw || exit 1\n"
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    fake_sudo.chmod(0o755)
+    monkeypatch.setenv(
+        "PATH", f"{tmp_path}{os.pathsep}{os.environ.get('PATH', '')}"
+    )
+
     calls: list[tuple[str, dict]] = [
         ("agent_tools", "agent_list", {}),
         ("approval_tools", "approval_list", {}),
@@ -339,6 +363,7 @@ async def test_every_toolset_executes_through_real_executor(
         ("service_tools", "service_status", {}),
         ("process_tools", "process_status", {}),
         ("operator_request_tools", "ask_operator", {"question": "integration probe?"}),
+        ("elevation_tools", "run_as_admin", {"command": "true"}),
     ]
     assert {module for module, _, _ in calls} == set(app.tool_roster)
     # model_add is HIGH risk: exercise its real write path with the gate
@@ -368,8 +393,8 @@ async def test_every_toolset_executes_through_real_executor(
     finally:
         app.settings.security.high_risk_requires_approval = high_risk_backup
         app.settings.computer.live_actions = live_actions_backup
-    # 39 toolsets on main plus desktop_tools where it has a backend.
-    assert len(seen_modules) == 39 + (1 if sys.platform in ("darwin", "win32") else 0)
+    # 40 toolsets on main plus desktop_tools where it has a backend.
+    assert len(seen_modules) == 40 + (1 if sys.platform in ("darwin", "win32") else 0)
     # The added toolsets really ran: a value decoded from the fetched HTTP
     # response, the process-local preview table's close handler, and a real
     # page read from the seeded durable conversation.

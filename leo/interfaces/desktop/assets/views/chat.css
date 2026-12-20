@@ -969,3 +969,21 @@
   .cv-composer__toolbar .cv-attach { font-size: 0; gap: 0; }
   .cv-composer__toolbar .cv-attach svg { width: 16px; height: 16px; }
 }
+
+/* Protected prompt (sudo password, credentials): sits above the composer and
+   is deliberately plain -- a masked field, two actions and the guarantee. */
+.cv-secret {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin: 0 0 10px;
+  padding: 14px 16px;
+  border: 1px solid var(--color-warning);
+  border-radius: 16px;
+}
+.cv-secret__label { display: flex; flex-direction: column; gap: 8px; }
+.cv-secret__prompt { font: var(--font-body); color: var(--color-text); }
+.cv-secret__input { width: 100%; }
+.cv-secret__actions { display: flex; gap: 8px; }
+.cv-secret__hint { margin: 0; color: var(--color-text-tertiary); font: var(--font-caption); }
+.cv-secret__error { margin: 0; color: var(--color-danger); font: var(--font-caption); }

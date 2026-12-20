@@ -88,6 +88,18 @@ class _ToolRow:
         )
 
 
+@dataclass
+class _SecretPrompt:
+    """One protected prompt: masked buffer and the future the tool awaits."""
+
+    question: str
+    future: asyncio.Future[Any]
+    buffer: str = ""
+
+    def masked(self) -> str:
+        return "•" * len(self.buffer)
+
+
 class InteractiveTUI(ChatTUI):
     """The full-screen-in-scrollback terminal session."""
 
@@ -140,6 +152,7 @@ class InteractiveTUI(ChatTUI):
         self._ghost = ""
         self._panel: Any = None
         self._approvals: list[approval_mod.ApprovalPanel] = []
+        self._secret: _SecretPrompt | None = None
         self._live_tools: list[_ToolRow] = []
         self._thinking: render_mod.ThinkingSection | None = None
         self._box: render_mod.ResponseBox | None = None
@@ -242,11 +255,22 @@ class InteractiveTUI(ChatTUI):
         assert self._keys is not None
         return await self._keys.get()
 
+    def _cancel_secret(self) -> None:
+        """Fail an open protected prompt when its turn ends underneath it."""
+        from ..security.protected_input import ProtectedInputCancelled
+
+        prompt, self._secret = self._secret, None
+        if prompt is not None and not prompt.future.done():
+            prompt.future.set_exception(
+                ProtectedInputCancelled("the turn ended before an answer")
+            )
+
     async def _shutdown(self) -> None:
         # Stop accepting new work first: an after-turn callback that is already
         # scheduled must not start a queued message after the terminal is
         # restored.
         self._closing = True
+        self._cancel_secret()
         for task in (self._ticker,):
             if task is not None:
                 task.cancel()
@@ -455,6 +479,18 @@ class InteractiveTUI(ChatTUI):
                 )
             except Exception:  # noqa: BLE001
                 return [Text(t("approval.title"), style=self.theme.style("warn"))]
+        if self._secret is not None:
+            return [
+                Text(
+                    f"{t('secret.title')}: {self._secret.question}",
+                    style=self.theme.style("warn"),
+                ),
+                Text(
+                    self._secret.masked() or " ",
+                    style=self.theme.style("text"),
+                ),
+                Text(t("secret.hint"), style=self.theme.style("muted")),
+            ]
         panel = self._panel
         if panel is None:
             return []
@@ -491,6 +527,10 @@ class InteractiveTUI(ChatTUI):
             return False
         if self._approvals:
             await self._approval_key(key)
+            self._draw()
+            return False
+        if self._secret is not None:
+            await self._secret_key(key)
             self._draw()
             return False
         if self._panel is not None:
@@ -849,6 +889,7 @@ class InteractiveTUI(ChatTUI):
             return
         with contextlib.suppress(asyncio.CancelledError, Exception):
             task.result()
+        self._cancel_secret()
         self._commit_turn_tail()
         self._turning = False
         self._busy_started = None
@@ -985,6 +1026,60 @@ class InteractiveTUI(ChatTUI):
         return None
 
     # ------------------------------------------------------------- approvals
+    async def _prompt_secret(
+        self, *, prompt: str, purpose: str = "secret"
+    ) -> Any:
+        """Protected prompt drawn by the TUI: the buffer is never echoed."""
+        from ..security.protected_input import (
+            REQUEST_TIMEOUT_SECONDS,
+            ProtectedInputCancelled,
+            ProtectedInputUnavailable,
+        )
+
+        if not self._interactive:
+            return await super()._prompt_secret(prompt=prompt, purpose=purpose)
+        if self._secret is not None:
+            raise ProtectedInputUnavailable(
+                "another protected prompt is already open"
+            )
+        future: asyncio.Future[Any] = asyncio.get_running_loop().create_future()
+        self._secret = _SecretPrompt(question=prompt, future=future)
+        self._draw()
+        try:
+            return await asyncio.wait_for(future, timeout=REQUEST_TIMEOUT_SECONDS)
+        except asyncio.TimeoutError as exc:
+            raise ProtectedInputCancelled("the protected prompt timed out") from exc
+        finally:
+            self._secret = None
+            self._draw()
+
+    async def _secret_key(self, key: Key) -> None:
+        from ..security.protected_input import (
+            ProtectedInputCancelled,
+            SecretValue,
+        )
+
+        prompt = self._secret
+        if prompt is None:
+            return
+        if key.kind in {"text", "paste"} and not key.ctrl and not key.meta:
+            prompt.buffer += key.text
+            return
+        if key.name in {"backspace", "delete"}:
+            prompt.buffer = prompt.buffer[:-1]
+            return
+        if key.name == "enter":
+            value, prompt.buffer = prompt.buffer, ""
+            if not prompt.future.done():
+                prompt.future.set_result(SecretValue(value))
+            return
+        if key.name == "esc" or (key.ctrl and key.name == "c"):
+            prompt.buffer = ""
+            if not prompt.future.done():
+                prompt.future.set_exception(
+                    ProtectedInputCancelled(t("secret.cancelled"))
+                )
+
     def _print_approval_card(self, card: Any) -> None:
         """In the interactive surface, a card opens the selectable panel."""
         payload = card.model_dump(mode="json") if hasattr(card, "model_dump") else dict(card or {})

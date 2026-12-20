@@ -488,6 +488,86 @@ function ApprovalCard({ approvalId, name, reason }: { approvalId: string; name: 
 // The view
 // ---------------------------------------------------------------------------
 
+/** Masked input for a protected prompt (sudo password and the like).
+ *
+ * The value is component-local state: it is never put in the thread, the run
+ * status or a toast, and it is POSTed straight back to the tool that asked. */
+function SecretPrompt({
+  prompt,
+  onSubmit,
+  onCancel,
+}: {
+  prompt: string;
+  onSubmit: (value: string) => Promise<void>;
+  onCancel: () => Promise<void>;
+}) {
+  const [value, setValue] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+
+  async function submit() {
+    if (busy) return;
+    setBusy(true);
+    setError('');
+    try {
+      await onSubmit(value);
+      setValue('');
+    } catch (err) {
+      // The server never echoes the value, so this message is safe to show.
+      setError(err instanceof Error ? err.message : 'The protected request failed.');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <form
+      className="cv-secret glass"
+      onSubmit={(event) => {
+        event.preventDefault();
+        void submit();
+      }}
+    >
+      <label className="cv-secret__label">
+        <span className="cv-secret__prompt">{prompt}</span>
+        <input
+          className="input cv-secret__input"
+          type="password"
+          autoFocus
+          autoComplete="off"
+          spellCheck={false}
+          aria-label="Protected input"
+          value={value}
+          disabled={busy}
+          onChange={(event) => setValue(event.target.value)}
+        />
+      </label>
+      <div className="cv-secret__actions">
+        <button type="submit" className="btn btn--primary btn--sm" disabled={busy}>
+          Send
+        </button>
+        <button
+          type="button"
+          className="btn btn--secondary btn--sm"
+          disabled={busy}
+          onClick={() => void onCancel()}
+        >
+          Cancel
+        </button>
+      </div>
+      <p className="cv-secret__hint">
+        Protected input: it goes straight to the tool that asked, never into the
+        chat, the transcript or the tool records.
+      </p>
+      {error && (
+        <p className="cv-secret__error" role="alert">
+          {error}
+        </p>
+      )}
+    </form>
+  );
+}
+
 type ModelChoice = { name: string; model: string; enabled?: boolean; provider?: string };
 declare global {
   interface Window {
@@ -573,6 +653,9 @@ export default function ChatView() {
   }, [activeId]);
 
   const [pending, setPending] = useState<Pending[]>([]);
+  // A protected prompt from the turn (sudo password, credential). The value
+  // lives only in the input's local state and is POSTed straight back.
+  const [secretPrompt, setSecretPrompt] = useState<{ requestId: string; prompt: string } | null>(null);
   useEffect(() => {
     let closed = false;
     let timer: ReturnType<typeof setTimeout>;
@@ -1021,6 +1104,19 @@ export default function ChatView() {
           reason: [event.risk, event.reason].filter(Boolean).join(' · '),
         });
         break;
+      case 'secret.request':
+        if (event?.request_id) {
+          setSecretPrompt({
+            requestId: String(event.request_id),
+            prompt: String(event?.prompt || 'Protected input requested'),
+          });
+        }
+        break;
+      case 'secret.cancelled':
+        setSecretPrompt((current) =>
+          current && current.requestId === String(event?.request_id ?? '') ? null : current,
+        );
+        break;
       case 'message.finished':
         finishMessage(event);
         break;
@@ -1043,6 +1139,8 @@ export default function ChatView() {
     run.current = null;
     setStreaming(false);
     streamingRef.current = false;
+    // An orphaned protected prompt would otherwise outlive its turn.
+    setSecretPrompt(null);
     textareaRef.current?.focus();
   }, []);
 
@@ -1433,6 +1531,29 @@ export default function ChatView() {
             <span className={`status-dot ${runStatus.kind === 'cancelled' ? 'status-dot--warning' : 'is-running'}`} aria-hidden />
             <span>{runStatus.text}</span>
           </div>
+        )}
+
+        {secretPrompt && (
+          <SecretPrompt
+            key={secretPrompt.requestId}
+            prompt={secretPrompt.prompt}
+            onSubmit={async (value) => {
+              await post('/secret/respond', {
+                request_id: secretPrompt.requestId,
+                secret: value,
+              });
+              setSecretPrompt(null);
+            }}
+            onCancel={async () => {
+              // An empty answer is the documented decline; a gone request is
+              // already closed, so the prompt clears either way.
+              await post('/secret/respond', {
+                request_id: secretPrompt.requestId,
+                secret: '',
+              }).catch(() => undefined);
+              setSecretPrompt(null);
+            }}
+          />
         )}
 
         <div
