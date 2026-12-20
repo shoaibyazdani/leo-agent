@@ -25,7 +25,6 @@ import os
 import shutil
 import signal
 import subprocess
-import sys
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -186,15 +185,28 @@ def _terminate(pid: int | None) -> None:
         pass
 
 
+def _manual_restart_hint(units: list[str]) -> str:
+    """How to restart the service by hand, matching this host's supervisor."""
+    from leo.service_control import resolve_target
+
+    manager = resolve_target().manager
+    if manager == "launchd":
+        return "launchctl kickstart -k " + " ".join(
+            f"gui/{os.getuid()}/{unit}" for unit in units
+        )
+    if manager == "desktop":
+        # The desktop shell owns the backend: there is no shell command that
+        # bounces it, so point at the two ways the operator actually restarts it.
+        return "send /restart in LEO (or use Reload backend in the LEO Agent app)"
+    if manager == "systemd":
+        return "systemctl restart " + " ".join(units)
+    return "restart the process that runs 'leo serve' manually"
+
+
 def _manual_deps_command(root: Path, units: list[str] | None = None) -> str:
     command = f"cd {root} && uv pip install --python {_venv_python(root)} -e ."
     if units:
-        if sys.platform == "darwin":
-            command += " && launchctl kickstart -k " + " ".join(
-                f"gui/{os.getuid()}/{unit}" for unit in units
-            )
-        else:
-            command += " && systemctl restart " + " ".join(units)
+        command += " && " + _manual_restart_hint(units)
     else:
         command += " && /restart"
     return command

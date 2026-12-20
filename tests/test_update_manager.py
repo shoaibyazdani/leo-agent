@@ -312,6 +312,56 @@ def test_apply_dependency_failure_does_not_restart(root, home, tmp_path):
                for step in receipt.data["steps"])
 
 
+def test_manual_deps_hint_follows_the_supervisor(tmp_path, monkeypatch):
+    from leo import service_control
+    from leo.update import manager as update_manager
+
+    def hint(manager_name, units):
+        monkeypatch.setattr(
+            service_control, "resolve_target",
+            lambda _platform=None: service_control.ServiceTarget(manager_name, "unit"),
+        )
+        return update_manager._manual_deps_command(tmp_path / "root", units)
+
+    assert "systemctl restart leo-brain.service" in hint("systemd", ["leo-brain.service"])
+    launchd = hint("launchd", ["com.leo.agent"])
+    assert "launchctl kickstart -k" in launchd and "com.leo.agent" in launchd
+    desktop = hint("desktop", ["LEO desktop backend"])
+    assert "systemctl" not in desktop and "launchctl" not in desktop
+    assert "/restart" in desktop and "Reload backend" in desktop
+    none = hint("none", ["leo-brain.service"])
+    assert "systemctl" not in none
+
+
+def test_apply_dependency_failure_on_windows_desktop_points_at_restart(
+    root, home, tmp_path, monkeypatch
+):
+    from leo import service_control
+
+    monkeypatch.setattr(
+        service_control, "resolve_target",
+        lambda _platform=None: service_control.ServiceTarget("desktop", "LEO desktop backend"),
+    )
+    database = _make_db(tmp_path / "leo.db")
+    manager = UpdateManager(_deps(
+        root, home, _git_map({
+            ("rev-list", "--count", "HEAD..origin/main"): (0, "1"),
+            ("log", "--oneline", "-n", "8", "HEAD..origin/main"): (0, "one"),
+            ("diff", "--name-only", "HEAD..origin/main"): (0, "pyproject.toml"),
+        }),
+        db_path=lambda: database,
+        install_deps=lambda install_root: (False, "resolver exploded"),
+        restart_targets=lambda: (["LEO desktop backend"], "desktop shell"),
+        which=lambda name: None,
+    ))
+
+    report = manager.apply()
+
+    assert report.data["restarted"] is False
+    assert "Reload backend" in report.message
+    assert "systemctl" not in report.message
+
+
 def test_apply_snapshot_failure_refuses_unless_explicitly_skipped(root, home):
     git_calls: list[tuple[str, ...]] = []
     manager = UpdateManager(_deps(
