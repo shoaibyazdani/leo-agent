@@ -36,7 +36,7 @@ const {
 } = require('./lib/backend-paths');
 const { healthResult } = require('./lib/health');
 const { probeHealth, probeReadiness, probeRoute } = require('./lib/probe');
-const { pidFilePath } = require('./lib/pidfile');
+const { pidFilePath, reloadFilePath, takeReloadRequest } = require('./lib/pidfile');
 const { isTreeAlive } = require('./lib/process-tree');
 const { createManagedBackend } = require('./lib/managed-backend');
 const { detectSourceDatabase, migrateDatabase } = require('./lib/home-import');
@@ -312,6 +312,29 @@ function handleUnexpectedExit({ reason }) {
   void showSplash(health);
 }
 
+// A backend-initiated reload: /restart in the desktop app cannot respawn the
+// process it runs in, so the backend drops a marker and the shell -- the
+// actual supervisor -- restarts it. Only the child we are running may ask.
+let reloadPoll = null;
+let reloading = false;
+
+function startReloadWatcher() {
+  if (reloadPoll || quitting) return;
+  const file = reloadFilePath(resolveLeoHome());
+  reloadPoll = setInterval(() => {
+    if (quitting || reloading || !managedBackend) return;
+    const live = managedBackend.getState();
+    const request = takeReloadRequest(file, {
+      isAlive: (pid) => live.pid === pid,
+    });
+    if (!request) return;
+    reloading = true;
+    appendBackendLog('backend', `reload requested by backend pid ${request.pid}`);
+    void reloadShell().catch(() => {}).finally(() => { reloading = false; });
+  }, 1000);
+  reloadPoll.unref?.();
+}
+
 function presentStartupFailure(reason) {
   const health = healthResult('offline', null, reason);
   createWindow();
@@ -364,6 +387,7 @@ async function startManagedBackend() {
   startupState = health;
   await loadShellPage(health);
   if (quitting) return false;
+  startReloadWatcher();
   setStartupState(health);
   return true;
 }

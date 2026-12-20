@@ -9,10 +9,12 @@ tree that might be broken - and it updates the receipt itself, atomically.
 
 Honesty rule: a healthy ``/health`` alone is not proof. The old process is
 healthy too until it dies. The supervisor only accepts health as success when
-it can also see that the serving process changed (pid from ``/health`` or
-systemd ``MainPID``) or that health went away and came back. If it can prove
-neither by the deadline, it rolls back rather than claiming a verification it
-did not perform.
+it can also see that the serving process changed (pid from ``/health``, or the
+supervised pid: systemd ``MainPID``, launchd ``PID``, the desktop backend's
+recorded pid) or that health went away and came back. If it can prove neither
+by the deadline, it rolls back rather than claiming a verification it did not
+perform. Rollback restarts through the same supervisor, so a rolled-back
+macOS or Windows-desktop install is not left running nothing.
 """
 
 from __future__ import annotations
@@ -74,6 +76,7 @@ import argparse
 import json
 import os
 import subprocess
+import sys
 import time
 import urllib.request
 from datetime import datetime, timezone
@@ -150,18 +153,134 @@ def _health(url):
     return data
 
 
+def _desktop_reload_file():
+    home = os.environ.get("LEO_HOME") or os.path.join(os.path.expanduser("~"), ".config", "leo")
+    return os.path.join(home, "desktop-reload.json")
+
+
+def _desktop_pid_file():
+    home = os.environ.get("LEO_HOME") or os.path.join(os.path.expanduser("~"), ".config", "leo")
+    return os.path.join(home, "desktop-backend.json")
+
+
+def _alive(pid):
+    try:
+        pid = int(pid or 0)
+    except (TypeError, ValueError):
+        return False
+    if pid <= 0:
+        return False
+    if sys.platform == "win32":
+        # os.kill(pid, 0) is TerminateProcess on Windows (it kills the
+        # process). Probe with OpenProcess/GetExitCodeProcess instead.
+        import ctypes
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.OpenProcess(0x1000, False, pid)
+        if not handle:
+            return False
+        try:
+            code = ctypes.c_ulong()
+            if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                return False
+            return code.value == 259  # STILL_ACTIVE
+        finally:
+            kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
+def _manager():
+    """The supervisor this host actually has, or none."""
+    override = (os.environ.get("LEO_SERVICE_MANAGER") or "").strip().lower()
+    if override in ("systemd", "launchd"):
+        return override, ""
+    if sys.platform.startswith("linux"):
+        return "systemd", ""
+    if sys.platform == "darwin":
+        return "launchd", ""
+    if sys.platform == "win32" and os.path.exists(_desktop_pid_file()):
+        return "desktop", ""
+    return "none", ""
+
+
 def _main_pid(unit):
+    """The serving pid from the supervisor, or None when it cannot say."""
+    manager, _ = _manager()
+    if manager == "systemd":
+        argv = ["systemctl", "show", "-p", "MainPID", "--value", unit]
+    elif manager == "launchd":
+        argv = ["launchctl", "list", unit]
+    elif manager == "desktop":
+        record = _read(_desktop_pid_file()) or {}
+        try:
+            pid = int(record.get("pid") or 0)
+        except (TypeError, ValueError):
+            return None
+        return pid if _alive(pid) else None
+    else:
+        return None
     try:
         done = subprocess.run(
-            ["systemctl", "show", "-p", "MainPID", "--value", unit],
-            capture_output=True, text=True, timeout=10, check=False,
+            argv, capture_output=True, text=True, timeout=10, check=False,
         )
     except (OSError, subprocess.TimeoutExpired):
+        return None
+    if manager == "launchd":
+        # `launchctl list <label>` prints a plist-style dict: lines look like
+        # `"PID" = 1234;` (quoted key, trailing semicolon).
+        for line in (done.stdout or "").splitlines():
+            key, sep, value = line.partition("=")
+            if not sep:
+                continue
+            if key.strip().strip('"').strip() == "PID":
+                raw = value.strip().rstrip(";").strip().strip('"')
+                try:
+                    return int(raw or 0) or None
+                except ValueError:
+                    return None
         return None
     try:
         return int((done.stdout or "").strip() or 0) or None
     except ValueError:
         return None
+
+
+def _restart_units(units):
+    """Restart the service through this host's supervisor; return (code, note)."""
+    manager, _ = _manager()
+    if manager == "systemd":
+        return _run(["systemctl", "restart"] + list(units), timeout=120)
+    if manager == "launchd":
+        uid = os.getuid() if hasattr(os, "getuid") else 0
+        code, note = 0, ""
+        for unit in units:
+            code, note = _run(["launchctl", "kickstart", "-k", "gui/%s/%s" % (uid, unit)], timeout=120)
+            if code != 0:
+                break
+        return code, note
+    if manager == "desktop":
+        record = _read(_desktop_pid_file()) or {}
+        if not _alive(record.get("pid")):
+            return 1, "the desktop backend recorded in %s is not running" % _desktop_pid_file()
+        path = _desktop_reload_file()
+        tmp = "%s.%s.tmp" % (path, os.getpid())
+        try:
+            payload = {"pid": int(record["pid"]), "requestedAt": _now()}
+            with open(tmp, "w", encoding="utf-8") as handle:
+                json.dump(payload, handle)
+                handle.write("\\n")
+            os.replace(tmp, path)
+        except (OSError, KeyError, TypeError, ValueError) as exc:
+            return 1, "could not write the reload request: %s" % exc
+        return 0, "reload requested from the desktop shell"
+    return 1, "no service manager on this host"
 
 
 def _run(argv, cwd=None, timeout=900):
@@ -267,11 +386,11 @@ def main(argv=None):
 
     restart_note = "no units to restart"
     if args.unit:
-        code, out = _run(["systemctl", "restart"] + list(args.unit), timeout=120)
+        code, out = _restart_units(args.unit)
         if code == 0:
-            restart_note = "service restarted"
+            restart_note = "service restarted" + (" (%s)" % out if out else "")
         else:
-            restart_note = "systemctl restart FAILED: %s" % out[:200]
+            restart_note = "restart FAILED: %s" % out[:200]
             problems.append(restart_note)
 
     # Bounded post-rollback probe: a receipt that says "rolled back" while the

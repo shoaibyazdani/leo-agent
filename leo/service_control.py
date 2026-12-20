@@ -23,6 +23,7 @@ actually happened (the new pid and version when it came back).
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import sys
@@ -59,7 +60,7 @@ class ServiceTarget:
     determined. It is ignored for launchd.
     """
 
-    manager: str  # "systemd" | "launchd" | "none"
+    manager: str  # "systemd" | "launchd" | "desktop" | "none"
     name: str  # unit or LaunchAgent label
     user_scope: bool | None = True
 
@@ -117,6 +118,50 @@ def _launchd_label() -> str:
     return (os.getenv("LEO_LAUNCHD_LABEL") or "").strip() or DEFAULT_LAUNCHD_LABEL
 
 
+# The LEO desktop shell runs the backend as its own child and records it here
+# (see desktop/lib/pidfile.js). It is the only backend supervisor on Windows.
+DESKTOP_PID_FILE_NAME = "desktop-backend.json"
+
+
+def _desktop_pid_name() -> str:
+    return "LEO desktop backend"
+
+
+def _desktop_pid_file() -> "Path | None":
+    """The desktop shell's pid file under LEO_HOME, when it exists.
+
+    LEO_HOME is the same directory the shell was handed, so the backend and
+    the shell agree on one path without any extra configuration. Existence is
+    all this checks; liveness is decided by the caller (``_pid_alive``), which
+    needs the recorded pid.
+    """
+    from pathlib import Path
+
+    home = os.getenv("LEO_HOME") or str(Path.home() / ".config" / "leo")
+    candidate = Path(home) / DESKTOP_PID_FILE_NAME
+    return candidate if candidate.is_file() else None
+
+
+def _read_desktop_record() -> dict[str, Any] | None:
+    """The desktop pid file's record (pid, port, origin), or None if unusable."""
+    path = _desktop_pid_file()
+    if path is None:
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    try:
+        pid = int(data.get("pid") or 0)
+    except (TypeError, ValueError):
+        return None
+    if pid <= 0:
+        return None
+    return {**data, "pid": pid}
+
+
 def _scope_override() -> bool | None:
     """An operator's explicit scope choice, or None to detect it.
 
@@ -151,6 +196,13 @@ def resolve_target(platform: str | None = None) -> ServiceTarget:
         return ServiceTarget("systemd", _systemd_unit(), _scope_override())
     if platform == "darwin":
         return ServiceTarget("launchd", _launchd_label())
+    if platform == "win32":
+        # Windows ships no service supervisor: the desktop shell is the only
+        # thing that manages the backend, and only while it is actually alive
+        # (a crash can leave the pid file behind).
+        record = _read_desktop_record()
+        if record is not None and _pid_alive(record["pid"]):
+            return ServiceTarget("desktop", _desktop_pid_name())
     return ServiceTarget("none", "")
 
 
@@ -381,6 +433,53 @@ def _process_uptime(pid: int) -> float | None:
         return None
 
 
+def _pid_alive(pid: int) -> bool:
+    """True when ``pid`` is alive (a Windows-safe existence probe)."""
+    if pid <= 0:
+        return False
+    if os.name == "nt":  # pragma: no cover - Windows only
+        import ctypes
+
+        kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+        handle = kernel32.OpenProcess(0x1000, False, pid)  # QUERY_LIMITED_INFORMATION
+        if not handle:
+            return False
+        try:
+            code = ctypes.c_ulong()
+            if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                return False
+            return code.value == 259  # STILL_ACTIVE
+        finally:
+            kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def _status_desktop(target: ServiceTarget) -> ServiceSnapshot:
+    """The desktop-managed backend, read from the shell's pid file."""
+    record = _read_desktop_record()
+    if record is None:
+        return ServiceSnapshot(
+            manager="desktop", name=target.name, running=False,
+            detail="no desktop backend pid file",
+        )
+    pid = record["pid"]
+    running = _pid_alive(pid)
+    return ServiceSnapshot(
+        manager="desktop", name=target.name, running=running,
+        pid=pid if running else None,
+        uptime_seconds=_process_uptime(pid) if running else None,
+        version=__version__,
+        detail="running" if running else "pid file present, process gone",
+        extra={"origin": record.get("origin"), "port": record.get("port")},
+    )
+
+
 def status(runner: Runner | None = None, *, platform: str | None = None) -> ServiceSnapshot:
     """Observe the service: running state, pid, uptime and version.
 
@@ -397,6 +496,8 @@ def status(runner: Runner | None = None, *, platform: str | None = None) -> Serv
         snapshot = _status_systemd(run, target)
     elif target.manager == "launchd":
         snapshot = _status_launchd(run, target)
+    elif target.manager == "desktop":
+        snapshot = _status_desktop(target)
     else:
         return ServiceSnapshot(
             manager="none", name="", running=False,
@@ -540,10 +641,63 @@ def _stop_launchd(runner: Runner, target: ServiceTarget, timeout: float) -> tupl
 
 
 def _start_launchd(runner: Runner, target: ServiceTarget) -> tuple[bool, str]:
-    done = _run(_launchctl("kickstart", f"{_gui_domain()}/{target.name}"), runner)
+    # ``-k`` is what makes this a start after a stop: plain kickstart is a
+    # no-op while the job is still running, which would silently skip the start.
+    done = _run(_launchctl("kickstart", "-k", f"{_gui_domain()}/{target.name}"), runner)
     if done.returncode != 0:
         return False, f"launchctl kickstart failed: {_text(done.stderr).strip() or done.returncode}"
     return True, "start requested"
+
+
+# The desktop shell is the supervisor: the backend cannot respawn itself, and
+# the shell has no server to receive a request. So the backend writes a marker
+# next to the shell's pid file and the shell -- which owns the child -- restarts
+# it (see the reload watcher in desktop/main.js).
+DESKTOP_RELOAD_FILE_NAME = "desktop-reload.json"
+
+
+def _desktop_reload_file() -> "Path":
+    from pathlib import Path
+
+    home = os.getenv("LEO_HOME") or str(Path.home() / ".config" / "leo")
+    return Path(home) / DESKTOP_RELOAD_FILE_NAME
+
+
+def _stop_desktop(runner: Runner, target: ServiceTarget, timeout: float) -> tuple[bool, str]:
+    """Ask the desktop shell to restart its backend; it owns the process tree.
+
+    Returns as soon as the request is recorded: the restart itself kills this
+    process, so waiting for it here would only ever see ourselves die.
+    """
+    record = _read_desktop_record()
+    if record is None:
+        return False, "desktop backend pid file is missing or unreadable"
+    if not _pid_alive(record["pid"]):
+        # A crash can leave the pid file behind: nobody would consume the
+        # request and the shell would reject the pid anyway, so say so instead
+        # of claiming a restart that cannot happen.
+        return False, (
+            f"the desktop backend recorded in the pid file (pid {record['pid']}) is not running"
+        )
+    file = _desktop_reload_file()
+    payload = {
+        "pid": record["pid"],
+        "requestedAt": datetime.now(timezone.utc).isoformat(),
+    }
+    try:
+        file.parent.mkdir(parents=True, exist_ok=True)
+        temp = file.with_name(f"{file.name}.{os.getpid()}.tmp")
+        temp.write_text(json.dumps(payload) + "\n", encoding="utf-8")
+        os.replace(temp, file)
+    except OSError as exc:
+        return False, f"could not write the reload request: {type(exc).__name__}"
+    return True, "reload requested from the desktop shell"
+
+
+def _start_desktop(runner: Runner, target: ServiceTarget) -> tuple[bool, str]:
+    # The shell restarts the backend after the stop; there is nothing for this
+    # process to start (it is the one being replaced).
+    return False, "the desktop shell owns the restart; no separate start"
 
 
 def restart(
@@ -576,6 +730,8 @@ def restart(
     before = status(run, platform=platform)
     if target.manager == "systemd":
         stop_ok, stop_detail = _stop_systemd(run, target, stop_timeout)
+    elif target.manager == "desktop":
+        stop_ok, stop_detail = _stop_desktop(run, target, stop_timeout)
     else:
         stop_ok, stop_detail = _stop_launchd(run, target, stop_timeout)
     if not stop_ok:
@@ -593,6 +749,16 @@ def restart(
             "start_detail": start_detail,
             "running": bool(recovered.running) if recovered is not None else None,
             "pid": recovered.pid if recovered is not None else None,
+        }
+    if target.manager == "desktop":
+        # The shell has accepted the reload: it stops this process and starts a
+        # new backend. There is nothing to poll for from inside the process
+        # that is about to die, so report the handoff honestly.
+        return {
+            "manager": target.manager, "name": target.name,
+            "restarted": True, "handoff": True, "stop_detail": stop_detail,
+            "before_pid": before.pid,
+            "error": None,
         }
     started_waiting = clock()
     deadline = started_waiting + max(0.0, stop_timeout)
@@ -652,6 +818,8 @@ def restart(
 def _start(runner: Runner, target: ServiceTarget) -> tuple[bool, str]:
     if target.manager == "systemd":
         return _start_systemd(runner, target)
+    if target.manager == "desktop":
+        return _start_desktop(runner, target)
     return _start_launchd(runner, target)
 
 

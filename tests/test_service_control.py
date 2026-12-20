@@ -7,6 +7,8 @@ bounded stop wait and the honest reporting -- not a live host's state.
 
 from __future__ import annotations
 
+import json
+import os
 import subprocess
 from typing import Any
 
@@ -131,7 +133,66 @@ def test_target_resolves_each_platform(monkeypatch: pytest.MonkeyPatch) -> None:
     assert service_control.resolve_target("darwin") == service_control.ServiceTarget(
         "launchd", "com.leo.agent"
     )
+    # Windows has no supervisor of its own: without the desktop shell's pid
+    # file there is nothing to control.
     assert service_control.resolve_target("win32").manager == "none"
+
+
+def test_windows_uses_the_desktop_shell_when_it_supervises(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Windows: the desktop shell is the supervisor, found by its pid file."""
+    monkeypatch.delenv("LEO_SERVICE_MANAGER", raising=False)
+    monkeypatch.setenv("LEO_HOME", str(tmp_path))
+    (tmp_path / "desktop-backend.json").write_text(
+        '{"pid": %d, "port": 8765, "origin": "http://127.0.0.1:8765"}' % os.getpid(),
+        encoding="utf-8",
+    )
+
+    assert service_control.resolve_target("win32") == service_control.ServiceTarget(
+        "desktop", "LEO desktop backend"
+    )
+    snapshot = service_control.status(platform="win32")
+    assert snapshot.manager == "desktop"
+    assert snapshot.running is True
+    assert snapshot.pid == os.getpid()
+
+
+def test_a_stale_desktop_pid_file_is_not_treated_as_a_supervisor(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A crash leaves the pid file behind; a dead pid must not read as desktop."""
+    monkeypatch.delenv("LEO_SERVICE_MANAGER", raising=False)
+    monkeypatch.setenv("LEO_HOME", str(tmp_path))
+    # A pid that cannot be alive: the kernel's max pid is far below this.
+    (tmp_path / "desktop-backend.json").write_text(
+        '{"pid": 999999999, "port": 8765}', encoding="utf-8"
+    )
+
+    assert service_control.resolve_target("win32").manager == "none"
+    report = service_control.restart(platform="win32")
+    assert report["restarted"] is False
+    # Nothing was written: nobody would consume it.
+    assert not (tmp_path / "desktop-reload.json").exists()
+
+
+def test_desktop_restart_writes_a_reload_request(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The backend cannot respawn itself: it records a request for the shell."""
+    monkeypatch.delenv("LEO_SERVICE_MANAGER", raising=False)
+    monkeypatch.setenv("LEO_HOME", str(tmp_path))
+    (tmp_path / "desktop-backend.json").write_text(
+        '{"pid": %d, "port": 8765}' % os.getpid(), encoding="utf-8"
+    )
+
+    report = service_control.restart(platform="win32")
+
+    assert report["restarted"] is True
+    assert report["handoff"] is True
+    request = json.loads((tmp_path / "desktop-reload.json").read_text(encoding="utf-8"))
+    assert request["pid"] == os.getpid()
+    assert request["requestedAt"]
 
 
 # --------------------------------------------------------------------------- status
@@ -325,6 +386,20 @@ def test_restart_reports_stop_failure() -> None:
     report = service_control.restart(runner, platform="linux", sleeper=_noop_sleep)
     assert report["restarted"] is False
     assert "access denied" in report["error"]
+
+
+def test_launchd_start_kickstarts_with_kill_flag() -> None:
+    """After a stop, the start must be kickstart -k: a plain kickstart is a
+    no-op on a job launchd still considers running, silently skipping the start."""
+    runner = FakeLaunchd()
+
+    ok, _ = service_control._start_launchd(
+        runner, service_control.ServiceTarget("launchd", "com.leo.agent")
+    )
+
+    assert ok
+    kickstarts = [call for call in runner.calls if call[:2] == ["launchctl", "kickstart"]]
+    assert kickstarts == [["launchctl", "kickstart", "-k", f"gui/{os.getuid()}/com.leo.agent"]]
 
 
 def test_launchd_restart_uses_kill_then_kickstart() -> None:

@@ -185,10 +185,28 @@ def _terminate(pid: int | None) -> None:
         pass
 
 
+def _manual_restart_hint(units: list[str]) -> str:
+    """How to restart the service by hand, matching this host's supervisor."""
+    from leo.service_control import resolve_target
+
+    manager = resolve_target().manager
+    if manager == "launchd":
+        return "launchctl kickstart -k " + " ".join(
+            f"gui/{os.getuid()}/{unit}" for unit in units
+        )
+    if manager == "desktop":
+        # The desktop shell owns the backend: there is no shell command that
+        # bounces it, so point at the two ways the operator actually restarts it.
+        return "send /restart in LEO (or use Reload backend in the LEO Agent app)"
+    if manager == "systemd":
+        return "systemctl restart " + " ".join(units)
+    return "restart the process that runs 'leo serve' manually"
+
+
 def _manual_deps_command(root: Path, units: list[str] | None = None) -> str:
     command = f"cd {root} && uv pip install --python {_venv_python(root)} -e ."
     if units:
-        command += " && systemctl restart " + " ".join(units)
+        command += " && " + _manual_restart_hint(units)
     else:
         command += " && /restart"
     return command
@@ -214,6 +232,20 @@ class UpdateManager:
 
     def _which(self, name: str) -> str | None:
         return (self.deps.which or shutil.which)(name)
+
+    def _can_restart(self) -> bool:
+        """True if this host's supervisor (systemd, launchd or the desktop shell)."""
+        from leo.service_control import resolve_target
+        target = resolve_target()
+        if target.manager == "launchd":
+            return self._which("launchctl") is not None
+        if target.manager == "systemd":
+            return self._which("systemctl") is not None
+        if target.manager == "desktop":
+            # resolve_target only names it when the shell's pid file exists;
+            # the backend asks the shell to restart it by writing a marker.
+            return True
+        return False
 
     def _lock(self) -> UpdateLock:
         return UpdateLock(lock_path(self.root, self.home))
@@ -770,9 +802,9 @@ class UpdateManager:
         # -- verify supervisor + restart ------------------------------------
         units, source = self._units()
         delay = self._delay()
-        can_restart = bool(units) and bool(self._which("systemctl"))
+        can_restart = bool(units) and self._can_restart()
         if not can_restart:
-            reason = "no systemd units to restart" if not units else "systemctl is not available"
+            reason = "no service units to restart" if not units else "no service manager available"
             receipt.step("restart", "skipped", reason, now=now)
             receipt.finish("success", now=now, verified=False)
             return UpdateReport(

@@ -8,6 +8,10 @@ const path = require('node:path');
 
 const {
   PID_FILE_NAME,
+  RELOAD_FILE_NAME,
+  reloadFilePath,
+  requestReload,
+  takeReloadRequest,
   pidFilePath,
   serializePidFile,
   parsePidFile,
@@ -153,4 +157,48 @@ test('reclaimStaleChild reports an unkillable orphan', async () => {
   });
   assert.equal(result.action, 'killed');
   assert.equal(result.orphan, true);
+});
+
+test('reload request roundtrip is consumed once', () => {
+  const home = tempHome();
+  const file = reloadFilePath(home);
+  assert.equal(file, path.join(home, RELOAD_FILE_NAME));
+  requestReload(file, { pid: 4321, requestedAt: new Date(0).toISOString() });
+  const taken = takeReloadRequest(file, { isAlive: () => true, now: () => 1000 });
+  assert.deepEqual(taken, { pid: 4321, requestedAt: '1970-01-01T00:00:00.000Z' });
+  // Consumed: a second look must not bounce the backend again.
+  assert.equal(takeReloadRequest(file, { isAlive: () => true, now: () => 1000 }), null);
+});
+
+test('a stale or dead-requester reload request is discarded', () => {
+  const home = tempHome();
+  const file = reloadFilePath(home);
+  requestReload(file, { pid: 4321, requestedAt: new Date(0).toISOString() });
+  assert.equal(takeReloadRequest(file, { isAlive: () => true, now: () => 120_000 }), null);
+
+  requestReload(file, { pid: 4321, requestedAt: new Date(0).toISOString() });
+  assert.equal(takeReloadRequest(file, { isAlive: () => false, now: () => 1000 }), null);
+});
+
+test('a future-dated reload request is discarded too', () => {
+  const home = tempHome();
+  const file = reloadFilePath(home);
+  // Clock skew must not keep a request fresh forever: bound both directions.
+  requestReload(file, { pid: 4321, requestedAt: new Date(10 * 60_000).toISOString() });
+  assert.equal(takeReloadRequest(file, { isAlive: () => true, now: () => 0 }), null);
+});
+
+test('requestReload writes atomically with owner-only permissions', () => {
+  const home = tempHome();
+  const file = reloadFilePath(home);
+  requestReload(file, { pid: 4321 });
+  // No leftover temp file: the write is temp + rename, not in place.
+  assert.deepEqual(
+    fs.readdirSync(home).filter((name) => name !== path.basename(file)),
+    [],
+  );
+  // Windows has no POSIX mode bits, so the permission claim is POSIX-only.
+  if (process.platform !== 'win32') {
+    assert.equal(fs.statSync(file).mode & 0o777, 0o600);
+  }
 });
