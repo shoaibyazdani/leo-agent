@@ -27,6 +27,13 @@ Run `leo onboard` to choose a provider, model, channels and startup service.
 The wizard runs `leo doctor` at the end. Use the arrow keys in a terminal or
 the numbered choices when prompted. Secret input is hidden.
 
+On macOS, `leo onboard` wraps the LaunchAgent (`com.leo.agent`) in
+`~/Applications/LEO Agent.app` (when `clang` and `codesign` are available) so
+macOS privacy prompts identify **LEO Agent** instead of `python3.12`. Existing
+macOS LaunchAgent installs created before this change keep `/bin/sh` until you
+re-run `leo onboard` (and re-approve **LEO Agent** once in System Settings if
+you previously granted `python3.12`).
+
 LEO writes settings to `leo.yaml` and keys to `~/.config/leo/env` (mode `0600` on Unix).
 For OpenRouter, the primary, fallback and vision slots use separate variables
 so you can rotate each key independently. The default names are

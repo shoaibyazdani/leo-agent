@@ -15,7 +15,7 @@ from typing import Any
 
 import pytest
 
-from leo import macos_bundle, onboarding_wizard
+from leo import __version__, macos_bundle, onboarding_wizard
 
 
 def test_info_plist_declares_leo_agent_identity_and_usage_descriptions() -> None:
@@ -25,6 +25,8 @@ def test_info_plist_declares_leo_agent_identity_and_usage_descriptions() -> None
     assert data["CFBundleIdentifier"] == "com.leo.agent"
     assert data["CFBundleExecutable"] == "leo-agent"
     assert data["CFBundlePackageType"] == "APPL"
+    assert data["CFBundleShortVersionString"] == __version__
+    assert data["CFBundleVersion"] == __version__
     assert data["LSUIElement"] is True
     for key in (
         "NSDesktopFolderUsageDescription",
@@ -32,6 +34,7 @@ def test_info_plist_declares_leo_agent_identity_and_usage_descriptions() -> None
         "NSDownloadsFolderUsageDescription",
         "NSNetworkVolumesUsageDescription",
         "NSRemovableVolumesUsageDescription",
+        "NSAppleEventsUsageDescription",
     ):
         assert key in data
         assert "LEO Agent" in data[key]
@@ -79,7 +82,63 @@ def test_ensure_bundle_builds_once_and_reuses_unchanged_bundle(tmp_path: Path) -
     )
     assert second.ok and not second.rebuilt
     assert second.executable_path == first.executable_path
-    assert calls == []
+    assert calls == [
+        ["/usr/bin/codesign", "--verify", "--strict", str(first.bundle_path)]
+    ]
+
+
+def test_ensure_bundle_rebuilds_when_signature_check_fails_and_keeps_unrelated_old_dir(
+    tmp_path: Path,
+) -> None:
+    calls: list[list[str]] = []
+    verify_ok = False
+
+    def fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        calls.append(cmd)
+        if cmd[0] == "/usr/bin/clang":
+            out = Path(cmd[cmd.index("-o") + 1])
+            out.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        if cmd[:2] == ["/usr/bin/codesign", "--verify"]:
+            return subprocess.CompletedProcess(cmd, 0 if verify_ok else 1, "", "bad sig")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    def fake_which(name: str) -> str | None:
+        return {"clang": "/usr/bin/clang", "codesign": "/usr/bin/codesign"}.get(name)
+
+    first = macos_bundle.ensure_macos_launcher_bundle(
+        home=tmp_path, run=fake_run, which=fake_which
+    )
+    assert first.ok and first.rebuilt
+
+    unrelated_old = tmp_path / "Applications" / ".LEO Agent.app.old"
+    unrelated_old.mkdir()
+    sentinel = unrelated_old / "keep.txt"
+    sentinel.write_text("unrelated", encoding="utf-8")
+
+    calls.clear()
+    rebuilt = macos_bundle.ensure_macos_launcher_bundle(
+        home=tmp_path, run=fake_run, which=fake_which
+    )
+    assert rebuilt.ok and rebuilt.rebuilt
+    assert calls[0][:3] == ["/usr/bin/codesign", "--verify", "--strict"]
+    assert any(cmd[0] == "/usr/bin/clang" for cmd in calls)
+    assert sentinel.is_file() and sentinel.read_text(encoding="utf-8") == "unrelated"
+
+
+def test_ensure_bundle_returns_failure_when_parent_cannot_be_created(
+    tmp_path: Path,
+) -> None:
+    # A regular file where ~/Applications would be causes mkdir to raise FileExistsError/OSError.
+    blocker = tmp_path / "Applications"
+    blocker.write_text("not a directory", encoding="utf-8")
+
+    result = macos_bundle.ensure_macos_launcher_bundle(
+        home=tmp_path,
+        which=lambda name: {"clang": "/usr/bin/clang", "codesign": "/usr/bin/codesign"}.get(name),
+    )
+    assert not result.ok
+    assert "failed to create LEO Agent.app" in result.detail
 
 
 def test_ensure_bundle_reports_missing_tools(tmp_path: Path) -> None:

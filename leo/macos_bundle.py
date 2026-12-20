@@ -10,9 +10,15 @@ compiled Mach-O launcher that spawns the target command as a **child** process
 responsible process, so prompts display **"LEO Agent"** and the usage
 descriptions from ``Info.plist``.
 
-The helper is skipped gracefully if ``clang`` or ``codesign`` is unavailable,
-and it keeps a build stamp so re-running onboarding does not re-sign an
-unchanged bundle and reset existing macOS permission grants.
+The helper is skipped gracefully if ``clang`` or ``codesign`` is unavailable
+(or if the bundle parent cannot be created), and it keeps a build stamp plus
+a ``codesign --verify --strict`` check so re-running onboarding reuses an
+intact, unchanged bundle without resetting existing macOS permission grants.
+
+Note: this LaunchAgent bundle (``com.leo.agent``) and the packaged Electron
+app (``com.leo.desktop``) deliberately both display as **"LEO Agent"** in
+macOS Privacy & Security settings with separate grants so users recognize LEO
+in prompts regardless of how it is running.
 """
 
 from __future__ import annotations
@@ -27,11 +33,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
+from . import __version__ as BUNDLE_VERSION
+
 APP_NAME = "LEO Agent"
 BUNDLE_DIR_NAME = f"{APP_NAME}.app"
 BUNDLE_IDENTIFIER = "com.leo.agent"
 EXECUTABLE_NAME = "leo-agent"
-BUNDLE_VERSION = "0.1.2"
 STAMP_FILENAME = ".leo-launcher-stamp"
 
 USAGE_DESCRIPTIONS: dict[str, str] = {
@@ -54,6 +61,10 @@ USAGE_DESCRIPTIONS: dict[str, str] = {
     "NSRemovableVolumesUsageDescription": (
         "LEO Agent needs access to removable volumes when you ask it to work "
         "with files stored there."
+    ),
+    "NSAppleEventsUsageDescription": (
+        "LEO Agent uses Apple Events to show notifications and dialogs when "
+        "you ask it to interact with macOS."
     ),
 }
 
@@ -205,6 +216,8 @@ def ensure_macos_launcher_bundle(
 
     info_plist = build_info_plist()
     stamp = _compute_stamp(info_plist)
+    find_tool = which or shutil.which
+    runner = run or subprocess.run
 
     if (
         executable.is_file()
@@ -213,7 +226,22 @@ def ensure_macos_launcher_bundle(
         and stamp_file.is_file()
     ):
         try:
-            if stamp_file.read_text(encoding="utf-8").strip() == stamp:
+            stamp_ok = stamp_file.read_text(encoding="utf-8").strip() == stamp
+        except OSError:
+            stamp_ok = False
+        if stamp_ok:
+            verify_codesign = find_tool("codesign")
+            if verify_codesign:
+                verify_proc = runner(
+                    [verify_codesign, "--verify", "--strict", str(target)],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                sig_ok = verify_proc.returncode == 0
+            else:
+                sig_ok = True
+            if sig_ok:
                 return BundleResult(
                     ok=True,
                     bundle_path=target,
@@ -221,10 +249,7 @@ def ensure_macos_launcher_bundle(
                     rebuilt=False,
                     detail=f"reused {target}",
                 )
-        except OSError:
-            pass
 
-    find_tool = which or shutil.which
     clang = find_tool("clang")
     if not clang:
         return BundleResult(
@@ -238,11 +263,12 @@ def ensure_macos_launcher_bundle(
             detail="codesign not found; cannot sign LEO Agent.app launcher bundle",
         )
 
-    runner = run or subprocess.run
-    target.parent.mkdir(parents=True, exist_ok=True)
-    staging_root = Path(tempfile.mkdtemp(prefix=".leo-agent-bundle-", dir=str(target.parent)))
-    staged_bundle = staging_root / target.name
+    staging_root: Path | None = None
+    backup_root: Path | None = None
     try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        staging_root = Path(tempfile.mkdtemp(prefix=".leo-agent-bundle-", dir=str(target.parent)))
+        staged_bundle = staging_root / target.name
         staged_contents = staged_bundle / "Contents"
         staged_macos = staged_contents / "MacOS"
         staged_resources = staged_contents / "Resources"
@@ -291,19 +317,17 @@ def ensure_macos_launcher_bundle(
                 detail=f"failed to sign LEO Agent.app ({sign_proc.returncode}): {err}".strip(),
             )
 
-        backup = target.parent / f".{target.name}.old"
-        if backup.exists():
-            shutil.rmtree(backup)
+        backup: Path | None = None
         if target.exists():
+            backup_root = Path(tempfile.mkdtemp(prefix=f".{target.name}.old-", dir=str(target.parent)))
+            backup = backup_root / target.name
             target.rename(backup)
         try:
             staged_bundle.rename(target)
         except OSError:
-            if backup.exists() and not target.exists():
+            if backup is not None and backup.exists() and not target.exists():
                 backup.rename(target)
             raise
-        if backup.exists():
-            shutil.rmtree(backup, ignore_errors=True)
 
         return BundleResult(
             ok=True,
@@ -315,4 +339,7 @@ def ensure_macos_launcher_bundle(
     except OSError as exc:
         return BundleResult(ok=False, detail=f"failed to create LEO Agent.app: {exc}")
     finally:
-        shutil.rmtree(staging_root, ignore_errors=True)
+        if staging_root is not None:
+            shutil.rmtree(staging_root, ignore_errors=True)
+        if backup_root is not None:
+            shutil.rmtree(backup_root, ignore_errors=True)
