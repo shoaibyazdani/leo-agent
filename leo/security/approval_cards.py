@@ -467,9 +467,10 @@ def _gist(prompt: str, limit: int = 90) -> str:
     """One short clause describing what a job does.
 
     A stored prompt is an instruction to the agent, not copy for a human: it can
-    run for thousands of characters and repeat the delivery target. The card
-    shows the opening clause only; the full prompt stays in the schedule spec
-    and on the audit row, so nothing is lost by shortening the quoted text.
+    run for thousands of characters and repeat the delivery target. This is
+    the card's readable preview line; when the prompt is longer than the
+    preview, the card body also carries the full text (see
+    ``_full_task_section``) so consent is never given on a gist alone.
     """
     text = " ".join(str(prompt or "").split())
     if not text:
@@ -538,6 +539,25 @@ class ScheduleBodySpec:
     pinned_model: str | None = None
     delivery: str = "nowhere (saved to the job's history only)"
     failure_delivery: str | None = None
+
+
+def _full_task_section(prompt: str) -> str:
+    """The verbatim task text for a card, or "" when the preview is whole.
+
+    Consent on a ~90-character gist is consent to text the human never saw:
+    the tail of a long prompt is exactly where an extra instruction hides.
+    The full text rides in the literal card body, so the existing lossless
+    pagination (``card_pages``) presents it page by page and the page budget
+    makes an unreviewably long task deny-only instead of truncated. A prompt
+    the preview already shows whole adds no duplicated section.
+    """
+    full = str(prompt or "").strip()
+    if not full:
+        return ""
+    collapsed = " ".join(full.split())
+    if len(collapsed) <= 90 and collapsed.rstrip(".,;:") == _gist(full):
+        return ""
+    return f"Full task:\n{full}"
 
 
 def render_schedule_body(spec: ScheduleBodySpec, *, closing: bool = True) -> str:
@@ -633,15 +653,27 @@ def render_schedule_body(spec: ScheduleBodySpec, *, closing: bool = True) -> str
     if extras:
         lines.extend(f"{item}." for item in extras)
 
+    full_task = _full_task_section(prompt) if not spec.no_agent else ""
+    if full_task:
+        lines.extend(["", full_task, ""])
+
     # The one sentence that answers "what happens if I tap Allow?".
     if closing:
         lines.append("Nothing is created until you allow it.")
-    return "\n".join(line for line in lines if line.strip())
+    return "\n".join(lines).strip("\n")
 
 
-def render_edit_body(name: str, changes: Sequence[str]) -> str:
+def render_edit_body(
+    name: str, changes: Sequence[str], *, full_task: str | None = None
+) -> str:
     rendered = "; ".join(str(item).strip().rstrip(";") for item in changes if str(item).strip())
-    return f'Change "{name}": {rendered}'
+    body = f'Change "{name}": {rendered}'
+    # A prompt edit is consented to on its full new text, not on the bounded
+    # old -> new excerpt in the change line.
+    section = _full_task_section(str(full_task or ""))
+    if section:
+        body = f"{body}\n\n{section}"
+    return body
 
 
 # A display surface may paginate a long literal body, but it may never trim it.

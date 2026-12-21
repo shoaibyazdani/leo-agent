@@ -82,6 +82,9 @@ PATTERNS: list[tuple[str, re.Pattern[str]]] = [
 # is pattern-restricted, never for a provider-key prefix without a family.
 REVIEWED_ALLOWLIST: dict[str, dict[str, str]] = {
     "uv.lock": {"1-": "only=long hex: lockfile integrity hashes, not credentials"},
+    "tests/fixtures/prompt_surface_snapshot.json": {
+        "1-": "only=long hex: sha256 digests of the assembled prompt/tool schemas, not credentials"
+    },
     "tests/test_harden_config.py": {
         "280-281": "synthetic invalid-token parameter",
         "285": "only=anthropic key: synthetic fixture at its current line",

@@ -1120,7 +1120,8 @@ class LeoApp:
         self.progress = ProgressReporter(self.gateway, self.settings)
         services.update(progress=self.progress)
         # "\U0001f4da Reading skill X" on the asking chat, so a loaded skill is never
-        # loaded invisibly. Off unless skills.read_notice.enabled is set.
+        # loaded invisibly. On by default; skills.read_notice.enabled=false
+        # is the opt-out for headless deployments.
         from ..skills.read_notice import SkillReadNotice
 
         self.skill_read_notice = SkillReadNotice(self.gateway, self.settings, self.events)

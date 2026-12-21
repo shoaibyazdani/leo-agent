@@ -903,8 +903,16 @@ class ScheduleService:
                 entry_key = str(entry.get("request_key") or entry.get("call_id"))
                 if any(item[1].request_key == entry_key for item in reserved):
                     continue
+                # Batched jobs carry the same recorded consent as a single
+                # create - tier, capability fingerprint and script content
+                # digest included - so the save-time re-check and later edit
+                # comparisons have the same record to compare against.
                 proposal = build_create_proposal(
-                    spec=with_commit_meta(result.spec, result, actor=actor),
+                    spec=self._with_consent(
+                        with_commit_meta(result.spec, result, actor=actor),
+                        tier=self._job_tier(result, turn),
+                        fingerprint=self._capability_fingerprint(result),
+                    ),
                     principal=principal,
                     origin=self._origin(turn, actor),
                     origin_target=self._origin_target(turn),
@@ -1760,6 +1768,7 @@ class ScheduleService:
     async def _commit_create(
         self, proposal: ScheduleProposal, *, actor: str
     ) -> str:
+        self._verify_script_content(proposal)
         spec = proposal.spec
         schedule_id = proposal.schedule_id or new_schedule_id("sch")
         if await self.store.name_is_active(spec.name):
@@ -1826,6 +1835,7 @@ class ScheduleService:
         return schedule_id
 
     async def _commit_update(self, proposal: ScheduleProposal) -> str:
+        self._verify_script_content(proposal)
         schedule_id = str(proposal.schedule_id or "")
         current = await self.store.get(schedule_id)
         if current is None:
@@ -2078,7 +2088,16 @@ class ScheduleService:
         )
         card = await self.permissions.create_schedule_card(
             kind=KIND_SCHEDULE_EDIT,
-            body=render_edit_body(display_name(spec.name), changes),
+            body=render_edit_body(
+                display_name(spec.name),
+                changes,
+                full_task=(
+                    spec.prompt
+                    if result is not None
+                    and any(str(item).startswith("prompt:") for item in changes)
+                    else None
+                ),
+            ),
             title=f"\u270f\ufe0f Change \u2014 {display_name(spec.name)}",
             proposal_digest=proposal.digest,
             proposal_id=proposal.id,
@@ -2543,7 +2562,55 @@ class ScheduleService:
             result.spec,
             mcp_tools=self._roster(self.mcp_tools),
             mcp_servers=self._roster(self.mcp_servers),
+            scripts_root=self.scripts_root,
         )
+
+    def _verify_script_content(self, proposal: ScheduleProposal) -> None:
+        """Refuse a save whose script content is not what was consented to.
+
+        The proposal's consent fingerprint captured each script's content
+        digest when the card was drawn. Recomputing it here - on every save
+        path, since both commit methods call this - closes the window where
+        the file changes between the card and the save: the stored job would
+        otherwise run a program nobody approved. A missing capture (a
+        proposal that predates digests) or an unreadable/oversize file also
+        refuses: unknown code is never consented code. Removal is exempt -
+        deleting a job runs nothing.
+        """
+        spec = proposal.spec
+        current = capability_fingerprint(
+            spec,
+            mcp_tools=self._roster(self.mcp_tools),
+            mcp_servers=self._roster(self.mcp_servers),
+            scripts_root=self.scripts_root,
+        )
+        consent = spec.config.get(_CONSENT_KEY) if isinstance(spec.config, Mapping) else None
+        recorded = consent.get("fingerprint") if isinstance(consent, Mapping) else None
+        for dimension in ("script", "monitor"):
+            value = str(current.get(dimension) or "none")
+            if value == "none" or value.startswith("url:"):
+                continue
+            field = "script" if dimension == "script" else "monitor"
+            if "@sha256:" not in value:
+                raise _fail(
+                    "script_unreadable",
+                    "The script file cannot be read for verification, so "
+                    "nothing was saved. Re-propose the job once the file is "
+                    "in place.",
+                    field=field,
+                )
+            captured = (
+                str(recorded.get(dimension) or "")
+                if isinstance(recorded, Mapping) else ""
+            )
+            if captured != value:
+                raise _fail(
+                    "script_changed",
+                    "The script changed after the approval card was drawn, "
+                    "so nothing was saved. Re-propose the job to approve "
+                    "the current file.",
+                    field=field,
+                )
 
     def _legacy_fingerprint(self, spec: ScheduleSpec) -> dict[str, str]:
         """Best-effort base for a row that predates persisted consent.
@@ -2556,6 +2623,7 @@ class ScheduleService:
             spec,
             mcp_tools=self._roster(self.mcp_tools),
             mcp_servers=self._roster(self.mcp_servers),
+            scripts_root=self.scripts_root,
         )
         fingerprint["delivery"] = "local"
         fingerprint["failure_delivery"] = "local"

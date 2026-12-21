@@ -765,11 +765,13 @@ class SkillReadNoticeConfig(BaseModel):
     A skill read is otherwise invisible: the procedure lands in the prompt and
     the operator never learns which one was used. The notice goes to the chat
     that asked for the work, and a repeated read of the same skill is held back
-    for ``min_interval_seconds`` so a retry loop cannot flood the chat. Off by
-    default \u2014 a headless deployment has no chat to write into.
+    for ``min_interval_seconds`` so a retry loop cannot flood the chat. On by
+    default, like Hermes: a notice with nowhere to go (headless, no asking
+    chat, no notify channel) already sends nothing, so the switch only needs
+    to exist as an opt-out, not as the reason the feature is invisible.
     """
 
-    enabled: bool = False
+    enabled: bool = True
     prefix: str = "\U0001f4da Reading skill"
     # Silently (no notification sound) keeps a working turn readable.
     silent: bool = True

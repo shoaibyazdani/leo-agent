@@ -40,8 +40,9 @@ class FakeGateway:
 
 @pytest.fixture
 def env():
+    # No enabling here: the notice is on by default, and the fixture proves
+    # the shipped default is what announces.
     settings = Settings()
-    settings.skills.read_notice.enabled = True
     adapter = FakeAdapter()
     gateway = FakeGateway({"telegram": adapter})
     notice = SkillReadNotice(gateway, settings)
@@ -124,3 +125,9 @@ async def test_disabled_by_config(env) -> None:
     finally:
         reset_turn_context(token)
     assert env.adapter.sent == []
+
+
+def test_the_notice_is_on_by_default() -> None:
+    """Hermes always shows the skill read; LEO shipped it off, so the
+    operator never saw it. The switch stays as a headless opt-out only."""
+    assert Settings().skills.read_notice.enabled is True
