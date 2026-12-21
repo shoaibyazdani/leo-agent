@@ -15,8 +15,10 @@ authority, and a tier can only explain it.
 
 from __future__ import annotations
 
+import hashlib
 import re
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Iterable, Mapping
 
 from ..contracts import TurnContext, is_internal_principal
@@ -323,12 +325,92 @@ def _delivery_key(targets: Iterable[DeliveryTarget]) -> str:
     return "local" if not identities else "external:" + "|".join(identities)
 
 
+# A script's content is part of what was consented to, not just its path:
+# Hermes's final #158289 round captured script/monitor code by content at
+# card draw and re-checked it at save, because a file swapped between the
+# card and the save is a different program than the one the human saw.
+# The digest is streamed (bounded memory); a file past the cap is recorded
+# as oversize and refused at save rather than partially hashed, so a change
+# beyond the hashed prefix can never slip through.
+_SCRIPT_DIGEST_MAX_BYTES = 64 * 1024 * 1024
+_SCRIPT_DIGEST_CHUNK = 65_536
+
+
+def script_content_digest(
+    script: str, *, scripts_root: str | Path | None = None
+) -> str:
+    """``sha256:<hex>`` of a script file's content, or a refusal marker.
+
+    Resolution mirrors the compiler/runner: a relative name resolves under
+    the operator's scripts root. Anything that cannot be read exactly as
+    the runner would read it - missing, a symlink (the runner refuses
+    those), a directory, oversize, no root for a relative name - returns
+    ``unreadable``/``oversize:<size>`` instead of a digest, so the save-time
+    check fails closed instead of consenting to unknown code.
+    """
+    raw = str(script or "").strip()
+    if not raw:
+        return "unreadable"
+    candidate = Path(raw).expanduser()
+    if not candidate.is_absolute():
+        if scripts_root is None:
+            return "unreadable"
+        candidate = Path(scripts_root).expanduser() / candidate
+    try:
+        if candidate.is_symlink() or not candidate.is_file():
+            return "unreadable"
+        size = candidate.stat().st_size
+        if size > _SCRIPT_DIGEST_MAX_BYTES:
+            return f"oversize:{size}"
+        digest = hashlib.sha256()
+        read = 0
+        with candidate.open("rb") as handle:
+            while True:
+                chunk = handle.read(_SCRIPT_DIGEST_CHUNK)
+                if not chunk:
+                    break
+                read += len(chunk)
+                if read > _SCRIPT_DIGEST_MAX_BYTES:
+                    return f"oversize:{read}"
+                digest.update(chunk)
+    except OSError:
+        return "unreadable"
+    return f"sha256:{digest.hexdigest()}"
+
+
+_SCRIPT_DIGEST_RE = re.compile(r"sha256:[0-9a-f]{64}")
+
+
+def script_source_marker(value: str) -> str:
+    """The trailing content marker of a script fingerprint value.
+
+    Parsed structurally from the end, never by substring: a script may
+    legitimately be named ``evil@sha256:x.sh``, and a substring test for
+    ``@sha256:`` would read that filename as a verified digest and wave an
+    oversize/unreadable refusal marker through the save-time check.
+    """
+    return str(value or "").rsplit("@", 1)[-1]
+
+
+def is_script_content_digest(marker: str) -> bool:
+    """True only for a real ``sha256:<64 hex>`` content digest marker."""
+    return _SCRIPT_DIGEST_RE.fullmatch(str(marker or "")) is not None
+
+
+def _script_source_value(
+    script: str, *, scripts_root: str | Path | None = None
+) -> str:
+    """Fingerprint value for one script source: path plus content digest."""
+    return f"script:{script}@{script_content_digest(script, scripts_root=scripts_root)}"
+
+
 def capability_fingerprint(
     spec: ScheduleSpec,
     *,
     mcp_tools: Iterable[str] = (),
     mcp_servers: Iterable[str] = (),
     read_only_toolsets: Iterable[str] = READ_ONLY_TOOLSETS,
+    scripts_root: str | Path | None = None,
 ) -> dict[str, str]:
     """One comparable value per capability dimension of a job.
 
@@ -355,9 +437,9 @@ def capability_fingerprint(
         monitor_kind = f"url:{monitor}"
     else:
         # A monitor script is a subprocess with LEO's OS privileges - a
-        # different capability class than an HTTP fetch, and its path is part
-        # of what was consented to.
-        monitor_kind = f"script:{monitor}"
+        # different capability class than an HTTP fetch, and its path and
+        # content are part of what was consented to.
+        monitor_kind = _script_source_value(monitor, scripts_root=scripts_root)
     tools_reason = _tools_tier(
         spec,
         mcp_tools=mcp_tool_names,
@@ -374,7 +456,10 @@ def capability_fingerprint(
         tools = "write"
     script = str(execution.script or "").strip()
     return {
-        "script": f"script:{script}" if script else "none",
+        "script": (
+            _script_source_value(script, scripts_root=scripts_root)
+            if script else "none"
+        ),
         "no_agent": "yes" if execution.no_agent else "no",
         "monitor": monitor_kind,
         "delivery": _delivery_key(spec.delivery),
@@ -449,7 +534,10 @@ __all__ = [
     "T3",
     "capability_fingerprint",
     "fingerprint_raises",
+    "is_script_content_digest",
     "job_tier",
     "origin_identity",
+    "script_content_digest",
+    "script_source_marker",
     "user_asked_for_job",
 ]

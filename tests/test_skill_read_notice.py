@@ -40,8 +40,9 @@ class FakeGateway:
 
 @pytest.fixture
 def env():
+    # No enabling here: the notice is on by default, and the fixture proves
+    # the shipped default is what announces.
     settings = Settings()
-    settings.skills.read_notice.enabled = True
     adapter = FakeAdapter()
     gateway = FakeGateway({"telegram": adapter})
     notice = SkillReadNotice(gateway, settings)
@@ -124,3 +125,89 @@ async def test_disabled_by_config(env) -> None:
     finally:
         reset_turn_context(token)
     assert env.adapter.sent == []
+
+
+def test_the_notice_is_on_by_default() -> None:
+    """Hermes always shows the skill read; LEO shipped it off, so the
+    operator never saw it. The switch stays as a headless opt-out only."""
+    assert Settings().skills.read_notice.enabled is True
+
+
+async def test_a_recommended_skill_load_announces_on_the_asking_chat(env) -> None:
+    """Regression: the pre-turn recommendation called ``skill_read`` with
+    ``services={"skills": ...}`` only, omitting ``skill_read_notice``, so the
+    common load path never announced even with the notice enabled (the VPS
+    had it enabled in leo.yaml and still saw nothing). The explicit model
+    ``skill_read`` path was fine: the executor passes the full services."""
+    from leo.core.app import LeoApp
+    from leo.events import EventBus
+
+    class _Skills:
+        def index_entries(self):
+            return [{
+                "name": "cron-pipeline-operator",
+                "description": "operate and switch cron pipelines",
+                "category": "ops",
+            }]
+
+        async def get(self, name):
+            return {
+                "name": name,
+                "documentation": "STEP 1: inspect systemd.",
+                "has_handler": False,
+            }
+
+        async def files(self, name):
+            return []
+
+        async def bump_usage(self, name, kind):
+            return None
+
+    app = LeoApp.__new__(LeoApp)
+    app.skills = _Skills()
+    app.skill_read_notice = env.notice
+    app.settings = env.settings
+    app.events = EventBus()
+    app.progress = SimpleNamespace(note=lambda *args, **kwargs: None)
+
+    turn = TurnContext(principal="chat", channel="telegram", target="525083981")
+    token = set_turn_context(turn)
+    try:
+        block = await app._recommended_skill_block(
+            "switch all crons which are using the free model"
+        )
+    finally:
+        reset_turn_context(token)
+    assert "RECOMMENDED SKILL: cron-pipeline-operator" in block
+    assert env.adapter.sent == [
+        ("525083981", "📚 Reading skill Cron Pipeline Operator", True)
+    ]
+
+
+async def test_an_explicit_skill_read_announces(env) -> None:
+    """The model-called path: the executor passes the full services mapping,
+    notice included, and the handler announces from it."""
+    from leo.tools.skill_tools import skill_read
+
+    class _Skills:
+        async def get(self, name):
+            return {"name": name, "documentation": "Do it.", "has_handler": False}
+
+        async def files(self, name):
+            return []
+
+        async def bump_usage(self, name, kind):
+            return None
+
+    turn = TurnContext(principal="chat", channel="telegram", target="525083981")
+    token = set_turn_context(turn)
+    try:
+        result = await skill_read(
+            {"name": "graphify"},
+            {"services": {"skills": _Skills(), "skill_read_notice": env.notice},
+             "actor": "assistant"},
+        )
+    finally:
+        reset_turn_context(token)
+    assert result["found"] is True
+    assert env.adapter.sent == [("525083981", "📚 Reading skill Graphify", True)]
