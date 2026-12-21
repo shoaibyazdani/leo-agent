@@ -378,6 +378,25 @@ def script_content_digest(
     return f"sha256:{digest.hexdigest()}"
 
 
+_SCRIPT_DIGEST_RE = re.compile(r"sha256:[0-9a-f]{64}")
+
+
+def script_source_marker(value: str) -> str:
+    """The trailing content marker of a script fingerprint value.
+
+    Parsed structurally from the end, never by substring: a script may
+    legitimately be named ``evil@sha256:x.sh``, and a substring test for
+    ``@sha256:`` would read that filename as a verified digest and wave an
+    oversize/unreadable refusal marker through the save-time check.
+    """
+    return str(value or "").rsplit("@", 1)[-1]
+
+
+def is_script_content_digest(marker: str) -> bool:
+    """True only for a real ``sha256:<64 hex>`` content digest marker."""
+    return _SCRIPT_DIGEST_RE.fullmatch(str(marker or "")) is not None
+
+
 def _script_source_value(
     script: str, *, scripts_root: str | Path | None = None
 ) -> str:
@@ -515,8 +534,10 @@ __all__ = [
     "T3",
     "capability_fingerprint",
     "fingerprint_raises",
+    "is_script_content_digest",
     "job_tier",
     "origin_identity",
     "script_content_digest",
+    "script_source_marker",
     "user_asked_for_job",
 ]

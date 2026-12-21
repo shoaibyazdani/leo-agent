@@ -261,3 +261,56 @@ def test_full_task_text_paginates_within_the_card_budget() -> None:
     card = {"body": body}
     pages = card_pages(card, "telegram")
     assert "".join(pages) == body
+
+
+def test_digest_marker_is_parsed_structurally_not_by_substring() -> None:
+    """A filename containing "@sha256:" must not read as a verified digest."""
+    from leo.schedules.tiers import is_script_content_digest, script_source_marker
+
+    oversize = "script:evil@sha256:x.sh@oversize:68157440"
+    assert script_source_marker(oversize) == "oversize:68157440"
+    assert is_script_content_digest(script_source_marker(oversize)) is False
+    unreadable = "script:evil@sha256:x.sh@unreadable"
+    assert is_script_content_digest(script_source_marker(unreadable)) is False
+    real = "script:evil@sha256:x.sh@sha256:" + "a" * 64
+    assert is_script_content_digest(script_source_marker(real)) is True
+    # A truncated or non-hex digest is not a digest either.
+    assert is_script_content_digest("sha256:abc") is False
+    assert is_script_content_digest("sha256:" + "g" * 64) is False
+
+
+async def test_oversize_script_with_digest_like_name_is_refused(env) -> None:
+    """Reviewer blocker: evil@sha256:x.sh at 65MiB passed the old substring
+    check ("@sha256:" in value) and saved unverified."""
+    script = env.root / "evil@sha256:x.sh"
+    with script.open("wb") as handle:
+        handle.truncate(65 * 1024 * 1024)
+    out = await env.service.create(
+        {"name": "big", "schedule": "1h", "prompt": "Run it.",
+         "script": "evil@sha256:x.sh"},
+        actor="chat:web", turn=_chat(),
+    )
+    assert out["status"] == "approval_required"
+    with pytest.raises(ScheduleServiceError) as caught:
+        await _resolve(env, out)
+    assert caught.value.code == "script_unreadable"
+    assert "too large" in caught.value.message
+    assert await db.fetchone("SELECT id FROM schedules WHERE name='big'") is None
+
+
+async def test_symlink_monitor_with_digest_like_name_is_refused(env) -> None:
+    """Same bypass on the monitor dimension, via an unreadable marker."""
+    real = env.root / "real.sh"
+    real.write_text("echo hi\n", encoding="utf-8")
+    (env.root / "evil@sha256:x.sh").symlink_to(real)
+    out = await env.service.create(
+        {"name": "watched", "schedule": "1h", "prompt": "Check.",
+         "monitor": "evil@sha256:x.sh"},
+        actor="chat:web", turn=_chat(),
+    )
+    assert out["status"] == "approval_required"
+    with pytest.raises(ScheduleServiceError) as caught:
+        await _resolve(env, out)
+    assert caught.value.code == "script_unreadable"
+    assert caught.value.field == "monitor"
+    assert await db.fetchone("SELECT id FROM schedules WHERE name='watched'") is None

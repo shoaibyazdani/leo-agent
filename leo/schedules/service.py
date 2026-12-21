@@ -89,8 +89,10 @@ from .tiers import (
     JobTier,
     capability_fingerprint,
     fingerprint_raises,
+    is_script_content_digest,
     job_tier,
     origin_identity,
+    script_source_marker,
 )
 
 _OPERATOR_PREFIX = "operator"
@@ -2591,7 +2593,15 @@ class ScheduleService:
             if value == "none" or value.startswith("url:"):
                 continue
             field = "script" if dimension == "script" else "monitor"
-            if "@sha256:" not in value:
+            marker = script_source_marker(value)
+            if not is_script_content_digest(marker):
+                if marker.startswith("oversize:"):
+                    raise _fail(
+                        "script_unreadable",
+                        "The script file is too large to verify by content, "
+                        "so nothing was saved. Use a smaller script file.",
+                        field=field,
+                    )
                 raise _fail(
                     "script_unreadable",
                     "The script file cannot be read for verification, so "

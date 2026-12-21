@@ -14,7 +14,10 @@ reviewed step (``scripts/prompt_surface_snapshot.py --write``).
 
 Scope is the stable surface: identity files, standing instructions, skill
 recommendations and recalled memory are per-operator/per-turn content, not
-code, so the assembly here runs with none of them. What remains is exactly
+code, so the assembly here runs with none of them. The always-loaded skills
+index block is included, seeded with the shipped native skills only (the
+registry constructor seeds those in memory; ``LEO_HOME`` points at an empty
+directory so no operator/workspace skill leaks in). What remains is exactly
 what a code change can grow.
 """
 
@@ -75,8 +78,15 @@ def _surface_prompt(*, proactive_mode: str, create_grant: bool, source: str) -> 
     from ..contracts import TurnContext, turn_context
     from .app import LeoApp
 
+    from ..events import EventBus
+    from ..skills.registry import SkillRegistry
+
     app = LeoApp.__new__(LeoApp)
-    app.skills = None
+    # The always-loaded skills index is part of every turn's stable cost;
+    # seed it with the shipped native skills so its growth is snapshotted.
+    app.skills = SkillRegistry(
+        events=EventBus(), permissions=None, actor="prompt-surface"
+    )
     app.settings = SimpleNamespace(
         automation=SimpleNamespace(proactive_mode=proactive_mode)
     )
