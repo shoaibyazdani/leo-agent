@@ -1336,9 +1336,13 @@ async def test_rpc_results_redacted_and_legacy_fallback_pinned(
         return SimpleNamespace(message=f"output {secret_url}")
 
     monkeypatch.setattr(offline_app.commands, "dispatch", fake_dispatch)
-    conn = dashboard_compat._Connection(
-        SimpleNamespace(), _principal("device-a")
-    )
+    # slash.exec revalidates under the revocation guard, so it needs a
+    # real principal, not the fake snapshot used for pure shaping above.
+    client = TestClient(api_module.api)
+    _login(client)
+    principal = dashboard_compat._consume_ws_ticket(_ticket(client))
+    assert principal is not None
+    conn = dashboard_compat._Connection(SimpleNamespace(), principal)
     slash = await dashboard_compat._slash_exec(
         conn, {"session_id": "conv_titled", "command": "status"}
     )
@@ -1392,3 +1396,217 @@ async def test_mid_turn_watchdog_notices_disable_during_silence(
     )
     assert conn.closed is True
     assert closed_codes == [4401]
+
+
+@pytest.mark.asyncio
+async def test_login_queue_full_overflow_does_not_deadlock_event_loop():
+    """Overflow body awaits while a holder releases: no lock held across.
+
+    Regression: the overflow branch used to ``yield False`` inside the
+    inflight threading lock, so the refused body (which awaits the
+    audit DB write) held the lock while a finishing login blocked the
+    event-loop thread acquiring it in its finally — freezing the API.
+    """
+    gate = dashboard_compat._LoginRateLimiter()
+    release = asyncio.Event()
+
+    async def hold() -> None:
+        async with gate.evaluation_slot() as slot:
+            assert slot is True
+            await release.wait()
+
+    capacity = (
+        dashboard_compat.LOGIN_MAX_CONCURRENT_EVALUATIONS
+        + dashboard_compat.LOGIN_MAX_QUEUED_EVALUATIONS
+    )
+    holders = [asyncio.create_task(hold()) for _ in range(capacity)]
+    await asyncio.sleep(0.1)
+    assert gate._inflight == capacity
+
+    async def overflow() -> None:
+        async with gate.evaluation_slot() as slot:
+            assert slot is False
+            # The refused-login body awaits (audit write); meanwhile
+            # the holders finish and take the inflight lock to release.
+            release.set()
+            await asyncio.sleep(0.05)
+
+    await asyncio.wait_for(overflow(), timeout=5)
+    await asyncio.wait_for(asyncio.gather(*holders), timeout=5)
+    assert gate._inflight == 0
+
+
+@pytest.mark.asyncio
+async def test_revocation_state_unreadable_fails_closed_for_token(
+    offline_app, compat_env, monkeypatch
+):
+    """Corrupt/DB-error revocation state must not resurrect a cut token.
+
+    Cookie sign-in (device-row backed) keeps working, and revoke-all
+    rewrites the corrupt row as the recovery path.
+    """
+    monkeypatch.setenv("LEO_DASHBOARD_COMPAT_SESSION_TOKEN", "token-one")
+    phone = {"X-Hermes-Session-Token": "token-one", "User-Agent": "phone-a"}
+    client = TestClient(api_module.api)
+    _login(client)
+    token_only = TestClient(api_module.api)
+    assert token_only.get("/api/auth/me", headers=phone).status_code == 200
+    cfg = dashboard_compat.resolve_config()
+    token_principal = await dashboard_compat._token_principal(
+        cfg, user_agent="phone-a", client_host="testclient"
+    )
+    assert token_principal is not None
+    assert await dashboard_compat._principal_still_valid(token_principal)
+
+    # Corrupt the persisted revocation row.
+    await db.execute(
+        "INSERT INTO kv(key,value,updated_at) VALUES(?,?,?) "
+        "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        (dashboard_compat._REVOCATION_KV_KEY, "not-json{", utcnow()),
+    )
+    assert (await dashboard_compat._revocation_state())["unavailable"] is True
+    assert token_only.get("/api/auth/me", headers=phone).status_code == 401
+    assert await dashboard_compat._token_principal(
+        cfg, user_agent="phone-a", client_host="testclient"
+    ) is None
+    assert not await dashboard_compat._principal_still_valid(token_principal)
+    # Cookie authority rests on its device row, so the owner is not
+    # stranded and can still reach revoke-all.
+    assert client.get("/api/auth/me").status_code == 200
+
+    # Revoke-all heals the row, records the token cut, and a fresh
+    # password sign-in works while the cut token stays cut.
+    assert client.post("/api/auth/sessions/revoke-all").status_code == 200
+    assert (await dashboard_compat._revocation_state())["unavailable"] is False
+    assert token_only.get("/api/auth/me", headers=phone).status_code == 401
+    _login(client)
+    assert client.get("/api/auth/me").status_code == 200
+
+    # A DB error reading the row fails closed the same way.
+    async def broken_fetchone(sql, params=()):
+        raise RuntimeError("db down")
+
+    monkeypatch.setattr(dashboard_compat.db, "fetchone", broken_fetchone)
+    assert (await dashboard_compat._revocation_state())["unavailable"] is True
+    assert await dashboard_compat._token_principal(
+        cfg, user_agent="phone-a", client_host="testclient"
+    ) is None
+    assert not await dashboard_compat._principal_still_valid(token_principal)
+
+
+@pytest.mark.asyncio
+async def test_slash_and_session_mutations_revalidate_in_flight(
+    offline_app, compat_env, monkeypatch
+):
+    """slash.exec / session create+title / REST patch+delete guard-check.
+
+    Revocation lands after authentication but before the irreversible
+    step: none of the mutations may complete under dead authority.
+    """
+    client = TestClient(api_module.api)
+    _login(client)
+    principal = dashboard_compat._consume_ws_ticket(_ticket(client))
+    assert principal is not None
+
+    class _FakeWs:
+        async def send_text(self, text: str) -> None:
+            pass
+
+        async def close(self, code: int = 1000) -> None:
+            pass
+
+    conn = dashboard_compat._Connection(_FakeWs(), principal)
+    conv_id = "conv_mutation_guard"
+    await db.execute(
+        "INSERT INTO conversations(id,channel,subject,created_at,updated_at,"
+        "metadata) VALUES(?,?,?,?,?,?)",
+        (
+            conv_id, "dashboard", None, utcnow(), utcnow(),
+            json.dumps({"dashboard_title": "before"}),
+        ),
+    )
+    dispatched: list[str] = []
+
+    async def fake_dispatch(command, **kwargs):
+        dispatched.append(command)
+        return SimpleNamespace(message="ran")
+
+    monkeypatch.setattr(offline_app.commands, "dispatch", fake_dispatch)
+
+    # A slash dispatch already running when revocation lands is
+    # cancelled by the watchdog instead of completing.
+    monkeypatch.setattr(dashboard_compat, "TURN_AUTH_WATCHDOG_SECONDS", 0.05)
+    started = asyncio.Event()
+    cancelled: list[bool] = []
+
+    async def slow_dispatch(command, **kwargs):
+        started.set()
+        try:
+            await asyncio.sleep(30)
+        except asyncio.CancelledError:
+            cancelled.append(True)
+            raise
+        return SimpleNamespace(message="ran")
+
+    monkeypatch.setattr(offline_app.commands, "dispatch", slow_dispatch)
+    slash_task = asyncio.create_task(dashboard_compat._slash_exec(
+        conn, {"session_id": conv_id, "command": "status"}
+    ))
+    await asyncio.wait_for(started.wait(), timeout=5)
+
+    # Revoke-all from another device: principal snapshot is now stale
+    # (epoch moved, device row revoked), conn not in the live registry.
+    other = TestClient(api_module.api)
+    _login(other)
+    assert other.post("/api/auth/sessions/revoke-all").status_code == 200
+    assert conn.closed is False
+    with pytest.raises(dashboard_compat._RpcError, match="command stopped"):
+        await asyncio.wait_for(slash_task, timeout=5)
+    assert cancelled == [True]
+    monkeypatch.setattr(offline_app.commands, "dispatch", fake_dispatch)
+
+    with pytest.raises(dashboard_compat._RpcError, match="command not run"):
+        await dashboard_compat._slash_exec(
+            conn, {"session_id": conv_id, "command": "status"}
+        )
+    assert dispatched == []
+
+    with pytest.raises(dashboard_compat._RpcError, match="revoked"):
+        await dashboard_compat._create_session(conn, {"title": "nope"})
+    rows = await db.fetchall(
+        "SELECT id FROM conversations WHERE metadata LIKE '%nope%'"
+    )
+    assert rows == []
+
+    with pytest.raises(dashboard_compat._RpcError, match="revoked"):
+        await dashboard_compat._dispatch_rpc(
+            conn, "session.title",
+            {"session_id": conv_id, "title": "after"},
+        )
+
+    # REST patch/delete: simulate auth having passed just before the
+    # revocation landed, so only the guard revalidation can stop them.
+    async def stale_authenticate(request, cfg):
+        return principal
+
+    monkeypatch.setattr(dashboard_compat, "_authenticate", stale_authenticate)
+
+    class _FakeRequest:
+        headers: dict = {}
+        cookies: dict = {}
+
+        async def json(self):
+            return {"title": "after"}
+
+    from fastapi import HTTPException
+
+    with pytest.raises(HTTPException) as patch_exc:
+        await dashboard_compat.patch_session(conv_id, _FakeRequest())
+    assert patch_exc.value.status_code == 401
+    with pytest.raises(HTTPException) as delete_exc:
+        await dashboard_compat.delete_session(conv_id, _FakeRequest())
+    assert delete_exc.value.status_code == 401
+
+    record = await dashboard_compat._get_session_record(conv_id)
+    assert record is not None
+    assert json.loads(record["metadata"])["dashboard_title"] == "before"

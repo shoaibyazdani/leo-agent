@@ -101,11 +101,15 @@ conversations appear in the chat list.
   slept *before* the credential is checked, and only two evaluations run
   at once with a small bounded queue behind them (further attempts are
   refused 429 unevaluated). Parallel guesses therefore queue behind the
-  delay instead of parallelising it away. A correct login is delayed by
-  at most that cap plus the bounded queue, never locked out, so someone
-  who can reach the login route cannot lock you out (behind Tailscale
-  Serve, every client shares one source address). Every sign-in,
-  failure, logout and approval resolution is written to the audit log;
+  delay instead of parallelising it away. The failure caps alone never
+  lock a correct login out — it is delayed by at most that cap plus the
+  bounded queue — so someone who can reach the login route cannot lock
+  you out just by failing (behind Tailscale Serve, every client shares
+  one source address). The one exception is a sustained flood that
+  keeps the bounded evaluation queue full: while it lasts, your own
+  attempt can also be refused 429 unevaluated, until the queue drains.
+  Every sign-in, failure, logout and approval resolution is written to
+  the audit log;
   passwords/secrets are never logged.
 - Each sign-in is a device session, stored hashed, behind a signed HttpOnly
   cookie, bound to the password it signed in with. WebSocket tickets are

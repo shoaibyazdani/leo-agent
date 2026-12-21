@@ -25,8 +25,10 @@ chat is tool execution is approvals):
 - Password login evaluation is bounded: once failures pile up a
   progressive delay is slept *before* the credential is checked, and only
   a small number of evaluations run (or queue) at once, so parallel
-  guessing cannot parallelise the delay away. A correct credential is
-  delayed by at most that cap, never locked out by the failure caps.
+  guessing cannot parallelise the delay away. The failure caps alone
+  never lock a correct credential out (it is delayed by at most that
+  cap plus the bounded queue); only a sustained flood that keeps the
+  evaluation queue full can also get the owner a 429 until it drains.
   Sessions are device-scoped, revocable
   rows (hashed at rest) behind a signed HttpOnly cookie; WS tickets are
   single-use, live ~30 seconds, and stay bound to the device session and
@@ -314,9 +316,12 @@ class _LoginRateLimiter:
     that admits only ``LOGIN_MAX_CONCURRENT_EVALUATIONS`` evaluations at
     once (plus a bounded queue), so parallel guessing queues behind the
     delay instead of parallelising it away. Behind Tailscale Serve every
-    client shares one ``client_host``, so the owner must never be locked
-    out by someone else's failures: a correct credential is delayed by
-    at most the delay cap plus the bounded queue, then succeeds.
+    client shares one ``client_host``, so someone else's failures must
+    not lock the owner out: a correct credential is delayed by at most
+    the delay cap plus the bounded queue, then succeeds. Only a
+    sustained flood that keeps the queue full can also refuse the owner
+    429 unevaluated, until the queue drains — the bounded-queue
+    trade-off, mitigated by Tailscale-only exposure.
     """
 
     def __init__(self) -> None:
@@ -342,11 +347,19 @@ class _LoginRateLimiter:
         capacity = (
             LOGIN_MAX_CONCURRENT_EVALUATIONS + LOGIN_MAX_QUEUED_EVALUATIONS
         )
+        # Decide overflow under the lock, but yield only after releasing
+        # it: the refused body awaits (the audit DB write), and a login
+        # finishing meanwhile takes this lock in its finally — holding
+        # the threading lock across that await would block the event
+        # loop on the finishing login and deadlock the whole API. The
+        # lock is only ever held for these synchronous counter updates.
         with self._inflight_lock:
-            if self._inflight >= capacity:
-                yield False
-                return
-            self._inflight += 1
+            overflow = self._inflight >= capacity
+            if not overflow:
+                self._inflight += 1
+        if overflow:
+            yield False
+            return
         acquired = False
         try:
             while not self._semaphore.acquire(blocking=False):
@@ -600,44 +613,94 @@ async def _revocation_guard():
         _revocation_thread_lock.release()
 
 
+@contextlib.asynccontextmanager
+async def _revocation_checked(
+    principal: Principal, conn: Any | None = None
+):
+    """Yield whether authority still holds, under the revocation lock.
+
+    For an irreversible step (slash dispatch, a session mutation): the
+    caller performs it inside this block only when the yielded value is
+    True, so a revoke-all/logout that landed while the request was in
+    flight wins instead of the mutation completing anyway, and one
+    arriving during the step waits for the lock and then cuts whatever
+    remains. Callers raise their own transport error on False.
+    """
+    async with _revocation_guard():
+        yield (conn is None or not conn.closed) and (
+            await _principal_still_valid(principal)
+        )
+
+
 async def _revocation_state() -> dict[str, Any]:
+    """Persisted revocation state, failing closed when unreadable.
+
+    ``unavailable`` is True on a DB error or a corrupt/mistyped row.
+    Callers must not treat that as "nothing was ever revoked": a
+    session-token principal has no device row, so its cut lives only
+    here and token auth/validation refuse while the state is
+    unavailable. Cookie principals still validate against their device
+    row (revoke-all revokes those rows individually), so a fresh
+    password sign-in keeps working and revoke-all can rewrite a
+    corrupt row — the owner's recovery path.
+    """
     state: dict[str, Any] = {
         "epoch": 0,
         "token_cut_fingerprint": "",
         "token_device_cuts": {},
         "token_device_epochs": {},
+        "unavailable": False,
     }
     try:
         row = await db.fetchone(
             "SELECT value FROM kv WHERE key=?", (_REVOCATION_KV_KEY,)
         )
-    except Exception:  # noqa: BLE001 - DB not up: no revocation recorded
+    except Exception:  # noqa: BLE001 - unreadable: fail closed, see above
+        _LOG.warning("dashboard compat revocation state unreadable", exc_info=True)
+        state["unavailable"] = True
         return state
     if not row:
         return state
     try:
         stored = json.loads(row["value"])
     except (TypeError, ValueError):
+        stored = None
+    if not isinstance(stored, dict):
+        _LOG.warning("dashboard compat revocation state is corrupt")
+        state["unavailable"] = True
         return state
-    if isinstance(stored, dict):
-        state.update({k: v for k, v in stored.items() if k in state})
-    if not isinstance(state["token_device_cuts"], dict):
-        state["token_device_cuts"] = {}
-    if not isinstance(state["token_device_epochs"], dict):
-        state["token_device_epochs"] = {}
+    state.update({
+        k: v for k, v in stored.items() if k in state and k != "unavailable"
+    })
     try:
         state["epoch"] = int(state["epoch"])
+        if not isinstance(state["token_cut_fingerprint"], str):
+            raise TypeError("token_cut_fingerprint")
+        if not isinstance(state["token_device_cuts"], dict) or not all(
+            isinstance(v, str) for v in state["token_device_cuts"].values()
+        ):
+            raise TypeError("token_device_cuts")
+        if not isinstance(state["token_device_epochs"], dict):
+            raise TypeError("token_device_epochs")
+        state["token_device_epochs"] = {
+            k: int(v) for k, v in state["token_device_epochs"].items()
+        }
     except (TypeError, ValueError):
-        state["epoch"] = 0
+        _LOG.warning("dashboard compat revocation state is corrupt")
+        return {**state, "epoch": 0, "token_cut_fingerprint": "",
+                "token_device_cuts": {}, "token_device_epochs": {},
+                "unavailable": True}
     return state
 
 
 async def _save_revocation_state(state: dict[str, Any]) -> None:
+    # ``unavailable`` is a read-side signal, never persisted.
+    persisted = {k: v for k, v in state.items() if k != "unavailable"}
     await db.execute(
         "INSERT INTO kv(key,value,updated_at) VALUES(?,?,?) "
         "ON CONFLICT(key) DO UPDATE SET value=excluded.value, "
         "updated_at=excluded.updated_at",
-        (_REVOCATION_KV_KEY, json.dumps(state), utcnow()),
+        (_REVOCATION_KV_KEY, json.dumps(persisted), utcnow()),
     )
 
 
@@ -660,6 +723,10 @@ async def _token_principal(
     """Mint a session-token principal, unless that token/device was cut."""
     fingerprint = _auth_fingerprint(cfg, "session-token")
     state = await _revocation_state()
+    if state["unavailable"]:
+        # Fail closed: a cut token must not resurrect just because the
+        # revocation row is unreadable. Cookie sign-in still works.
+        return None
     if state["token_cut_fingerprint"] and _digest_equal(
         str(state["token_cut_fingerprint"]), fingerprint
     ):
@@ -702,7 +769,14 @@ async def _principal_still_valid(
     ):
         return False
     state = await _revocation_state()
-    if principal.revocation_epoch != state["epoch"]:
+    if state["unavailable"] and principal.via == "session-token":
+        # Fail closed for token principals (no device row to fall back
+        # on); cookie principals below still check their device row,
+        # which revoke-all revokes individually.
+        return False
+    if not state["unavailable"] and (
+        principal.revocation_epoch != state["epoch"]
+    ):
         return False
     if principal.via == "session-token":
         if not cfg.session_token:
@@ -948,9 +1022,11 @@ async def password_login(request: Request) -> JSONResponse:
     # them, and the progressive delay is slept BEFORE the check, inside
     # the gate. Parallel guessing therefore queues behind the delay
     # instead of parallelising it away, and a correct guess is only ever
-    # found at the throttled rate. The owner is delayed by at most the
-    # delay cap plus the bounded queue, never locked out: behind
-    # Tailscale Serve the owner and an attacker share one client_host.
+    # found at the throttled rate. The failure caps alone never lock the
+    # owner out (delayed by at most the delay cap plus the bounded
+    # queue; behind Tailscale Serve the owner and an attacker share one
+    # client_host) — only a flood keeping the queue full can also 429
+    # the owner until it drains.
     async with _login_limiter.evaluation_slot() as admitted:
         if not admitted:
             await _audit(
@@ -1055,6 +1131,14 @@ async def logout(request: Request) -> JSONResponse:
             # fingerprint) is what re-enables it; other token devices
             # and cookie sessions are untouched.
             state = await _revocation_state()
+            if state["unavailable"]:
+                # Never overwrite an unreadable revocation row from a
+                # per-device logout: that could erase a revoke-all
+                # token cut. Token auth already fails closed in this
+                # state; revoke-all (cookie) is the recovery path.
+                raise HTTPException(
+                    503, "revocation state unavailable; use revoke-all"
+                )
             epochs = state["token_device_epochs"]
             try:
                 epochs[principal.device_id] = (
@@ -1156,7 +1240,11 @@ async def revoke_all_device_sessions(request: Request) -> dict[str, Any]:
         # next frame. Record the session-token cut too, so the token
         # header cannot simply reconnect afterwards; rotating the token
         # (new fingerprint) is what re-enables token mode. A fresh
-        # password sign-in after revoke-all works as before.
+        # password sign-in after revoke-all works as before. This is
+        # also the recovery path for a corrupt revocation row: device
+        # rows are revoked above, sockets closed below, and the token
+        # cut recorded here, so rewriting the row cannot resurrect
+        # anything minted before now.
         state = await _revocation_state()
         state["epoch"] = int(state["epoch"]) + 1
         if cfg.session_token:
@@ -1442,7 +1530,7 @@ async def session_messages(session_id: str, request: Request) -> dict[str, Any]:
 async def patch_session(session_id: str, request: Request) -> dict[str, Any]:
     cfg = _require_enabled()
     _require_same_origin(request)
-    await _authenticate(request, cfg)
+    principal = await _authenticate(request, cfg)
     try:
         payload = await request.json()
     except Exception:  # noqa: BLE001
@@ -1458,7 +1546,14 @@ async def patch_session(session_id: str, request: Request) -> dict[str, Any]:
         updates["dashboard_pinned"] = payload["pinned"]
     if not updates:
         raise HTTPException(400, "nothing to update")
-    if not await _update_session_meta(session_id, updates):
+    # Irreversible step under the revocation lock, revalidating first:
+    # a revoke-all/logout that landed while this request was in flight
+    # (e.g. awaiting the body) must not let the mutation complete.
+    async with _revocation_checked(principal) as valid:
+        if not valid:
+            raise HTTPException(401, "unauthorized")
+        updated = await _update_session_meta(session_id, updates)
+    if not updated:
         raise HTTPException(404, "session not found")
     record = await _get_session_record(session_id)
     return _redacted(
@@ -1477,27 +1572,37 @@ async def delete_session(session_id: str, request: Request) -> dict[str, Any]:
     attachments = await db.fetchall(
         "SELECT id, path FROM attachments WHERE conversation_id=?", (session_id,)
     )
-    async with db.transaction() as conn:
-        await conn.execute("DELETE FROM messages WHERE conversation_id=?", (session_id,))
-        await conn.execute(
-            "DELETE FROM attachments WHERE conversation_id=?", (session_id,)
-        )
-        await conn.execute("DELETE FROM conversations WHERE id=?", (session_id,))
-    # Attachment files: remove best-effort only inside the workspace root,
-    # mirroring DELETE /conversations/{id}.
-    try:
-        from pathlib import Path
+    # Irreversible step under the revocation lock, revalidating first:
+    # a revoke-all/logout that landed while this request was in flight
+    # must not let the delete complete under revoked authority.
+    async with _revocation_checked(principal) as valid:
+        if not valid:
+            raise HTTPException(401, "unauthorized")
+        async with db.transaction() as conn:
+            await conn.execute(
+                "DELETE FROM messages WHERE conversation_id=?", (session_id,)
+            )
+            await conn.execute(
+                "DELETE FROM attachments WHERE conversation_id=?", (session_id,)
+            )
+            await conn.execute(
+                "DELETE FROM conversations WHERE id=?", (session_id,)
+            )
+        # Attachment files: remove best-effort only inside the workspace
+        # root, mirroring DELETE /conversations/{id}.
+        try:
+            from pathlib import Path
 
-        root = _app().settings.root.resolve()
-        for item in attachments:
-            try:
-                path = Path(item["path"]).resolve()
-                if path.is_relative_to(root) and path.is_file():
-                    path.unlink()
-            except (OSError, ValueError):
-                pass
-    except Exception:  # noqa: BLE001 - file cleanup is best-effort
-        pass
+            root = _app().settings.root.resolve()
+            for item in attachments:
+                try:
+                    path = Path(item["path"]).resolve()
+                    if path.is_relative_to(root) and path.is_file():
+                        path.unlink()
+                except (OSError, ValueError):
+                    pass
+        except Exception:  # noqa: BLE001 - file cleanup is best-effort
+            pass
     await _audit(
         "dashboard_compat.session.delete", actor=principal.actor, resource=session_id,
         reason="session deleted from a dashboard client",
@@ -2299,12 +2404,18 @@ async def _create_session(conn: _Connection, params: dict[str, Any]) -> dict[str
         meta["dashboard_title"] = title
     if hidden:
         meta["dashboard_hidden"] = True
-    await db.execute(
-        "INSERT INTO conversations(id,channel,subject,created_at,updated_at,metadata) "
-        "VALUES(?,?,?,?,?,?)",
-        (session_id, "dashboard", None, utcnow(), utcnow(),
-         json.dumps(meta, ensure_ascii=False)),
-    )
+    # Session mutation under the revocation lock, revalidating first,
+    # so a revocation that landed in flight does not leave a new
+    # session behind under dead authority.
+    async with _revocation_checked(conn.principal, conn) as valid:
+        if not valid:
+            raise _RpcError(-32001, "session revoked or expired")
+        await db.execute(
+            "INSERT INTO conversations(id,channel,subject,created_at,updated_at,metadata) "
+            "VALUES(?,?,?,?,?,?)",
+            (session_id, "dashboard", None, utcnow(), utcnow(),
+             json.dumps(meta, ensure_ascii=False)),
+        )
     await conn.event("sessions.changed", "", {})
     return {
         "session_id": session_id,
@@ -2412,12 +2523,15 @@ async def _submit_prompt(
         # A create the client believes in but LEO never stored (lazy row):
         # materialize it rather than losing the user's first message.
         profile = _param_str(params, "profile") or DEFAULT_PROFILE
-        await db.execute(
-            "INSERT OR IGNORE INTO conversations"
-            "(id,channel,subject,created_at,updated_at,metadata) VALUES(?,?,?,?,?,?)",
-            (session_id, "dashboard", None, utcnow(), utcnow(),
-             json.dumps({"dashboard_profile": profile})),
-        )
+        async with _revocation_checked(conn.principal, conn) as valid:
+            if not valid:
+                raise _RpcError(-32001, "session revoked or expired")
+            await db.execute(
+                "INSERT OR IGNORE INTO conversations"
+                "(id,channel,subject,created_at,updated_at,metadata) VALUES(?,?,?,?,?,?)",
+                (session_id, "dashboard", None, utcnow(), utcnow(),
+                 json.dumps({"dashboard_profile": profile})),
+            )
     # Staged attachments ride the next prompt; @file: reference lines the
     # client prepends are addressing, not the user's words. Peek only:
     # they are consumed once a turn actually starts, so a queued follow-up
@@ -2634,14 +2748,43 @@ async def _slash_exec(
         }
     app = _app()
     await app.initialize()
-    result = await app.commands.dispatch(
+    # Dispatch is the irreversible step (commands mutate), but it can
+    # run long, so the revocation lock is not held across it (that
+    # would block revoke-all behind an in-flight command). Instead:
+    # revalidate under the guard immediately before dispatch, then a
+    # watchdog cancels the dispatch if authority is cut while it runs,
+    # mirroring the mid-turn watchdog.
+    async with _revocation_checked(conn.principal, conn) as valid:
+        if not valid:
+            raise _RpcError(
+                -32001, "session revoked or expired; command not run"
+            )
+    dispatch_task = asyncio.create_task(app.commands.dispatch(
         "/" + command,
         app=app,
         principal="chat",
         surface="chat",
         channel="dashboard",
         conversation_id=session_id or None,
-    )
+    ))
+    try:
+        while not dispatch_task.done():
+            done, _ = await asyncio.wait(
+                {dispatch_task}, timeout=TURN_AUTH_WATCHDOG_SECONDS
+            )
+            if done:
+                break
+            if conn.closed or not await _principal_still_valid(conn.principal):
+                dispatch_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await dispatch_task
+                raise _RpcError(
+                    -32001, "session revoked or expired; command stopped"
+                )
+        result = dispatch_task.result()
+    except asyncio.CancelledError:
+        dispatch_task.cancel()
+        raise
     output = str(getattr(result, "message", "") or "")
     # Command output is content like any other RPC result: redact it.
     return _redacted({"type": "exec", "output": output})
@@ -2704,9 +2847,13 @@ async def _dispatch_rpc(
             raise _RpcError(-32602, "session_id is required")
         title = params.get("title")
         if isinstance(title, str) and title.strip():
-            if not await _update_session_meta(
-                session_id, {"dashboard_title": title.strip()[:200]}
-            ):
+            async with _revocation_checked(conn.principal, conn) as valid:
+                if not valid:
+                    raise _RpcError(-32001, "session revoked or expired")
+                updated = await _update_session_meta(
+                    session_id, {"dashboard_title": title.strip()[:200]}
+                )
+            if not updated:
                 raise _RpcError(4001, "session not found")
             await conn.event("sessions.changed", "", {})
             return {"session_id": session_id, "title": title.strip()[:200]}
