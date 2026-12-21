@@ -927,6 +927,45 @@ class ServerConfig(BaseModel):
     )
 
 
+class ConduitBridgeConfig(BaseModel):
+    """Hermes-Conduit protocol bridge (issue #406). Off by default.
+
+    The bridge impersonates a Hermes dashboard (password login -> signed
+    session cookie -> single-use WebSocket ticket -> JSON-RPC) so the stock
+    Conduit app can talk to LEO. A bridge sign-in carries full operator
+    authority (chat = tool execution = approvals), so enabling it is an
+    explicit operator decision and the password itself is only ever read
+    from the environment variable NAMED here, never stored in config.
+
+    Enable in leo.yaml::
+
+        conduit_bridge:
+          enabled: true
+          username: shoaib
+
+    with ``LEO_CONDUIT_PASSWORD`` set in the service environment, or purely
+    from the environment: ``LEO_CONDUIT_BRIDGE_ENABLED=1``,
+    ``LEO_CONDUIT_USERNAME``, ``LEO_CONDUIT_PASSWORD``. Expose it only over
+    Tailscale (or another private network); never on the public internet.
+    """
+
+    enabled: bool = False
+    username: str = ""
+    # Environment-variable NAMES, validated as identifiers so a credential
+    # can never be pasted into the config file by mistake.
+    password_env: str = "LEO_CONDUIT_PASSWORD"
+    session_secret_env: str = "LEO_CONDUIT_SESSION_SECRET"
+    session_token_env: str = "LEO_CONDUIT_SESSION_TOKEN"
+    # Device sessions are revocable rows; this bounds how long one sign-in
+    # lasts before the app must sign in again.
+    session_ttl_seconds: int = Field(default=30 * 86400, ge=3600, le=365 * 86400)
+
+    @field_validator("password_env", "session_secret_env", "session_token_env")
+    @classmethod
+    def _check_env_names(cls, value: str) -> str:
+        return _validate_env_name("conduit_bridge env name", value) or value
+
+
 class ChannelPolicyConfig(BaseModel):
     """Per-channel inbound admission policy. Fail closed: an external channel
     with an empty allowlist denies everyone rather than falling open."""
@@ -1258,6 +1297,7 @@ class Settings(BaseModel):
     skills: SkillsConfig = Field(default_factory=SkillsConfig)
     automation: AutomationConfig = Field(default_factory=AutomationConfig)
     server: ServerConfig = Field(default_factory=ServerConfig)
+    conduit_bridge: ConduitBridgeConfig = Field(default_factory=ConduitBridgeConfig)
     computer: ComputerConfig = Field(default_factory=ComputerConfig)
     channels: ChannelsConfig = Field(default_factory=ChannelsConfig)
     plugins: PluginsConfig = Field(default_factory=PluginsConfig)
@@ -1444,6 +1484,12 @@ class Settings(BaseModel):
                 "escalation_limit", "failover_on_transient",
                 "rate_limit_cooldown_seconds", "rate_limit_cooldown_max_seconds",
                 "transient_cooldown_seconds",
+            ],
+            # LEO_CONDUIT_BRIDGE_ENABLED / _USERNAME / _SESSION_TTL_SECONDS.
+            # The password itself is read by the bridge from the variable
+            # named by password_env (default LEO_CONDUIT_PASSWORD).
+            "conduit_bridge": [
+                "enabled", "username", "session_ttl_seconds",
             ],
         }.items():
             target = getattr(settings, group)
