@@ -8,7 +8,8 @@ requires-python = ">=3.11"
 dependencies = [
   "fastapi>=0.115",
   "uvicorn>=0.30",
-  # uvicorn's WebSocket protocol implementation for the Conduit bridge
+  # uvicorn's WebSocket protocol implementation for dashboard
+  # compatibility
   # (/api/ws); plain uvicorn ships none.
   "websockets>=12",
   "pydantic>=2.9",

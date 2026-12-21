@@ -1,34 +1,49 @@
-"""Hermes-Conduit protocol bridge (issue #406).
+"""Hermes dashboard protocol compatibility (experimental, issue #406).
 
-Conduit (the stock iOS app) does not talk to an agent; it talks to a Hermes
-dashboard: REST under ``/api/...`` plus one WebSocket at ``/api/ws`` carrying
-JSON-RPC 2.0, authenticated by password login -> session cookie -> single-use
-WS ticket. This router impersonates that dashboard shape on the outside and
-calls LEO's existing services on the inside, so Shoaib gets Conduit's UI with
-LEO behind it. No Conduit code is copied; only the wire shapes are mirrored.
+This is not support for one app. It is a compatibility adapter: LEO speaks
+the Hermes *dashboard* protocol on the outside — REST under ``/api/...``
+plus one WebSocket at ``/api/ws`` carrying JSON-RPC 2.0, authenticated by
+password login -> session cookie -> single-use WS ticket — and calls LEO's
+existing services on the inside. Any client built against a Hermes
+dashboard is expected to work through it; Conduit is simply the first
+client the shapes were tested against (fake-client tests, no device yet),
+with Hermex-shaped protocol tests alongside. Client-specific quirks are
+isolated and labelled where they occur; the core adapter stays
+protocol-shaped. No client code is copied; only wire shapes are mirrored.
 
-Security posture (a bridge sign-in is full operator authority: chat is tool
-execution is approvals):
+Security posture (a dashboard-compat sign-in is full operator authority:
+chat is tool execution is approvals):
 
-- OFF BY DEFAULT. Every bridge route answers 404 until the operator sets
-  ``conduit_bridge.enabled`` (or ``LEO_CONDUIT_BRIDGE_ENABLED=1``) AND a
+- OFF BY DEFAULT. Every compat route answers 404 until the operator sets
+  ``dashboard_compat.enabled`` (or ``LEO_DASHBOARD_COMPAT_ENABLED=1``) AND a
   username AND a password (read only from the environment variable named by
-  ``conduit_bridge.password_env``, default ``LEO_CONDUIT_PASSWORD``).
-- The bridge has its OWN auth. ``api.py`` exempts exactly the bridge path
-  prefixes from the ``LEO_API_TOKEN`` middleware; nothing else changes, and
-  a disabled bridge is a 404, never an open door.
-- Password login is rate-limited and audited. Sessions are device-scoped,
-  revocable rows (hashed at rest) behind a signed HttpOnly cookie; WS
-  tickets are single-use and live ~30 seconds.
+  ``dashboard_compat.password_env``, default ``LEO_DASHBOARD_COMPAT_PASSWORD``).
+- The adapter has its OWN auth. ``api.py`` exempts exactly the compat paths
+  (exact paths or slash-boundary prefixes, see ``is_dashboard_compat_path``) from the
+  ``LEO_API_TOKEN`` middleware; nothing else changes, and a disabled adapter
+  is a 404, never an open door.
+- Password login failures are rate-limited, progressively delayed and
+  audited; a correct credential is never blocked by the failure caps, so an
+  attacker cannot lock the owner out. Sessions are device-scoped, revocable
+  rows (hashed at rest) behind a signed HttpOnly cookie; WS tickets are
+  single-use, live ~30 seconds, and stay bound to the device session and
+  credential fingerprint they were minted under. Revoking sessions, logging
+  out, disabling the adapter, rotating the password/session token, or session
+  expiry cuts live sockets too: connections are closed from a registry and
+  every RPC revalidates the principal.
 - Approvals resolve through the existing digest-bound
-  ``approval_actions.resolve_approval_decision``. The bridge records the
-  exact card (digest/action/choices) it presented and refuses to resolve
-  against a card that changed since, or one it never presented.
+  ``approval_actions.resolve_approval_decision``. The adapter records the
+  exact card (digest/action/choices) it presented, to which device, and
+  refuses to resolve against a card that changed since, one it never
+  presented to that device, or a presentation older than its TTL. Command
+  cards offer only once/deny through the adapter; schedule cards keep their
+  session/always choices, labelled with their real scope and forwarded to
+  the existing schedule-grant logic.
 - Expose only over Tailscale / a private network. See
-  ``docs/CONDUIT_BRIDGE.md``.
+  ``docs/DASHBOARD_COMPAT.md``.
 
-Known MVP limits (deferred, not faked): no push / Live Activities (needs the
-notifier plugin and the developer's APNs relay), no kanban/cron/skills/model
+Known limits (deferred, not faked): no push / Live Activities (each client
+needs its own relay/plugin on the host), no kanban/cron/skills/model
 switching UI surfaces, no stream detach/reattach (disconnect cancels the
 turn; the transcript still lands in history), specialist bots are cosmetic
 chats that run as LEO.
@@ -60,26 +75,56 @@ from ..tools.conversation_tools import redact_preview_content
 
 _LOG = logging.getLogger(__name__)
 
-router = APIRouter(tags=["conduit-bridge"])
+router = APIRouter(tags=["dashboard-compat"])
 
-#: Path prefixes ``api.py`` exempts from the LEO_API_TOKEN middleware. The
-#: bridge router owns everything under them and enforces its own auth (or
-#: 404s while disabled). Keep this list exact and small.
-BRIDGE_PATH_PREFIXES = (
-    "/api/auth/",
+#: Paths ``api.py`` exempts from the LEO_API_TOKEN middleware. The adapter
+#: router owns them and enforces its own auth (or 404s while disabled).
+#: Exact paths match only themselves and prefixes require the trailing
+#: slash, so a sibling like ``/api/profilesXYZ`` is never exempt: a future
+#: non-adapter route under a similar name keeps token auth.
+DASHBOARD_COMPAT_EXACT_PATHS = frozenset({
     "/auth/password-login",
     "/api/status",
     "/api/profiles",
+    "/api/ws",
+})
+DASHBOARD_COMPAT_PATH_PREFIXES = (
+    "/api/auth/",
+    "/api/profiles/",
     "/api/sessions/",
 )
 
-COOKIE_NAME = "leo_conduit_session"
+
+def is_dashboard_compat_path(path: str) -> bool:
+    """True only for a adapter-owned path, with a real path boundary."""
+    return path in DASHBOARD_COMPAT_EXACT_PATHS or path.startswith(DASHBOARD_COMPAT_PATH_PREFIXES)
+
+
+COOKIE_NAME = "leo_dashboard_compat_session"
 WS_TICKET_TTL_SECONDS = 30.0
 MAX_WS_TICKETS = 256
-LOGIN_RATE_LIMIT = 10          # attempts per window, per client+username
+LOGIN_RATE_LIMIT = 10          # failures per window, per client+username
 LOGIN_RATE_WINDOW_SECONDS = 60.0
 LOGIN_GLOBAL_RATE_LIMIT = 30   # failures per window across all clients
+# Progressive delay on failed logins for one username, once failures pile
+# up: sequential guessing slows down, a correct login is never delayed or
+# blocked by the caps.
+LOGIN_DELAY_AFTER_FAILURES = 8
+LOGIN_DELAY_BASE_SECONDS = 0.05
+LOGIN_DELAY_MAX_SECONDS = 2.0
+# A presented approval card may only be resolved by the device it was
+# shown to, and only while the presentation is fresh.
+PRESENTED_APPROVAL_TTL_SECONDS = 900.0
+MAX_PRESENTED_APPROVALS = 512
+BUSY_MODES = ("steer", "interrupt", "queue")
+# How long a busy=interrupt prompt waits for the running turn to stop
+# before falling back to a queued follow-up.
+BUSY_INTERRUPT_WAIT_SECONDS = 10.0
 MAX_MESSAGE_CHARS = 100_000
+# Inline base64 attachments ride WS frames: the attachment store accepts
+# 10 MiB (~14M base64 chars), so the frame cap must cover that while
+# staying under uvicorn's default 16 MiB ws_max_size.
+MAX_WS_FRAME_CHARS = 15_000_000
 DEFAULT_PROFILE = "default"
 BOT_CHAT_TITLE = "Bot Chat"
 
@@ -104,7 +149,7 @@ def _app() -> Any:
 # --------------------------------------------------------------------------
 
 @dataclass(frozen=True)
-class BridgeConfig:
+class CompatConfig:
     enabled: bool
     username: str
     password: str | None
@@ -127,12 +172,12 @@ def _env_bool(name: str) -> bool | None:
     if token in {"0", "false", "no", "off"}:
         return False
     # Fail closed on a typo, and say so once per process.
-    _LOG.warning("conduit bridge: %s=%r is not a boolean; treating as off", name, raw)
+    _LOG.warning("dashboard compat: %s=%r is not a boolean; treating as off", name, raw)
     return False
 
 
-def resolve_config() -> BridgeConfig:
-    """Live bridge config: leo.yaml via the app settings, env wins.
+def resolve_config() -> CompatConfig:
+    """Live adapter config: leo.yaml via the app settings, env wins.
 
     Read per request so enabling/disabling never needs a code change, and a
     password rotation takes effect for new sign-ins immediately. Secrets are
@@ -140,32 +185,55 @@ def resolve_config() -> BridgeConfig:
     """
     cfg: Any = None
     try:
-        cfg = getattr(_app().settings, "conduit_bridge", None)
+        settings = _app().settings
+        # Legacy config key from the first (Conduit-framed) draft.
+        cfg = getattr(settings, "dashboard_compat", None) or getattr(
+            settings, "conduit_bridge", None
+        )
     except Exception:  # noqa: BLE001 - app not up yet; env-only resolution
         cfg = None
     if cfg is None:
         from ..config import Settings
 
-        cfg = Settings.load().conduit_bridge
-    enabled = _env_bool("LEO_CONDUIT_BRIDGE_ENABLED")
+        cfg = Settings.load().dashboard_compat
+
+    # LEO_CONDUIT_* names from the first draft remain as aliases; the
+    # dashboard-compat names win when both are set.
+    def _secret(env_name: str, legacy_name: str) -> str | None:
+        value = os.getenv(env_name)
+        if value:
+            return value
+        # Legacy alias only for the default variable name; an operator who
+        # named a custom variable gets exactly that variable.
+        if env_name.startswith("LEO_DASHBOARD_COMPAT_"):
+            return os.getenv(legacy_name) or None
+        return None
+
+    enabled = _env_bool("LEO_DASHBOARD_COMPAT_ENABLED")
+    if enabled is None:
+        enabled = _env_bool("LEO_CONDUIT_BRIDGE_ENABLED")
     if enabled is None:
         enabled = bool(getattr(cfg, "enabled", False))
     username = (
-        os.getenv("LEO_CONDUIT_USERNAME")
+        os.getenv("LEO_DASHBOARD_COMPAT_USERNAME")
+        or os.getenv("LEO_CONDUIT_USERNAME")
         or os.getenv("LEO_CONDUIT_BRIDGE_USERNAME")
         or str(getattr(cfg, "username", "") or "")
     ).strip()
-    password = os.getenv(str(getattr(cfg, "password_env", "LEO_CONDUIT_PASSWORD"))) or None
-    session_secret = (
-        os.getenv(str(getattr(cfg, "session_secret_env", "LEO_CONDUIT_SESSION_SECRET")))
-        or None
+    password = _secret(
+        str(getattr(cfg, "password_env", "LEO_DASHBOARD_COMPAT_PASSWORD")),
+        "LEO_CONDUIT_PASSWORD",
     )
-    session_token = (
-        os.getenv(str(getattr(cfg, "session_token_env", "LEO_CONDUIT_SESSION_TOKEN")))
-        or None
+    session_secret = _secret(
+        str(getattr(cfg, "session_secret_env", "LEO_DASHBOARD_COMPAT_SESSION_SECRET")),
+        "LEO_CONDUIT_SESSION_SECRET",
+    )
+    session_token = _secret(
+        str(getattr(cfg, "session_token_env", "LEO_DASHBOARD_COMPAT_SESSION_TOKEN")),
+        "LEO_CONDUIT_SESSION_TOKEN",
     )
     ttl = int(getattr(cfg, "session_ttl_seconds", 30 * 86400) or 30 * 86400)
-    return BridgeConfig(
+    return CompatConfig(
         enabled=enabled,
         username=username,
         password=password,
@@ -175,7 +243,7 @@ def resolve_config() -> BridgeConfig:
     )
 
 
-def _require_enabled() -> BridgeConfig:
+def _require_enabled() -> CompatConfig:
     cfg = resolve_config()
     if not cfg.enabled:
         raise HTTPException(404, "not found")
@@ -184,7 +252,7 @@ def _require_enabled() -> BridgeConfig:
         # with a diagnosable answer instead of pretending to be a dashboard.
         raise HTTPException(
             503,
-            "conduit bridge is enabled but username/password are not configured",
+            "dashboard compatibility is enabled but username/password are not configured",
         )
     return cfg
 
@@ -213,41 +281,73 @@ async def _audit(
             ),
         )
     except Exception:  # noqa: BLE001 - audit must not break sign-in
-        _LOG.warning("conduit bridge audit write failed for %s", action, exc_info=True)
+        _LOG.warning("dashboard compat audit write failed for %s", action, exc_info=True)
 
 
 class _LoginRateLimiter:
-    """Sliding-window login throttle (Hermes throttles 10/60s per client)."""
+    """Sliding-window *failure* throttle for password login.
+
+    Only failures count, and the caps only decide whether a failed attempt
+    answers 401 or 429 (plus a progressive delay). A correct credential is
+    checked first and always succeeds: behind Tailscale Serve every client
+    shares one ``client_host``, so counting attempts against the owner
+    would hand anyone who can reach the login route an indefinite
+    owner-lockout lever. Guessing stays bounded because every wrong guess
+    is recorded, delayed once failures pile up, and 429s past the caps.
+    """
 
     def __init__(self) -> None:
-        self._attempts: dict[str, list[float]] = {}
-        self._failures: list[float] = []
+        self._failures_by_key: dict[str, list[float]] = {}
+        self._failures_by_user: dict[str, list[float]] = {}
+        self._global_failures: list[float] = []
 
     def _prune(self, stamps: list[float], now: float) -> list[float]:
         cutoff = now - LOGIN_RATE_WINDOW_SECONDS
         return [stamp for stamp in stamps if stamp > cutoff]
 
-    def allow(self, key: str) -> bool:
+    def failure_counts(self, key: str, username: str) -> tuple[int, int, int]:
+        """(per client+username, per username, global) failures in window."""
         now = time.monotonic()
-        self._failures = self._prune(self._failures, now)
-        if len(self._failures) >= LOGIN_GLOBAL_RATE_LIMIT:
-            return False
-        stamps = self._prune(self._attempts.get(key, []), now)
-        self._attempts[key] = stamps
-        return len(stamps) < LOGIN_RATE_LIMIT
+        self._global_failures = self._prune(self._global_failures, now)
+        by_key = self._prune(self._failures_by_key.get(key, []), now)
+        self._failures_by_key[key] = by_key
+        by_user = self._prune(self._failures_by_user.get(username, []), now)
+        self._failures_by_user[username] = by_user
+        return len(by_key), len(by_user), len(self._global_failures)
 
-    def record(self, key: str, *, success: bool) -> None:
+    @staticmethod
+    def delay_for(user_failures: int) -> float:
+        """Progressive delay before answering a failed login."""
+        if user_failures < LOGIN_DELAY_AFTER_FAILURES:
+            return 0.0
+        exponent = min(user_failures - LOGIN_DELAY_AFTER_FAILURES, 6)
+        return min(
+            LOGIN_DELAY_BASE_SECONDS * (2 ** exponent),
+            LOGIN_DELAY_MAX_SECONDS,
+        )
+
+    def record_failure(self, key: str, username: str) -> None:
         now = time.monotonic()
-        stamps = self._prune(self._attempts.get(key, []), now)
-        stamps.append(now)
-        self._attempts[key] = stamps
-        if len(self._attempts) > 1024:  # bound memory under address churn
-            oldest = sorted(self._attempts, key=lambda k: self._attempts[k][-1])
-            for stale in oldest[: len(self._attempts) - 1024]:
-                self._attempts.pop(stale, None)
-        if not success:
-            self._failures = self._prune(self._failures, now)
-            self._failures.append(now)
+        for table, name in (
+            (self._failures_by_key, key),
+            (self._failures_by_user, username),
+        ):
+            stamps = self._prune(table.get(name, []), now)
+            stamps.append(now)
+            table[name] = stamps
+            if len(table) > 1024:  # bound memory under address churn
+                oldest = sorted(table, key=lambda k: table[k][-1])
+                for stale in oldest[: len(table) - 1024]:
+                    table.pop(stale, None)
+        self._global_failures = self._prune(self._global_failures, now)
+        self._global_failures.append(now)
+
+    def record_success(self, key: str, username: str) -> None:
+        # The owner is in: their own failure windows clear. The global
+        # window stays, so a success does not refill an attacker's budget;
+        # it only ever gates failure responses, never a correct login.
+        self._failures_by_key.pop(key, None)
+        self._failures_by_user.pop(username, None)
 
 
 _login_limiter = _LoginRateLimiter()
@@ -257,13 +357,13 @@ _login_limiter = _LoginRateLimiter()
 # Device sessions (revocable, hashed at rest) + signed cookie + WS tickets
 # --------------------------------------------------------------------------
 
-_SESSION_KV_PREFIX = "conduit:session:"
+_SESSION_KV_PREFIX = "dashboard-compat:session:"
 # Per-process fallback signing secret: sessions simply do not survive a
-# restart unless the operator sets LEO_CONDUIT_SESSION_SECRET.
+# restart unless the operator sets LEO_DASHBOARD_COMPAT_SESSION_SECRET.
 _ephemeral_secret = secrets.token_hex(32)
 
 
-def _signing_secret(cfg: BridgeConfig) -> bytes:
+def _signing_secret(cfg: CompatConfig) -> bytes:
     return (cfg.session_secret or _ephemeral_secret).encode("utf-8")
 
 
@@ -272,14 +372,25 @@ def _session_key(session_id: str) -> str:
     return f"{_SESSION_KV_PREFIX}{digest}"
 
 
-def _cookie_value(cfg: BridgeConfig, session_id: str) -> str:
+def _cookie_value(cfg: CompatConfig, session_id: str) -> str:
     mac = hmac.new(
         _signing_secret(cfg), session_id.encode("utf-8"), hashlib.sha256
     ).hexdigest()
     return f"{session_id}.{mac}"
 
 
-def _session_id_from_cookie(cfg: BridgeConfig, raw: str | None) -> str | None:
+def _digest_equal(supplied: str, expected: str) -> bool:
+    """Constant-time compare that never raises on non-ASCII input.
+
+    ``hmac.compare_digest`` on ``str`` raises ``TypeError`` for non-ASCII,
+    which would turn a junk cookie/header into a 500 instead of a 401.
+    """
+    return hmac.compare_digest(
+        str(supplied).encode("utf-8"), str(expected).encode("utf-8")
+    )
+
+
+def _session_id_from_cookie(cfg: CompatConfig, raw: str | None) -> str | None:
     if not raw or "." not in raw:
         return None
     session_id, _, mac = raw.partition(".")
@@ -288,9 +399,22 @@ def _session_id_from_cookie(cfg: BridgeConfig, raw: str | None) -> str | None:
     expected = hmac.new(
         _signing_secret(cfg), session_id.encode("utf-8"), hashlib.sha256
     ).hexdigest()
-    if not hmac.compare_digest(mac, expected):
+    if not _digest_equal(mac, expected):
         return None
     return session_id
+
+
+def _auth_fingerprint(cfg: CompatConfig, via: str) -> str:
+    """Bind a principal/session to the credential it authenticated with.
+
+    Keyed by the session signing secret, so rotating the password, the
+    session token, the username, or the signing secret changes the
+    fingerprint and every principal minted under the old credential stops
+    validating — including live sockets and outstanding WS tickets.
+    """
+    secret = cfg.password if via == "cookie" else cfg.session_token
+    material = f"{via}\0{cfg.username}\0{secret or ''}".encode("utf-8")
+    return hmac.new(_signing_secret(cfg), material, hashlib.sha256).hexdigest()
 
 
 @dataclass(frozen=True)
@@ -298,14 +422,20 @@ class Principal:
     username: str
     device_id: str  # short hash of the session id, safe to log/show
     via: str  # "cookie" | "session-token"
+    # Hashed kv key of the device session (cookie principals only); the
+    # raw session id never rides on the principal.
+    session_key: str | None = None
+    # Credential fingerprint at authentication time; revalidated on WS
+    # connect and per RPC so rotation/disable cuts live access.
+    auth_fingerprint: str = ""
 
     @property
     def actor(self) -> str:
-        return f"conduit:{self.username}"
+        return f"dashboard:{self.username}"
 
 
 async def _create_device_session(
-    cfg: BridgeConfig, *, username: str, user_agent: str
+    cfg: CompatConfig, *, username: str, user_agent: str
 ) -> tuple[str, str]:
     """Mint a revocable device session. Returns (session_id, device_id)."""
     session_id = secrets.token_urlsafe(32)
@@ -318,6 +448,8 @@ async def _create_device_session(
         # The operator's own device label, bounded and control-free.
         "device": re.sub(r"[^\x20-\x7e]", "", user_agent or "")[:80],
         "revoked": False,
+        # Password/username/signing-secret rotation invalidates the row.
+        "auth_fingerprint": _auth_fingerprint(cfg, "cookie"),
     }
     await db.execute(
         "INSERT INTO kv(key,value,updated_at) VALUES(?,?,?) "
@@ -328,9 +460,11 @@ async def _create_device_session(
     return session_id, device_id
 
 
-async def _lookup_device_session(session_id: str) -> dict[str, Any] | None:
+async def _lookup_device_session_by_key(
+    session_key: str,
+) -> dict[str, Any] | None:
     row = await db.fetchone(
-        "SELECT value FROM kv WHERE key=?", (_session_key(session_id),)
+        "SELECT value FROM kv WHERE key=?", (session_key,)
     )
     if not row:
         return None
@@ -343,6 +477,58 @@ async def _lookup_device_session(session_id: str) -> dict[str, Any] | None:
     if float(record.get("expires_at") or 0) <= time.time():
         return None
     return record
+
+
+async def _lookup_device_session(session_id: str) -> dict[str, Any] | None:
+    return await _lookup_device_session_by_key(_session_key(session_id))
+
+
+def _device_record_valid(
+    record: dict[str, Any] | None, cfg: CompatConfig
+) -> bool:
+    """A device row is live only under the credential that minted it.
+
+    Rows without a fingerprint (minted before this binding existed) are
+    refused: one fresh sign-in is cheaper than a rotation that does not
+    actually cut anyone off.
+    """
+    if record is None:
+        return False
+    if str(record.get("username") or "") != cfg.username:
+        return False
+    return _digest_equal(
+        str(record.get("auth_fingerprint") or ""),
+        _auth_fingerprint(cfg, "cookie"),
+    )
+
+
+async def _principal_still_valid(
+    principal: Principal, cfg: CompatConfig | None = None
+) -> bool:
+    """Revalidate a minted principal against live config + device row.
+
+    This is what makes revocation real: WS tickets and established
+    sockets carry a principal snapshot, so connect and every RPC re-check
+    that the adapter is still configured, the credential fingerprint still
+    matches (no password/token/username/secret rotation), and the device
+    session row is still present, unrevoked and unexpired.
+    """
+    if cfg is None:
+        cfg = resolve_config()
+    if not cfg.configured:
+        return False
+    if principal.username != cfg.username:
+        return False
+    if not _digest_equal(
+        principal.auth_fingerprint, _auth_fingerprint(cfg, principal.via)
+    ):
+        return False
+    if principal.via == "session-token":
+        return bool(cfg.session_token)
+    if not principal.session_key:
+        return False
+    record = await _lookup_device_session_by_key(principal.session_key)
+    return _device_record_valid(record, cfg)
 
 
 async def _revoke_device_session(session_id: str) -> bool:
@@ -358,7 +544,31 @@ async def _revoke_device_session(session_id: str) -> bool:
 
 
 # Single-use WS tickets, in memory like the SSE stream tokens in api.py.
+# A ticket carries the principal snapshot, but consuming it revalidates
+# that principal (device row + credential fingerprint), so a ticket minted
+# just before a revocation/rotation cannot connect afterwards.
 _ws_tickets: dict[str, tuple[float, Principal]] = {}
+
+# Established WS connections, so revoke-all/logout can close live sockets
+# (and cancel their turns) instead of only refusing the next sign-in.
+# Config-side cuts with no event to hook (disable, rotation, expiry) are
+# caught by per-RPC revalidation in the socket loop.
+_live_connections: set[Any] = set()
+
+
+async def _close_live_connections(
+    predicate: Callable[[Principal], bool] | None = None,
+) -> int:
+    closed = 0
+    for conn in list(_live_connections):
+        if predicate is not None and not predicate(conn.principal):
+            continue
+        _live_connections.discard(conn)
+        conn.close()  # cancels turns, settles pending server requests
+        with contextlib.suppress(Exception):
+            await conn.ws.close(code=4401)
+        closed += 1
+    return closed
 
 
 def _mint_ws_ticket(principal: Principal) -> str:
@@ -383,25 +593,32 @@ def _consume_ws_ticket(ticket: str | None) -> Principal | None:
     return record[1]
 
 
-async def _authenticate(request: Request, cfg: BridgeConfig) -> Principal:
+async def _authenticate(request: Request, cfg: CompatConfig) -> Principal:
     """Cookie session or X-Hermes-Session-Token; 401 otherwise."""
     token = request.headers.get("x-hermes-session-token", "")
-    if cfg.session_token and token and hmac.compare_digest(token, cfg.session_token):
-        return Principal(username=cfg.username, device_id="session-token",
-                         via="session-token")
+    if cfg.session_token and token and _digest_equal(token, cfg.session_token):
+        return Principal(
+            username=cfg.username, device_id="session-token",
+            via="session-token",
+            auth_fingerprint=_auth_fingerprint(cfg, "session-token"),
+        )
     session_id = _session_id_from_cookie(cfg, request.cookies.get(COOKIE_NAME))
     if session_id:
         record = await _lookup_device_session(session_id)
-        if record is not None and str(record.get("username") or "") == cfg.username:
+        if _device_record_valid(record, cfg):
             device_id = hashlib.sha256(session_id.encode("utf-8")).hexdigest()[:12]
-            return Principal(username=cfg.username, device_id=device_id, via="cookie")
+            return Principal(
+                username=cfg.username, device_id=device_id, via="cookie",
+                session_key=_session_key(session_id),
+                auth_fingerprint=_auth_fingerprint(cfg, "cookie"),
+            )
     raise HTTPException(401, "unauthorized")
 
 
 def _require_same_origin(request: Request) -> None:
     """CSRF guard for cookie-authenticated writes.
 
-    Conduit's native client sends no Origin; its hidden-page fetch sends the
+    Native dashboard clients send no Origin; a hidden-page fetch sends the
     dashboard's own origin. A cross-site browser POST is rejected.
     """
     site = (request.headers.get("sec-fetch-site") or "").strip().lower()
@@ -417,7 +634,8 @@ def _require_same_origin(request: Request) -> None:
 
 
 def _cookie_secure(request: Request) -> bool:
-    # Conduit drops a Secure cookie received over plain http, so only set it
+    # Some dashboard clients drop a Secure cookie received over plain
+    # http, so only set it
     # when the request actually arrived over https (directly or via the
     # Tailscale Serve TLS terminator).
     if request.url.scheme == "https":
@@ -444,35 +662,66 @@ async def auth_providers() -> dict[str, Any]:
     return {"providers": providers, "auth_flows": []}
 
 
-@router.get("/api/status")
-async def bridge_status() -> dict[str, Any]:
+@router.get("/api/auth/me")
+async def auth_me(request: Request) -> dict[str, Any]:
+    """Signed-in identity probe dashboard clients use after login."""
     cfg = _require_enabled()
+    principal = await _authenticate(request, cfg)
+    return {
+        "authenticated": True,
+        "username": principal.username,
+        "user": {"username": principal.username},
+        "provider": "basic" if principal.via == "cookie" else "session_token",
+        "device_id": principal.device_id,
+    }
+
+
+@router.get("/api/status")
+async def dashboard_status(request: Request) -> dict[str, Any]:
+    cfg = _require_enabled()
+    # Discovery shape stays Hermes-like, but version/model are operator
+    # detail: only an authenticated adapter principal sees them. An
+    # unauthenticated probe learns that a gateway answers and how to sign
+    # in, nothing about what runs behind it.
+    authenticated = False
+    try:
+        await _authenticate(request, cfg)
+        authenticated = True
+    except HTTPException:
+        authenticated = False
     version = ""
     model = ""
-    try:
-        from .. import __version__
+    if authenticated:
+        try:
+            from .. import __version__
 
-        version = __version__
-        app = _app()
-        default = app.settings.models.default
-        slot = app.settings.models.providers.get(default)
-        model = str(getattr(slot, "model", "") or default or "")
-    except Exception:  # noqa: BLE001 - status must answer during startup
-        pass
+            version = __version__
+            app = _app()
+            default = app.settings.models.default
+            slot = app.settings.models.providers.get(default)
+            model = str(getattr(slot, "model", "") or default or "")
+        except Exception:  # noqa: BLE001 - status must answer during startup
+            pass
     auth_providers = ["basic"]
     if cfg.session_token:
         auth_providers.append("session_token")
-    return {
+    result: dict[str, Any] = {
         "status": "ok",
         "version": version,
         "gateway_running": True,
         "gateway_state": "running",
+        # Dashboard discovery flag: clients use it to recognise a Hermes
+        # dashboard and to offer password sign-in (no browser/OAuth flow
+        # is offered here, so auth_flows stays empty).
+        "auth_required": True,
         "auth_providers": auth_providers,
         "auth_flows": [],
         "model": model,
         "profile": DEFAULT_PROFILE,
-        "bridge": "leo-conduit",
     }
+    if authenticated:
+        result["adapter"] = "leo-dashboard-compat"
+    return result
 
 
 @router.post("/auth/password-login")
@@ -490,18 +739,13 @@ async def password_login(request: Request) -> JSONResponse:
     if not isinstance(password, str):
         password = ""
     client_host = request.client.host if request.client else "unknown"
-    rate_key = f"{client_host}:{username[:64]}"
-    if not _login_limiter.allow(rate_key):
-        await _audit(
-            "conduit.login", actor=f"conduit:{username[:64]}",
-            resource=client_host, decision="denied", reason="rate limited",
-        )
-        return JSONResponse(
-            {"detail": "too many login attempts; try again shortly"},
-            status_code=429,
-        )
+    rate_user = username[:64].lower()
+    rate_key = f"{client_host}:{rate_user}"
     # Compare digests of both fields, always both, so neither length nor
-    # which field failed leaks through timing.
+    # which field failed leaks through timing. Credentials are checked
+    # BEFORE the failure caps: the caps gate failure responses only, so a
+    # correct login is never blocked by someone else's failures (behind
+    # Tailscale Serve the owner and an attacker share one client_host).
     user_ok = hmac.compare_digest(
         hashlib.sha256(username.encode("utf-8")).digest(),
         hashlib.sha256(cfg.username.encode("utf-8")).digest(),
@@ -511,19 +755,35 @@ async def password_login(request: Request) -> JSONResponse:
         hashlib.sha256((cfg.password or "").encode("utf-8")).digest(),
     )
     if not (user_ok and pass_ok):
-        _login_limiter.record(rate_key, success=False)
-        await _audit(
-            "conduit.login", actor=f"conduit:{username[:64]}",
-            resource=client_host, decision="denied", reason="bad credentials",
+        key_failures, user_failures, global_failures = (
+            _login_limiter.failure_counts(rate_key, rate_user)
         )
+        limited = (
+            key_failures >= LOGIN_RATE_LIMIT
+            or global_failures >= LOGIN_GLOBAL_RATE_LIMIT
+        )
+        _login_limiter.record_failure(rate_key, rate_user)
+        delay = _login_limiter.delay_for(user_failures)
+        if delay:
+            await asyncio.sleep(delay)
+        await _audit(
+            "dashboard_compat.login", actor=f"dashboard:{username[:64]}",
+            resource=client_host, decision="denied",
+            reason="rate limited" if limited else "bad credentials",
+        )
+        if limited:
+            return JSONResponse(
+                {"detail": "too many login attempts; try again shortly"},
+                status_code=429,
+            )
         return JSONResponse({"detail": "invalid username or password"}, status_code=401)
-    _login_limiter.record(rate_key, success=True)
+    _login_limiter.record_success(rate_key, rate_user)
     session_id, device_id = await _create_device_session(
         cfg, username=cfg.username,
         user_agent=request.headers.get("user-agent", ""),
     )
     await _audit(
-        "conduit.login", actor=f"conduit:{cfg.username}",
+        "dashboard_compat.login", actor=f"dashboard:{cfg.username}",
         resource=client_host, reason="password login",
         metadata={"device_id": device_id},
     )
@@ -559,9 +819,19 @@ async def logout(request: Request) -> JSONResponse:
     session_id = _session_id_from_cookie(cfg, request.cookies.get(COOKIE_NAME))
     if session_id:
         await _revoke_device_session(session_id)
+        session_key = _session_key(session_id)
+        closed = await _close_live_connections(
+            lambda live: live.session_key == session_key
+        )
+    else:
+        # Session-token logout: cut sockets minted under that credential.
+        closed = await _close_live_connections(
+            lambda live: live.via == principal.via
+            and live.device_id == principal.device_id
+        )
     await _audit(
-        "conduit.logout", actor=principal.actor, reason="logout",
-        metadata={"device_id": principal.device_id},
+        "dashboard_compat.logout", actor=principal.actor, reason="logout",
+        metadata={"device_id": principal.device_id, "sockets_closed": closed},
     )
     response = JSONResponse({"ok": True})
     response.delete_cookie(COOKIE_NAME, path="/")
@@ -621,11 +891,16 @@ async def revoke_all_device_sessions(request: Request) -> dict[str, Any]:
             (json.dumps(record), utcnow(), row["key"]),
         )
         revoked += 1
+    # Revocation must cut live access, not just the next sign-in: close
+    # every established adapter socket (turns on them are cancelled).
+    # Outstanding tickets fail revalidation on connect.
+    closed = await _close_live_connections()
     await _audit(
-        "conduit.sessions.revoke_all", actor=principal.actor,
-        reason="revoked all device sessions", metadata={"revoked": revoked},
+        "dashboard_compat.sessions.revoke_all", actor=principal.actor,
+        reason="revoked all device sessions",
+        metadata={"revoked": revoked, "sockets_closed": closed},
     )
-    return {"ok": True, "revoked": revoked}
+    return {"ok": True, "revoked": revoked, "sockets_closed": closed}
 
 
 # --------------------------------------------------------------------------
@@ -664,7 +939,7 @@ _SOURCE_MAP = {
     "desktop": "desktop",
     "cli": "cli",
     "tui": "tui",
-    "conduit": "desktop",
+    "dashboard": "desktop",
     "cron": "cron",
     "scheduled": "cron",
 }
@@ -672,14 +947,14 @@ _SOURCE_MAP = {
 
 def _session_row(record: dict[str, Any]) -> dict[str, Any]:
     meta = _meta(record.get("metadata"))
-    title = str(meta.get("conduit_title") or "").strip()
+    title = str(meta.get("dashboard_title") or "").strip()
     if not title:
         first = str(record.get("first_user") or "").strip()
         title = first[:80] + ("…" if len(first) > 80 else "")
     preview = str(record.get("preview") or "").strip()
     preview = preview[:200] + ("…" if len(preview) > 200 else "")
     channel = str(record.get("channel") or "")
-    profile = str(meta.get("conduit_profile") or DEFAULT_PROFILE)
+    profile = str(meta.get("dashboard_profile") or DEFAULT_PROFILE)
     return {
         "id": record["id"],
         "session_id": record["id"],
@@ -692,10 +967,10 @@ def _session_row(record: dict[str, Any]) -> dict[str, Any]:
         "created_at": _epoch(record.get("created_at")),
         "updated_at": _epoch(record.get("updated_at")),
         "last_active": _epoch(record.get("updated_at")),
-        "archived": bool(meta.get("conduit_archived")),
-        "pinned": bool(meta.get("conduit_pinned")),
-        "hidden": bool(meta.get("conduit_hidden")),
-        "model": str(meta.get("conduit_model") or ""),
+        "archived": bool(meta.get("dashboard_archived")),
+        "pinned": bool(meta.get("dashboard_pinned")),
+        "hidden": bool(meta.get("dashboard_hidden")),
+        "model": str(meta.get("dashboard_model") or ""),
     }
 
 
@@ -785,7 +1060,7 @@ async def _update_session_meta(session_id: str, updates: dict[str, Any]) -> bool
 
 
 def _redacted(value: Any) -> Any:
-    """Bridge principals are not the api-token: scrub preview credentials."""
+    """Adapter principals are not the api-token: scrub preview credentials."""
     return redact_preview_content(value)
 
 
@@ -851,7 +1126,7 @@ async def _session_messages(
     feed = await load_conversation_feed(session_id, 0, limit=None)
     if feed is None:
         return None
-    feed = sanitize_conversation_feed(feed, "conduit")
+    feed = sanitize_conversation_feed(feed, "dashboard")
     messages = [_message_row(dict(message)) for message in feed["messages"]]
     total = len(messages)
     if limit is not None and limit > 0:
@@ -904,11 +1179,11 @@ async def patch_session(session_id: str, request: Request) -> dict[str, Any]:
         raise HTTPException(400, "request body must be a JSON object")
     updates: dict[str, Any] = {}
     if isinstance(payload.get("title"), str):
-        updates["conduit_title"] = payload["title"].strip()[:200] or None
+        updates["dashboard_title"] = payload["title"].strip()[:200] or None
     if isinstance(payload.get("archived"), bool):
-        updates["conduit_archived"] = payload["archived"]
+        updates["dashboard_archived"] = payload["archived"]
     if isinstance(payload.get("pinned"), bool):
-        updates["conduit_pinned"] = payload["pinned"]
+        updates["dashboard_pinned"] = payload["pinned"]
     if not updates:
         raise HTTPException(400, "nothing to update")
     if not await _update_session_meta(session_id, updates):
@@ -950,8 +1225,8 @@ async def delete_session(session_id: str, request: Request) -> dict[str, Any]:
     except Exception:  # noqa: BLE001 - file cleanup is best-effort
         pass
     await _audit(
-        "conduit.session.delete", actor=principal.actor, resource=session_id,
-        reason="session deleted from Conduit",
+        "dashboard_compat.session.delete", actor=principal.actor, resource=session_id,
+        reason="session deleted from a dashboard client",
     )
     return {"deleted": session_id, "ok": True}
 
@@ -1013,7 +1288,7 @@ async def _profiles_list() -> dict[str, Any]:
             "display_name": str(getattr(spec, "name", "") or name),
             "description": (
                 str(getattr(spec, "purpose", "") or "")
-                or "LEO specialist (bridge MVP: chats run as LEO)."
+                or "LEO specialist (compat MVP: chats run as LEO)."
             ),
             "model": model,
             "provider": provider,
@@ -1044,8 +1319,20 @@ async def profiles_rest(request: Request) -> dict[str, Any]:
     return await _profiles_list()
 
 
+@router.get("/api/profiles/active")
+async def profiles_active(request: Request) -> dict[str, Any]:
+    """Active-profile probe; LEO's compat surface has one home profile."""
+    cfg = _require_enabled()
+    await _authenticate(request, cfg)
+    return {
+        "active": DEFAULT_PROFILE,
+        "profile": DEFAULT_PROFILE,
+        "name": DEFAULT_PROFILE,
+    }
+
+
 # --------------------------------------------------------------------------
-# Approval presentation registry: what the bridge showed is what may resolve
+# Approval presentation registry: what the adapter showed is what may resolve
 # --------------------------------------------------------------------------
 
 @dataclass
@@ -1057,45 +1344,88 @@ class _PresentedApproval:
     confirm_action: str | None
     proposal_digest: str | None
     include: list[int] | None
+    # The device this presentation was shown to; only it may resolve.
+    device_id: str = ""
     presented_at: float = field(default_factory=time.monotonic)
 
 
-_presented_approvals: dict[str, _PresentedApproval] = {}
+# Keyed by (approval_id, device_id): the same card shown to two devices is
+# two presentations, and neither device can spend the other's.
+_presented_approvals: dict[tuple[str, str], _PresentedApproval] = {}
+
+
+def _prune_presented_approvals() -> None:
+    now = time.monotonic()
+    for key, item in tuple(_presented_approvals.items()):
+        if now - item.presented_at > PRESENTED_APPROVAL_TTL_SECONDS:
+            _presented_approvals.pop(key, None)
+    if len(_presented_approvals) > MAX_PRESENTED_APPROVALS:
+        oldest = sorted(
+            _presented_approvals.items(), key=lambda pair: pair[1].presented_at
+        )
+        for key, _item in oldest[: len(_presented_approvals) - MAX_PRESENTED_APPROVALS]:
+            _presented_approvals.pop(key, None)
 
 
 def _approval_payload(
-    card: Any, *, session_id: str, row: dict[str, Any]
+    card: Any, *, session_id: str, row: dict[str, Any], principal: Principal
 ) -> dict[str, Any]:
-    """Conduit approval shape from the frozen LEO card, full text included.
+    """Dashboard-protocol approval shape from the frozen LEO card, full text included.
 
     The description carries the card title + literal body (every batched
-    job), so consent in Conduit is informed consent, same as the dashboard
-    card. The exact binding fields are recorded server-side; the client
-    only sends back a choice.
+    job), so consent in the client is informed consent, same as the dashboard
+    card. The exact binding fields are recorded server-side, bound to the
+    presenting device with a TTL; the client only sends back a choice.
+
+    Choice honesty: command cards offer only once/deny through the adapter
+    (no session/always grant is minted here, so none is advertised and
+    ``allow_permanent`` stays false). Schedule cards keep their real
+    session/always choices — those forward to the existing schedule-grant
+    logic — and the description spells out what each one grants, so a tap
+    on "always" is never silently a different consent than it reads.
     """
-    choices = [str(choice) for choice in (card.choices or [])] or ["once", "deny"]
+    from ..security.approval_cards import is_schedule_kind
+
+    kind = str(card.kind)
+    raw_choices = [str(choice) for choice in (card.choices or [])]
+    if is_schedule_kind(kind):
+        choices = raw_choices or ["once", "deny"]
+    else:
+        choices = [choice for choice in raw_choices if choice in ("once", "deny")]
+        choices = choices or ["once", "deny"]
     if getattr(card, "deny_only", False):
         choices = [choice for choice in choices if choice == "deny"] or ["deny"]
     body = str(card.body or "").strip()
     title = str(card.title or "Approval needed").strip()
     description = f"{title}\n\n{body}" if body else title
+    scoped = [choice for choice in choices if choice in ("session", "always")]
+    if scoped:
+        labels = {
+            str(choice): str(label)
+            for choice, label in zip(
+                raw_choices, getattr(card, "choice_labels", []) or []
+            )
+        }
+        scope_lines = "; ".join(
+            f"{choice} = {labels.get(choice, choice)}" for choice in scoped
+        )
+        description = f"{description}\n\nChoices: {scope_lines}."
     jobs = list(getattr(card, "jobs", []) or [])
     include = list(range(1, len(jobs) + 1)) if jobs else None
-    _presented_approvals[str(card.approval_id)] = _PresentedApproval(
-        approval_id=str(card.approval_id),
-        session_id=session_id,
-        kind=str(card.kind),
-        choices=choices,
-        confirm_action=str(row.get("action") or "") or None,
-        proposal_digest=getattr(card, "proposal_digest", None),
-        include=include,
-    )
-    if len(_presented_approvals) > 512:
-        oldest = sorted(
-            _presented_approvals.values(), key=lambda item: item.presented_at
+    _prune_presented_approvals()
+    _presented_approvals[(str(card.approval_id), principal.device_id)] = (
+        _PresentedApproval(
+            approval_id=str(card.approval_id),
+            session_id=session_id,
+            kind=kind,
+            choices=choices,
+            confirm_action=str(row.get("action") or "") or None,
+            proposal_digest=getattr(card, "proposal_digest", None),
+            include=include,
+            device_id=principal.device_id,
         )
-        for stale in oldest[: len(_presented_approvals) - 512]:
-            _presented_approvals.pop(stale.approval_id, None)
+    )
+    _prune_presented_approvals()
     command = ""
     meta = _meta(row.get("metadata"))
     command = str(meta.get("command") or meta.get("command_preview") or "")
@@ -1105,12 +1435,19 @@ def _approval_payload(
         "command": command,
         "description": description,
         "choices": choices,
-        "allow_permanent": "always" in choices,
+        "allow_permanent": is_schedule_kind(kind) and "always" in choices,
     }
 
 
-async def _pending_approval_payloads(session_id: str) -> list[dict[str, Any]]:
-    """Pending approvals bound to one session, in Conduit shape."""
+async def _pending_approval_payloads(
+    session_id: str, principal: Principal
+) -> list[dict[str, Any]]:
+    """Pending approvals bound to one session, in dashboard shape.
+
+    Presenting them records a fresh presentation for this device, which
+    is what later authorises this device (and only this device) to
+    resolve them.
+    """
     from ..security.approval_cards import project_cards
 
     app = _app()
@@ -1130,29 +1467,40 @@ async def _pending_approval_payloads(session_id: str) -> list[dict[str, Any]]:
         if card_session != session_id:
             continue
         row = by_id.get(str(card.approval_id), {})
-        payloads.append(_approval_payload(card, session_id=session_id, row=row))
+        payloads.append(_approval_payload(
+            card, session_id=session_id, row=row, principal=principal
+        ))
     return payloads
 
 
-async def _resolve_bridge_approval(
+async def _resolve_compat_approval(
     *, session_id: str, request_id: str, choice: str, principal: Principal
 ) -> dict[str, Any]:
     """Resolve one presented approval through the digest-bound LEO path.
 
-    Returns the Conduit result shape ``{"resolved": 1|0}``. Raises
+    Returns the dashboard result shape ``{"resolved": 1|0}``. Raises
     ``_RpcError`` for a choice the card never offered or a card that changed
     since presentation (binding would otherwise be guesswork).
     """
     from .approval_actions import ApprovalActionError, resolve_approval_decision
     from ..security.approval_cards import card_from_row, is_schedule_kind
 
-    presented = _presented_approvals.get(request_id)
+    _prune_presented_approvals()
+    presented_key = (request_id, principal.device_id)
+    presented = _presented_approvals.get(presented_key)
     if presented is None:
+        if any(key[0] == request_id for key in _presented_approvals):
+            raise _RpcError(
+                -32602,
+                "approval was presented to another device; "
+                "reopen the chat on this device and try again",
+            )
         raise _RpcError(
             -32602,
-            "approval was not presented by the bridge; reopen the chat and try again",
+            "approval was not presented by the adapter (or the presentation "
+            "expired); reopen the chat and try again",
         )
-    if presented.session_id and session_id and presented.session_id != session_id:
+    if presented.session_id != session_id:
         raise _RpcError(-32602, "approval does not belong to this session")
     choice = str(choice or "").strip().lower()
     if choice not in presented.choices:
@@ -1162,11 +1510,11 @@ async def _resolve_bridge_approval(
         )
     row = await db.fetchone("SELECT * FROM approvals WHERE id=?", (request_id,))
     if row is None:
-        _presented_approvals.pop(request_id, None)
+        _presented_approvals.pop(presented_key, None)
         return {"resolved": 0}
     row = dict(row)
     if str(row.get("status") or "") != "pending":
-        _presented_approvals.pop(request_id, None)
+        _presented_approvals.pop(presented_key, None)
         return {"resolved": 0}
     # The card the operator saw must still be the card being decided.
     try:
@@ -1183,6 +1531,15 @@ async def _resolve_bridge_approval(
     elif str(row.get("action") or "") != str(presented.confirm_action or ""):
         raise _RpcError(
             -32602, "approval card changed since it was shown; reopen the chat"
+        )
+    if not is_schedule_kind(row.get("kind")) and choice not in ("once", "deny"):
+        # Never silently collapse session/always into approve-once: the
+        # adapter mints no such grant for command cards, so it refuses the
+        # choice outright and the card stays pending for once/deny.
+        raise _RpcError(
+            -32602,
+            f"choice {choice!r} is not available through the adapter for "
+            "this approval; approve once or deny",
         )
     try:
         if is_schedule_kind(row.get("kind")):
@@ -1204,12 +1561,12 @@ async def _resolve_bridge_approval(
             )
     except ApprovalActionError as exc:
         if exc.status in (404, 409):
-            _presented_approvals.pop(request_id, None)
+            _presented_approvals.pop(presented_key, None)
             return {"resolved": 0, "detail": str(exc.detail)}
         raise _RpcError(-32602, str(exc.detail))
-    _presented_approvals.pop(request_id, None)
+    _presented_approvals.pop(presented_key, None)
     await _audit(
-        "conduit.approval.resolve", actor=principal.actor, resource=request_id,
+        "dashboard_compat.approval.resolve", actor=principal.actor, resource=request_id,
         reason=f"choice={choice}",
         metadata={"session_id": session_id, "device_id": principal.device_id},
     )
@@ -1221,6 +1578,10 @@ class _RpcError(Exception):
         super().__init__(message)
         self.code = int(code)
         self.message = str(message)
+
+
+class _AuthRevoked(Exception):
+    """The principal behind a live socket/turn no longer validates."""
 
 
 # --------------------------------------------------------------------------
@@ -1254,13 +1615,20 @@ class _Connection:
     async def event(
         self, event_type: str, session_id: str, payload: dict[str, Any] | None = None
     ) -> None:
+        # Compat principals are not the api-token: live stream payloads get
+        # the same preview-credential redaction as history reads and the
+        # SSE path. Approval presentation is exempt — consent needs the
+        # exact card text the operator is deciding on.
+        body = payload or {}
+        if event_type != "approval.request":
+            body = _redacted(body)
         await self.send({
             "jsonrpc": "2.0",
             "method": "event",
             "params": {
                 "type": event_type,
                 "session_id": session_id,
-                "payload": payload or {},
+                "payload": body,
             },
         })
 
@@ -1275,7 +1643,9 @@ class _Connection:
             "jsonrpc": "2.0",
             "id": request_id,
             "method": method,
-            "params": params,
+            # Approval cards stay exact for consent; clarify/secret prompts
+            # are redacted like every other outbound payload.
+            "params": params if method == "approval" else _redacted(params),
         })
         return request_id, future
 
@@ -1299,7 +1669,7 @@ class _Connection:
             "id": request_id, "method": method, "reason": reason,
         })
 
-    def close(self) -> None:
+    def close(self, *, exclude_current_task: bool = False) -> None:
         self.closed = True
         for future in list(self._pending.values()):
             if not future.done():
@@ -1307,8 +1677,10 @@ class _Connection:
                                                   "message": "connection closed"}})
         self._pending.clear()
         self._pending_kind.clear()
+        current = asyncio.current_task() if exclude_current_task else None
         for task in list(self.turns.values()):
-            task.cancel()
+            if task is not current:
+                task.cancel()
 
 
 async def _present_approval(
@@ -1324,10 +1696,12 @@ async def _present_approval(
     try:
         card = card_from_row(row)
     except ValueError:
-        _LOG.warning("conduit bridge: approval %s has no presentable card",
+        _LOG.warning("dashboard compat: approval %s has no presentable card",
                      approval_id)
         return
-    payload = _approval_payload(card, session_id=session_id, row=row)
+    payload = _approval_payload(
+        card, session_id=session_id, row=row, principal=conn.principal
+    )
     if conn.server_requests:
         request_id, _future = await conn.server_request("approval", payload)
         # Approval answers arrive via approval.respond, never a response
@@ -1346,11 +1720,11 @@ def _turn_context(
     # transport so audit and routing stay truthful.
     return TurnContext(
         principal=conn.principal.actor,
-        channel="conduit",
+        channel="dashboard",
         conversation_id=session_id,
         surface="web",
         capabilities=surface_capabilities("web"),
-        origin=f"conduit:{conn.principal.device_id}",
+        origin=f"dashboard:{conn.principal.device_id}",
         source="api",
         user_request=message,
     )
@@ -1362,7 +1736,7 @@ async def _run_turn(
     message: str,
     attachment_ids: list[str],
 ) -> None:
-    """One LEO turn, translated into Conduit stream events."""
+    """One LEO turn, translated into dashboard stream events."""
     from ..security.protected_input import (
         MAX_SECRET_CHARS,
         ProtectedInputCancelled,
@@ -1445,16 +1819,28 @@ async def _run_turn(
 
     requester_token = set_operator_requester(clarify_requester)
     protected_token = set_protected_requester(secret_requester)
+    last_auth_check = 0.0
     try:
         attachments = [{"id": item} for item in attachment_ids]
         async for event in app.ask_stream(
             message,
-            "conduit",
+            "dashboard",
             None,
             session_id,
             attachments,
             turn=_turn_context(conn, session_id, message),
         ):
+            # A revoked/rotated/disabled principal must not keep a live
+            # turn running tool calls. Revoke-all/logout already close the
+            # socket and cancel this task; this throttled re-check covers
+            # config-side cuts (disable, rotation, expiry) mid-turn.
+            now = time.monotonic()
+            if now - last_auth_check >= 2.0:
+                last_auth_check = now
+                if conn.closed or not await _principal_still_valid(
+                    conn.principal
+                ):
+                    raise _AuthRevoked
             kind = str(event.get("type") or "")
             if kind == "run.started":
                 if not started:
@@ -1537,6 +1923,13 @@ async def _run_turn(
                     completed = True
                 await conn.event("session.busy", session_id, {"busy": False})
                 await conn.event("sessions.changed", "", {})
+    except _AuthRevoked:
+        # Authority was cut mid-turn: stop streaming, close the socket,
+        # and let the async-for teardown cancel the underlying turn.
+        _live_connections.discard(conn)
+        conn.close(exclude_current_task=True)
+        with contextlib.suppress(Exception):
+            await conn.ws.close(code=4401)
     except asyncio.CancelledError:
         # Disconnect or shutdown: LEO's MVP contract cancels the turn; the
         # durable transcript keeps whatever landed.
@@ -1544,7 +1937,7 @@ async def _run_turn(
             await conn.event("message.interrupted", session_id, {})
         raise
     except Exception as exc:  # noqa: BLE001 - report, never crash the socket
-        _LOG.exception("conduit bridge turn failed for session %s", session_id)
+        _LOG.exception("dashboard compat turn failed for session %s", session_id)
         await conn.event("error", session_id, {
             "message": f"LEO turn failed ({type(exc).__name__}).",
         })
@@ -1580,15 +1973,15 @@ async def _create_session(conn: _Connection, params: dict[str, Any]) -> dict[str
                 "title": BOT_CHAT_TITLE,
             }
     session_id = new_id("conv")
-    meta: dict[str, Any] = {"conduit_profile": profile}
+    meta: dict[str, Any] = {"dashboard_profile": profile}
     if title:
-        meta["conduit_title"] = title
+        meta["dashboard_title"] = title
     if hidden:
-        meta["conduit_hidden"] = True
+        meta["dashboard_hidden"] = True
     await db.execute(
         "INSERT INTO conversations(id,channel,subject,created_at,updated_at,metadata) "
         "VALUES(?,?,?,?,?,?)",
-        (session_id, "conduit", None, utcnow(), utcnow(),
+        (session_id, "dashboard", None, utcnow(), utcnow(),
          json.dumps(meta, ensure_ascii=False)),
     )
     await conn.event("sessions.changed", "", {})
@@ -1600,7 +1993,9 @@ async def _create_session(conn: _Connection, params: dict[str, Any]) -> dict[str
     }
 
 
-async def _resume_session(params: dict[str, Any]) -> dict[str, Any]:
+async def _resume_session(
+    params: dict[str, Any], principal: Principal
+) -> dict[str, Any]:
     session_id = _param_str(params, "session_id", "id")
     if not session_id:
         raise _RpcError(-32602, "session_id is required")
@@ -1612,7 +2007,7 @@ async def _resume_session(params: dict[str, Any]) -> dict[str, Any]:
     if not params.get("omit_messages"):
         result = await _session_messages(session_id, limit=500)
         messages = (result or {}).get("messages", [])
-    pending = await _pending_approval_payloads(session_id)
+    pending = await _pending_approval_payloads(session_id, principal)
     open_requests = [
         {
             "id": f"srq-{secrets.token_hex(8)}",
@@ -1643,7 +2038,7 @@ async def _resume_session(params: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-# Sessions with a live bridge turn, across connections (resume liveness).
+# Sessions with a live adapter turn, across connections (resume liveness).
 _live_turn_sessions: set[str] = set()
 
 
@@ -1671,12 +2066,15 @@ async def _submit_prompt(
         await db.execute(
             "INSERT OR IGNORE INTO conversations"
             "(id,channel,subject,created_at,updated_at,metadata) VALUES(?,?,?,?,?,?)",
-            (session_id, "conduit", None, utcnow(), utcnow(),
-             json.dumps({"conduit_profile": profile})),
+            (session_id, "dashboard", None, utcnow(), utcnow(),
+             json.dumps({"dashboard_profile": profile})),
         )
     # Staged attachments ride the next prompt; @file: reference lines the
-    # client prepends are addressing, not the user's words.
-    attachment_ids = conn.staged.pop(session_id, [])
+    # client prepends are addressing, not the user's words. Peek only:
+    # they are consumed once a turn actually starts, so a queued follow-up
+    # or a refused submit never silently drops an upload.
+    # Client quirk (Conduit, first tested client): "@file:" reference lines.
+    attachment_ids = list(conn.staged.get(session_id, []))
     lines = [
         line for line in text.splitlines()
         if not line.strip().startswith("@file:")
@@ -1685,24 +2083,91 @@ async def _submit_prompt(
     if not message and not attachment_ids:
         raise _RpcError(-32602, "empty message")
     if session_id in _live_turn_sessions:
-        # Busy: queue as a durable follow-up the running turn claims at its
-        # next model boundary (never a second concurrent turn).
+        # Busy: honour the connection's busy mode instead of always
+        # queueing. steer = correction the running turn claims at its next
+        # model boundary; queue = durable follow-up handled after it;
+        # interrupt = stop the running turn, then run this prompt as a
+        # fresh turn. Never a second concurrent turn on one session.
+        from ..gateway.steer import KIND_FOLLOWUP, KIND_STEER, enqueue_steer
+
+        mode = conn.busy_mode if conn.busy_mode in BUSY_MODES else "steer"
+        if mode == "interrupt":
+            await _app().request_turn_stop(
+                session_id, requested_by="dashboard:busy-interrupt"
+            )
+            deadline = time.monotonic() + BUSY_INTERRUPT_WAIT_SECONDS
+            while (
+                session_id in _live_turn_sessions
+                and not conn.closed
+                and time.monotonic() < deadline
+            ):
+                await asyncio.sleep(0.05)
+            if session_id not in _live_turn_sessions and not conn.closed:
+                pass  # fall through and start this prompt as a fresh turn
+            else:
+                # The old turn did not stop in time: keep the message as a
+                # durable follow-up rather than losing it. Attachments stay
+                # staged for the next real prompt.
+                try:
+                    await enqueue_steer(
+                        session_id, message,
+                        metadata={"source": "dashboard", "kind": KIND_FOLLOWUP,
+                                  "principal": conn.principal.actor},
+                    )
+                except ValueError as exc:
+                    raise _RpcError(-32602, str(exc))
+                return {"status": "queued", "session_id": session_id,
+                        "busy_mode": mode, "interrupted": True}
+        else:
+            kind = KIND_STEER if mode == "steer" else KIND_FOLLOWUP
+            # Attachments cannot ride a steer row; they stay staged for
+            # the next real prompt instead of being dropped.
+            try:
+                await enqueue_steer(
+                    session_id, message,
+                    metadata={"source": "dashboard", "kind": kind,
+                              "principal": conn.principal.actor},
+                )
+            except ValueError as exc:
+                raise _RpcError(
+                    -32602,
+                    f"message cannot be queued while busy ({exc}); "
+                    "wait for the turn to finish and resend",
+                )
+            return {"status": "queued", "session_id": session_id,
+                    "busy_mode": mode}
+    if session_id in _live_turn_sessions:
+        # Another connection claimed it while this submit was in flight
+        # (e.g. during a busy-interrupt wait): queue, never double-start.
         from ..gateway.steer import KIND_FOLLOWUP, enqueue_steer
 
-        await enqueue_steer(
-            session_id, message,
-            metadata={"source": "conduit", "kind": KIND_FOLLOWUP,
-                      "principal": conn.principal.actor},
-        )
+        try:
+            await enqueue_steer(
+                session_id, message,
+                metadata={"source": "dashboard", "kind": KIND_FOLLOWUP,
+                          "principal": conn.principal.actor},
+            )
+        except ValueError as exc:
+            raise _RpcError(-32602, str(exc))
         return {"status": "queued", "session_id": session_id}
+    # Claim synchronously, before any await, so two concurrent submits for
+    # one session cannot both pass the busy check.
+    _live_turn_sessions.add(session_id)
     app = _app()
     from ..agents.profile import AgentPausedError
 
     try:
         await app.admit_turn(message)
     except AgentPausedError as exc:
+        _live_turn_sessions.discard(session_id)
         raise _RpcError(409, str(exc))
-    _live_turn_sessions.add(session_id)
+    except BaseException:
+        _live_turn_sessions.discard(session_id)
+        raise
+    # The turn is really starting: consume the staged attachments peeked
+    # above (only those; anything staged since stays for the next prompt).
+    staged = conn.staged.get(session_id, [])
+    conn.staged[session_id] = staged[len(attachment_ids):]
 
     async def _guarded() -> None:
         try:
@@ -1805,10 +2270,10 @@ async def _slash_exec(
     if command.split()[0].lower() in {"yolo", "approvals"} and (
         "off" in command.lower() or "yolo" in command.lower()
     ):
-        # Never let the bridge weaken approval policy.
+        # Never let the adapter weaken approval policy.
         return {
             "type": "exec",
-            "output": "Approval bypass is not available through the Conduit bridge.",
+            "output": "Approval bypass is not available through dashboard compatibility.",
         }
     app = _app()
     await app.initialize()
@@ -1817,7 +2282,7 @@ async def _slash_exec(
         app=app,
         principal="chat",
         surface="chat",
-        channel="conduit",
+        channel="dashboard",
         conversation_id=session_id or None,
     )
     output = str(getattr(result, "message", "") or "")
@@ -1874,7 +2339,7 @@ async def _dispatch_rpc(
     if method == "session.create":
         return await _create_session(conn, params)
     if method == "session.resume":
-        return await _resume_session(params)
+        return await _resume_session(params, conn.principal)
     if method == "session.title":
         session_id = _param_str(params, "session_id", "id")
         if not session_id:
@@ -1882,7 +2347,7 @@ async def _dispatch_rpc(
         title = params.get("title")
         if isinstance(title, str) and title.strip():
             if not await _update_session_meta(
-                session_id, {"conduit_title": title.strip()[:200]}
+                session_id, {"dashboard_title": title.strip()[:200]}
             ):
                 raise _RpcError(4001, "session not found")
             await conn.event("sessions.changed", "", {})
@@ -1917,7 +2382,7 @@ async def _dispatch_rpc(
         if not session_id:
             raise _RpcError(-32602, "session_id is required")
         stopping = await _app().request_turn_stop(
-            session_id, requested_by="conduit:interrupt"
+            session_id, requested_by="dashboard:interrupt"
         )
         return {"status": "interrupted" if stopping else "idle",
                 "session_id": session_id}
@@ -1931,7 +2396,7 @@ async def _dispatch_rpc(
         try:
             steer_id = await enqueue_steer(
                 session_id, text,
-                metadata={"source": "conduit",
+                metadata={"source": "dashboard",
                           "principal": conn.principal.actor},
             )
         except ValueError as exc:
@@ -1945,11 +2410,13 @@ async def _dispatch_rpc(
         if not request_id:
             # Legacy id-less card: only unambiguous when exactly one approval
             # is pending for the session.
-            pending = await _pending_approval_payloads(session_id)
+            pending = await _pending_approval_payloads(
+                session_id, conn.principal
+            )
             if len(pending) != 1:
                 return {"resolved": 0}
             request_id = str(pending[0]["request_id"])
-        result = await _resolve_bridge_approval(
+        result = await _resolve_compat_approval(
             session_id=session_id, request_id=request_id, choice=choice,
             principal=conn.principal,
         )
@@ -1957,7 +2424,9 @@ async def _dispatch_rpc(
         return result
     if method == "approval.pending":
         session_id = _param_str(params, "session_id", "id")
-        return {"approvals": await _pending_approval_payloads(session_id)}
+        return {"approvals": await _pending_approval_payloads(
+            session_id, conn.principal
+        )}
     if method == "clarify.respond":
         request_id = _param_str(params, "request_id", "prompt_id", "id")
         answer = str(params.get("answer") or "")
@@ -1995,49 +2464,68 @@ async def _dispatch_rpc(
         key = _param_str(params, "key")
         value = str(params.get("value") or "")
         if key == "busy":
-            # "status" is Conduit's probe word; LEO steers by default.
-            conn.busy_mode = value if value in ("steer", "interrupt", "queue") \
-                else "steer"
+            # Client quirk (Conduit, first tested client): "status" is
+            # its probe word — report the mode, don't change it.
+            # Real modes are honoured by prompt.submit; anything else is
+            # refused honestly instead of silently becoming "steer".
+            mode = value.strip().lower()
+            if mode == "status":
+                return {"key": key, "value": conn.busy_mode}
+            if mode not in BUSY_MODES:
+                raise _RpcError(
+                    -32602,
+                    "busy mode must be one of: " + ", ".join(BUSY_MODES),
+                )
+            conn.busy_mode = mode
             return {"key": key, "value": conn.busy_mode}
         if key in ("yolo", "approvals.mode"):
-            # The bridge never weakens approval policy.
+            # The adapter never weakens approval policy.
             raise _RpcError(
-                -32602, "approval policy cannot be changed through the bridge"
+                -32602, "approval policy cannot be changed through the adapter"
             )
         raise _RpcError(-32601, f"unknown method: config.set {key}")
     raise _RpcError(-32601, f"unknown method: {method}")
 
 
 @router.websocket("/api/ws")
-async def conduit_ws(websocket: WebSocket) -> None:
+async def dashboard_ws(websocket: WebSocket) -> None:
     cfg = resolve_config()
     if not cfg.configured:
         await websocket.close(code=4404)
         return
     principal = _consume_ws_ticket(websocket.query_params.get("ticket"))
+    if principal is not None and not await _principal_still_valid(
+        principal, cfg
+    ):
+        # Minted before a revocation/rotation/disable: the snapshot on the
+        # ticket is not authority by itself.
+        principal = None
     if principal is None:
-        # Also accept the session-token header (Conduit's token mode).
+        # Also accept the Hermes session-token header (token mode).
         token = websocket.headers.get("x-hermes-session-token", "")
-        if cfg.session_token and token and hmac.compare_digest(
+        if cfg.session_token and token and _digest_equal(
             token, cfg.session_token
         ):
-            principal = Principal(username=cfg.username,
-                                  device_id="session-token",
-                                  via="session-token")
+            principal = Principal(
+                username=cfg.username, device_id="session-token",
+                via="session-token",
+                auth_fingerprint=_auth_fingerprint(cfg, "session-token"),
+            )
     if principal is None:
         await websocket.close(code=4401)
         return
     await websocket.accept()
     conn = _Connection(websocket, principal)
+    _live_connections.add(conn)
     try:
         await conn.event("gateway.ready", "", {
             "session_authority": False,
             "change_events": False,
-            "server": "leo-conduit-bridge",
+            "server": "leo-dashboard-compat",
         })
         while True:
             raw = await websocket.receive_text()
-            if len(raw) > 2_000_000:
+            if len(raw) > MAX_WS_FRAME_CHARS:
                 await conn.send({
                     "jsonrpc": "2.0", "id": None,
                     "error": {"code": -32600, "message": "frame too large"},
@@ -2055,6 +2543,21 @@ async def conduit_ws(websocket: WebSocket) -> None:
                 continue
             method = frame.get("method")
             frame_id = frame.get("id")
+            # Revalidate on every frame (RPCs and server-request answers
+            # alike): revoke-all/logout close the socket from the registry,
+            # and this catches disable, credential rotation and session
+            # expiry on an established socket. A cheap kv read per frame.
+            if conn.closed or not await _principal_still_valid(principal):
+                if frame_id is not None:
+                    await conn.send({
+                        "jsonrpc": "2.0", "id": frame_id,
+                        "error": {"code": -32001,
+                                  "message": "session revoked or expired"},
+                    })
+                conn.close()
+                with contextlib.suppress(Exception):
+                    await websocket.close(code=4401)
+                return
             if not isinstance(method, str):
                 # A response frame answering one of our server requests.
                 if isinstance(frame_id, str):
@@ -2073,7 +2576,7 @@ async def conduit_ws(websocket: WebSocket) -> None:
                     })
                 continue
             except Exception as exc:  # noqa: BLE001 - one bad RPC, socket lives
-                _LOG.exception("conduit bridge RPC %s failed", method)
+                _LOG.exception("dashboard compat RPC %s failed", method)
                 if frame_id is not None:
                     await conn.send({
                         "jsonrpc": "2.0", "id": frame_id,
@@ -2090,13 +2593,16 @@ async def conduit_ws(websocket: WebSocket) -> None:
     except WebSocketDisconnect:
         pass
     finally:
+        _live_connections.discard(conn)
         conn.close()
 
 
 __all__ = [
-    "BRIDGE_PATH_PREFIXES",
+    "DASHBOARD_COMPAT_EXACT_PATHS",
+    "DASHBOARD_COMPAT_PATH_PREFIXES",
     "COOKIE_NAME",
-    "BridgeConfig",
+    "CompatConfig",
+    "is_dashboard_compat_path",
     "resolve_config",
     "router",
     "set_app_provider",

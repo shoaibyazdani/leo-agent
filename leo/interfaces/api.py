@@ -270,14 +270,15 @@ from .tui_routes import router as _tui_router  # noqa: E402
 
 api.include_router(_tui_router)
 
-# Hermes-Conduit protocol bridge (issue #406): impersonates a Hermes
-# dashboard so the stock Conduit app can talk to LEO. Off by default; every
-# bridge route 404s until the operator enables it with credentials, and the
-# bridge enforces its own auth (see conduit_bridge.BRIDGE_PATH_PREFIXES).
-from . import conduit_bridge as _conduit_bridge  # noqa: E402
+# Hermes dashboard protocol compatibility (experimental, issue #406): LEO
+# speaks the Hermes dashboard protocol so dashboard clients can talk to it;
+# Conduit is only the first client tested against. Off by default; every
+# compat route 404s until the operator enables it with credentials, and the
+# adapter enforces its own auth (see dashboard_compat.is_dashboard_compat_path).
+from . import dashboard_compat as _dashboard_compat  # noqa: E402
 
-_conduit_bridge.set_app_provider(get_app)
-api.include_router(_conduit_bridge.router)
+_dashboard_compat.set_app_provider(get_app)
+api.include_router(_dashboard_compat.router)
 
 
 # Export writes a file, so it is a POST (GET only lists existing files) with
@@ -675,11 +676,12 @@ async def api_auth(request: Request, call_next):
     if path.startswith("/webhooks/") or path == "/health":
         request.state.principal = "webhook" if path.startswith("/webhooks/") else "health"
         return await call_next(request)
-    # Conduit bridge paths authenticate themselves (password login -> signed
-    # cookie -> WS ticket) and 404 while the bridge is disabled. The prefix
-    # list is exact and owned by the bridge router; no other route is exempt.
-    if path.startswith(_conduit_bridge.BRIDGE_PATH_PREFIXES):
-        request.state.principal = "conduit"
+    # Dashboard-compat paths authenticate themselves (password login ->
+    # signed cookie -> WS ticket) and 404 while disabled. Matching is
+    # exact-path or slash-boundary prefix (is_dashboard_compat_path), so sibling paths
+    # like /api/profilesXYZ keep token auth; no other route is exempt.
+    if _dashboard_compat.is_dashboard_compat_path(path):
+        request.state.principal = "dashboard-compat"
         return await call_next(request)
     # EventSource cannot set a Bearer header. The only exception is a valid,
     # unconsumed stream token; it is exchanged here exactly once and is valid
