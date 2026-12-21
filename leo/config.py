@@ -10,7 +10,7 @@ from typing import Any, Literal
 from urllib.parse import urlparse
 
 import yaml
-from pydantic import BaseModel, Field, field_validator
+from pydantic import AliasChoices, BaseModel, Field, field_validator
 
 # Environment-variable names are identifiers, never secret values. Keeping the
 # strict grammar here prevents a credential accidentally being pasted into a
@@ -927,6 +927,49 @@ class ServerConfig(BaseModel):
     )
 
 
+class DashboardCompatConfig(BaseModel):
+    """Hermes dashboard protocol compatibility (issue #406).
+
+    Experimental and off by default. This is not support for one app: LEO
+    speaks the Hermes dashboard protocol (password login -> signed session
+    cookie -> single-use WebSocket ticket -> JSON-RPC) so clients built
+    against a Hermes dashboard can talk to LEO. Conduit is the first client
+    the shapes were tested against. A compat sign-in carries full operator
+    authority (chat = tool execution = approvals), so enabling it is an
+    explicit operator decision and the password itself is only ever read
+    from the environment variable NAMED here, never stored in config.
+
+    Enable in leo.yaml::
+
+        dashboard_compat:
+          enabled: true
+          username: shoaib
+
+    with ``LEO_DASHBOARD_COMPAT_PASSWORD`` set in the service environment,
+    or purely from the environment: ``LEO_DASHBOARD_COMPAT_ENABLED=1``,
+    ``LEO_DASHBOARD_COMPAT_USERNAME``, ``LEO_DASHBOARD_COMPAT_PASSWORD``.
+    The first draft's ``conduit_bridge`` config key and ``LEO_CONDUIT_*``
+    environment names remain accepted as aliases. Expose it only over
+    Tailscale (or another private network); never on the public internet.
+    """
+
+    enabled: bool = False
+    username: str = ""
+    # Environment-variable NAMES, validated as identifiers so a credential
+    # can never be pasted into the config file by mistake.
+    password_env: str = "LEO_DASHBOARD_COMPAT_PASSWORD"
+    session_secret_env: str = "LEO_DASHBOARD_COMPAT_SESSION_SECRET"
+    session_token_env: str = "LEO_DASHBOARD_COMPAT_SESSION_TOKEN"
+    # Device sessions are revocable rows; this bounds how long one sign-in
+    # lasts before the app must sign in again.
+    session_ttl_seconds: int = Field(default=30 * 86400, ge=3600, le=365 * 86400)
+
+    @field_validator("password_env", "session_secret_env", "session_token_env")
+    @classmethod
+    def _check_env_names(cls, value: str) -> str:
+        return _validate_env_name("dashboard_compat env name", value) or value
+
+
 class ChannelPolicyConfig(BaseModel):
     """Per-channel inbound admission policy. Fail closed: an external channel
     with an empty allowlist denies everyone rather than falling open."""
@@ -1258,6 +1301,11 @@ class Settings(BaseModel):
     skills: SkillsConfig = Field(default_factory=SkillsConfig)
     automation: AutomationConfig = Field(default_factory=AutomationConfig)
     server: ServerConfig = Field(default_factory=ServerConfig)
+    dashboard_compat: DashboardCompatConfig = Field(
+        default_factory=DashboardCompatConfig,
+        # First-draft name, kept as a config alias.
+        validation_alias=AliasChoices("dashboard_compat", "conduit_bridge"),
+    )
     computer: ComputerConfig = Field(default_factory=ComputerConfig)
     channels: ChannelsConfig = Field(default_factory=ChannelsConfig)
     plugins: PluginsConfig = Field(default_factory=PluginsConfig)
@@ -1444,6 +1492,12 @@ class Settings(BaseModel):
                 "escalation_limit", "failover_on_transient",
                 "rate_limit_cooldown_seconds", "rate_limit_cooldown_max_seconds",
                 "transient_cooldown_seconds",
+            ],
+            # LEO_DASHBOARD_COMPAT_ENABLED / _USERNAME / _SESSION_TTL_SECONDS.
+            # The password itself is read by the adapter from the variable
+            # named by password_env (default LEO_DASHBOARD_COMPAT_PASSWORD).
+            "dashboard_compat": [
+                "enabled", "username", "session_ttl_seconds",
             ],
         }.items():
             target = getattr(settings, group)

@@ -270,6 +270,16 @@ from .tui_routes import router as _tui_router  # noqa: E402
 
 api.include_router(_tui_router)
 
+# Hermes dashboard protocol compatibility (experimental, issue #406): LEO
+# speaks the Hermes dashboard protocol so dashboard clients can talk to it;
+# Conduit is only the first client tested against. Off by default; every
+# compat route 404s until the operator enables it with credentials, and the
+# adapter enforces its own auth (see dashboard_compat.is_dashboard_compat_path).
+from . import dashboard_compat as _dashboard_compat  # noqa: E402
+
+_dashboard_compat.set_app_provider(get_app)
+api.include_router(_dashboard_compat.router)
+
 
 # Export writes a file, so it is a POST (GET only lists existing files) with
 # an explicit Origin check and a small per-principal quota. The counters live
@@ -665,6 +675,13 @@ async def api_auth(request: Request, call_next):
     path = request.url.path
     if path.startswith("/webhooks/") or path == "/health":
         request.state.principal = "webhook" if path.startswith("/webhooks/") else "health"
+        return await call_next(request)
+    # Dashboard-compat paths authenticate themselves (password login ->
+    # signed cookie -> WS ticket) and 404 while disabled. Matching is
+    # exact-path or slash-boundary prefix (is_dashboard_compat_path), so sibling paths
+    # like /api/profilesXYZ keep token auth; no other route is exempt.
+    if _dashboard_compat.is_dashboard_compat_path(path):
+        request.state.principal = "dashboard-compat"
         return await call_next(request)
     # EventSource cannot set a Bearer header. The only exception is a valid,
     # unconsumed stream token; it is exchanged here exactly once and is valid
