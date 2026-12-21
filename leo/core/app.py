@@ -5328,7 +5328,16 @@ class LeoApp:
             from ..tools.skill_tools import skill_read
             result = await skill_read(
                 {"name": str(match["name"])},
-                {"services": {"skills": skills}, "actor": "assistant",
+                # The notice service rides along exactly as the executor
+                # passes it for an explicit model skill_read; without it the
+                # pre-turn load - the common path - never announced, even
+                # with skills.read_notice.enabled=true.
+                {"services": {
+                    "skills": skills,
+                    "skill_read_notice": getattr(
+                        self, "skill_read_notice", None
+                    ),
+                }, "actor": "assistant",
                  "skip_read_mark": True},
             )
             record = result.get("skill") or {}
