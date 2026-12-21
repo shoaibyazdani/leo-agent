@@ -780,9 +780,21 @@ async def test_schedule_always_choice_forwarded_with_scope_label(
         approval_cards, "card_from_row",
         lambda _row: SimpleNamespace(proposal_digest="digest-1"),
     )
+    # Resolving revalidates the principal, so use a real device session
+    # (presented to device-a) rather than the synthetic fingerprint.
+    cfg = dashboard_compat.resolve_config()
+    session_id, _device = await dashboard_compat._create_device_session(
+        cfg, username=USERNAME, user_agent="test"
+    )
+    real_principal = dashboard_compat.Principal(
+        username=USERNAME, device_id="device-a", via="cookie",
+        session_key=dashboard_compat._session_key(session_id),
+        auth_fingerprint=dashboard_compat._auth_fingerprint(cfg, "cookie"),
+        revocation_epoch=(await dashboard_compat._revocation_state())["epoch"],
+    )
     result = await dashboard_compat._resolve_compat_approval(
         session_id="conv_x", request_id=approval_id, choice="always",
-        principal=_principal("device-a"),
+        principal=real_principal,
     )
     assert result == {"resolved": 1}
     # The choice reaches the existing schedule-grant logic unchanged.
@@ -1029,3 +1041,354 @@ async def test_submit_claims_session_and_keeps_staged_on_refusal(
     assert claimed_during_admit == [True]
     assert conv_id not in dashboard_compat._live_turn_sessions
     assert conn.staged[conv_id] == ["att-1"]
+
+
+@pytest.mark.asyncio
+async def test_login_delay_before_evaluation_and_concurrency_bound(
+    offline_app, compat_env, monkeypatch
+):
+    """Guessing is throttled at evaluation: delay first, bounded parallel."""
+    import time as time_module
+
+    monkeypatch.setattr(dashboard_compat, "LOGIN_DELAY_BASE_SECONDS", 0.25)
+    monkeypatch.setattr(dashboard_compat, "LOGIN_DELAY_MAX_SECONDS", 0.25)
+    limiter = dashboard_compat._login_limiter
+    for _ in range(dashboard_compat.LOGIN_DELAY_AFTER_FAILURES):
+        limiter.record_failure(f"seed:{USERNAME}", USERNAME)
+
+    client = TestClient(api_module.api)
+    # A correct login is delayed (the delay precedes evaluation) but
+    # never locked out.
+    started_at = time_module.monotonic()
+    correct = client.post(
+        "/auth/password-login",
+        json={"username": USERNAME, "password": PASSWORD},
+    )
+    assert correct.status_code == 200, correct.text
+    assert time_module.monotonic() - started_at >= 0.2
+
+    # Parallel wrong guesses queue behind the delay: six attempts at
+    # two concurrent evaluations take ~three delay windows, not one.
+    for _ in range(dashboard_compat.LOGIN_DELAY_AFTER_FAILURES):
+        limiter.record_failure(f"seed:{USERNAME}", USERNAME)
+    results: list[int] = []
+
+    def guess() -> None:
+        guesser = TestClient(api_module.api)
+        results.append(guesser.post(
+            "/auth/password-login",
+            json={"username": USERNAME, "password": "wrong"},
+        ).status_code)
+
+    threads = [threading.Thread(target=guess) for _ in range(6)]
+    started_at = time_module.monotonic()
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=10)
+    elapsed = time_module.monotonic() - started_at
+    assert len(results) == 6
+    assert elapsed >= 0.6, elapsed
+
+    # The queue itself is bounded: past concurrent+queued capacity an
+    # attempt is refused unevaluated instead of joining the backlog.
+    gate = dashboard_compat._LoginRateLimiter()
+    release = asyncio.Event()
+    admitted: list[bool] = []
+
+    async def hold() -> None:
+        async with gate.evaluation_slot() as slot:
+            admitted.append(slot)
+            await release.wait()
+
+    capacity = (
+        dashboard_compat.LOGIN_MAX_CONCURRENT_EVALUATIONS
+        + dashboard_compat.LOGIN_MAX_QUEUED_EVALUATIONS
+    )
+    holders = [asyncio.create_task(hold()) for _ in range(capacity)]
+    await asyncio.sleep(0.1)
+    async with gate.evaluation_slot() as overflow:
+        assert overflow is False
+    release.set()
+    await asyncio.gather(*holders)
+    assert admitted == [True] * capacity
+
+
+@pytest.mark.asyncio
+async def test_revoke_all_and_logout_cut_session_token(
+    offline_app, compat_env, monkeypatch
+):
+    """Session-token mode does not escape revoke-all or logout."""
+    monkeypatch.setenv("LEO_DASHBOARD_COMPAT_SESSION_TOKEN", "token-one")
+    phone = {"X-Hermes-Session-Token": "token-one", "User-Agent": "phone-a"}
+    tablet = {"X-Hermes-Session-Token": "token-one", "User-Agent": "tablet-b"}
+    client = TestClient(api_module.api)
+
+    me_phone = client.get("/api/auth/me", headers=phone)
+    me_tablet = client.get("/api/auth/me", headers=tablet)
+    assert me_phone.status_code == 200, me_phone.text
+    # Distinct device ids per token client (approval binding/logout).
+    assert me_phone.json()["device_id"].startswith("token-")
+    assert me_phone.json()["device_id"] != me_tablet.json()["device_id"]
+
+    live = client.post("/api/auth/ws-ticket", headers=phone).json()["ticket"]
+    stale = client.post("/api/auth/ws-ticket", headers=phone).json()["ticket"]
+
+    other = TestClient(api_module.api)
+    _login(other)
+    with client.websocket_connect(f"/api/ws?ticket={live}") as ws:
+        json.loads(ws.receive_text())  # gateway.ready
+        assert _rpc(ws, 1, "gateway.ping")["result"]["pong"] is True
+        revoked = other.post("/api/auth/sessions/revoke-all")
+        assert revoked.status_code == 200, revoked.text
+        with pytest.raises(Exception):
+            _rpc(ws, 2, "gateway.ping")
+
+    # Outstanding token ticket refused, and the token header itself no
+    # longer authenticates or reconnects.
+    with pytest.raises(Exception):
+        with client.websocket_connect(f"/api/ws?ticket={stale}"):
+            pass
+    assert client.get("/api/auth/me", headers=phone).status_code == 401
+    assert client.post("/api/auth/ws-ticket", headers=phone).status_code == 401
+    with pytest.raises(Exception):
+        with client.websocket_connect("/api/ws", headers=phone):
+            pass
+    # Fresh password sign-in still works; token stays cut until rotated.
+    _login(client)
+    token_only = TestClient(api_module.api)  # no cookie to fall through to
+    assert token_only.get("/api/auth/me", headers=phone).status_code == 401
+    monkeypatch.setenv("LEO_DASHBOARD_COMPAT_SESSION_TOKEN", "token-two")
+    phone2 = {"X-Hermes-Session-Token": "token-two", "User-Agent": "phone-a"}
+    tablet2 = {"X-Hermes-Session-Token": "token-two", "User-Agent": "tablet-b"}
+    assert client.get("/api/auth/me", headers=phone2).status_code == 200
+
+    # Token logout cuts only that device: its ticket/header die, the
+    # other token device and cookie sessions keep working.
+    stale2 = client.post("/api/auth/ws-ticket", headers=phone2).json()["ticket"]
+    assert client.post("/api/auth/logout", headers=phone2).status_code == 200
+    with pytest.raises(Exception):
+        with client.websocket_connect(f"/api/ws?ticket={stale2}"):
+            pass
+    assert token_only.get("/api/auth/me", headers=phone2).status_code == 401
+    assert token_only.get("/api/auth/me", headers=tablet2).status_code == 200
+    assert client.post("/api/auth/ws-ticket").status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_in_flight_rpc_does_not_survive_revocation(
+    offline_app, compat_env, monkeypatch
+):
+    """Approval resolve / follow-up enqueue / turn create revalidate."""
+    client = TestClient(api_module.api)
+    _login(client)
+    principal = dashboard_compat._consume_ws_ticket(_ticket(client))
+    assert principal is not None
+
+    class _FakeWs:
+        async def send_text(self, text: str) -> None:
+            pass
+
+        async def close(self, code: int = 1000) -> None:
+            pass
+
+    conn = dashboard_compat._Connection(_FakeWs(), principal)
+    conv_id = "conv_in_flight"
+    await db.execute(
+        "INSERT INTO conversations(id,channel,subject,created_at,updated_at) "
+        "VALUES(?,?,?,?,?)",
+        (conv_id, "dashboard", None, utcnow(), utcnow()),
+    )
+
+    # Turn creation: revocation lands during admit_turn.
+    async def closing_admit(message):
+        conn.closed = True
+
+    monkeypatch.setattr(offline_app, "admit_turn", closing_admit)
+    conn.staged[conv_id] = ["att-1"]
+    with pytest.raises(dashboard_compat._RpcError, match="revoked"):
+        await dashboard_compat._submit_prompt(
+            conn, {"session_id": conv_id, "text": "hello"}
+        )
+    assert conv_id not in conn.turns
+    assert conv_id not in dashboard_compat._live_turn_sessions
+    assert conn.staged[conv_id] == ["att-1"]
+
+    # Busy-interrupt follow-up: connection dies during the wait.
+    conn.closed = False
+    conn.busy_mode = "interrupt"
+    dashboard_compat._live_turn_sessions.add(conv_id)
+
+    async def closing_stop(conversation_id, requested_by="x", **kw):
+        conn.closed = True
+        return True
+
+    monkeypatch.setattr(offline_app, "request_turn_stop", closing_stop)
+    try:
+        with pytest.raises(dashboard_compat._RpcError, match="not queued"):
+            await dashboard_compat._submit_prompt(
+                conn, {"session_id": conv_id, "text": "follow up"}
+            )
+    finally:
+        dashboard_compat._live_turn_sessions.discard(conv_id)
+    rows = await db.fetchall(
+        "SELECT * FROM turn_steers WHERE conversation_id=?", (conv_id,)
+    )
+    assert rows == []
+
+    # Approval resolve on a closed connection never reaches the resolver.
+    approval_id = "apr_in_flight"
+    await db.execute(
+        "INSERT INTO approvals(id,created_at,status,actor,action,resource,"
+        "risk,reason,requested_by,metadata) VALUES(?,?,?,?,?,?,?,?,?,?)",
+        (
+            approval_id, utcnow(), "pending", "chat", "tool:shell",
+            "/workspace", "high", "destructive command", "chat:dashboard",
+            json.dumps({"command": "rm -rf build"}),
+        ),
+    )
+    dashboard_compat._presented_approvals[(approval_id, principal.device_id)] = (
+        dashboard_compat._PresentedApproval(
+            approval_id=approval_id, session_id=conv_id, kind="command",
+            choices=["once", "deny"], confirm_action="tool:shell",
+            proposal_digest=None, include=None, device_id=principal.device_id,
+        )
+    )
+    resolved: list = []
+
+    async def fake_resolve(app, approval, **kwargs):
+        resolved.append(approval)
+        return {"ok": True}
+
+    from leo.interfaces import approval_actions
+
+    monkeypatch.setattr(
+        approval_actions, "resolve_approval_decision", fake_resolve
+    )
+    conn.closed = True
+    with pytest.raises(dashboard_compat._RpcError, match="not resolved"):
+        await dashboard_compat._resolve_compat_approval(
+            session_id=conv_id, request_id=approval_id, choice="once",
+            principal=principal, conn=conn,
+        )
+    assert resolved == []
+    row = await db.fetchone(
+        "SELECT status FROM approvals WHERE id=?", (approval_id,)
+    )
+    assert row["status"] == "pending"
+
+    # Enqueue after revoke-all (epoch moved) is refused even on a
+    # not-yet-closed connection snapshot.
+    conn.closed = False
+    other = TestClient(api_module.api)
+    _login(other)
+    assert other.post("/api/auth/sessions/revoke-all").status_code == 200
+    with pytest.raises(dashboard_compat._RpcError, match="not queued"):
+        await dashboard_compat._enqueue_checked(
+            conn, conv_id, "late follow-up", "followup"
+        )
+    rows = await db.fetchall(
+        "SELECT * FROM turn_steers WHERE conversation_id=?", (conv_id,)
+    )
+    assert rows == []
+
+
+@pytest.mark.asyncio
+async def test_rpc_results_redacted_and_legacy_fallback_pinned(
+    offline_app, compat_env, monkeypatch
+):
+    secret_url = "http://127.0.0.1:18765/preview/preview-secret-1234567890"
+    # Canonical Bot Chat preview + a titled session carrying the URL.
+    await db.execute(
+        "INSERT INTO conversations(id,channel,subject,created_at,updated_at,"
+        "metadata) VALUES(?,?,?,?,?,?)",
+        (
+            "conv_bot_chat", "dashboard", None, utcnow(), utcnow(),
+            json.dumps({
+                "dashboard_profile": "default",
+                "dashboard_title": dashboard_compat.BOT_CHAT_TITLE,
+            }),
+        ),
+    )
+    await db.execute(
+        "INSERT INTO messages(conversation_id,role,content,created_at) "
+        "VALUES(?,?,?,?)",
+        ("conv_bot_chat", "user", f"see {secret_url}", utcnow()),
+    )
+    profiles = await dashboard_compat._profiles_list()
+    assert "preview-secret-1234567890" not in json.dumps(profiles)
+
+    await db.execute(
+        "INSERT INTO conversations(id,channel,subject,created_at,updated_at,"
+        "metadata) VALUES(?,?,?,?,?,?)",
+        (
+            "conv_titled", "dashboard", None, utcnow(), utcnow(),
+            json.dumps({"dashboard_title": f"open {secret_url}"}),
+        ),
+    )
+    resumed = await dashboard_compat._resume_session(
+        {"session_id": "conv_titled"}, _principal("device-a")
+    )
+    assert "preview-secret-1234567890" not in resumed["title"]
+    assert "preview-secret-1234567890" not in resumed["info"]["title"]
+
+    async def fake_dispatch(command, **kwargs):
+        return SimpleNamespace(message=f"output {secret_url}")
+
+    monkeypatch.setattr(offline_app.commands, "dispatch", fake_dispatch)
+    conn = dashboard_compat._Connection(
+        SimpleNamespace(), _principal("device-a")
+    )
+    slash = await dashboard_compat._slash_exec(
+        conn, {"session_id": "conv_titled", "command": "status"}
+    )
+    assert "preview-secret-1234567890" not in slash["output"]
+
+    # Legacy secret fallback only for the exact default env name.
+    monkeypatch.delenv("LEO_DASHBOARD_COMPAT_PASSWORD", raising=False)
+    monkeypatch.delenv("LEO_DASHBOARD_COMPAT_CUSTOM_PASSWORD", raising=False)
+    monkeypatch.setenv("LEO_CONDUIT_PASSWORD", "legacy-password")
+    cfg = offline_app.settings.dashboard_compat
+    monkeypatch.setattr(
+        cfg, "password_env", "LEO_DASHBOARD_COMPAT_CUSTOM_PASSWORD"
+    )
+    assert dashboard_compat.resolve_config().password is None
+    monkeypatch.setattr(cfg, "password_env", "LEO_DASHBOARD_COMPAT_PASSWORD")
+    assert dashboard_compat.resolve_config().password == "legacy-password"
+
+
+@pytest.mark.asyncio
+async def test_mid_turn_watchdog_notices_disable_during_silence(
+    offline_app, compat_env, monkeypatch
+):
+    """Config-side cut cancels a silent turn without waiting for events."""
+    monkeypatch.setattr(dashboard_compat, "TURN_AUTH_WATCHDOG_SECONDS", 0.05)
+
+    async def silent_stream(message, channel, subject, conversation_id,
+                            attachments, *, turn=None, **kwargs):
+        yield {"type": "run.started", "conversation_id": conversation_id}
+        await asyncio.sleep(30)
+        yield {"type": "run.finished", "status": "completed"}
+
+    async def revoked(principal, cfg=None):
+        return False
+
+    monkeypatch.setattr(offline_app, "ask_stream", silent_stream)
+    monkeypatch.setattr(dashboard_compat, "_principal_still_valid", revoked)
+
+    closed_codes: list[int] = []
+
+    class _FakeWs:
+        async def send_text(self, text: str) -> None:
+            pass
+
+        async def close(self, code: int = 1000) -> None:
+            closed_codes.append(code)
+
+    conn = dashboard_compat._Connection(_FakeWs(), _principal("device-a"))
+    await asyncio.wait_for(
+        dashboard_compat._run_turn(conn, "conv_watchdog", "hi", []),
+        timeout=5,
+    )
+    assert conn.closed is True
+    assert closed_codes == [4401]

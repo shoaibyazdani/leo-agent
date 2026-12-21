@@ -22,9 +22,12 @@ chat is tool execution is approvals):
   (exact paths or slash-boundary prefixes, see ``is_dashboard_compat_path``) from the
   ``LEO_API_TOKEN`` middleware; nothing else changes, and a disabled adapter
   is a 404, never an open door.
-- Password login failures are rate-limited, progressively delayed and
-  audited; a correct credential is never blocked by the failure caps, so an
-  attacker cannot lock the owner out. Sessions are device-scoped, revocable
+- Password login evaluation is bounded: once failures pile up a
+  progressive delay is slept *before* the credential is checked, and only
+  a small number of evaluations run (or queue) at once, so parallel
+  guessing cannot parallelise the delay away. A correct credential is
+  delayed by at most that cap, never locked out by the failure caps.
+  Sessions are device-scoped, revocable
   rows (hashed at rest) behind a signed HttpOnly cookie; WS tickets are
   single-use, live ~30 seconds, and stay bound to the device session and
   credential fingerprint they were minted under. Revoking sessions, logging
@@ -61,6 +64,7 @@ import logging
 import os
 import re
 import secrets
+import threading
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -106,12 +110,25 @@ MAX_WS_TICKETS = 256
 LOGIN_RATE_LIMIT = 10          # failures per window, per client+username
 LOGIN_RATE_WINDOW_SECONDS = 60.0
 LOGIN_GLOBAL_RATE_LIMIT = 30   # failures per window across all clients
-# Progressive delay on failed logins for one username, once failures pile
-# up: sequential guessing slows down, a correct login is never delayed or
-# blocked by the caps.
+# Progressive delay before a login credential is *evaluated*, once
+# failures pile up. It is slept inside the evaluation gate below, so it
+# bounds the guessing rate itself (parallel guesses queue behind it)
+# instead of merely delaying failure responses. A correct login waits at
+# most LOGIN_DELAY_MAX_SECONDS plus a bounded queue; it is never locked
+# out by the failure caps.
 LOGIN_DELAY_AFTER_FAILURES = 8
 LOGIN_DELAY_BASE_SECONDS = 0.05
 LOGIN_DELAY_MAX_SECONDS = 2.0
+# Concurrent credential evaluations, and how many further attempts may
+# queue for a slot. Past that, attempts are refused 429 *unevaluated*:
+# the queue itself must not become an unbounded guessing backlog (or a
+# way to make the owner wait behind an arbitrary number of guesses).
+LOGIN_MAX_CONCURRENT_EVALUATIONS = 2
+LOGIN_MAX_QUEUED_EVALUATIONS = 8
+# Mid-turn authority watchdog: config-side cuts (disable, rotation,
+# expiry) are noticed within this interval even during a long silent
+# tool call, not only when the next stream event arrives.
+TURN_AUTH_WATCHDOG_SECONDS = 2.0
 # A presented approval card may only be resolved by the device it was
 # shown to, and only while the presentation is fresh.
 PRESENTED_APPROVAL_TTL_SECONDS = 900.0
@@ -199,13 +216,14 @@ def resolve_config() -> CompatConfig:
 
     # LEO_CONDUIT_* names from the first draft remain as aliases; the
     # dashboard-compat names win when both are set.
-    def _secret(env_name: str, legacy_name: str) -> str | None:
+    def _secret(env_name: str, legacy_name: str, default_name: str) -> str | None:
         value = os.getenv(env_name)
         if value:
             return value
-        # Legacy alias only for the default variable name; an operator who
-        # named a custom variable gets exactly that variable.
-        if env_name.startswith("LEO_DASHBOARD_COMPAT_"):
+        # Legacy alias only when the configured name IS the default name;
+        # an operator who named a custom variable (even one that merely
+        # starts with LEO_DASHBOARD_COMPAT_) gets exactly that variable.
+        if env_name == default_name:
             return os.getenv(legacy_name) or None
         return None
 
@@ -223,14 +241,17 @@ def resolve_config() -> CompatConfig:
     password = _secret(
         str(getattr(cfg, "password_env", "LEO_DASHBOARD_COMPAT_PASSWORD")),
         "LEO_CONDUIT_PASSWORD",
+        "LEO_DASHBOARD_COMPAT_PASSWORD",
     )
     session_secret = _secret(
         str(getattr(cfg, "session_secret_env", "LEO_DASHBOARD_COMPAT_SESSION_SECRET")),
         "LEO_CONDUIT_SESSION_SECRET",
+        "LEO_DASHBOARD_COMPAT_SESSION_SECRET",
     )
     session_token = _secret(
         str(getattr(cfg, "session_token_env", "LEO_DASHBOARD_COMPAT_SESSION_TOKEN")),
         "LEO_CONDUIT_SESSION_TOKEN",
+        "LEO_DASHBOARD_COMPAT_SESSION_TOKEN",
     )
     ttl = int(getattr(cfg, "session_ttl_seconds", 30 * 86400) or 30 * 86400)
     return CompatConfig(
@@ -285,21 +306,58 @@ async def _audit(
 
 
 class _LoginRateLimiter:
-    """Sliding-window *failure* throttle for password login.
+    """Bounded credential evaluation for password login.
 
-    Only failures count, and the caps only decide whether a failed attempt
-    answers 401 or 429 (plus a progressive delay). A correct credential is
-    checked first and always succeeds: behind Tailscale Serve every client
-    shares one ``client_host``, so counting attempts against the owner
-    would hand anyone who can reach the login route an indefinite
-    owner-lockout lever. Guessing stays bounded because every wrong guess
-    is recorded, delayed once failures pile up, and 429s past the caps.
+    Only failures count toward the caps, but the caps now bound
+    *evaluation*, not just the failure response: an attempt sleeps the
+    progressive delay before its credential is checked, inside a gate
+    that admits only ``LOGIN_MAX_CONCURRENT_EVALUATIONS`` evaluations at
+    once (plus a bounded queue), so parallel guessing queues behind the
+    delay instead of parallelising it away. Behind Tailscale Serve every
+    client shares one ``client_host``, so the owner must never be locked
+    out by someone else's failures: a correct credential is delayed by
+    at most the delay cap plus the bounded queue, then succeeds.
     """
 
     def __init__(self) -> None:
         self._failures_by_key: dict[str, list[float]] = {}
         self._failures_by_user: dict[str, list[float]] = {}
         self._global_failures: list[float] = []
+        self._inflight = 0
+        self._inflight_lock = threading.Lock()
+        # Process-wide, not per-event-loop: the bound must hold however
+        # requests are scheduled, so a threading semaphore poll-acquired
+        # from async code (login is rare; 5 ms polling is free).
+        self._semaphore = threading.BoundedSemaphore(
+            LOGIN_MAX_CONCURRENT_EVALUATIONS
+        )
+
+    @contextlib.asynccontextmanager
+    async def evaluation_slot(self):
+        """Yield True inside a bounded evaluation slot, False if full.
+
+        False means the attempt must be refused unevaluated (429): both
+        the concurrent slots and the bounded queue behind them are taken.
+        """
+        capacity = (
+            LOGIN_MAX_CONCURRENT_EVALUATIONS + LOGIN_MAX_QUEUED_EVALUATIONS
+        )
+        with self._inflight_lock:
+            if self._inflight >= capacity:
+                yield False
+                return
+            self._inflight += 1
+        acquired = False
+        try:
+            while not self._semaphore.acquire(blocking=False):
+                await asyncio.sleep(0.005)
+            acquired = True
+            yield True
+        finally:
+            if acquired:
+                self._semaphore.release()
+            with self._inflight_lock:
+                self._inflight -= 1
 
     def _prune(self, stamps: list[float], now: float) -> list[float]:
         cutoff = now - LOGIN_RATE_WINDOW_SECONDS
@@ -317,7 +375,7 @@ class _LoginRateLimiter:
 
     @staticmethod
     def delay_for(user_failures: int) -> float:
-        """Progressive delay before answering a failed login."""
+        """Progressive delay slept before evaluating a login attempt."""
         if user_failures < LOGIN_DELAY_AFTER_FAILURES:
             return 0.0
         exponent = min(user_failures - LOGIN_DELAY_AFTER_FAILURES, 6)
@@ -345,7 +403,7 @@ class _LoginRateLimiter:
     def record_success(self, key: str, username: str) -> None:
         # The owner is in: their own failure windows clear. The global
         # window stays, so a success does not refill an attacker's budget;
-        # it only ever gates failure responses, never a correct login.
+        # at most it delays the next evaluation by the capped delay.
         self._failures_by_key.pop(key, None)
         self._failures_by_user.pop(username, None)
 
@@ -428,6 +486,13 @@ class Principal:
     # Credential fingerprint at authentication time; revalidated on WS
     # connect and per RPC so rotation/disable cuts live access.
     auth_fingerprint: str = ""
+    # Revocation epoch at authentication time. Revoke-all bumps the
+    # persisted epoch, so every principal minted before it — cookie or
+    # session-token, ticket or live socket — stops validating.
+    revocation_epoch: int = 0
+    # Per-device epoch for session-token principals: token logout bumps
+    # only that device's epoch, cutting its tickets/sockets.
+    device_revocation_epoch: int = 0
 
     @property
     def actor(self) -> str:
@@ -502,6 +567,119 @@ def _device_record_valid(
     )
 
 
+# Persisted revocation state: the epoch revoke-all bumps, plus the
+# session-token cuts. A static shared token has no session row to revoke,
+# so revoke-all records the token fingerprint it cut: that token stops
+# authenticating (new connections included, not just outstanding tickets)
+# until the operator rotates it, which changes the fingerprint. Token
+# logout records the same cut for one device only. Persisted in kv so a
+# restart does not resurrect a cut token; fingerprints are HMACs keyed by
+# the signing secret, never the token itself.
+_REVOCATION_KV_KEY = "dashboard-compat:revocation"
+
+# Serialises revocation (logout / revoke-all) against the irreversible
+# step of an in-flight RPC (approval resolve, steer/follow-up enqueue,
+# turn creation): whichever takes the lock first wins, and the loser
+# revalidates against the winner's state instead of completing anyway.
+_revocation_thread_lock = threading.Lock()
+
+
+@contextlib.asynccontextmanager
+async def _revocation_guard():
+    """Hold the process-wide revocation lock from async code.
+
+    A threading lock (poll-acquired) rather than an asyncio lock, so the
+    serialisation holds across event loops/threads however the server
+    schedules HTTP vs WebSocket work. Holders never nest it.
+    """
+    while not _revocation_thread_lock.acquire(blocking=False):
+        await asyncio.sleep(0.005)
+    try:
+        yield
+    finally:
+        _revocation_thread_lock.release()
+
+
+async def _revocation_state() -> dict[str, Any]:
+    state: dict[str, Any] = {
+        "epoch": 0,
+        "token_cut_fingerprint": "",
+        "token_device_cuts": {},
+        "token_device_epochs": {},
+    }
+    try:
+        row = await db.fetchone(
+            "SELECT value FROM kv WHERE key=?", (_REVOCATION_KV_KEY,)
+        )
+    except Exception:  # noqa: BLE001 - DB not up: no revocation recorded
+        return state
+    if not row:
+        return state
+    try:
+        stored = json.loads(row["value"])
+    except (TypeError, ValueError):
+        return state
+    if isinstance(stored, dict):
+        state.update({k: v for k, v in stored.items() if k in state})
+    if not isinstance(state["token_device_cuts"], dict):
+        state["token_device_cuts"] = {}
+    if not isinstance(state["token_device_epochs"], dict):
+        state["token_device_epochs"] = {}
+    try:
+        state["epoch"] = int(state["epoch"])
+    except (TypeError, ValueError):
+        state["epoch"] = 0
+    return state
+
+
+async def _save_revocation_state(state: dict[str, Any]) -> None:
+    await db.execute(
+        "INSERT INTO kv(key,value,updated_at) VALUES(?,?,?) "
+        "ON CONFLICT(key) DO UPDATE SET value=excluded.value, "
+        "updated_at=excluded.updated_at",
+        (_REVOCATION_KV_KEY, json.dumps(state), utcnow()),
+    )
+
+
+def _token_device_id(user_agent: str, client_host: str) -> str:
+    """Distinct device id per session-token client, as far as visible.
+
+    The token itself is shared, so the only client signal is the
+    user-agent plus source host (behind Tailscale Serve the host is
+    shared, the user-agent usually is not). This keeps presented-
+    approval binding and token logout per client instead of collapsing
+    every token client into one device.
+    """
+    material = f"{client_host}\0{user_agent or ''}".encode("utf-8")
+    return "token-" + hashlib.sha256(material).hexdigest()[:12]
+
+
+async def _token_principal(
+    cfg: CompatConfig, *, user_agent: str, client_host: str
+) -> Principal | None:
+    """Mint a session-token principal, unless that token/device was cut."""
+    fingerprint = _auth_fingerprint(cfg, "session-token")
+    state = await _revocation_state()
+    if state["token_cut_fingerprint"] and _digest_equal(
+        str(state["token_cut_fingerprint"]), fingerprint
+    ):
+        return None
+    device_id = _token_device_id(user_agent, client_host)
+    cut = str(state["token_device_cuts"].get(device_id) or "")
+    if cut and _digest_equal(cut, fingerprint):
+        return None
+    try:
+        device_epoch = int(state["token_device_epochs"].get(device_id) or 0)
+    except (TypeError, ValueError):
+        device_epoch = 0
+    return Principal(
+        username=cfg.username, device_id=device_id, via="session-token",
+        auth_fingerprint=fingerprint,
+        revocation_epoch=state["epoch"],
+        device_revocation_epoch=device_epoch,
+    )
+
+
 async def _principal_still_valid(
     principal: Principal, cfg: CompatConfig | None = None
 ) -> bool:
@@ -523,8 +701,27 @@ async def _principal_still_valid(
         principal.auth_fingerprint, _auth_fingerprint(cfg, principal.via)
     ):
         return False
+    state = await _revocation_state()
+    if principal.revocation_epoch != state["epoch"]:
+        return False
     if principal.via == "session-token":
-        return bool(cfg.session_token)
+        if not cfg.session_token:
+            return False
+        fingerprint = _auth_fingerprint(cfg, "session-token")
+        if state["token_cut_fingerprint"] and _digest_equal(
+            str(state["token_cut_fingerprint"]), fingerprint
+        ):
+            return False
+        cut = str(state["token_device_cuts"].get(principal.device_id) or "")
+        if cut and _digest_equal(cut, fingerprint):
+            return False
+        try:
+            device_epoch = int(
+                state["token_device_epochs"].get(principal.device_id) or 0
+            )
+        except (TypeError, ValueError):
+            device_epoch = 0
+        return principal.device_revocation_epoch == device_epoch
     if not principal.session_key:
         return False
     record = await _lookup_device_session_by_key(principal.session_key)
@@ -597,20 +794,26 @@ async def _authenticate(request: Request, cfg: CompatConfig) -> Principal:
     """Cookie session or X-Hermes-Session-Token; 401 otherwise."""
     token = request.headers.get("x-hermes-session-token", "")
     if cfg.session_token and token and _digest_equal(token, cfg.session_token):
-        return Principal(
-            username=cfg.username, device_id="session-token",
-            via="session-token",
-            auth_fingerprint=_auth_fingerprint(cfg, "session-token"),
+        principal = await _token_principal(
+            cfg,
+            user_agent=request.headers.get("user-agent", ""),
+            client_host=request.client.host if request.client else "unknown",
         )
+        if principal is not None:
+            return principal
+        # Token cut by revoke-all/logout: fall through to the cookie, so
+        # a device that also holds a live cookie session is not stranded.
     session_id = _session_id_from_cookie(cfg, request.cookies.get(COOKIE_NAME))
     if session_id:
         record = await _lookup_device_session(session_id)
         if _device_record_valid(record, cfg):
             device_id = hashlib.sha256(session_id.encode("utf-8")).hexdigest()[:12]
+            state = await _revocation_state()
             return Principal(
                 username=cfg.username, device_id=device_id, via="cookie",
                 session_key=_session_key(session_id),
                 auth_fingerprint=_auth_fingerprint(cfg, "cookie"),
+                revocation_epoch=state["epoch"],
             )
     raise HTTPException(401, "unauthorized")
 
@@ -735,69 +938,94 @@ async def password_login(request: Request) -> JSONResponse:
     if not isinstance(payload, dict):
         raise HTTPException(400, "request body must be a JSON object")
     username = str(payload.get("username") or "")
-    password = payload.get("password")
-    if not isinstance(password, str):
-        password = ""
+    supplied = payload.get("password")
+    supplied = supplied if isinstance(supplied, str) else ""
     client_host = request.client.host if request.client else "unknown"
     rate_user = username[:64].lower()
     rate_key = f"{client_host}:{rate_user}"
-    # Compare digests of both fields, always both, so neither length nor
-    # which field failed leaks through timing. Credentials are checked
-    # BEFORE the failure caps: the caps gate failure responses only, so a
-    # correct login is never blocked by someone else's failures (behind
-    # Tailscale Serve the owner and an attacker share one client_host).
-    user_ok = hmac.compare_digest(
-        hashlib.sha256(username.encode("utf-8")).digest(),
-        hashlib.sha256(cfg.username.encode("utf-8")).digest(),
-    )
-    pass_ok = hmac.compare_digest(
-        hashlib.sha256(password.encode("utf-8")).digest(),
-        hashlib.sha256((cfg.password or "").encode("utf-8")).digest(),
-    )
-    if not (user_ok and pass_ok):
-        key_failures, user_failures, global_failures = (
-            _login_limiter.failure_counts(rate_key, rate_user)
-        )
-        limited = (
-            key_failures >= LOGIN_RATE_LIMIT
-            or global_failures >= LOGIN_GLOBAL_RATE_LIMIT
-        )
-        _login_limiter.record_failure(rate_key, rate_user)
-        delay = _login_limiter.delay_for(user_failures)
-        if delay:
-            await asyncio.sleep(delay)
-        await _audit(
-            "dashboard_compat.login", actor=f"dashboard:{username[:64]}",
-            resource=client_host, decision="denied",
-            reason="rate limited" if limited else "bad credentials",
-        )
-        if limited:
+    # Bounded evaluation: at most LOGIN_MAX_CONCURRENT_EVALUATIONS
+    # credentials are checked at once, a bounded number queue behind
+    # them, and the progressive delay is slept BEFORE the check, inside
+    # the gate. Parallel guessing therefore queues behind the delay
+    # instead of parallelising it away, and a correct guess is only ever
+    # found at the throttled rate. The owner is delayed by at most the
+    # delay cap plus the bounded queue, never locked out: behind
+    # Tailscale Serve the owner and an attacker share one client_host.
+    async with _login_limiter.evaluation_slot() as admitted:
+        if not admitted:
+            await _audit(
+                "dashboard_compat.login", actor=f"dashboard:{username[:64]}",
+                resource=client_host, decision="denied",
+                reason="login evaluation queue full",
+            )
             return JSONResponse(
                 {"detail": "too many login attempts; try again shortly"},
                 status_code=429,
             )
-        return JSONResponse({"detail": "invalid username or password"}, status_code=401)
-    _login_limiter.record_success(rate_key, rate_user)
-    session_id, device_id = await _create_device_session(
-        cfg, username=cfg.username,
-        user_agent=request.headers.get("user-agent", ""),
-    )
-    await _audit(
-        "dashboard_compat.login", actor=f"dashboard:{cfg.username}",
-        resource=client_host, reason="password login",
-        metadata={"device_id": device_id},
-    )
-    response = JSONResponse({"ok": True, "username": cfg.username})
-    response.set_cookie(
-        COOKIE_NAME,
-        _cookie_value(cfg, session_id),
-        max_age=cfg.session_ttl_seconds,
-        path="/",
-        httponly=True,
-        secure=_cookie_secure(request),
-        samesite="lax",
-    )
-    return response
+        key_failures, user_failures, global_failures = (
+            _login_limiter.failure_counts(rate_key, rate_user)
+        )
+        # Per-username failures drive the delay; the global window only
+        # joins in once it reaches its own cap, so rotating usernames
+        # cannot dodge the throttle but ordinary global noise does not
+        # delay the owner.
+        global_excess = (
+            global_failures - LOGIN_GLOBAL_RATE_LIMIT
+            + LOGIN_DELAY_AFTER_FAILURES
+        )
+        delay = _login_limiter.delay_for(max(user_failures, global_excess))
+        if delay:
+            await asyncio.sleep(delay)
+        # Compare digests of both fields, always both, so neither length
+        # nor which field failed leaks through timing.
+        user_ok = hmac.compare_digest(
+            hashlib.sha256(username.encode("utf-8")).digest(),
+            hashlib.sha256(cfg.username.encode("utf-8")).digest(),
+        )
+        pass_ok = hmac.compare_digest(
+            hashlib.sha256(supplied.encode("utf-8")).digest(),
+            hashlib.sha256((cfg.password or "").encode("utf-8")).digest(),
+        )
+        if not (user_ok and pass_ok):
+            limited = (
+                key_failures >= LOGIN_RATE_LIMIT
+                or global_failures >= LOGIN_GLOBAL_RATE_LIMIT
+            )
+            _login_limiter.record_failure(rate_key, rate_user)
+            await _audit(
+                "dashboard_compat.login", actor=f"dashboard:{username[:64]}",
+                resource=client_host, decision="denied",
+                reason="rate limited" if limited else "bad credentials",
+            )
+            if limited:
+                return JSONResponse(
+                    {"detail": "too many login attempts; try again shortly"},
+                    status_code=429,
+                )
+            return JSONResponse(
+                {"detail": "invalid username or password"}, status_code=401
+            )
+        _login_limiter.record_success(rate_key, rate_user)
+        session_id, device_id = await _create_device_session(
+            cfg, username=cfg.username,
+            user_agent=request.headers.get("user-agent", ""),
+        )
+        await _audit(
+            "dashboard_compat.login", actor=f"dashboard:{cfg.username}",
+            resource=client_host, reason="password login",
+            metadata={"device_id": device_id},
+        )
+        response = JSONResponse({"ok": True, "username": cfg.username})
+        response.set_cookie(
+            COOKIE_NAME,
+            _cookie_value(cfg, session_id),
+            max_age=cfg.session_ttl_seconds,
+            path="/",
+            httponly=True,
+            secure=_cookie_secure(request),
+            samesite="lax",
+        )
+        return response
 
 
 @router.post("/api/auth/ws-ticket")
@@ -816,25 +1044,52 @@ async def logout(request: Request) -> JSONResponse:
     cfg = _require_enabled()
     _require_same_origin(request)
     principal = await _authenticate(request, cfg)
-    session_id = _session_id_from_cookie(cfg, request.cookies.get(COOKIE_NAME))
-    if session_id:
-        await _revoke_device_session(session_id)
-        session_key = _session_key(session_id)
-        closed = await _close_live_connections(
-            lambda live: live.session_key == session_key
-        )
-    else:
-        # Session-token logout: cut sockets minted under that credential.
-        closed = await _close_live_connections(
-            lambda live: live.via == principal.via
-            and live.device_id == principal.device_id
-        )
+    # Under the revocation lock, so an in-flight RPC's irreversible step
+    # either completes before the cut or revalidates against it.
+    async with _revocation_guard():
+        if principal.via == "session-token":
+            # A static token has no session row: record a per-device cut
+            # (persisted) and bump that device's epoch, so its tickets
+            # and live sockets die and the same device cannot simply
+            # reconnect with the header. Rotating the token (new
+            # fingerprint) is what re-enables it; other token devices
+            # and cookie sessions are untouched.
+            state = await _revocation_state()
+            epochs = state["token_device_epochs"]
+            try:
+                epochs[principal.device_id] = (
+                    int(epochs.get(principal.device_id) or 0) + 1
+                )
+            except (TypeError, ValueError):
+                epochs[principal.device_id] = 1
+            state["token_device_cuts"][principal.device_id] = (
+                _auth_fingerprint(cfg, "session-token")
+            )
+            await _save_revocation_state(state)
+            closed = await _close_live_connections(
+                lambda live: live.via == "session-token"
+                and live.device_id == principal.device_id
+            )
+        else:
+            session_id = _session_id_from_cookie(
+                cfg, request.cookies.get(COOKIE_NAME)
+            )
+            closed = 0
+            if session_id:
+                await _revoke_device_session(session_id)
+                session_key = _session_key(session_id)
+                closed = await _close_live_connections(
+                    lambda live: live.session_key == session_key
+                )
     await _audit(
         "dashboard_compat.logout", actor=principal.actor, reason="logout",
         metadata={"device_id": principal.device_id, "sockets_closed": closed},
     )
     response = JSONResponse({"ok": True})
-    response.delete_cookie(COOKIE_NAME, path="/")
+    if principal.via == "cookie":
+        # Token logout must not strand a cookie session the same client
+        # also holds: only cookie logout clears the cookie.
+        response.delete_cookie(COOKIE_NAME, path="/")
     return response
 
 
@@ -874,27 +1129,44 @@ async def revoke_all_device_sessions(request: Request) -> dict[str, Any]:
     cfg = _require_enabled()
     _require_same_origin(request)
     principal = await _authenticate(request, cfg)
-    rows = await db.fetchall(
-        "SELECT key, value FROM kv WHERE key LIKE ?", (_SESSION_KV_PREFIX + "%",)
-    )
-    revoked = 0
-    for row in rows:
-        try:
-            record = json.loads(row["value"])
-        except (TypeError, ValueError):
-            continue
-        if not isinstance(record, dict) or record.get("revoked"):
-            continue
-        record["revoked"] = True
-        await db.execute(
-            "UPDATE kv SET value=?, updated_at=? WHERE key=?",
-            (json.dumps(record), utcnow(), row["key"]),
+    # Under the revocation lock, so an in-flight RPC's irreversible step
+    # either completes before the cut or revalidates against it.
+    async with _revocation_guard():
+        rows = await db.fetchall(
+            "SELECT key, value FROM kv WHERE key LIKE ?",
+            (_SESSION_KV_PREFIX + "%",),
         )
-        revoked += 1
-    # Revocation must cut live access, not just the next sign-in: close
-    # every established adapter socket (turns on them are cancelled).
-    # Outstanding tickets fail revalidation on connect.
-    closed = await _close_live_connections()
+        revoked = 0
+        for row in rows:
+            try:
+                record = json.loads(row["value"])
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(record, dict) or record.get("revoked"):
+                continue
+            record["revoked"] = True
+            await db.execute(
+                "UPDATE kv SET value=?, updated_at=? WHERE key=?",
+                (json.dumps(record), utcnow(), row["key"]),
+            )
+            revoked += 1
+        # Bump the persisted revocation epoch: every principal minted
+        # before now (cookie or session-token) stops validating, so
+        # outstanding tickets are refused and live sockets fail their
+        # next frame. Record the session-token cut too, so the token
+        # header cannot simply reconnect afterwards; rotating the token
+        # (new fingerprint) is what re-enables token mode. A fresh
+        # password sign-in after revoke-all works as before.
+        state = await _revocation_state()
+        state["epoch"] = int(state["epoch"]) + 1
+        if cfg.session_token:
+            state["token_cut_fingerprint"] = _auth_fingerprint(
+                cfg, "session-token"
+            )
+        await _save_revocation_state(state)
+        # Revocation must cut live access, not just the next sign-in:
+        # close every established adapter socket (turns cancelled).
+        closed = await _close_live_connections()
     await _audit(
         "dashboard_compat.sessions.revoke_all", actor=principal.actor,
         reason="revoked all device sessions",
@@ -1189,7 +1461,9 @@ async def patch_session(session_id: str, request: Request) -> dict[str, Any]:
     if not await _update_session_meta(session_id, updates):
         raise HTTPException(404, "session not found")
     record = await _get_session_record(session_id)
-    return {"session": _session_row(record) if record else None}
+    return _redacted(
+        {"session": _session_row(record) if record else None}
+    )
 
 
 @router.delete("/api/sessions/{session_id}")
@@ -1309,7 +1583,9 @@ async def _profiles_list() -> dict[str, Any]:
             ),
             "ui_meta": {},
         })
-    return {"profiles": profiles, "bot_mode_protocol": False}
+    # Canonical previews are conversation content: redact like session
+    # list/history results, not just live events.
+    return _redacted({"profiles": profiles, "bot_mode_protocol": False})
 
 
 @router.get("/api/profiles")
@@ -1474,7 +1750,8 @@ async def _pending_approval_payloads(
 
 
 async def _resolve_compat_approval(
-    *, session_id: str, request_id: str, choice: str, principal: Principal
+    *, session_id: str, request_id: str, choice: str, principal: Principal,
+    conn: Any | None = None,
 ) -> dict[str, Any]:
     """Resolve one presented approval through the digest-bound LEO path.
 
@@ -1541,30 +1818,42 @@ async def _resolve_compat_approval(
             f"choice {choice!r} is not available through the adapter for "
             "this approval; approve once or deny",
         )
-    try:
-        if is_schedule_kind(row.get("kind")):
-            await resolve_approval_decision(
-                _app(),
-                request_id,
-                principal=principal.actor,
-                choice=choice,
-                confirm_proposal_digest=presented.proposal_digest,
-                include=presented.include if choice != "deny" else None,
+    # Irreversible step, under the revocation lock: revalidate (and
+    # check the socket is still open) immediately before resolving, so a
+    # revoke-all/logout that landed while this RPC was in flight wins
+    # instead of the approval resolving anyway. Revocation takes the
+    # same lock, so it cannot slip between the check and the resolve.
+    async with _revocation_guard():
+        if (conn is not None and conn.closed) or not (
+            await _principal_still_valid(principal)
+        ):
+            raise _RpcError(
+                -32001, "session revoked or expired; approval not resolved"
             )
-        else:
-            await resolve_approval_decision(
-                _app(),
-                request_id,
-                principal=principal.actor,
-                approved=choice != "deny",
-                confirm_action=presented.confirm_action,
-            )
-    except ApprovalActionError as exc:
-        if exc.status in (404, 409):
-            _presented_approvals.pop(presented_key, None)
-            return {"resolved": 0, "detail": str(exc.detail)}
-        raise _RpcError(-32602, str(exc.detail))
-    _presented_approvals.pop(presented_key, None)
+        try:
+            if is_schedule_kind(row.get("kind")):
+                await resolve_approval_decision(
+                    _app(),
+                    request_id,
+                    principal=principal.actor,
+                    choice=choice,
+                    confirm_proposal_digest=presented.proposal_digest,
+                    include=presented.include if choice != "deny" else None,
+                )
+            else:
+                await resolve_approval_decision(
+                    _app(),
+                    request_id,
+                    principal=principal.actor,
+                    approved=choice != "deny",
+                    confirm_action=presented.confirm_action,
+                )
+        except ApprovalActionError as exc:
+            if exc.status in (404, 409):
+                _presented_approvals.pop(presented_key, None)
+                return {"resolved": 0, "detail": str(exc.detail)}
+            raise _RpcError(-32602, str(exc.detail))
+        _presented_approvals.pop(presented_key, None)
     await _audit(
         "dashboard_compat.approval.resolve", actor=principal.actor, resource=request_id,
         reason=f"choice={choice}",
@@ -1820,6 +2109,29 @@ async def _run_turn(
     requester_token = set_operator_requester(clarify_requester)
     protected_token = set_protected_requester(secret_requester)
     last_auth_check = 0.0
+    auth_revoked = False
+    turn_task = asyncio.current_task()
+
+    async def _auth_watchdog() -> None:
+        # Event-driven revalidation only fires when the stream yields;
+        # a long silent tool call would run to completion after a
+        # disable/rotation/expiry. Poll instead and cancel the turn.
+        nonlocal auth_revoked
+        while True:
+            await asyncio.sleep(TURN_AUTH_WATCHDOG_SECONDS)
+            try:
+                valid = not conn.closed and await _principal_still_valid(
+                    conn.principal
+                )
+            except Exception:  # noqa: BLE001 - retry next interval
+                continue
+            if not valid:
+                auth_revoked = True
+                if turn_task is not None:
+                    turn_task.cancel()
+                return
+
+    watchdog = asyncio.create_task(_auth_watchdog())
     try:
         attachments = [{"id": item} for item in attachment_ids]
         async for event in app.ask_stream(
@@ -1931,6 +2243,14 @@ async def _run_turn(
         with contextlib.suppress(Exception):
             await conn.ws.close(code=4401)
     except asyncio.CancelledError:
+        if auth_revoked:
+            # Watchdog cut: same teardown as _AuthRevoked, not a
+            # client-visible interrupt.
+            _live_connections.discard(conn)
+            conn.close(exclude_current_task=True)
+            with contextlib.suppress(Exception):
+                await conn.ws.close(code=4401)
+            return
         # Disconnect or shutdown: LEO's MVP contract cancels the turn; the
         # durable transcript keeps whatever landed.
         with contextlib.suppress(Exception):
@@ -1946,6 +2266,7 @@ async def _run_turn(
         })
         await conn.event("session.busy", session_id, {"busy": False})
     finally:
+        watchdog.cancel()
         reset_operator_requester(requester_token)
         reset_protected_requester(protected_token)
         conn.turns.pop(session_id, None)
@@ -2017,16 +2338,20 @@ async def _resume_session(
         for payload in pending
     ]
     running = session_id in _active_sessions()
+    # Title is conversation content (often the first user message):
+    # redact it like session list/history. Pending-approval payloads
+    # below stay exact — consent needs the real card text.
+    title = _redacted(session["title"])
     return {
         "session_id": session_id,
         "stored_session_id": session_id,
         "profile": session["profile"],
-        "title": session["title"],
+        "title": title,
         "messages": messages,
         "running": running,
         "status": "running" if running else "idle",
         "info": {
-            "title": session["title"],
+            "title": title,
             "profile": session["profile"],
             "running": running,
             "status": "running" if running else "idle",
@@ -2044,6 +2369,30 @@ _live_turn_sessions: set[str] = set()
 
 def _active_sessions() -> set[str]:
     return set(_live_turn_sessions)
+
+
+async def _enqueue_checked(
+    conn: _Connection, session_id: str, message: str, kind: str
+) -> str:
+    """Enqueue a steer/follow-up only if authority still holds.
+
+    Under the revocation lock, revalidating immediately before the
+    durable enqueue: a revoke-all/logout that landed while the submit
+    was in flight (e.g. waiting out a busy-interrupt) must not leave a
+    follow-up behind that runs later under revoked authority.
+    """
+    from ..gateway.steer import enqueue_steer
+
+    async with _revocation_guard():
+        if conn.closed or not await _principal_still_valid(conn.principal):
+            raise _RpcError(
+                -32001, "session revoked or expired; message not queued"
+            )
+        return await enqueue_steer(
+            session_id, message,
+            metadata={"source": "dashboard", "kind": kind,
+                      "principal": conn.principal.actor},
+        )
 
 
 async def _submit_prompt(
@@ -2088,7 +2437,7 @@ async def _submit_prompt(
         # model boundary; queue = durable follow-up handled after it;
         # interrupt = stop the running turn, then run this prompt as a
         # fresh turn. Never a second concurrent turn on one session.
-        from ..gateway.steer import KIND_FOLLOWUP, KIND_STEER, enqueue_steer
+        from ..gateway.steer import KIND_FOLLOWUP, KIND_STEER
 
         mode = conn.busy_mode if conn.busy_mode in BUSY_MODES else "steer"
         if mode == "interrupt":
@@ -2102,17 +2451,21 @@ async def _submit_prompt(
                 and time.monotonic() < deadline
             ):
                 await asyncio.sleep(0.05)
-            if session_id not in _live_turn_sessions and not conn.closed:
+            if conn.closed:
+                # Revoked/disconnected during the wait: do not enqueue a
+                # durable follow-up under dead authority.
+                raise _RpcError(
+                    -32001, "session revoked or expired; message not queued"
+                )
+            if session_id not in _live_turn_sessions:
                 pass  # fall through and start this prompt as a fresh turn
             else:
                 # The old turn did not stop in time: keep the message as a
                 # durable follow-up rather than losing it. Attachments stay
                 # staged for the next real prompt.
                 try:
-                    await enqueue_steer(
-                        session_id, message,
-                        metadata={"source": "dashboard", "kind": KIND_FOLLOWUP,
-                                  "principal": conn.principal.actor},
+                    await _enqueue_checked(
+                        conn, session_id, message, KIND_FOLLOWUP
                     )
                 except ValueError as exc:
                     raise _RpcError(-32602, str(exc))
@@ -2123,11 +2476,7 @@ async def _submit_prompt(
             # Attachments cannot ride a steer row; they stay staged for
             # the next real prompt instead of being dropped.
             try:
-                await enqueue_steer(
-                    session_id, message,
-                    metadata={"source": "dashboard", "kind": kind,
-                              "principal": conn.principal.actor},
-                )
+                await _enqueue_checked(conn, session_id, message, kind)
             except ValueError as exc:
                 raise _RpcError(
                     -32602,
@@ -2139,14 +2488,10 @@ async def _submit_prompt(
     if session_id in _live_turn_sessions:
         # Another connection claimed it while this submit was in flight
         # (e.g. during a busy-interrupt wait): queue, never double-start.
-        from ..gateway.steer import KIND_FOLLOWUP, enqueue_steer
+        from ..gateway.steer import KIND_FOLLOWUP
 
         try:
-            await enqueue_steer(
-                session_id, message,
-                metadata={"source": "dashboard", "kind": KIND_FOLLOWUP,
-                          "principal": conn.principal.actor},
-            )
+            await _enqueue_checked(conn, session_id, message, KIND_FOLLOWUP)
         except ValueError as exc:
             raise _RpcError(-32602, str(exc))
         return {"status": "queued", "session_id": session_id}
@@ -2156,6 +2501,9 @@ async def _submit_prompt(
     app = _app()
     from ..agents.profile import AgentPausedError
 
+    if conn.closed:
+        _live_turn_sessions.discard(session_id)
+        raise _RpcError(-32001, "session revoked or expired")
     try:
         await app.admit_turn(message)
     except AgentPausedError as exc:
@@ -2164,19 +2512,28 @@ async def _submit_prompt(
     except BaseException:
         _live_turn_sessions.discard(session_id)
         raise
-    # The turn is really starting: consume the staged attachments peeked
-    # above (only those; anything staged since stays for the next prompt).
-    staged = conn.staged.get(session_id, [])
-    conn.staged[session_id] = staged[len(attachment_ids):]
-
-    async def _guarded() -> None:
-        try:
-            await _run_turn(conn, session_id, message, attachment_ids)
-        finally:
+    # Irreversible step, under the revocation lock: revalidate
+    # immediately before creating the turn task, so a revoke-all/logout
+    # that landed during admit_turn does not leave a turn running on a
+    # closed connection. If revocation wins the lock after this, the
+    # task exists in conn.turns and conn.close() cancels it.
+    async with _revocation_guard():
+        if conn.closed or not await _principal_still_valid(conn.principal):
             _live_turn_sessions.discard(session_id)
+            raise _RpcError(-32001, "session revoked or expired")
+        # The turn is really starting: consume the staged attachments
+        # peeked above (only those; anything staged since stays).
+        staged = conn.staged.get(session_id, [])
+        conn.staged[session_id] = staged[len(attachment_ids):]
 
-    task = asyncio.create_task(_guarded())
-    conn.turns[session_id] = task
+        async def _guarded() -> None:
+            try:
+                await _run_turn(conn, session_id, message, attachment_ids)
+            finally:
+                _live_turn_sessions.discard(session_id)
+
+        task = asyncio.create_task(_guarded())
+        conn.turns[session_id] = task
     return {"status": "streaming", "session_id": session_id}
 
 
@@ -2286,7 +2643,8 @@ async def _slash_exec(
         conversation_id=session_id or None,
     )
     output = str(getattr(result, "message", "") or "")
-    return {"type": "exec", "output": output}
+    # Command output is content like any other RPC result: redact it.
+    return _redacted({"type": "exec", "output": output})
 
 
 async def _model_options() -> dict[str, Any]:
@@ -2356,7 +2714,7 @@ async def _dispatch_rpc(
         if record is None:
             raise _RpcError(4001, "session not found")
         return {"session_id": session_id,
-                "title": _session_row(record)["title"]}
+                "title": _redacted(_session_row(record)["title"])}
     if method == "session.info":
         session_id = _param_str(params, "session_id", "id")
         record = await _get_session_record(session_id) if session_id else None
@@ -2365,9 +2723,10 @@ async def _dispatch_rpc(
         session = _session_row(record)
         running = session_id in _active_sessions()
         return {
-            "session_id": session_id, "title": session["title"],
+            "session_id": session_id, "title": _redacted(session["title"]),
             "running": running,
-            "info": {"title": session["title"], "running": running,
+            "info": {"title": _redacted(session["title"]),
+                     "running": running,
                      "status": "running" if running else "idle"},
         }
     if method == "session.active_list":
@@ -2391,13 +2750,11 @@ async def _dispatch_rpc(
         text = str(params.get("text") or "").strip()
         if not session_id or not text:
             raise _RpcError(-32602, "session_id and text are required")
-        from ..gateway.steer import enqueue_steer
+        from ..gateway.steer import KIND_STEER
 
         try:
-            steer_id = await enqueue_steer(
-                session_id, text,
-                metadata={"source": "dashboard",
-                          "principal": conn.principal.actor},
+            steer_id = await _enqueue_checked(
+                conn, session_id, text, KIND_STEER
             )
         except ValueError as exc:
             raise _RpcError(-32602, str(exc))
@@ -2418,7 +2775,7 @@ async def _dispatch_rpc(
             request_id = str(pending[0]["request_id"])
         result = await _resolve_compat_approval(
             session_id=session_id, request_id=request_id, choice=choice,
-            principal=conn.principal,
+            principal=conn.principal, conn=conn,
         )
         await conn.event("sessions.changed", "", {})
         return result
@@ -2430,6 +2787,8 @@ async def _dispatch_rpc(
     if method == "clarify.respond":
         request_id = _param_str(params, "request_id", "prompt_id", "id")
         answer = str(params.get("answer") or "")
+        if conn.closed:
+            return {"status": "expired", "remaining": []}
         settled = conn.settle_server_request(
             request_id, {"result": {"answer": answer}}
         )
@@ -2506,10 +2865,14 @@ async def dashboard_ws(websocket: WebSocket) -> None:
         if cfg.session_token and token and _digest_equal(
             token, cfg.session_token
         ):
-            principal = Principal(
-                username=cfg.username, device_id="session-token",
-                via="session-token",
-                auth_fingerprint=_auth_fingerprint(cfg, "session-token"),
+            # Cut-aware: a token revoked by revoke-all (or this device
+            # by token logout) cannot reconnect with the header.
+            principal = await _token_principal(
+                cfg,
+                user_agent=websocket.headers.get("user-agent", ""),
+                client_host=(
+                    websocket.client.host if websocket.client else "unknown"
+                ),
             )
     if principal is None:
         await websocket.close(code=4401)

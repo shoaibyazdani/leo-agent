@@ -95,13 +95,18 @@ conversations appear in the chat list.
 
 ## Security notes
 
-- Login failures are rate-limited (10 failures/minute per client+username,
-  plus a global failure cap, with a progressive delay as failures pile up)
-  and every sign-in, failure, logout and approval resolution is written to
-  the audit log. Passwords/secrets are never logged. The caps gate failure
-  responses only: a correct login is never blocked by them, so someone who
-  can reach the login route cannot lock you out (behind Tailscale Serve,
-  every client shares one source address).
+- Login guessing is bounded at evaluation, not just in the response:
+  once failures pile up (10 failures/minute per client+username cap, plus
+  a global failure cap), a progressive delay — capped at 2 seconds — is
+  slept *before* the credential is checked, and only two evaluations run
+  at once with a small bounded queue behind them (further attempts are
+  refused 429 unevaluated). Parallel guesses therefore queue behind the
+  delay instead of parallelising it away. A correct login is delayed by
+  at most that cap plus the bounded queue, never locked out, so someone
+  who can reach the login route cannot lock you out (behind Tailscale
+  Serve, every client shares one source address). Every sign-in,
+  failure, logout and approval resolution is written to the audit log;
+  passwords/secrets are never logged.
 - Each sign-in is a device session, stored hashed, behind a signed HttpOnly
   cookie, bound to the password it signed in with. WebSocket tickets are
   single-use, expire in ~30 seconds, and stay bound to that device session:
@@ -113,10 +118,19 @@ conversations appear in the chat list.
 - Lost phone: sign in from another device and call
   `POST /api/auth/sessions/revoke-all` (with your cookie). Revocation cuts
   live access, not just the next sign-in: established sockets are closed
-  (their turns cancelled) and outstanding tickets are refused. Logout does
-  the same for that device. Rotating `LEO_DASHBOARD_COMPAT_PASSWORD` (or
-  the session token / signing secret) likewise invalidates device sessions
-  and live sockets on their next request; disabling the adapter does too.
+  (their turns cancelled), outstanding tickets are refused, and a
+  revocation epoch invalidates every principal minted before it. It also
+  cuts session-token mode: the current `LEO_DASHBOARD_COMPAT_SESSION_TOKEN`
+  stops authenticating entirely (new connections included) until you
+  rotate it — a fresh password sign-in still works. Logout does the same
+  for that one device; for a session-token client (identified by
+  user-agent + source host, so token clients no longer share one device
+  id) logout cuts that device until the token is rotated, leaving other
+  token devices and cookie sessions alone. Rotating
+  `LEO_DASHBOARD_COMPAT_PASSWORD` (or the session token / signing secret)
+  likewise invalidates device sessions and live sockets on their next
+  request; disabling the adapter does too, and a mid-turn watchdog
+  notices within a couple of seconds even during a silent tool call.
   `GET /api/auth/sessions` lists signed-in devices.
 - `GET /api/status` answers unauthenticated for discovery, but only with
   the gateway shape (`auth_required`, sign-in providers): model and version
