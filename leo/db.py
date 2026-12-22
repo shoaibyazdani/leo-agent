@@ -608,6 +608,19 @@ CREATE UNIQUE INDEX IF NOT EXISTS uq_artifacts_path_digest
 -- Operator-editable per-action policy above the risk tiers and grants.
 -- One decision per (action class, scope). Precedence and validation live in
 -- leo/security/policy.py.
+-- Durable background work (#416): processes/delegations survive restart.
+CREATE TABLE IF NOT EXISTS background_work (
+  id TEXT PRIMARY KEY, kind TEXT NOT NULL, status TEXT NOT NULL,
+  origin TEXT NOT NULL DEFAULT '{}', summary TEXT NOT NULL DEFAULT '',
+  payload TEXT NOT NULL DEFAULT '{}',
+  pid INTEGER, pgid INTEGER, proc_start TEXT, cmdline_digest TEXT,
+  log_path TEXT, exit_path TEXT, exit_code INTEGER,
+  delivery_state TEXT NOT NULL DEFAULT 'pending',
+  claimed_at REAL, delivered_at TEXT,
+  created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_background_work_delivery
+  ON background_work(delivery_state, created_at);
 CREATE TABLE IF NOT EXISTS action_policies (
   id TEXT PRIMARY KEY, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
   action_class TEXT NOT NULL, decision TEXT NOT NULL,

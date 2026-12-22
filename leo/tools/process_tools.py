@@ -19,8 +19,10 @@ failure, killed or stopped) invokes that handler exactly once with the exit
 code and a bounded log tail. The host wakes the agent in the originating
 conversation (or folds the result into a live turn there), so a promised
 "next message" follow-through happens without the user writing again.
-Processes are in-process: they do not survive a LEO restart, and no
-completion is promised across one.
+Tracking is durable (issue #416): a detached wrapper writes output and
+the real exit code to files beside the database, so a LEO restart
+mid-run still delivers the completion — or an honest interrupted
+report — to the originating chat exactly once.
 
 State is deliberately small and bounded:
 
@@ -38,12 +40,16 @@ from __future__ import annotations
 import asyncio
 import os
 import shlex
+import shutil
 import signal
+import sys
 import time
 from collections import OrderedDict
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Mapping
 
+from .. import background_work
 from ..contracts import RiskLevel, ToolSpec, new_id
 from ..logging import get_logger
 from .builtins import _safe_path
@@ -171,6 +177,10 @@ class ProcessHandle:
     # The child's stdout transport, kept so the pipe can be closed after the
     # child exits even when a grandchild still holds the write end open.
     transport: Any = field(default=None, repr=False)
+    log_path: str = ""
+    exit_path: str = ""
+    durable: bool = False
+    started_wall: float = 0.0
 
     def append(self, chunk: str) -> None:
         self.log_chars += len(chunk)
@@ -242,9 +252,8 @@ class ProcessTable:
     def refresh(self) -> None:
         """Record exits observed by the OS for every tracked process."""
         for handle in self._items.values():
-            if handle.running and handle.proc.returncode is not None:
-                handle.exit_code = handle.proc.returncode
-                handle.exited_at = handle.exited_at or time.monotonic()
+            if handle.running:
+                _record_exit(handle)
 
     def claim_slot(self) -> str | None:
         """Make room for one more process; return a refusal reason or None."""
@@ -333,9 +342,38 @@ def _child_env(extra: Mapping[str, Any] | None) -> tuple[dict[str, str], list[st
     return env, names
 
 
+# Detached supervisor: owns the child, appends output to the durable log
+# file and records the real returncode, so both survive LEO itself dying.
+# SIGTERM/SIGINT are forwarded by waiting (the child shares the process
+# group and receives the signal directly); the exit file is still written.
+_WRAPPER = """
+import signal, subprocess, sys
+log_path, exit_path = sys.argv[1], sys.argv[2]
+argv = sys.argv[4:]
+log = open(log_path, "ab", buffering=0)
+child = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=log,
+                         stderr=subprocess.STDOUT)
+def _term(signum, frame):
+    pass
+signal.signal(signal.SIGTERM, _term)
+signal.signal(signal.SIGINT, _term)
+code = child.wait()
+log.close()
+tmp = exit_path + ".tmp"
+with open(tmp, "w") as fh:
+    fh.write(str(code))
+import os
+os.replace(tmp, exit_path)
+"""
+
+
 def _record_exit(handle: ProcessHandle) -> None:
-    """Mark the handle exited from the direct child's returncode, if observed."""
-    if handle.proc.returncode is not None:
+    """Mark exited from the wrapper's exit file (real child returncode)."""
+    code = background_work.read_exit_code(handle.exit_path)
+    if code is not None:
+        handle.exit_code = code
+        handle.exited_at = handle.exited_at or time.monotonic()
+    elif handle.proc.returncode is not None and not handle.exit_path:
         handle.exit_code = handle.proc.returncode
         handle.exited_at = handle.exited_at or time.monotonic()
 
@@ -356,49 +394,51 @@ def _retire_output_pipe(handle: ProcessHandle) -> None:
 
 
 async def _drain(handle: ProcessHandle) -> None:
-    """Copy combined output until the direct child exits, keeping the bounded tail.
+    """Tail the durable log file until the wrapper records the exit.
 
-    EOF is not the exit signal: a grandchild that inherited stdout can outlive
-    the child and keep the pipe open forever. The direct child's returncode is
-    authoritative. Once it is observed, whatever is already buffered is read,
-    the reader waits at most :data:`DRAIN_GRACE_SECONDS` for more output, and
-    then the pipe is closed underneath it so the slot is never pinned.
+    The file (not a pipe) is the output channel, so output written while
+    LEO is down is still there at recovery. Polling is bounded and the
+    in-memory tail stays capped by :meth:`ProcessHandle.append`.
     """
-    stream = handle.proc.stdout
-    if stream is None:
-        try:
-            await handle.proc.wait()
-        except (asyncio.CancelledError, Exception):  # noqa: BLE001
-            pass
-        _record_exit(handle)
-        return
-    read = asyncio.ensure_future(stream.read(4096))
+    offset = 0
     try:
         while True:
-            done, _ = await asyncio.wait(
-                {read}, timeout=DRAIN_GRACE_SECONDS, return_when=asyncio.FIRST_COMPLETED
-            )
-            if not done:
-                # No output for a grace period. Keep waiting only while the
-                # direct child is alive; once it exits, a grandchild holding
-                # the pipe open must not keep this reader blocked.
-                if handle.proc.returncode is None:
-                    continue
+            try:
+                with open(handle.log_path, "rb") as fh:
+                    fh.seek(offset)
+                    chunk = fh.read(65536)
+                    offset = fh.tell()
+            except OSError:
+                chunk = b""
+            if chunk:
+                handle.append(chunk.decode("utf-8", errors="replace"))
+                continue
+            _record_exit(handle)
+            if not handle.running:
                 break
-            chunk = read.result()
-            if not chunk:
+            if handle.proc.returncode is not None:
+                # Wrapper died without an exit file (SIGKILL): give the
+                # file one last read, then record what we know.
+                await asyncio.sleep(0.05)
+                try:
+                    with open(handle.log_path, "rb") as fh:
+                        fh.seek(offset)
+                        chunk = fh.read(65536)
+                except OSError:
+                    chunk = b""
+                if chunk:
+                    handle.append(chunk.decode("utf-8", errors="replace"))
+                _record_exit(handle)
+                if handle.running:
+                    handle.exit_code = handle.proc.returncode
+                    handle.exited_at = handle.exited_at or time.monotonic()
                 break
-            handle.append(chunk.decode("utf-8", errors="replace"))
-            read = asyncio.ensure_future(stream.read(4096))
-    except (asyncio.CancelledError, Exception):  # noqa: BLE001 - reader must never crash the loop
-        pass
-    finally:
-        read.cancel()
-        # The direct child is the exit signal; never await proc.wait() here,
-        # because that can be delayed by descendants that keep running.
+            await asyncio.sleep(0.05)
+    except asyncio.CancelledError:
         _record_exit(handle)
-        _retire_output_pipe(handle)
-
+        raise
+    except Exception:  # noqa: BLE001 - reader must never crash the loop
+        _record_exit(handle)
 
 def _view(handle: ProcessHandle) -> dict[str, Any]:
     """Status projection; environment values are always redacted."""
@@ -442,7 +482,7 @@ def _completion_handler(ctx: Mapping[str, Any]) -> Any:
 
 
 async def _watch_completion(handle: ProcessHandle) -> None:
-    """Invoke the completion handler exactly once when the process exits.
+    """Persist terminal state, then deliver exactly once (#412/#416).
 
     Only an observed exit delivers: the reader finishing is not proof
     (process_stop cancels it after its drain timeout, which is also the
@@ -451,11 +491,13 @@ async def _watch_completion(handle: ProcessHandle) -> None:
     real returncode. The reader is shielded, so cancelling this watcher
     does not cancel the reader, and the watcher's own cancellation
     (``cancelling() > 0``) propagates instead of being mistaken for the
-    reader's. ``completion_notified`` is flipped before the handler runs,
-    so stop/poll/reap racing the exit can never deliver twice; a handler
-    failure is logged, never raised into the loop, and the handle stays
-    tracked (see :meth:`ProcessTable.reap`) so the result remains
-    readable via process_status/log until delivery succeeds.
+    reader's — recovery owns delivery then. The durable row is marked
+    terminal before the handler runs and the delivery is claimed
+    atomically, so a restart anywhere in this path either redelivers
+    from recovery or not at all, never twice. A handler failure is
+    logged, never raised into the loop, and the handle stays tracked
+    (see :meth:`ProcessTable.reap`) so the result remains readable via
+    process_status/log until delivery succeeds.
     """
     try:
         if handle.reader is not None:
@@ -463,7 +505,7 @@ async def _watch_completion(handle: ProcessHandle) -> None:
     except asyncio.CancelledError:
         current = asyncio.current_task()
         if current is not None and current.cancelling():
-            raise
+            raise  # LEO itself is going down; recovery owns delivery
         # The reader itself was cancelled (e.g. process_stop's drain
         # timeout). That is not an exit; fall through to the real wait.
     except Exception:  # noqa: BLE001 - reader already records the exit
@@ -474,7 +516,7 @@ async def _watch_completion(handle: ProcessHandle) -> None:
         # for a process that is still running.
         await asyncio.shield(handle.proc.wait())
         _record_exit(handle)
-    if handle.completion_notified or handle.on_complete is None or not handle.origin:
+    if handle.completion_notified:
         return
     handle.completion_notified = True
     payload = {
@@ -486,18 +528,24 @@ async def _watch_completion(handle: ProcessHandle) -> None:
         "log_tail": handle.log[-COMPLETION_LOG_CHARS:],
         "origin": dict(handle.origin),
     }
+    await background_work.record_terminal(
+        handle.id, "exited", payload, exit_code=handle.exit_code)
+    if handle.on_complete is None or not handle.origin:
+        if not handle.origin:
+            # Poll-only: nothing to deliver, close the row out.
+            await background_work.finish_delivery(handle.id, True)
+        return
     try:
-        await handle.on_complete(payload)
+        await background_work.deliver_once(handle.id, handle.on_complete, payload)
     except asyncio.CancelledError:
         raise
-    except Exception as exc:  # noqa: BLE001 - delivery must not crash the host
+    except Exception as exc:  # noqa: BLE001
         _LOG.warning(
             "background process completion delivery failed",
             extra={"process_id": handle.id, "error": f"{type(exc).__name__}: {exc}"[:200]},
         )
     else:
         handle.completion_delivered = True
-
 
 async def process_start(args: dict[str, Any], ctx: dict[str, Any]) -> Any:
     """Start one policy-checked background process and return its id."""
@@ -531,51 +579,69 @@ async def process_start(args: dict[str, Any], ctx: dict[str, Any]) -> Any:
     refusal = table.claim_slot()
     if refusal:
         raise RuntimeError(refusal)
+    if shutil.which(argv[0], path=env.get("PATH")) is None and not Path(argv[0]).exists():
+        raise FileNotFoundError(
+            f"command not found: {argv[0]!r} (check the executable name or use its full path)"
+        )
 
+    process_id = new_id("proc")
+    state_dir = Path(settings.db_path).parent / "background-processes"
+    try:
+        state_dir.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        state_dir = Path(cwd)
+    log_path = str(state_dir / f"{process_id}.log")
+    exit_path = str(state_dir / f"{process_id}.exit")
+    Path(log_path).touch(exist_ok=True)
     try:
         proc = await asyncio.create_subprocess_exec(
-            *argv,
+            sys.executable, "-c", _WRAPPER, log_path, exit_path, "--", *argv,
             cwd=str(cwd),
             env=env,
             stdin=asyncio.subprocess.DEVNULL,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.STDOUT,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
             # Own session/process group, so process_stop can signal every
-            # descendant the command spawns, not just the direct child.
+            # descendant, and LEO dying does not take the wrapper with it.
             start_new_session=True,
         )
-    except FileNotFoundError as exc:
-        raise FileNotFoundError(
-            f"command not found: {argv[0]!r} (check the executable name or use its full path)"
-        ) from exc
-    except PermissionError as exc:
-        raise PermissionError(
-            f"not permitted to execute {argv[0]!r}: {exc.strerror or exc}"
-        ) from exc
     except OSError as exc:
         raise OSError(
             f"could not start {argv[0]!r}: {exc.strerror or exc}"
         ) from exc
     handle = ProcessHandle(
-        id=new_id("proc"),
+        id=process_id,
         command=command,
         cwd=str(cwd),
         argv=argv,
         env_names=env_names,
         proc=proc,
         started_at=time.monotonic(),
-        transport=proc._transport.get_pipe_transport(1),
+        started_wall=time.time(),
+        log_path=log_path,
+        exit_path=exit_path,
     )
     handle.origin = _origin_from_ctx(ctx)
     handle.on_complete = _completion_handler(ctx)
+    try:
+        pgid = os.getpgid(proc.pid)
+    except OSError:
+        pgid = proc.pid
+    handle.durable = await background_work.record_start(
+        work_id=handle.id, kind="process", origin=handle.origin,
+        summary=command, payload={"command": command, "cwd": str(cwd)},
+        pid=proc.pid, pgid=pgid, log_path=log_path, exit_path=exit_path,
+    )
     table.add(handle)
     handle.reader = asyncio.create_task(_drain(handle))
-    if handle.origin and handle.on_complete is not None:
-        handle.watcher = asyncio.create_task(_watch_completion(handle))
+    # Watcher always runs: it persists terminal state even poll-only.
+    handle.watcher = asyncio.create_task(_watch_completion(handle))
     view = _view(handle)
     view["completion_delivery"] = (
-        "origin_chat" if handle.watcher is not None else "poll_only"
+        "origin_chat" if handle.origin and handle.on_complete is not None
+        else "poll_only"
     )
+    view["durable"] = handle.durable
     return view
 
 
@@ -586,7 +652,15 @@ async def process_status(args: dict[str, Any], ctx: dict[str, Any]) -> Any:
     if process_id:
         handle = table.get(str(process_id))
         if handle is None:
-            raise LookupError(f"unknown process: {process_id}")
+            row = await background_work.get(str(process_id))
+            if row is None or row["kind"] != "process":
+                raise LookupError(f"unknown process: {process_id}")
+            return {
+                "process_id": row["id"], "command": row["summary"],
+                "pid": row["pid"], "state": row["status"],
+                "exit_code": row["exit_code"], "durable": True,
+                "delivery_state": row["delivery_state"],
+            }
         table.refresh()
         return _view(handle)
     table.reap()
@@ -594,6 +668,8 @@ async def process_status(args: dict[str, Any], ctx: dict[str, Any]) -> Any:
         "processes": [_view(handle) for handle in table.list()],
         "count": len(table),
         "limit": table.max_processes,
+        # Durable view across restarts: running/interrupted/recent work.
+        "background_work": await background_work.list_work(),
     }
 
 
@@ -602,13 +678,29 @@ async def process_log(args: dict[str, Any], ctx: dict[str, Any]) -> Any:
     table = _table(ctx)
     handle = table.get(str(args.get("process_id") or ""))
     if handle is None:
-        raise LookupError(f"unknown process: {args.get('process_id')}")
+        row = await background_work.get(str(args.get("process_id") or ""))
+        if row is None or row["kind"] != "process":
+            raise LookupError(f"unknown process: {args.get('process_id')}")
+        try:
+            lines = int(args.get("lines", DEFAULT_LOG_LINES))
+        except (TypeError, ValueError):
+            lines = DEFAULT_LOG_LINES
+        lines = max(1, min(lines, MAX_LOG_LINES))
+        tail = background_work.read_log_tail(
+            row["log_path"], MAX_LOG_CHARS).splitlines()[-lines:]
+        return {"process_id": row["id"], "state": row["status"],
+                "exit_code": row["exit_code"], "lines": tail,
+                "returned": len(tail), "durable": True}
     table.refresh()
     try:
         lines = int(args.get("lines", DEFAULT_LOG_LINES))
     except (TypeError, ValueError):
         lines = DEFAULT_LOG_LINES
     lines = max(1, min(lines, MAX_LOG_LINES))
+    file_tail = background_work.read_log_tail(handle.log_path, MAX_LOG_CHARS)
+    if len(file_tail) > len(handle.log):
+        handle.log = file_tail
+        handle.log_chars = max(handle.log_chars, len(file_tail))
     all_lines = handle.log.splitlines()
     tail = all_lines[-lines:]
     return {
@@ -651,7 +743,19 @@ async def process_stop(args: dict[str, Any], ctx: dict[str, Any]) -> Any:
     table = _table(ctx)
     handle = table.get(str(args.get("process_id") or ""))
     if handle is None:
-        raise LookupError(f"unknown process: {args.get('process_id')}")
+        row = await background_work.get(str(args.get("process_id") or ""))
+        if row is None or row["kind"] != "process":
+            raise LookupError(f"unknown process: {args.get('process_id')}")
+        try:
+            lines = int(args.get("lines", DEFAULT_LOG_LINES))
+        except (TypeError, ValueError):
+            lines = DEFAULT_LOG_LINES
+        lines = max(1, min(lines, MAX_LOG_LINES))
+        tail = background_work.read_log_tail(
+            row["log_path"], MAX_LOG_CHARS).splitlines()[-lines:]
+        return {"process_id": row["id"], "state": row["status"],
+                "exit_code": row["exit_code"], "lines": tail,
+                "returned": len(tail), "durable": True}
     table.refresh()
     if not handle.running:
         return {**_view(handle), "stopped": False, "reason": "process already exited"}
@@ -675,19 +779,10 @@ async def process_stop(args: dict[str, Any], ctx: dict[str, Any]) -> Any:
             await asyncio.wait_for(handle.reader, timeout=STOP_GRACE_SECONDS)
         except (asyncio.TimeoutError, asyncio.CancelledError):
             handle.reader.cancel()
-        # Whatever the reader left buffered is still readable from the stream.
-        if handle.proc.stdout is not None:
-            try:
-                while True:
-                    chunk = await asyncio.wait_for(handle.proc.stdout.read(4096), timeout=1.0)
-                    if not chunk:
-                        break
-                    handle.append(chunk.decode("utf-8", errors="replace"))
-            except asyncio.CancelledError:
-                # A cancelled turn must actually cancel, not return a result.
-                raise
-            except Exception as exc:  # noqa: BLE001 - final drain is best effort
-                _LOG.debug("final process drain ended", extra={"error": str(exc)})
+        tail = background_work.read_log_tail(handle.log_path, MAX_LOG_CHARS)
+        if tail:
+            handle.log = tail
+            handle.log_chars = max(handle.log_chars, len(tail))
     return {**_view(handle), "stopped": True, "signal": signal_sent, "signalled": signalled}
 
 
@@ -716,8 +811,9 @@ _SPECS: tuple[tuple[ToolSpec, Any], ...] = (
                 "'origin_chat', exit (success, failure or stop) wakes you in this "
                 "chat with the exit code and log tail, so finish the turn and do "
                 "the follow-through when that handoff arrives; do not promise to "
-                "check back on the user's next message. Processes do not survive "
-                "a LEO restart."
+                "check back on the user's next message. Tracking is durable: "
+                "if LEO restarts mid-run, completion or an interrupted report "
+                "still arrives in this chat exactly once."
             ),
             category="process",
             risk=RiskLevel.MEDIUM,

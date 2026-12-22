@@ -19,7 +19,7 @@ from typing import Any, AsyncIterator
 
 from .tool_phases import ToolPhases
 from leo import __version__
-from .. import db
+from .. import background_work, db
 from ..commands import create_registry
 from ..config import Settings, upstream_provider
 from ..contracts import (
@@ -1186,6 +1186,12 @@ class LeoApp:
         self._evolution_last_catchup = asyncio.get_running_loop().time()
         await self.events.emit("app.initialized", version=__version__)
         self.initialized = True
+        # Durable background work (#416): reconcile/deliver what a restart
+        # interrupted. Claim-atomic, so co-resident processes cannot
+        # double-deliver; adapters may register after initialize, hence
+        # the bounded wait inside the pass.
+        asyncio.create_task(
+            self._recover_background_work(wait_adapter_seconds=120))
         # A requested restart answers for itself: /restart replies before it
         # dies, so the boot that comes back is the only proof it worked. Adapters
         # register after this point, so the notice waits for one instead of
@@ -2214,7 +2220,10 @@ class LeoApp:
         process_id = str(payload.get("process_id") or "")
         exit_code = payload.get("exit_code")
         outcome = (
-            "finished successfully" if exit_code == 0
+            "was interrupted by a LEO restart; its final exit code is "
+            "unknown, so do not claim success or failure"
+            if payload.get("interrupted")
+            else "finished successfully" if exit_code == 0
             else f"exited with code {exit_code}"
         )
         summary = (
@@ -2283,6 +2292,171 @@ class LeoApp:
                 "ask it plainly."
             ),
         )
+
+
+    async def _recover_background_work(self, *, wait_adapter_seconds: float = 0) -> int:
+        """Startup recovery for durable background work (issue #416).
+
+        Each undelivered row is reconciled and delivered exactly once to
+        its originating chat: real exit/result when recorded, reattach
+        when a process wrapper verifiably still lives, otherwise an
+        honest interrupted report. Cancelled rows report cancelled and
+        are never resurrected. Returns rows delivered this pass.
+        """
+        delivered = 0
+        try:
+            rows = await background_work.undelivered()
+        except Exception as exc:  # noqa: BLE001 - never block startup
+            _LOG.warning("background recovery scan failed",
+                         extra={"error": type(exc).__name__})
+            return 0
+        for row in rows:
+            try:
+                if await self._recover_background_row(
+                        row, wait_adapter_seconds=wait_adapter_seconds):
+                    delivered += 1
+            except Exception as exc:  # noqa: BLE001 - one row, not the pass
+                _LOG.warning("background recovery row failed",
+                             extra={"work_id": row["id"],
+                                    "error": type(exc).__name__})
+        return delivered
+
+    async def _wait_for_adapter(self, origin: dict[str, Any], seconds: float) -> None:
+        channel = str(origin.get("channel") or "")
+        if not channel or seconds <= 0:
+            return
+        from .restart_notice import LOCAL_CHANNELS
+
+        if channel in LOCAL_CHANNELS:
+            return
+        deadline = asyncio.get_running_loop().time() + seconds
+        while asyncio.get_running_loop().time() < deadline:
+            gateway = getattr(self, "gateway", None)
+            if gateway is not None and channel in getattr(gateway, "adapters", {}):
+                return
+            await asyncio.sleep(1.0)
+
+    async def _recover_background_row(self, row: Any, *, wait_adapter_seconds: float = 0) -> bool:
+        origin = background_work.row_origin(row)
+        kind, work_id, status = row["kind"], row["id"], row["status"]
+        if kind == "process":
+            exit_code = background_work.read_exit_code(row["exit_path"])
+            if status == "running" and exit_code is None:
+                if background_work.identity_matches(row):
+                    # Still alive: reattach and deliver at real exit.
+                    asyncio.create_task(self._reattach_process(work_id))
+                    return False
+                payload = {
+                    "process_id": work_id, "command": row["summary"],
+                    "exit_code": None, "interrupted": True,
+                    "uptime_seconds": "unknown (restart)",
+                    "log_tail": background_work.read_log_tail(row["log_path"]),
+                    "origin": origin,
+                }
+                await background_work.record_terminal(work_id, "interrupted", payload)
+            elif status == "running":
+                payload = {
+                    "process_id": work_id, "command": row["summary"],
+                    "exit_code": exit_code,
+                    "uptime_seconds": "unknown (finished during downtime)",
+                    "log_tail": background_work.read_log_tail(row["log_path"]),
+                    "origin": origin,
+                }
+                await background_work.record_terminal(
+                    work_id, "exited", payload, exit_code=exit_code)
+            else:
+                payload = background_work.row_payload(row)
+                payload.setdefault("process_id", work_id)
+                payload.setdefault("origin", origin)
+                if status == "interrupted":
+                    payload["interrupted"] = True
+            if not origin:
+                await background_work.finish_delivery(work_id, True)
+                return False
+            await self._wait_for_adapter(origin, wait_adapter_seconds)
+            return await background_work.deliver_once(
+                work_id, self._process_completed, payload)
+        if kind == "agent":
+            if status == "running":
+                payload = await self._interrupted_delegation_payload(row, origin)
+                await background_work.record_terminal(
+                    work_id, payload["status"], payload)
+            else:
+                payload = background_work.row_payload(row)
+                payload.setdefault("delegation_id", work_id)
+                payload.setdefault("origin", origin)
+            if not origin:
+                await background_work.finish_delivery(work_id, True)
+                return False
+            await self._wait_for_adapter(origin, wait_adapter_seconds)
+            return await background_work.deliver_once(
+                work_id, self._agent_completed, payload)
+        return False
+
+    async def _interrupted_delegation_payload(self, row: Any, origin: dict[str, Any]) -> dict[str, Any]:
+        """Terminal task result if recorded, else honest interrupted."""
+        base = background_work.row_payload(row)
+        task = None
+        try:
+            rows = await db.fetchall(
+                "SELECT * FROM tasks WHERE metadata LIKE ? ORDER BY created_at DESC",
+                (f"%{row['id']}%",),
+            )
+            for candidate in rows:
+                try:
+                    metadata = json.loads(candidate["metadata"] or "{}")
+                except (TypeError, ValueError):
+                    continue
+                if metadata.get("correlation_id") == row["id"]:
+                    task = candidate
+                    break
+        except Exception:  # noqa: BLE001
+            task = None
+        if task is not None and task["status"] in (
+                "completed", "failed", "cancelled", "blocked"):
+            success = task["status"] == "completed"
+            result = None
+            try:
+                result = json.loads(task["result"]) if task["result"] else None
+            except (TypeError, ValueError):
+                result = task["result"]
+            return {
+                "delegation_id": row["id"], "objective": row["summary"],
+                "agent_id": base.get("agent_id") or task["owner_agent"],
+                "status": task["status"], "success": success,
+                "task_id": task["id"], "output": result,
+                "error": None if success else
+                "delegation ended during a LEO restart; see task record",
+                "evidence": [], "runtime_seconds": "unknown (restart)",
+                "origin": origin,
+            }
+        return {
+            "delegation_id": row["id"], "objective": row["summary"],
+            "agent_id": base.get("agent_id"), "status": "interrupted",
+            "success": False,
+            "task_id": task["id"] if task is not None else None,
+            "output": None,
+            "error": ("LEO restarted mid-delegation; the work was "
+                      "interrupted and has not been replayed, so its "
+                      "outcome is unknown. Ask the user before redoing it."),
+            "evidence": [], "runtime_seconds": "unknown (restart)",
+            "origin": origin,
+        }
+
+    async def _reattach_process(self, work_id: str) -> None:
+        """Watch a wrapper that survived restart until it really exits."""
+        while True:
+            row = await background_work.get(work_id)
+            if row is None or row["delivery_state"] == "delivered":
+                return
+            if background_work.read_exit_code(row["exit_path"]) is not None:
+                break
+            if not background_work.identity_matches(row):
+                break
+            await asyncio.sleep(0.25)
+        row = await background_work.get(work_id)
+        if row is not None:
+            await self._recover_background_row(row)
 
     async def _background_completed(
         self, *, kind: str, item_id: str, summary: str, origin: Any,
