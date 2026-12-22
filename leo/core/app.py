@@ -2435,6 +2435,24 @@ class LeoApp:
             [],
         )
 
+    def _attachment_line(self, item: dict[str, Any]) -> str:
+        """One model-visible attachment line: name, mime, size, stored path.
+
+        Path + metadata, not just a name: a stored video is only usable if the
+        model can point tools (ffmpeg frames) at the actual file.
+        """
+        name = str(item.get("name") or "attachment")
+        preview = str(item.get("text_preview") or "")
+        meta = ", ".join(
+            part for part in (
+                str(item.get("mime") or ""),
+                f"{int(item.get('size') or 0)} bytes" if item.get("size") else "",
+                f"path: {item.get('path')}" if item.get("path") else "",
+            ) if part
+        )
+        head = f"- {name} ({meta})" if meta else f"- {name}"
+        return f"{head}: {self._redact(preview)[:16000]}"
+
     async def _store_channel_attachment(self, channel: str, descriptor: dict[str, Any]) -> str | None:
         """Download a channel's file and store it, returning the attachment id.
 
@@ -2445,7 +2463,7 @@ class LeoApp:
         adapter = self.gateway.adapters.get(channel)
         download = getattr(adapter, "download", None)
         if download is None:
-            return None
+            raise ValueError(f"no download path for channel {channel}")
         try:
             raw, mime, name = await download(descriptor)
         except Exception as exc:
@@ -2453,7 +2471,7 @@ class LeoApp:
                 "channel attachment download failed",
                 extra={"channel": channel, "error": str(exc)},
             )
-            return None
+            raise
         try:
             record = await self.attachments.save(name, mime, base64.b64encode(raw).decode("ascii"))
         except Exception as exc:
@@ -2461,7 +2479,7 @@ class LeoApp:
                 "channel attachment store failed",
                 extra={"channel": channel, "error": str(exc)},
             )
-            return None
+            raise
         attachment_id = record.get("id") if isinstance(record, dict) else None
         return str(attachment_id) if attachment_id else None
 
@@ -6477,9 +6495,7 @@ class LeoApp:
         if resolved:
             lines = []
             for item in resolved:
-                name = str(item.get("name") or "attachment")
-                preview = str(item.get("text_preview") or "")
-                lines.append(f"- {name}: {self._redact(preview)[:16000]}")
+                lines.append(self._attachment_line(item))
                 block = self.attachments.image_block(item)
                 if block:
                     images.append(block)
@@ -7381,9 +7397,7 @@ class LeoApp:
             if resolved:
                 lines = []
                 for item in resolved:
-                    name = str(item.get("name") or "attachment")
-                    preview = str(item.get("text_preview") or "")
-                    lines.append(f"- {name}: {self._redact(preview)[:16000]}")
+                    lines.append(self._attachment_line(item))
                     block = self.attachments.image_block(item)
                     if block:
                         images.append(block)

@@ -153,6 +153,8 @@ def _media_prompt(stored: dict[str, Any], media: dict[str, Any]) -> str:
         return f"[The user sent a photo: {name}, {size} bytes. It is attached.]"
     if kind == "document":
         return f"[The user sent a document: {name}, {size} bytes. It is attached.]"
+    if kind == "video":
+        return f"[The user sent a video: {name}, {size} bytes. It is attached.]"
     return f"[The user sent a {kind}: {name}, {size} bytes. It is attached.]"
 
 
@@ -194,7 +196,8 @@ async def _store_inbound_media(
         extension = {
             "image/png": "png", "image/jpeg": "jpg", "image/webp": "webp",
             "image/gif": "gif", "application/pdf": "pdf", "audio/ogg": "ogg",
-            "audio/mpeg": "mp3", "text/plain": "txt",
+            "audio/mpeg": "mp3", "text/plain": "txt", "video/mp4": "mp4",
+            "video/quicktime": "mov", "video/webm": "webm", "video/3gpp": "3gp",
         }.get(mime, "bin")
         name = f"whatsapp-{media.get('kind') or 'file'}.{extension}"
     try:
@@ -635,6 +638,17 @@ async def run_message_agent(
                 except Exception as exc:  # a bad download must not kill the turn
                     failure_note = type(exc).__name__
                     emit("media_failed", {"sender": sender, "error": failure_note})
+                if failure_note and body.strip() and not attachment_ids:
+                    # Caption + failed media: name the failure instead of
+                    # answering the caption as if no file was sent.
+                    media = message.get("media") or {}
+                    kind = str(media.get("kind") or "file")
+                    body = (
+                        f"{body}\n\n[Attachment note: the user sent a {kind} "
+                        f"but it could not be downloaded or stored ({failure_note}). "
+                        "Tell the user honestly and ask them to resend a smaller "
+                        "copy if needed. Do not claim only text was sent.]"
+                    )
                 if not body.strip() and not attachment_ids:
                     if failure_note:
                         # Name the failure instead of answering nothing at all.

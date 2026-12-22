@@ -421,20 +421,132 @@ async def test_sticker_becomes_a_named_turn_not_an_empty_one(monkeypatch):
     assert messages[0].attachments == []
 
 
-async def test_animation_video_and_location_are_named(monkeypatch):
+async def test_location_is_named(monkeypatch):
     monkeypatch.setenv("TELEGRAM_WEBHOOK_SECRET", "secret")
     monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "token")
     adapter = TelegramAdapter()
 
+    messages = adapter._messages_from_updates(
+        [_media_update("location", {"latitude": 24.8, "longitude": 67.0})]
+    )
+    assert [m.text for m in messages] == ["[shared a location]"]
+
+
+async def test_video_video_note_animation_become_descriptors(monkeypatch):
+    """A normal Telegram video is not a document: it must still download.
+
+    Regression: video/video_note/animation produced no descriptor, so a
+    captioned video arrived as caption-only text and LEO reported no file.
+    """
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "token")
+    adapter = TelegramAdapter()
     cases = {
-        "animation": ("[sent a GIF]", {"file_id": "gif"}),
-        "video": ("[sent a video]", {"file_id": "vid"}),
-        "video_note": ("[sent a round video message]", {"file_id": "round"}),
-        "location": ("[shared a location]", {"latitude": 24.8, "longitude": 67.0}),
+        "video": ("vid", "video.mp4"),
+        "video_note": ("round", "video-note.mp4"),
+        "animation": ("gif", "animation.mp4"),
     }
-    for field, (expected, payload) in cases.items():
-        messages = adapter._messages_from_updates([_media_update(field, payload)])
-        assert [m.text for m in messages] == [expected], field
+    for field, (file_id, name) in cases.items():
+        update = _media_update(field, {
+            "file_id": file_id, "mime_type": "video/mp4",
+            "file_size": 3_000_000, "duration": 11, "width": 720, "height": 1280,
+        })
+        update["message"]["caption"] = "ye video h"
+        messages = adapter._messages_from_updates([update])
+        assert messages[0].text == "ye video h", field
+        assert len(messages[0].attachments) == 1, field
+        att = messages[0].attachments[0]
+        assert att["kind"] == "video" and att["media_kind"] == field
+        assert att["file_id"] == file_id and att["name"] == name
+        assert att["mime"] == "video/mp4" and att["duration"] == 11
+        assert att["size"] == 3_000_000
+
+
+async def test_video_document_descriptor_keeps_name_and_kind(monkeypatch):
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "token")
+    adapter = TelegramAdapter()
+    update = _media_update("document", {
+        "file_id": "doc-vid", "mime_type": "video/quicktime",
+        "file_name": "clip.mov", "file_size": 5_000_000,
+    })
+    update["message"]["caption"] = "as file"
+    messages = adapter._messages_from_updates([update])
+    assert messages[0].text == "as file"
+    att = messages[0].attachments[0]
+    assert att["kind"] == "video" and att["media_kind"] == "document"
+    assert att["name"] == "clip.mov" and att["mime"] == "video/quicktime"
+
+
+async def test_oversize_video_download_names_the_limit(monkeypatch):
+    import pytest
+
+    from leo.integrations.messaging import MessagingError
+
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "token")
+    adapter = TelegramAdapter()
+    with pytest.raises(MessagingError, match="20 MB bot download limit"):
+        await adapter.download({
+            "kind": "video", "file_id": "big", "mime": "video/mp4",
+            "name": "video.mp4", "size": 25 * 1024 * 1024,
+        })
+
+
+async def test_failed_video_store_is_named_in_the_turn():
+    """Download failure must not silently become a caption-only turn."""
+    from leo.integrations.messaging import MessagingError
+
+    async def sink(channel: str, descriptor: dict) -> str:
+        raise MessagingError(
+            "telegram download blocked: file is 25.0 MB, over Telegram's "
+            "20 MB bot download limit; please resend a smaller or compressed copy"
+        )
+
+    gateway = Gateway(
+        {},
+        events=EventBus(persist=False),
+        permissions=_AllowAll(),
+        admission=ChannelAdmission(ChannelsConfig(default_mode="open")),
+    )
+    gateway.set_attachment_sink(sink)
+    captured: list[dict] = []
+
+    async def handler(payload: dict) -> dict:
+        captured.append(payload)
+        return {"status": "sent", "success": True, "delivered": True}
+
+    gateway.set_reply_handler(handler)
+    await gateway.receive({
+        "channel": "telegram", "sender": "operator", "sender_id": "100000001",
+        "conversation_ref": "100000001", "message_id": "91",
+        "text": "ye video h",
+        "attachments": [{
+            "kind": "video", "media_kind": "video", "file_id": "big",
+            "mime": "video/mp4", "name": "video.mp4",
+            "size": 25 * 1024 * 1024, "duration": 11,
+        }],
+    })
+    await gateway.drain_outbox(limit=5)
+
+    assert captured and captured[0]["text"].startswith("ye video h")
+    assert "sent a video" in captured[0]["text"]
+    assert "20 MB" in captured[0]["text"]
+    assert "Do not claim only text was sent" in captured[0]["text"]
+
+
+async def test_split_gateway_failure_notes():
+    from leo.gateway.server import store_inbound_attachments_with_failures
+    from leo.integrations.messaging import MessagingError
+
+    async def sink(channel, descriptor):
+        raise MessagingError("telegram getFile failed: HTTP 400: file is too big")
+
+    ids, notes = await store_inbound_attachments_with_failures(
+        "telegram",
+        [{"kind": "video", "media_kind": "video", "file_id": "big",
+          "name": "video.mp4", "size": 30 * 1024 * 1024}],
+        sink,
+    )
+    assert ids == []
+    assert notes and "sent a video" in notes[0] and "too big" in notes[0]
 
 
 async def test_sticker_caption_is_kept_over_the_label(monkeypatch):

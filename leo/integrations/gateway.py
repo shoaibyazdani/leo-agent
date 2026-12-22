@@ -87,6 +87,28 @@ WEBHOOK_REPLAY_WINDOW_SECONDS = 300.0
 _WEBHOOK_DEDUPE_PREFIX = "gateway:webhook:delivery:"
 
 
+def attachment_failure_note(descriptor: dict[str, Any], reason: str) -> str:
+    """Turn-visible note when a sent file could not be downloaded/stored.
+
+    Silently dropping it left the model answering a caption with no file and
+    claiming only text arrived. Naming what was sent and why it failed lets
+    the reply ask for a smaller copy instead.
+    """
+    kind = str(descriptor.get("media_kind") or descriptor.get("kind") or "file")
+    name = str(descriptor.get("name") or kind)
+    size = int(descriptor.get("size") or 0)
+    size_text = f", {size / (1024 * 1024):.1f} MB" if size else ""
+    duration = int(descriptor.get("duration") or 0)
+    duration_text = f", {duration}s" if duration else ""
+    clean = " ".join(str(reason or "download failed").split())[:300]
+    return (
+        f"[Attachment note: the user sent a {kind} ({name}{size_text}{duration_text}) "
+        f"but it could not be downloaded or stored: {clean}. "
+        "Tell the user honestly and ask them to resend a smaller/compressed "
+        "copy if needed. Do not claim only text was sent.]"
+    )
+
+
 class GatewayError(RuntimeError):
     """Gateway operation failed."""
 
@@ -443,16 +465,39 @@ class Gateway:
                 "gateway.receive", RiskLevel.LOW, channel=message.channel, subject=target_subject
             )
             attachment_ids: list[str] = []
-            if message.attachments and self.attachment_sink is not None:
+            if message.attachments:
                 # Download + store BEFORE the write transaction: a network
                 # round-trip must never hold the database lock.
+                failure_notes: list[str] = []
                 for descriptor in message.attachments:
-                    try:
-                        stored = await self.attachment_sink(message.channel, descriptor)
-                    except Exception:
-                        stored = None
+                    stored = None
+                    reason = ""
+                    if self.attachment_sink is None:
+                        reason = "no attachment store is installed"
+                    else:
+                        try:
+                            stored = await self.attachment_sink(message.channel, descriptor)
+                        except Exception as exc:
+                            # MessagingError/AttachmentError messages are built
+                            # to be safe to show; anything else stays a type name.
+                            reason = (
+                                str(exc)
+                                if isinstance(exc, (MessagingError, ValueError))
+                                else type(exc).__name__
+                            )
                     if stored:
                         attachment_ids.append(str(stored))
+                    elif str(descriptor.get("kind")) not in {"voice", "audio"}:
+                        # Voice is transcribed separately; every other sent
+                        # file that failed must be named in the turn.
+                        failure_notes.append(
+                            attachment_failure_note(descriptor, reason or "download failed")
+                        )
+                if failure_notes:
+                    joined = "\n".join(failure_notes)
+                    message = message.model_copy(update={
+                        "text": f"{message.text}\n\n{joined}".strip(),
+                    })
             # A voice note carries no text of its own. Transcribe it here, in the
             # one choke point every poll batch passes through, or the turn is
             # admitted empty and the brain has nothing to answer.
