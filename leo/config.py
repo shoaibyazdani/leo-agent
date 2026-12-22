@@ -888,6 +888,44 @@ class ProactivityConfig(BaseModel):
     timezone: str | None = None
 
 
+class ProactiveLookConfig(BaseModel):
+    """Judgment-driven proactive look (issue #417). Default off.
+
+    When enabled, LEO periodically reviews its own durable state (pending
+    approvals, goal deadlines, stale goals, failed tasks) and messages the
+    operator at most once per look, only inside the allowed window and only
+    when something clears the worth-it bar. It never performs an outward
+    action; replies go through the ordinary approval path.
+    """
+
+    enabled: bool = False
+    times: list[str] = Field(default_factory=lambda: ["09:30", "13:30", "19:30"])
+    timezone: str = "Asia/Karachi"
+    window_start: str = "09:00"
+    window_end: str = "21:30"
+    disabled_topics: list[str] = Field(default_factory=list)
+    max_messages_per_day: int = Field(default=2, ge=0, le=10)
+    min_gap_hours: float = Field(default=3.0, ge=0.0, le=24.0)
+    deadline_within_hours: float = Field(default=48.0, ge=1.0, le=24 * 30)
+    stale_goal_days: float = Field(default=7.0, ge=1.0, le=365.0)
+    # Operator-owned destination; falls back to home_channels, then the
+    # approval-notify target. Never taken from a model or a chat message.
+    channel: str = ""
+    target: str = ""
+
+    @field_validator("times", "window_start", "window_end")
+    @classmethod
+    def _validate_clocks(cls, value):
+        values = value if isinstance(value, list) else [value]
+        out = []
+        for item in values:
+            try:
+                out.append(time.fromisoformat(str(item)).strftime("%H:%M"))
+            except ValueError as exc:
+                raise ValueError("proactive look times must be HH:MM") from exc
+        return out if isinstance(value, list) else out[0]
+
+
 class AutomationConfig(BaseModel):
     tick_seconds: float = 1.0
     recovery_on_startup: bool = True
@@ -929,6 +967,7 @@ class AutomationConfig(BaseModel):
     # Opt-in proactivity dial for scheduled delivery. It never changes what a
     # schedule runs, only whether a routine result is worth interrupting for.
     proactivity: ProactivityConfig = Field(default_factory=ProactivityConfig)
+    proactive_look: ProactiveLookConfig = Field(default_factory=ProactiveLookConfig)
 
 
 class ComputerConfig(BaseModel):
