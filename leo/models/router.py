@@ -812,9 +812,11 @@ class ModelRouter:
 
         Rate limits bench with streak backoff; transport drops, timeouts and
         server errors bench briefly once same-provider retries are exhausted
-        (the router only sees the exhausted error); auth/quota benches long
-        because the same key will not heal; 408/409/425 and bad requests do
-        not bench.
+        (the router only sees the exhausted error). Auth/quota does NOT
+        bench: it fails over, and benching it for an hour masked the real
+        auth error behind "cooling down" on every later turn — including
+        after the owner fixed the key (review of #409). 408/409/425 and bad
+        requests do not bench either.
         """
         cfg = self.settings.models
         kind = classify_model_error(exc)
@@ -828,8 +830,6 @@ class ModelRouter:
             self._cooldown_streak[name] = streak
             ceiling = float(getattr(cfg, "rate_limit_cooldown_max_seconds", 3_600.0) or 0.0)
             delay = min(max(0.0, float(base)) * (2 ** max(0, streak - 1)), ceiling)
-        elif kind == "auth_quota":
-            delay = float(getattr(cfg, "rate_limit_cooldown_max_seconds", 3_600.0) or 0.0)
         elif getattr(cfg, "failover_on_transient", True) and kind in {
             "transport_drop", "timeout", "server",
         }:
@@ -842,6 +842,18 @@ class ModelRouter:
     def _note_success(self, name: str) -> None:
         self._cooldowns.pop(name, None)
         self._cooldown_streak.pop(name, None)
+
+    @staticmethod
+    def _parse_failover_allowed(exc: BaseException, budget: RecoveryBudget) -> bool:
+        """Malformed data fails over only inside the once-per-episode claim.
+
+        The provider's parse retry already claimed the allowance in the
+        common path, so a deterministic stream error surfaces here instead
+        of failing over and re-entering until the attempt cap.
+        """
+        if classify_model_error(exc) != "stream_parse":
+            return True
+        return budget.claim_parse_retry()
 
     def _attempt_chain(
         self,
@@ -885,7 +897,8 @@ class ModelRouter:
             getattr(error, "code", None) == "model_rate_limited" for error in errors
         ):
             error = ModelError(
-                "every model tier is rate limited", code="model_rate_limited"
+                "every model tier is rate limited", code="model_rate_limited",
+                kind="rate_limit", retryable=True,
             )
             error.retry_after = max(
                 float(getattr(item, "retry_after", 0.0) or 0.0) for item in errors
@@ -918,7 +931,7 @@ class ModelRouter:
         if not chain:
             error = ModelError(
                 "every model tier is cooling down",
-                code="model_rate_limited", kind="rate_limit",
+                code="model_rate_limited", kind="rate_limit", retryable=True,
             )
             error.retry_after = max(
                 0.0, max(self._cooldowns.values(), default=self._clock()) - self._clock()
@@ -973,6 +986,8 @@ class ModelRouter:
                 if not is_failoverable_model_error(attempt_error):
                     raise budget.annotate(attempt_error)
                 if not budget.can_retry():
+                    raise budget.annotate(attempt_error)
+                if not self._parse_failover_allowed(attempt_error, budget):
                     raise budget.annotate(attempt_error)
                 if not budget.failover_shown:
                     budget.failover_shown = True
@@ -1030,7 +1045,7 @@ class ModelRouter:
         if not chain:
             error = ModelError(
                 "every model tier is cooling down",
-                code="model_rate_limited", kind="rate_limit",
+                code="model_rate_limited", kind="rate_limit", retryable=True,
             )
             error.retry_after = max(
                 0.0, max(self._cooldowns.values(), default=self._clock()) - self._clock()
@@ -1080,7 +1095,9 @@ class ModelRouter:
                     # Final text already delivered: replay would duplicate it.
                     raise budget.annotate(exc)
                 if attempt < len(chain) and (
-                    not is_failoverable_model_error(exc) or not budget.can_retry()
+                    not is_failoverable_model_error(exc)
+                    or not budget.can_retry()
+                    or not self._parse_failover_allowed(exc, budget)
                 ):
                     raise budget.annotate(exc)
                 if attempt < len(chain) and not budget.failover_shown:
@@ -1179,7 +1196,7 @@ class ModelRouter:
         if not chain:
             error = ModelError(
                 "every model tier is cooling down",
-                code="model_rate_limited", kind="rate_limit",
+                code="model_rate_limited", kind="rate_limit", retryable=True,
             )
             error.retry_after = max(
                 0.0, max(self._cooldowns.values(), default=self._clock()) - self._clock()
@@ -1296,7 +1313,11 @@ class ModelRouter:
                 break
             if partial_state == "reasoning_tool" and self._retry_after_partial == "never":
                 raise budget.annotate(attempt_error)
-            if not is_failoverable_model_error(attempt_error) or not budget.can_retry():
+            if (
+                not is_failoverable_model_error(attempt_error)
+                or not budget.can_retry()
+                or not self._parse_failover_allowed(attempt_error, budget)
+            ):
                 raise budget.annotate(attempt_error)
             # Discard the partial and fail over, with one visible notice.
             if any(typed_reasoning):

@@ -5735,13 +5735,21 @@ class LeoApp:
             suffix += f"; retry after {int(retry_after)}s"
         attempts = int(getattr(exc, "attempts", 0) or 0)
         providers = list(getattr(exc, "providers_tried", []) or [])
-        if attempts > 1 and classify_model_error(exc) in {
+        kind = classify_model_error(exc)
+        if attempts > 1 and kind in {
             "transport_drop", "timeout", "rate_limit", "server",
             "request_timeout_conflict", "stream_parse",
         }:
             models = len(providers) or 1
+            # Word it by what actually happened: a 429/503 is not a dropped
+            # connection (review of #409).
+            what = {
+                "rate_limit": "model stayed rate limited",
+                "server": "model upstream kept failing",
+                "stream_parse": "model kept sending malformed stream data",
+            }.get(kind, "model connection kept dropping")
             text = (
-                f"{text.rstrip('.')} - model connection kept dropping "
+                f"{text.rstrip('.')} - {what} "
                 f"({attempts} attempts, {models} model{'s' if models != 1 else ''}). "
                 "Completed steps are saved — send 'continue' to resume."
             )
@@ -5766,6 +5774,13 @@ class LeoApp:
         if not is_retryable_model_error(exc):
             return "terminal"
         if not budget.can_retry():
+            return "terminal"
+        if classify_model_error(exc) == "stream_parse" and not (
+            budget.claim_parse_retry()
+        ):
+            # Malformed data already used its one retry this episode
+            # (provider/router); re-entering would loop a deterministic
+            # stream error to the attempt cap.
             return "terminal"
         retry_after = getattr(exc, "retry_after", None)
         if isinstance(retry_after, (int, float)) and retry_after > 0:
@@ -7851,7 +7866,25 @@ class LeoApp:
                         tail = ""
                         held = []
                         markup_seen = False
+                        reasoning_was_shown = round_reasoning_seen or bool(
+                            reason_tail
+                        )
                         reason_tail = ""
+                        if decision == "retry" and reasoning_was_shown and not (
+                            recovery_budget.status_shown
+                        ):
+                            # Same visible reset/status the provider and
+                            # router layers give: the discarded reasoning
+                            # partial is being re-streamed, say so once
+                            # instead of silently duplicating it.
+                            recovery_budget.status_shown = True
+                            notice = (
+                                "Connection dropped — retrying "
+                                f"(attempt {recovery_budget.attempts + 1})…"
+                            )
+                            reporter.narrate(notice)
+                            yield ev(type="status", status="retrying",
+                                     message=notice, message_id=conversation_id)
                         if recovery_budget.status_due():
                             notice = (
                                 "Connection dropped — retrying "

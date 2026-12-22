@@ -19,6 +19,7 @@ from leo.config import ModelConfig, ModelProviderConfig, ModelRetryConfig, Setti
 from leo.contracts import ChatMessage, ModelRequest, ModelResponse, StreamChunk, Usage
 from leo.core import LeoApp
 from leo.models.provider import (
+    ModelError,
     ModelHTTPError,
     ModelTimeoutError,
     ModelTransportError,
@@ -27,6 +28,7 @@ from leo.models.provider import (
     classify_model_error,
     is_failoverable_model_error,
     is_retryable_model_error,
+    stream_error_kind,
 )
 from leo.models.router import ModelRouter
 
@@ -698,3 +700,166 @@ async def test_approval_pending_drop_retry_mints_exactly_one_card(app) -> None:
         "SELECT * FROM approvals WHERE kind='schedule_create'"
     )
     assert len(approvals) == 1, "model retry must not mint a second card"
+
+
+# --- review round: SSE classification, auth bench, terminal wording -------
+
+
+def test_stream_error_kind_uses_provider_type() -> None:
+    cases = [
+        ({"type": "overloaded_error", "message": "Overloaded"}, "server"),
+        ({"type": "api_error", "message": "boom"}, "server"),
+        ({"type": "authentication_error", "message": "bad key"}, "auth_quota"),
+        ({"type": "billing_error", "message": "no credit"}, "auth_quota"),
+        ({"code": "insufficient_quota", "message": "quota"}, "auth_quota"),
+        ({"type": "invalid_request_error", "message": "bad"}, "bad_request"),
+        ({"code": "rate_limit_exceeded", "message": "slow"}, "rate_limit"),
+        ({"code": "server_error", "message": "failed"}, "server"),
+        ({"message": "something odd"}, "stream_parse"),
+        (None, "stream_parse"),
+    ]
+    for detail, kind in cases:
+        assert stream_error_kind(detail) == kind, detail
+
+
+@pytest.mark.asyncio
+async def test_sse_auth_error_not_retried_overloaded_is() -> None:
+    calls = {"auth": 0, "overloaded": 0}
+
+    def auth_handler(request: httpx.Request) -> httpx.Response:
+        calls["auth"] += 1
+        return httpx.Response(200, content=_sse(
+            {"error": {"type": "authentication_error", "message": "bad key"}},
+        ))
+
+    provider = _provider(auth_handler)
+    with pytest.raises(ModelError) as caught:
+        [c async for c in provider.stream_events(_request())]
+    assert classify_model_error(caught.value) == "auth_quota"
+    assert not is_retryable_model_error(caught.value)
+    assert is_failoverable_model_error(caught.value)
+    assert calls["auth"] == 1, "auth SSE error is not same-provider retried"
+    await provider.aclose()
+
+    def overloaded_handler(request: httpx.Request) -> httpx.Response:
+        calls["overloaded"] += 1
+        if calls["overloaded"] == 1:
+            return httpx.Response(200, content=_sse(
+                {"error": {"type": "overloaded_error", "message": "Overloaded"}},
+            ))
+        return httpx.Response(200, content=_sse(
+            {"choices": [{"delta": {"content": "ok"}, "finish_reason": "stop"}]},
+        ))
+
+    provider2 = _provider(overloaded_handler)
+    chunks = [c async for c in provider2.stream_events(_request())]
+    assert "".join(c.text for c in chunks if c.kind == "text") == "ok"
+    assert calls["overloaded"] == 2, "overloaded SSE error retries"
+    await provider2.aclose()
+
+
+@pytest.mark.asyncio
+async def test_deterministic_stream_error_bounded_across_layers() -> None:
+    """Provider + router + turn loop together retry malformed data once."""
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(200, content=_sse(
+            {"error": {"message": "garbled frame"}},
+        ))
+
+    settings = _router_settings()
+    primary = _provider(handler)
+    primary.name = "primary"
+    primary.model = "primary"
+    backup = _FakeProvider(
+        "backup",
+        [ModelTransportError("garbled", kind="stream_parse")],
+        settings.models.providers["backup"],
+    )
+    router = ModelRouter(
+        settings, providers={"primary": primary, "backup": backup},
+        now=lambda: 0.0,
+    )
+    request = _request()
+    with pytest.raises(ModelError) as caught:
+        [c async for c in router.stream_events(request)]
+    assert classify_model_error(caught.value) == "stream_parse"
+    assert calls == 2, "initial attempt + exactly one parse retry"
+    assert backup.calls == 0, "allowance spent: no router failover on top"
+    # Turn loop must not re-enter either.
+    from leo.models.provider import recovery_budget_for
+
+    budget = recovery_budget_for(request)
+    assert budget is not None
+    assert LeoApp._recovery_decision(
+        LeoApp.__new__(LeoApp), caught.value, budget
+    ) == "terminal"
+    await primary.aclose()
+
+
+@pytest.mark.asyncio
+async def test_auth_failure_does_not_bench_provider() -> None:
+    settings = _router_settings()
+    primary = _FakeProvider(
+        "primary", ModelHTTPError(401, "bad key"),
+        settings.models.providers["primary"],
+    )
+    backup = _FakeProvider("backup", None, settings.models.providers["backup"])
+    router = _router(settings, primary, backup)
+    await router.complete(_request())
+    await router.complete(_request())
+    assert primary.calls == 2, (
+        "auth fails over but never benches: next turn sees the real auth "
+        "error again (or succeeds after the key is fixed), not cooling down"
+    )
+    assert backup.calls == 2
+
+
+def test_rate_limit_terminal_error_retryable_and_worded_by_kind() -> None:
+    settings = _router_settings()
+    primary = _FakeProvider("primary", None, settings.models.providers["primary"])
+    backup = _FakeProvider("backup", None, settings.models.providers["backup"])
+    router = _router(settings, primary, backup)
+    terminal = router._terminal_error([
+        ModelHTTPError(429, "slow", retryable=True, retry_after=30),
+        ModelHTTPError(429, "slow", retryable=True, retry_after=60),
+    ])
+    assert classify_model_error(terminal) == "rate_limit"
+    assert is_retryable_model_error(terminal), "resumable flag must agree"
+    terminal.attempts = 3
+    terminal.providers_tried = ["primary", "backup"]
+    _, content = LeoApp._model_error_content(terminal)
+    assert "rate limited" in content
+    assert "kept dropping" not in content, "a 429 is not a dropped connection"
+    assert "continue" in content
+
+
+@pytest.mark.asyncio
+async def test_rate_limit_terminal_row_resumable(app) -> None:
+    error = ModelError(
+        "every model tier is rate limited", code="model_rate_limited",
+        kind="rate_limit", retryable=True,
+    )
+    error.attempts = 3
+    error.providers_tried = ["primary", "backup"]
+    conversation = "conv-rate-limit-terminal"
+    await db.execute(
+        "INSERT INTO conversations(id,channel,created_at,updated_at) "
+        "VALUES(?,?,?,?)",
+        (conversation, "test", "2026-12-22", "2026-12-22"),
+    )
+    result = await app._terminal_model_error(
+        conversation, "test", error, [], 0,
+    )
+    row = await db.fetchone(
+        "SELECT metadata FROM messages WHERE conversation_id=? "
+        "ORDER BY created_at DESC LIMIT 1",
+        (conversation,),
+    )
+    metadata = json.loads(row["metadata"])
+    assert metadata["resumable"] is True
+    assert "rate limited" in result["content"]
+    assert "kept dropping" not in result["content"]

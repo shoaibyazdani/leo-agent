@@ -423,6 +423,54 @@ def is_failoverable_model_error(exc: BaseException) -> bool:
     return classify_model_error(exc) in FAILOVER_KINDS
 
 
+def stream_error_kind(detail: Any, message: str = "") -> str:
+    """Taxonomy kind for an in-stream (SSE) error event.
+
+    Providers deliver real failures as stream events — Anthropic
+    ``overloaded_error`` / ``authentication_error``, OpenAI
+    ``rate_limit_exceeded`` / ``insufficient_quota``, Responses
+    ``response.failed`` codes. Classifying every one as ``stream_parse``
+    retried and failed over bad-request/auth errors against the #408
+    invariants. Only an error with no recognisable type/code is treated
+    as malformed stream data.
+    """
+    fields: list[str] = []
+    if isinstance(detail, Mapping):
+        for key in ("type", "code", "status", "error_type"):
+            value = detail.get(key)
+            if value is not None:
+                fields.append(str(value))
+    elif detail is not None:
+        fields.append(str(detail))
+    # Type/code fields are authoritative when present; free-text message
+    # is only a fallback (a garbled-frame message mentioning "upstream"
+    # must not become a server error).
+    text = " ".join(fields).lower() if fields else (message or "").lower()
+    if any(m in text for m in (
+        "insufficient_quota", "billing", "quota", "credit", "balance",
+        "authentication", "permission", "invalid_api_key", "unauthorized",
+        "auth_error",
+    )):
+        return "auth_quota"
+    if any(m in text for m in (
+        "rate_limit", "too_many_requests", "throttl", "429",
+    )):
+        return "rate_limit"
+    if any(m in text for m in (
+        "invalid_request", "invalid_prompt", "not_found", "context_length",
+        "content_filter", "bad_request", "400", "404", "413", "422",
+    )):
+        return "bad_request"
+    if any(m in text for m in ("timeout", "timed_out", "408", "409", "425")):
+        return "request_timeout_conflict"
+    if any(m in text for m in (
+        "overloaded", "api_error", "server_error", "internal",
+        "service_unavailable", "upstream", "500", "502", "503", "529",
+    )):
+        return "server"
+    return "stream_parse"
+
+
 class RecoveryBudget:
     """Whole-turn ceiling for model-call recovery (issue #408, Phase 2).
 
@@ -455,6 +503,7 @@ class RecoveryBudget:
         self.providers_tried: list[str] = []
         self.status_shown = False
         self.failover_shown = False
+        self.parse_retry_used = False
         self._accumulated = 0.0
         self._episode_started: float | None = None
 
@@ -508,6 +557,9 @@ class RecoveryBudget:
 
     def end_episode(self) -> None:
         """A model call succeeded; bank the recovery time and close."""
+        # A later, separate drop in the same turn is a new episode and
+        # gets its own single malformed-data retry.
+        self.parse_retry_used = False
         if self._episode_started is not None:
             self._accumulated += max(0.0, self._clock() - self._episode_started)
             self._episode_started = None
@@ -515,6 +567,19 @@ class RecoveryBudget:
     def can_retry(self) -> bool:
         """Whether one more recovery attempt fits the budget."""
         return not self.exhausted()
+
+    def claim_parse_retry(self) -> bool:
+        """Claim the episode's single malformed-data retry, if unused.
+
+        The allowance lives on the shared budget so provider retry, router
+        failover and turn-loop re-entry together retry malformed stream
+        data at most once per recovery episode (review of #409): a
+        deterministic stream error must surface, not loop to the attempt cap.
+        """
+        if self.parse_retry_used:
+            return False
+        self.parse_retry_used = True
+        return True
 
     def status_due(self) -> bool:
         """One status line, only once recovery runs past the threshold."""
@@ -1265,6 +1330,26 @@ class BaseHTTPProvider:
         error.__cause__ = exc
         return error
 
+    def _stream_error(self, detail: Any, label: str = "stream error") -> ModelError:
+        """Build a correctly classified error from an SSE error event."""
+        if isinstance(detail, Mapping):
+            message = detail.get("message") or detail.get("type") or detail.get("code")
+        else:
+            message = detail
+        kind = stream_error_kind(detail, str(message or ""))
+        codes = {
+            "rate_limit": "model_rate_limited",
+            "auth_quota": "model_unauthorized",
+            "bad_request": "model_bad_request",
+            "server": "model_upstream_error",
+        }
+        return ModelError(
+            self._redact(f"{self.name}: {label}: {message}"),
+            code=codes.get(kind, "model_transport_error"),
+            kind=kind,
+            retryable=kind in RETRYABLE_KINDS,
+        )
+
     async def _backoff(self, attempt: int, retry_after: float | None = None) -> None:
         """Sleep before retry ``attempt`` (1-based): 1s, 2s, 4s, cap 8s.
 
@@ -1377,15 +1462,28 @@ class BaseHTTPProvider:
             ):
                 # Too long to wait interactively: let the router fail over now.
                 raise error
-            # Malformed payloads get exactly one same-provider retry; a
-            # second parse failure is a provider bug, not a transient drop.
-            parse_retry = (
-                isinstance(error, ModelValidationError) and not parse_retried
+            # Malformed payloads get exactly one retry per recovery
+            # episode, claimed on the shared budget so router failover and
+            # turn-loop re-entry cannot each add another; a second parse
+            # failure is a provider bug, not a transient drop. This covers
+            # validation failures and stream_parse (e.g. response.failed)
+            # alike — neither gets the full same-provider retry count.
+            parse_candidate = (
+                isinstance(error, ModelValidationError)
+                or classify_model_error(error) == "stream_parse"
+            )
+            parse_retry = parse_candidate and (
+                budget.claim_parse_retry() if budget is not None
+                else not parse_retried
             )
             if parse_retry:
                 parse_retried = True
                 max_attempts += 1
-            if not (self._is_retryable(error) or parse_retry) or attempt >= max_attempts:
+            retryable = parse_retry or (
+                self._is_retryable(error)
+                and classify_model_error(error) != "stream_parse"
+            )
+            if not retryable or attempt >= max_attempts:
                 raise error
             if budget is not None and not budget.can_retry():
                 raise budget.annotate(error)
@@ -1513,8 +1611,16 @@ class BaseHTTPProvider:
                 and self.max_retry_after > 0
                 and retry_after > self.max_retry_after
             )
-            # Malformed stream data retries exactly once on this provider.
-            parse_retry = classify_model_error(error) == "stream_parse" and not parse_retried
+            # Malformed stream data retries exactly once per recovery
+            # episode, claimed on the shared budget (see complete()).
+            parse_retry = (
+                classify_model_error(error) == "stream_parse"
+                and discardable
+                and (
+                    budget.claim_parse_retry() if budget is not None
+                    else not parse_retried
+                )
+            )
             if parse_retry:
                 parse_retried = True
                 max_attempts += 1
@@ -1763,13 +1869,7 @@ class AnthropicProvider(BaseHTTPProvider):
     def _event_chunks(self, event: Mapping[str, Any], state: dict[str, Any]) -> list[str]:
         kind = event.get("type")
         if kind == "error" or event.get("error"):
-            detail = event.get("error") or {}
-            message = detail.get("message") if isinstance(detail, Mapping) else str(detail)
-            if message is None and isinstance(detail, Mapping):
-                message = detail.get("type")
-            raise ModelTransportError(
-                self._redact(f"{self.name}: stream error: {message}"), kind="stream_parse"
-            )
+            raise self._stream_error(event.get("error") or {})
         if kind == "message_start":
             message = event.get("message") if isinstance(event.get("message"), Mapping) else {}
             usage = message.get("usage") if isinstance(message.get("usage"), Mapping) else {}
@@ -2033,11 +2133,7 @@ class OpenAIProvider(BaseHTTPProvider):
 
     def _event_chunks(self, event: Mapping[str, Any], state: dict[str, Any]) -> list[str]:
         if event.get("error"):
-            error = event["error"]
-            detail = error.get("message") if isinstance(error, Mapping) else str(error)
-            raise ModelTransportError(
-                self._redact(f"{self.name}: stream error: {detail}"), kind="stream_parse"
-            )
+            raise self._stream_error(event["error"])
         usage = event.get("usage") if isinstance(event.get("usage"), Mapping) else {}
         if "prompt_tokens" in usage:
             state["input_tokens"] = usage["prompt_tokens"]
@@ -2319,10 +2415,7 @@ class OpenAIResponsesProvider(BaseHTTPProvider):
         status = str(payload.get("status") or "")
         if status == "failed":
             error = payload.get("error") if isinstance(payload.get("error"), Mapping) else {}
-            detail = str(error.get("message") or error.get("code") or "response failed")
-            raise ModelTransportError(
-                self._redact(f"{self.name}: response failed: {detail}"), kind="stream_parse"
-            )
+            raise self._stream_error(error or "response failed", "response failed")
         content_parts: list[str] = []
         reasoning_parts: list[str] = []
         raw_calls: list[dict[str, Any]] = []
@@ -2381,19 +2474,12 @@ class OpenAIResponsesProvider(BaseHTTPProvider):
 
     def _event_chunks(self, event: Mapping[str, Any], state: dict[str, Any]) -> list[str]:
         if event.get("error"):
-            error = event["error"]
-            detail = error.get("message") if isinstance(error, Mapping) else str(error)
-            raise ModelTransportError(
-                self._redact(f"{self.name}: stream error: {detail}"), kind="stream_parse"
-            )
+            raise self._stream_error(event["error"])
         event_type = str(event.get("type") or "")
         if event_type == "response.failed":
             response = event.get("response") if isinstance(event.get("response"), Mapping) else {}
             error = response.get("error") if isinstance(response.get("error"), Mapping) else {}
-            detail = str(error.get("message") or error.get("code") or "response failed")
-            raise ModelTransportError(
-                self._redact(f"{self.name}: response failed: {detail}"), kind="stream_parse"
-            )
+            raise self._stream_error(error or "response failed", "response failed")
         if event_type == "response.completed":
             response = event.get("response") if isinstance(event.get("response"), Mapping) else {}
             self._record_completed_response(response, state)
