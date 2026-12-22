@@ -3832,6 +3832,29 @@ async def proactive_look_command(ctx: CommandContext) -> CommandResult:
     raise ValueError(usage)
 
 
+async def lookback_command(ctx: CommandContext) -> CommandResult:
+    """Control the opt-in conversation look-back; effective immediately."""
+    service = _require_service(ctx, "lookback")
+    sub = ctx.argv[0].lower() if ctx.argv else "status"
+    usage = "usage: /lookback [status|on|off]"
+    if sub == "status":
+        status = await service.status()
+        return _summary(ctx, "lookback",
+                        f"Look-back enabled={status['enabled']} "
+                        f"idle_minutes={status['idle_minutes']} "
+                        f"window={status['window']} "
+                        f"last_lookback_at={status['last_lookback_at']}",
+                        {"status": status})
+    if sub in ("on", "off"):
+        await service.set_enabled(sub == "on")
+        await _audit(ctx, "slash.lookback.set_enabled", sub,
+                     "conversation look-back toggled via slash")
+        return _summary(ctx, "lookback",
+                        f"Look-back {'on' if sub == 'on' else 'off'} "
+                        "(effective immediately)", {})
+    raise ValueError(usage)
+
+
 async def loop_command(ctx: CommandContext) -> CommandResult:
     """Map /loop onto the durable scheduler, without claiming in-session loops."""
     scheduler = _require_service(ctx, "scheduler")
@@ -4438,6 +4461,12 @@ def register_builtins(registry: CommandRegistry | None = None) -> CommandRegistr
         "proactive-look", "Control the opt-in proactive look (status/on/off/dismiss/topic)",
         proactive_look_command,
         args_hint="[status|on|off|dismiss|topic <topic> on|off]",
+        category="automation", risk=RiskLevel.MEDIUM,
+    ))
+    registry.register(_spec(
+        "lookback", "Control the opt-in conversation look-back (status/on/off)",
+        lookback_command,
+        args_hint="[status|on|off]",
         category="automation", risk=RiskLevel.MEDIUM,
     ))
     registry.register(_spec(

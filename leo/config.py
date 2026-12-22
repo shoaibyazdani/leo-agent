@@ -926,6 +926,33 @@ class ProactiveLookConfig(BaseModel):
         return out if isinstance(value, list) else out[0]
 
 
+class LookbackConfig(BaseModel):
+    """Conversation look-back (issue #424). Default off.
+
+    When enabled, a conversation quiet for ``idle_minutes`` gets one
+    review pass over its recent turns. Silence is the default outcome; a
+    concrete carry-forward is prepared silently or, rarely, sent as one
+    short message to the same chat inside the allowed window. Dedup and
+    the daily message cap are shared with the proactive look.
+    """
+
+    enabled: bool = False
+    idle_minutes: float = Field(default=45.0, ge=1.0, le=24 * 60)
+    timezone: str = "Asia/Karachi"
+    window_start: str = "09:00"
+    window_end: str = "21:30"
+    min_messages: int = Field(default=4, ge=1, le=100)
+    max_lookbacks_per_day: int = Field(default=4, ge=0, le=50)
+
+    @field_validator("window_start", "window_end")
+    @classmethod
+    def _validate_clocks(cls, value):
+        try:
+            return time.fromisoformat(str(value)).strftime("%H:%M")
+        except ValueError as exc:
+            raise ValueError("lookback window times must be HH:MM") from exc
+
+
 class AutomationConfig(BaseModel):
     tick_seconds: float = 1.0
     recovery_on_startup: bool = True
@@ -968,6 +995,9 @@ class AutomationConfig(BaseModel):
     # schedule runs, only whether a routine result is worth interrupting for.
     proactivity: ProactivityConfig = Field(default_factory=ProactivityConfig)
     proactive_look: ProactiveLookConfig = Field(default_factory=ProactiveLookConfig)
+    # Opt-in conversation look-back (default off): one review pass after
+    # a chat goes quiet; silence unless a carry-forward is worth it.
+    lookback: LookbackConfig = Field(default_factory=LookbackConfig)
 
 
 class ComputerConfig(BaseModel):

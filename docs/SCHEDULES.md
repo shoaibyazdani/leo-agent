@@ -496,3 +496,30 @@ nothing); `dismiss` permanently suppresses the most recently raised item.
 Approvals are only surfaced after they have waited 4h (fresh ones are
 already mirrored by the approval notifier), and
 `max_messages_per_day: 0` means send nothing.
+
+## Conversation look-back (opt-in, default off)
+
+`automation.lookback` adds one review pass after a conversation has been
+quiet for `idle_minutes` (default 45). A new message resets the idle
+clock, and each quiet period is reviewed exactly once — the claim is
+durable, so a restart neither loses nor duplicates a look-back. Silence
+is the default outcome. A concrete carry-forward is either prepared
+silently as a tracked goal (any hour) or, for an unanswered offer or an
+explicit follow-up request, sent as one short labelled message to the
+same chat inside the allowed window (default 09:00-21:30 Asia/Karachi;
+held until the window opens). Trivial chats (fewer than `min_messages`,
+default 4) are skipped, look-backs are capped per day (default 4), and
+fingerprint dedup plus the daily message cap are shared with the
+proactive look so the two never double-message about the same item. The
+look-back performs no outward action beyond that one message; anything
+asked for in reply goes through the ordinary approval path.
+
+```yaml
+automation:
+  lookback:
+    enabled: true
+    idle_minutes: 45
+```
+
+`/lookback status|on|off` controls it at runtime; changes take effect on
+the next scheduler tick.
