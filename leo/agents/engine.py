@@ -282,6 +282,18 @@ class _DurableTasks:
             stored_evidence = [
                 dict(item) if isinstance(item, dict) else {"claim": str(item)} for item in collected
             ]
+        except asyncio.CancelledError:
+            # A cancelled worker must not leave the row RUNNING forever:
+            # settle terminal CANCELLED, then propagate the cancellation.
+            latest = await self.get(task_id) or task
+            if not latest.status.terminal:
+                latest.cancellation_requested = True
+                latest.status = TaskStatus.CANCELLED
+                latest.completed_at = latest.completed_at or utcnow()
+                latest.history.append(
+                    {"event": "cancelled", "note": "worker cancelled"})
+                await asyncio.shield(self.save(latest))
+            raise
         except asyncio.TimeoutError:
             latest = await self.get(task_id) or task
             if latest.status.terminal:
@@ -804,84 +816,143 @@ class AgentEngine:
             resource_limits=self._remaining_limits(deadline_at),
         )
         shared["root_task_id"] = root_task.id
-
-        for wave in self._topological_waves(request_list):
-            concurrent = len(wave) > 1 and (parallel or (batch and not any(
-                set(r.dependencies) & {other.id for other in wave} for r in wave
-            )))
-            if concurrent:
-                wave_results = await asyncio.gather(
-                    *(self._run_request(
-                        request, depth=depth, correlation_id=correlation_id, shared=shared,
-                        root_task_id=root_task.id, results_by_request=results_by_request, usage=usage,
-                        deadline_at=deadline_at,
-                    ) for request in wave),
-                    return_exceptions=True,
-                )
-            else:
-                wave_results = []
-                for request in wave:
-                    try:
-                        wave_results.append(await self._run_request(
+        try:
+            for wave in self._topological_waves(request_list):
+                concurrent = len(wave) > 1 and (parallel or (batch and not any(
+                    set(r.dependencies) & {other.id for other in wave} for r in wave
+                )))
+                if concurrent:
+                    wave_results = await asyncio.gather(
+                        *(self._run_request(
                             request, depth=depth, correlation_id=correlation_id, shared=shared,
                             root_task_id=root_task.id, results_by_request=results_by_request, usage=usage,
                             deadline_at=deadline_at,
-                        ))
-                    except Exception as exc:
-                        wave_results.append(self._failure(request.agent_id or "unknown", "", exc))
-            for request, value in zip(wave, wave_results):
-                result = self._failure(request.agent_id or "unknown", "", value) if isinstance(value, BaseException) else value
-                results_by_request[request.id] = result
-                self._results[result.task_id] = result
-                shared["results"][request.id] = result.model_dump(mode="json")
-                outcomes.append((request, result))
+                        ) for request in wave),
+                        return_exceptions=True,
+                    )
+                else:
+                    wave_results = []
+                    for request in wave:
+                        try:
+                            wave_results.append(await self._run_request(
+                                request, depth=depth, correlation_id=correlation_id, shared=shared,
+                                root_task_id=root_task.id, results_by_request=results_by_request, usage=usage,
+                                deadline_at=deadline_at,
+                            ))
+                        except Exception as exc:
+                            wave_results.append(self._failure(request.agent_id or "unknown", "", exc))
+                for request, value in zip(wave, wave_results):
+                    result = self._failure(request.agent_id or "unknown", "", value) if isinstance(value, BaseException) else value
+                    results_by_request[request.id] = result
+                    self._results[result.task_id] = result
+                    shared["results"][request.id] = result.model_dump(mode="json")
+                    outcomes.append((request, result))
 
-        root_results = [results_by_request[r.id] for r in roots if r.id in results_by_request]
-        conflicts = detect_conflicts([r for r in root_results if r.success])
-        for request, result in outcomes:
-            result.metadata = dict(getattr(result, "metadata", {}) or {})
-            result.metadata["conflicts"] = conflicts
-        # A conflict is not metadata to be reported alongside a successful
-        # answer: contradictory peer outputs must fail closed instead of being
-        # silently presented as an agreed result.
-        if conflicts and roots:
-            reason = f"conflicting peer outputs ({len(conflicts)} conflict group(s)); delegation failed closed"
-            for result in root_results:
-                result.success = False
-                result.error = result.error or reason
-        all_ok = bool(root_results) and all(r.success for r in root_results) and not conflicts
-        result_payload = [r.model_dump(mode="json") for r in root_results]
-        await self._update_task(
-            root_task.id,
-            result=result_payload,
-            metadata={
-                "correlation_id": correlation_id, "depth": depth, "shared_state": shared,
-                "conflicts": conflicts, "completed": all_ok,
-                "result_task_ids": [r.task_id for r in root_results],
-            },
-            status=TaskStatus.READY,
-        )
-        # The same evidence gate applies to delegated work: a model reporting
-        # success is not sufficient to mark a task COMPLETED.
-        if all_ok:
-            # The root is evidence-gated too: only genuine agent evidence may
-            # complete it. A fabricated "agent returned success" claim would
-            # defeat the gate for results that carried no evidence at all.
-            evidence: list[dict[str, Any]] = []
-            for r in root_results:
-                evidence.extend(dict(item) for item in r.evidence if isinstance(item, dict))
-            if evidence:
-                await self._complete_if_active(root_task.id, result_payload, evidence)
-            else:
-                await self._fail_if_active(root_task.id, "delegation completed without evidence")
-        else:
-            await self._fail_if_active(
+            # The task store may swallow the cancellation (it settles the
+            # child row CANCELLED and returns normally). If this task was
+            # cancelled, honour it here instead of finalizing the root as
+            # merely failed: settle cancelled below and propagate.
+            current = asyncio.current_task()
+            if current is not None and current.cancelling():
+                raise asyncio.CancelledError()
+
+            root_results = [results_by_request[r.id] for r in roots if r.id in results_by_request]
+            conflicts = detect_conflicts([r for r in root_results if r.success])
+            for request, result in outcomes:
+                result.metadata = dict(getattr(result, "metadata", {}) or {})
+                result.metadata["conflicts"] = conflicts
+            # A conflict is not metadata to be reported alongside a successful
+            # answer: contradictory peer outputs must fail closed instead of being
+            # silently presented as an agreed result.
+            if conflicts and roots:
+                reason = f"conflicting peer outputs ({len(conflicts)} conflict group(s)); delegation failed closed"
+                for result in root_results:
+                    result.success = False
+                    result.error = result.error or reason
+            all_ok = bool(root_results) and all(r.success for r in root_results) and not conflicts
+            result_payload = [r.model_dump(mode="json") for r in root_results]
+            await self._update_task(
                 root_task.id,
-                "delegation failed: " + ", ".join(
-                    f"{r.agent_id}: {r.error or 'unsuccessful'}" for r in root_results if not r.success
-                ),
+                result=result_payload,
+                metadata={
+                    "correlation_id": correlation_id, "depth": depth, "shared_state": shared,
+                    "conflicts": conflicts, "completed": all_ok,
+                    "result_task_ids": [r.task_id for r in root_results],
+                },
+                status=TaskStatus.READY,
             )
-        return root_results if batch else root_results[0]
+            # The same evidence gate applies to delegated work: a model reporting
+            # success is not sufficient to mark a task COMPLETED.
+            if all_ok:
+                # The root is evidence-gated too: only genuine agent evidence may
+                # complete it. A fabricated "agent returned success" claim would
+                # defeat the gate for results that carried no evidence at all.
+                evidence: list[dict[str, Any]] = []
+                for r in root_results:
+                    evidence.extend(dict(item) for item in r.evidence if isinstance(item, dict))
+                if evidence:
+                    await self._complete_if_active(root_task.id, result_payload, evidence)
+                else:
+                    await self._fail_if_active(root_task.id, "delegation completed without evidence")
+            else:
+                await self._fail_if_active(
+                    root_task.id,
+                    "delegation failed: " + ", ".join(
+                        f"{r.agent_id}: {r.error or 'unsuccessful'}" for r in root_results if not r.success
+                    ),
+                )
+            return root_results if batch else root_results[0]
+        except asyncio.CancelledError:
+            # Root and any child task rows reach terminal CANCELLED;
+            # run rows are closed in _run_request/worker. Then the
+            # cancellation propagates to the caller (agent_cancel's
+            # runner, or the turn that was stopped).
+            for child_id in list((shared.get("tasks") or {}).values()):
+                await self._settle_task_cancelled(str(child_id))
+            await self._settle_task_cancelled(root_task.id)
+            raise
+
+    async def _settle_task_cancelled(self, task_id: str) -> None:
+        """Drive one durable task row to terminal CANCELLED, best effort.
+
+        ``cancel()`` alone is not enough: the durable engine only sets
+        the flag while a claim is active, and the fallback store only
+        sets it while RUNNING, expecting a worker to observe it. On the
+        cancellation path that worker is gone, so follow through with a
+        transition/update until the row is actually terminal. Shielded
+        so a second cancel cannot interrupt the bookkeeping.
+        """
+        async def _settle() -> None:
+            task = await self.tasks.get(task_id)
+            if task is None or task.status.terminal:
+                return
+            cancel = getattr(self.tasks, "cancel", None)
+            if callable(cancel):
+                try:
+                    await cancel(task_id)
+                except Exception:  # noqa: BLE001 - re-checked below
+                    pass
+            task = await self.tasks.get(task_id)
+            if task is None or task.status.terminal:
+                return
+            transition = getattr(self.tasks, "transition", None)
+            if callable(transition):
+                await transition(
+                    task_id, TaskStatus.CANCELLED, note="delegation cancelled")
+                return
+            update = getattr(self.tasks, "update", None)
+            if callable(update):
+                await update(
+                    task_id, status=TaskStatus.CANCELLED,
+                    note="delegation cancelled")
+
+        try:
+            await asyncio.shield(_settle())
+        except Exception as exc:  # noqa: BLE001 - never mask the cancel
+            _LOG.warning(
+                "cancelled task settle failed",
+                extra={"task_id": task_id, "error": str(exc)},
+            )
 
     async def _task_reference(self, reference: str) -> TaskRecord | None:
         return await self.tasks.get(reference)
@@ -1149,6 +1220,16 @@ class AgentEngine:
                     agent_id=spec.id,
                 ) if handler else await self._model_worker(spec, request, handler_context)
                 result = self._parse_result(raw, spec.id, actual_task_id, evidence)
+            except asyncio.CancelledError:
+                # Close the run row before propagating, or history keeps
+                # a stuck "running" record for a cancelled delegation.
+                await asyncio.shield(self.registry.finish_run(
+                    run_id, status="cancelled",
+                    result={"error": "delegation cancelled"},
+                    evaluations=[{"kind": "execution", "success": False,
+                                  "reason": "cancelled"}],
+                ))
+                raise
             except AgentLimitError as exc:
                 # A nested delegation hit a depth/task limit. The run was
                 # started already, so close it before propagating; otherwise
@@ -1281,6 +1362,18 @@ class AgentEngine:
                 )
             self._results[task.id] = result
             return result
+        except asyncio.CancelledError:
+            # Cancel landed outside the worker (semaphore, task store,
+            # gather): the run and child task rows must still reach a
+            # terminal cancelled state, not stay RUNNING forever.
+            await asyncio.shield(self.registry.finish_run(
+                run_id, status="cancelled",
+                result={"error": "delegation cancelled"},
+                evaluations=[{"kind": "execution", "success": False,
+                              "reason": "cancelled"}],
+            ))
+            await self._settle_task_cancelled(task.id)
+            raise
         except AgentLimitError:
             await self.registry.finish_run(run_id, status="failed", result={"error": "task limit exceeded"},
                                            evaluations=[{"kind": "execution", "success": False, "reason": "task limit"}])

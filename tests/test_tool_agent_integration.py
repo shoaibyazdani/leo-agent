@@ -96,8 +96,8 @@ async def test_full_tool_roster_is_registered_once(app: LeoApp) -> None:
     # speech_tools' text_to_speech, -> 98 with policy_tools' two,
     # -> 102 with artifact_tools and idea_tools, -> 111 with service_tools'
     # owner trio, process_tools' bounded process tools and the durable-counter
-    # and config additions.
-    assert sum(len(value) for value in registrars.values()) == 114 + 5 * desktop_tools
+    # and config additions, -> 115 with agent_tools' agent_cancel (#414).
+    assert sum(len(value) for value in registrars.values()) == 115 + 5 * desktop_tools
     # The operator registrar declares 9 specs, but four of them drive the macOS
     # desktop through osascript/screencapture/pbcopy and are only registered on
     # darwin - on any other platform they would be advertised and then fail at
@@ -106,7 +106,7 @@ async def test_full_tool_roster_is_registered_once(app: LeoApp) -> None:
     # computer tools can actually run.
     operator_specs = 9 if sys.platform == "darwin" else 5
     assert len(app.tool_roster["operator_tools"]) == operator_specs
-    assert len(names) == 123 + operator_specs + 5 * desktop_tools
+    assert len(names) == 124 + operator_specs + 5 * desktop_tools
     assert "json_query" not in names  # operator/offline only, never model-callable
     assert all(app.tool_roster.values())
     for roster_names in app.tool_roster.values():

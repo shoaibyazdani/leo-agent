@@ -32,6 +32,9 @@ from typing import Any
 
 from .. import db
 from ..contracts import RiskLevel, TaskStatus, ToolSpec
+from ..logging import get_logger
+
+_LOG = get_logger("tools.agent")
 
 _REGISTRY_KEYS = ("agent_registry", "agents")
 _ENGINE_KEYS = ("agent_engine", "agents_engine")
@@ -138,11 +141,85 @@ def _completion_handler(ctx: dict[str, Any], fallback: Any = None) -> Any:
 
 
 def _prune_delegations() -> None:
+    """Bound tracked delegations, keeping undelivered results readable.
+
+    A terminal record whose completion delivery failed is the only
+    readable copy of the result, so it is pruned last: delivered records
+    go first, and undelivered ones only under hard pressure (4x cap),
+    so a permanently broken delivery route cannot grow this unbounded.
+    """
     while len(_DELEGATIONS) > MAX_TRACKED_DELEGATIONS:
+        delivered = [
+            k for k, v in _DELEGATIONS.items()
+            if v["status"] != "running" and v.get("delivered")
+        ]
+        if delivered:
+            _DELEGATIONS.pop(delivered[0], None)
+            continue
+        if len(_DELEGATIONS) <= MAX_TRACKED_DELEGATIONS * 4:
+            return
         terminal = [k for k, v in _DELEGATIONS.items() if v["status"] != "running"]
         if not terminal:
             return
         _DELEGATIONS.pop(terminal[0], None)
+
+
+async def _durable_task_for_correlation(
+    correlation_id: str,
+) -> tuple[str | None, str | None]:
+    """(child task id, run id) for a delegation, from durable rows.
+
+    The async runner only learns task ids from a successful return; on
+    cancel/failure the engine has already settled the rows, and the
+    correlation id (the delegation id) is how the real ids are found
+    for the completion payload instead of fabricating ``task_id: None``.
+    """
+    try:
+        row = await db.fetchone(
+            "SELECT id FROM tasks WHERE "
+            "json_extract(metadata, '$.correlation_id')=? "
+            "AND owner_agent IS NOT NULL AND owner_agent!='orchestrator' "
+            "ORDER BY created_at LIMIT 1",
+            (correlation_id,),
+        )
+        if row is None:
+            row = await db.fetchone(
+                "SELECT id FROM tasks WHERE "
+                "json_extract(metadata, '$.correlation_id')=? "
+                "ORDER BY created_at LIMIT 1",
+                (correlation_id,),
+            )
+        if row is None:
+            return None, None
+        runs = await _runs(row["id"])
+        return row["id"], (runs[0]["id"] if runs else None)
+    except Exception:  # noqa: BLE001 - payload ids are best effort here
+        _LOG.warning("delegation task lookup failed",
+                     extra={"correlation_id": correlation_id}, exc_info=True)
+        return None, None
+
+
+async def _deliver_delegation(
+    record: dict[str, Any], handler: Any, delivery: dict[str, Any],
+) -> None:
+    """Invoke the completion handler once, logging (never swallowing) failure.
+
+    The app handler already fallback-sends the plain summary when its
+    wake turn fails, so a raise here means even that failed: log it and
+    leave ``delivered`` False so prune keeps the record readable via
+    agent_result instead of dropping the only copy of the result.
+    """
+    try:
+        await handler(delivery)
+    except Exception as exc:  # noqa: BLE001 - logged, record kept readable
+        record["delivered"] = False
+        _LOG.warning(
+            "async delegation completion delivery failed",
+            extra={"delegation_id": record["delegation_id"],
+                   "error": f"{type(exc).__name__}: {exc}"[:200]},
+        )
+    else:
+        record["delivered"] = True
 
 
 def reset_delegations() -> None:
@@ -222,6 +299,9 @@ async def agent_delegate(args: dict[str, Any], ctx: dict[str, Any], fallback: An
         return payload
 
     delegation_id = f"deleg_{secrets.token_hex(6)}"
+    # Unique correlation lets the cancel/failure path (and, later,
+    # restart recovery) find the durable task rows for this delegation.
+    context["correlation_id"] = delegation_id
     record: dict[str, Any] = {
         "delegation_id": delegation_id,
         "objective": str(args["objective"]),
@@ -230,6 +310,7 @@ async def agent_delegate(args: dict[str, Any], ctx: dict[str, Any], fallback: An
         "started_at": time.time(),
         "origin": origin,
         "notified": False,
+        "delivered": False,
         "payload": None,
         "task": None,
         "handler": handler,
@@ -247,20 +328,23 @@ async def agent_delegate(args: dict[str, Any], ctx: dict[str, Any], fallback: An
             current = asyncio.current_task()
             if current is not None and hasattr(current, "uncancel"):
                 current.uncancel()
+            task_id, run_id = await _durable_task_for_correlation(delegation_id)
             payload = {
-                "task_id": None, "run_id": None, "agent_id": agent_id,
+                "task_id": task_id, "run_id": run_id, "agent_id": agent_id,
                 "status": "cancelled", "success": False,
                 "objective": record["objective"], "output": None,
-                "error": "delegation cancelled", "evidence": [], "run_count": 0,
+                "error": "delegation cancelled", "evidence": [],
+                "run_count": 1 if run_id else 0,
             }
             record["status"] = "cancelled"
         except Exception as exc:  # noqa: BLE001 - delivered, not raised
+            task_id, run_id = await _durable_task_for_correlation(delegation_id)
             payload = {
-                "task_id": None, "run_id": None, "agent_id": agent_id,
+                "task_id": task_id, "run_id": run_id, "agent_id": agent_id,
                 "status": "failed", "success": False,
                 "objective": record["objective"], "output": None,
                 "error": f"{type(exc).__name__}: {exc}"[:500],
-                "evidence": [], "run_count": 0,
+                "evidence": [], "run_count": 1 if run_id else 0,
             }
             record["status"] = "failed"
         record["payload"] = payload
@@ -268,22 +352,19 @@ async def agent_delegate(args: dict[str, Any], ctx: dict[str, Any], fallback: An
         if record["notified"]:
             return
         record["notified"] = True
-        try:
-            await handler({
-                "delegation_id": delegation_id,
-                "objective": record["objective"],
-                "agent_id": payload.get("agent_id") or agent_id,
-                "status": record["status"],
-                "success": bool(payload.get("success")),
-                "task_id": payload.get("task_id"),
-                "output": payload.get("output"),
-                "error": payload.get("error"),
-                "evidence": payload.get("evidence") or [],
-                "runtime_seconds": round(record["finished_at"] - record["started_at"], 3),
-                "origin": dict(origin),
-            })
-        except Exception:  # noqa: BLE001 - result stays readable via agent_result
-            pass
+        await _deliver_delegation(record, handler, {
+            "delegation_id": delegation_id,
+            "objective": record["objective"],
+            "agent_id": payload.get("agent_id") or agent_id,
+            "status": record["status"],
+            "success": bool(payload.get("success")),
+            "task_id": payload.get("task_id"),
+            "output": payload.get("output"),
+            "error": payload.get("error"),
+            "evidence": payload.get("evidence") or [],
+            "runtime_seconds": round(record["finished_at"] - record["started_at"], 3),
+            "origin": dict(origin),
+        })
 
     record["task"] = asyncio.create_task(_runner())
     return {
@@ -377,7 +458,6 @@ async def agent_result(args: dict[str, Any], ctx: dict[str, Any], fallback: Any 
     }
 
 
-
 async def agent_cancel(args: dict[str, Any], ctx: dict[str, Any], fallback: Any = None) -> Any:
     """Cancel a running async delegation; completion still delivers once."""
     _service(ctx, fallback, _REGISTRY_KEYS)
@@ -401,31 +481,30 @@ async def agent_cancel(args: dict[str, Any], ctx: dict[str, Any], fallback: Any 
                 return
             record["notified"] = True
             record["status"] = "cancelled"
+            task_id, run_id = await _durable_task_for_correlation(
+                record["delegation_id"])
             payload = {
-                "task_id": None, "run_id": None,
+                "task_id": task_id, "run_id": run_id,
                 "agent_id": record.get("agent_id"), "status": "cancelled",
                 "success": False, "objective": record["objective"],
                 "output": None, "error": "delegation cancelled",
-                "evidence": [], "run_count": 0,
+                "evidence": [], "run_count": 1 if run_id else 0,
             }
             record["payload"] = payload
             record["finished_at"] = time.time()
             handler = record.get("handler")
             if callable(handler):
-                try:
-                    await handler({
-                        "delegation_id": record["delegation_id"],
-                        "objective": record["objective"],
-                        "agent_id": record.get("agent_id"),
-                        "status": "cancelled", "success": False,
-                        "task_id": None, "output": None,
-                        "error": "delegation cancelled", "evidence": [],
-                        "runtime_seconds": round(
-                            record["finished_at"] - record["started_at"], 3),
-                        "origin": dict(record.get("origin") or {}),
-                    })
-                except Exception:  # noqa: BLE001
-                    pass
+                await _deliver_delegation(record, handler, {
+                    "delegation_id": record["delegation_id"],
+                    "objective": record["objective"],
+                    "agent_id": record.get("agent_id"),
+                    "status": "cancelled", "success": False,
+                    "task_id": task_id, "output": None,
+                    "error": "delegation cancelled", "evidence": [],
+                    "runtime_seconds": round(
+                        record["finished_at"] - record["started_at"], 3),
+                    "origin": dict(record.get("origin") or {}),
+                })
 
         asyncio.create_task(_ensure_delivery())
     return {"delegation_id": record["delegation_id"], "status": "cancelling",
@@ -488,7 +567,7 @@ _SPECS: tuple[tuple[ToolSpec, Any], ...] = (
     (
         ToolSpec(
             name="agent_status",
-            description="Read status of an agent task by task id, or of a running async delegation by delegation_id.",
+            description="Read status of an agent task by task id, or of a running async delegation (pass its delegation_id as task_id).",
             category="agents",
             risk=RiskLevel.LOW,
             permissions=["agent:read"],
@@ -500,7 +579,7 @@ _SPECS: tuple[tuple[ToolSpec, Any], ...] = (
     (
         ToolSpec(
             name="agent_result",
-            description="Read result and evidence of an agent task by task id, or of an async delegation by delegation_id.",
+            description="Read result and evidence of an agent task by task id, or of an async delegation (pass its delegation_id as task_id).",
             category="agents",
             risk=RiskLevel.LOW,
             permissions=["agent:read"],

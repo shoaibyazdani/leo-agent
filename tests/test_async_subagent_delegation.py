@@ -260,3 +260,131 @@ async def test_agent_completion_folds_into_live_turn():
     assert conversation_id == "conv-1"
     assert "completed" in text
     assert kwargs["deliver"]["address"] == "12345"
+
+
+async def test_raising_handler_is_logged_and_record_kept_readable(env, caplog):
+    """Handler failure must not silently drop the only result copy."""
+    attempts = []
+    attempted = asyncio.Event()
+
+    async def handler(payload):
+        attempts.append(payload)
+        attempted.set()
+        raise RuntimeError("gateway down")
+
+    started = await agent_tools.agent_delegate(
+        {"objective": "Kept", "agent_id": "general"},
+        _ctx(_Engine(), handler, _ORIGIN),
+    )
+    delegation_id = started["delegation_id"]
+    await asyncio.wait_for(attempted.wait(), timeout=10)
+    await asyncio.sleep(0.05)
+    record = agent_tools._DELEGATIONS[delegation_id]
+    assert record["delivered"] is False
+    # Prune pressure from newer delivered records must not drop it.
+    for i in range(agent_tools.MAX_TRACKED_DELEGATIONS + 5):
+        agent_tools._DELEGATIONS[f"deleg_filler_{i}"] = {
+            "delegation_id": f"deleg_filler_{i}", "status": "completed",
+            "delivered": True, "objective": "filler", "payload": {},
+            "origin": {}, "started_at": 0,
+        }
+    agent_tools._prune_delegations()
+    assert delegation_id in agent_tools._DELEGATIONS
+    result = await agent_tools.agent_result(
+        {"task_id": delegation_id}, _ctx(_Engine(), handler, _ORIGIN))
+    assert result["ready"] is True and result["success"] is True
+    assert len(attempts) == 1
+
+
+@pytest.mark.parametrize("durable", [False, True])
+async def test_cancel_settles_durable_task_and_run_rows(env, durable):
+    """Cancel reaches terminal CANCELLED rows, with the real task id.
+
+    Runs against both task stores: the fallback _DurableTasks and the
+    live DurableTaskEngine the composition root injects.
+    """
+    from leo.agents import AgentEngine, AgentRegistry
+    from leo.config import Settings
+    from leo.events import EventBus
+    from leo.tasks.engine import DurableTaskEngine
+
+    registry = await AgentRegistry().initialize()
+    tasks = DurableTaskEngine(Settings(), EventBus()) if durable else None
+    engine = AgentEngine(registry, tasks)
+    handler_started = asyncio.Event()
+
+    async def hang(objective, context, **kwargs):
+        handler_started.set()
+        await asyncio.Event().wait()
+
+    engine.set_handler("general", hang)
+    calls = []
+    done = asyncio.Event()
+
+    async def handler(payload):
+        calls.append(payload)
+        done.set()
+
+    ctx = {
+        "services": {
+            "agent_registry": registry,
+            "agent_engine": engine,
+            "agent_completion": handler,
+        },
+        "origin_context": dict(_ORIGIN),
+    }
+    started = await agent_tools.agent_delegate(
+        {"objective": "Long real job", "agent_id": "general",
+         "verify": False},
+        ctx,
+    )
+    delegation_id = started["delegation_id"]
+    await asyncio.wait_for(handler_started.wait(), timeout=10)
+    cancelled = await agent_tools.agent_cancel(
+        {"delegation_id": delegation_id}, ctx)
+    assert cancelled["cancelled"] is True
+    await asyncio.wait_for(done.wait(), timeout=10)
+    await asyncio.sleep(0.1)
+
+    assert len(calls) == 1
+    assert calls[0]["status"] == "cancelled"
+    task_id = calls[0]["task_id"]
+    assert task_id, "cancelled payload must carry the real task id"
+
+    rows = await db.fetchall(
+        "SELECT id, status, owner_agent, completed_at FROM tasks WHERE "
+        "json_extract(metadata, '$.correlation_id')=?",
+        (delegation_id,),
+    )
+    assert rows, "durable task rows for the delegation"
+    for row in rows:
+        assert row["status"] == "cancelled", dict(row)
+        assert row["completed_at"], dict(row)
+    runs = await db.fetchall(
+        "SELECT status, finished_at FROM agent_runs WHERE task_id=?",
+        (task_id,),
+    )
+    assert runs and all(
+        r["status"] == "cancelled" and r["finished_at"] for r in runs)
+    status = await agent_tools.agent_status({"task_id": task_id}, ctx)
+    assert status["status"] == "cancelled"
+
+
+async def test_failed_agent_wake_sends_plain_summary_to_origin():
+    app = _app_stub(live=False)
+
+    async def failing_ask(prompt, **kwargs):
+        raise RuntimeError("model unavailable")
+
+    app.ask = failing_ask
+    payload = dict(_PAYLOAD, output="x" * 7000,
+                   evidence=[{"claim": "checked the file"}])
+    await app._agent_completed(payload)
+    assert len(app.sent) == 1
+    channel, target, content, send_kwargs = app.sent[0]
+    assert (channel, target) == ("telegram", "12345")
+    assert "Subagent delegation deleg_abc completed" in content
+    assert "Result truncated: 7000 chars total" in content
+    assert "checked the file" in content
+    assert send_kwargs["idempotency_key"] == (
+        "agent-completion:deleg_abc:fallback")
