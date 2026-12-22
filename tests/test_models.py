@@ -912,8 +912,9 @@ def test_usage_and_tool_normalization_tolerate_compatible_shapes() -> None:
 
 
 @pytest.mark.asyncio
-async def test_tool_only_stream_is_not_replayed_after_partial_output(monkeypatch) -> None:
-    """A tool fragment counts as emitted output, so a mid-stream error is not retried."""
+async def test_tool_only_stream_partial_is_discarded_and_retried(monkeypatch) -> None:
+    """Tool fragments only: no tool executed, so the partial is discarded and
+    the model call retries (#408). Final-answer text is never replayed."""
     monkeypatch.setenv("LEO_TEST_ANTHROPIC_KEY", ANTHROPIC_TOKEN)
 
     class FailingStream(httpx.AsyncByteStream):
@@ -939,7 +940,7 @@ async def test_tool_only_stream_is_not_replayed_after_partial_output(monkeypatch
         with pytest.raises(ModelTimeoutError):
             _ = [c async for c in provider.stream(_request())]
 
-    assert calls["n"] == 1
+    assert calls["n"] == 2, "one discard-and-retry, then the error surfaces"
     assert provider.last_tool_calls == [
         {"id": "c1", "name": "lookup", "arguments": {}, "actor": "assistant"}
     ]
@@ -1260,8 +1261,8 @@ async def test_no_reasoning_never_produces_reasoning_chunks_or_text(monkeypatch)
 
 
 @pytest.mark.asyncio
-async def test_reasoning_only_partial_stream_is_not_replayed(monkeypatch) -> None:
-    """A visible reasoning summary counts as output: no retry after a failure."""
+async def test_reasoning_only_partial_stream_is_discarded_and_retried(monkeypatch) -> None:
+    """Reasoning only: partial discarded with a reset chunk, call retries (#408)."""
     monkeypatch.setenv("LEO_TEST_OPENAI_KEY", OPENAI_TOKEN)
 
     class ThinkingStream(httpx.AsyncByteStream):
@@ -1281,12 +1282,15 @@ async def test_reasoning_only_partial_stream_is_not_replayed(monkeypatch) -> Non
         provider = OpenAIProvider(
             _openai_config(max_retries=1), name="openai", client=client, backoff_base=0
         )
+        chunks = []
         with pytest.raises(ModelTimeoutError):
-            _ = [chunk async for chunk in provider.stream_events(
+            async for chunk in provider.stream_events(
                 _request(reasoning_show=True, reasoning_effort="medium")
-            )]
+            ):
+                chunks.append(chunk)
 
-    assert calls["n"] == 1
+    assert calls["n"] == 2, "one discard-and-retry, then the error surfaces"
+    assert [c.kind for c in chunks] == ["reasoning", "reset", "reasoning"]
     assert provider.last_reasoning == "partial summary"
     assert provider.last_content == ""
 

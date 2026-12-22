@@ -65,9 +65,12 @@ async def test_backoff_honours_retry_after_and_jitter() -> None:
         sleep=sleep, rand=lambda: 0.5, backoff_base=1.0, backoff_cap=10.0,
     )
     await provider._backoff(1)
+    await provider._backoff(2)
     await provider._backoff(0, 3.0)
 
-    assert sleeps == [1.0, 3.0], "jittered exponential, then the provider's own wait"
+    # 1s, 2s exponential with uniform 0.5-1.0x jitter (rand=0.5 -> 0.75x),
+    # then the provider's own Retry-After wait verbatim.
+    assert sleeps == [0.75, 1.5, 3.0]
     await provider.aclose()
 
 
