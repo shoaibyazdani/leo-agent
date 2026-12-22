@@ -344,27 +344,122 @@ def _child_env(extra: Mapping[str, Any] | None) -> tuple[dict[str, str], list[st
 
 # Detached supervisor: owns the child, appends output to the durable log
 # file and records the real returncode, so both survive LEO itself dying.
-# SIGTERM/SIGINT are forwarded by waiting (the child shares the process
-# group and receives the signal directly); the exit file is still written.
-_WRAPPER = """
-import signal, subprocess, sys
-log_path, exit_path = sys.argv[1], sys.argv[2]
-argv = sys.argv[4:]
-log = open(log_path, "ab", buffering=0)
-child = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=log,
-                         stderr=subprocess.STDOUT)
+# SIGTERM/SIGINT are ignored by the wrapper (the child shares the process
+# group and receives the signal directly); the exit file is still
+# written. A spawn failure inside the wrapper (bad interpreter, lost
+# executable race) is written to the log with SPAWN_ERROR_MARKER and a
+# 126/127 exit code, and no started file appears, so process_start can
+# surface it to the caller instead of announcing a fake completion.
+# Output is copied through a pipe with a bounded log file: a chatty
+# process cannot fill the disk the way an unbounded append would.
+SPAWN_ERROR_MARKER = "LEO_SPAWN_ERROR:"
+_WRAPPER = r"""
+import os, signal, subprocess, sys, threading
+log_path, exit_path, started_path = sys.argv[1], sys.argv[2], sys.argv[3]
+argv = sys.argv[5:]
+log = open(log_path, "ab+", buffering=0)
+def _write_exit(code):
+    tmp = exit_path + ".tmp"
+    with open(tmp, "w") as fh:
+        fh.write(str(code))
+    os.replace(tmp, exit_path)
+try:
+    child = subprocess.Popen(argv, stdin=subprocess.DEVNULL,
+                             stdout=subprocess.PIPE,
+                             stderr=subprocess.STDOUT)
+except OSError as exc:
+    code = 127 if isinstance(exc, FileNotFoundError) else 126
+    try:
+        log.write(("LEO_SPAWN_ERROR: %s: %s\n"
+                   % (type(exc).__name__, exc)).encode())
+        log.close()
+    except OSError:
+        pass
+    _write_exit(code)
+    sys.exit(0)
+with open(started_path, "w") as fh:
+    fh.write("%d %d" % (os.getpid(), child.pid))
 def _term(signum, frame):
     pass
 signal.signal(signal.SIGTERM, _term)
 signal.signal(signal.SIGINT, _term)
+CAP = 1000000
+KEEP = 262144
+def _copy():
+    size = 0
+    try:
+        while True:
+            chunk = os.read(child.stdout.fileno(), 65536)
+            if not chunk:
+                break
+            log.write(chunk)
+            size += len(chunk)
+            if size > CAP:
+                log.seek(-KEEP, os.SEEK_END)
+                tail = log.read()
+                log.seek(0)
+                log.truncate()
+                log.write(tail)
+                size = len(tail)
+    except (OSError, ValueError):
+        pass
+reader = threading.Thread(target=_copy, daemon=True)
+reader.start()
 code = child.wait()
-log.close()
-tmp = exit_path + ".tmp"
-with open(tmp, "w") as fh:
-    fh.write(str(code))
-import os
-os.replace(tmp, exit_path)
+reader.join(timeout=2)
+try:
+    log.close()
+except OSError:
+    pass
+_write_exit(code)
 """
+
+
+def _validate_executable(argv0: str, cwd: Path, env: Mapping[str, str]) -> None:
+    """Resolve argv[0] the way the child will, against cwd + child env.
+
+    The wrapper's Popen inherits the requested cwd, so a relative path
+    (``./script``) and relative PATH entries resolve there, not against
+    LEO's own cwd; and a non-executable file must be refused here, not
+    discovered as a silent wrapper death. The wrapper handshake is the
+    second line of defence for races (bad interpreter, deleted file).
+    """
+    if "/" in argv0 or os.sep in argv0 or (os.altsep and os.altsep in argv0):
+        candidate = Path(argv0)
+        if not candidate.is_absolute():
+            candidate = cwd / candidate
+        if not candidate.exists():
+            raise FileNotFoundError(
+                f"command not found: {argv0!r} "
+                "(check the executable name or use its full path)"
+            )
+        if candidate.is_dir():
+            raise PermissionError(f"not permitted to execute {argv0!r}: is a directory")
+        if sys.platform == "win32":
+            pathext = {
+                ext.lower()
+                for ext in env.get("PATHEXT", ".COM;.EXE;.BAT;.CMD").split(";")
+            }
+            if candidate.suffix.lower() not in pathext:
+                raise PermissionError(
+                    f"not permitted to execute {argv0!r}: not an executable file"
+                )
+        elif not os.access(candidate, os.X_OK):
+            raise PermissionError(
+                f"not permitted to execute {argv0!r}: file is not executable"
+            )
+        return
+    search_entries = []
+    for entry in env.get("PATH", "").split(os.pathsep):
+        if entry and not Path(entry).is_absolute():
+            search_entries.append(str(cwd / entry))
+        else:
+            search_entries.append(entry)
+    if shutil.which(argv0, path=os.pathsep.join(search_entries)) is None:
+        raise FileNotFoundError(
+            f"command not found: {argv0!r} "
+            "(check the executable name or use its full path)"
+        )
 
 
 def _record_exit(handle: ProcessHandle) -> None:
@@ -439,6 +534,7 @@ async def _drain(handle: ProcessHandle) -> None:
         raise
     except Exception:  # noqa: BLE001 - reader must never crash the loop
         _record_exit(handle)
+
 
 def _view(handle: ProcessHandle) -> dict[str, Any]:
     """Status projection; environment values are always redacted."""
@@ -547,6 +643,7 @@ async def _watch_completion(handle: ProcessHandle) -> None:
     else:
         handle.completion_delivered = True
 
+
 async def process_start(args: dict[str, Any], ctx: dict[str, Any]) -> Any:
     """Start one policy-checked background process and return its id."""
     command = args.get("command")
@@ -579,10 +676,7 @@ async def process_start(args: dict[str, Any], ctx: dict[str, Any]) -> Any:
     refusal = table.claim_slot()
     if refusal:
         raise RuntimeError(refusal)
-    if shutil.which(argv[0], path=env.get("PATH")) is None and not Path(argv[0]).exists():
-        raise FileNotFoundError(
-            f"command not found: {argv[0]!r} (check the executable name or use its full path)"
-        )
+    _validate_executable(argv[0], cwd, env)
 
     process_id = new_id("proc")
     state_dir = Path(settings.db_path).parent / "background-processes"
@@ -592,10 +686,28 @@ async def process_start(args: dict[str, Any], ctx: dict[str, Any]) -> Any:
         state_dir = Path(cwd)
     log_path = str(state_dir / f"{process_id}.log")
     exit_path = str(state_dir / f"{process_id}.exit")
+    started_path = f"{exit_path}.started"
     Path(log_path).touch(exist_ok=True)
+    origin = _origin_from_ctx(ctx)
+    on_complete = _completion_handler(ctx)
+    # Persist the durable row BEFORE spawning: a LEO death after spawn
+    # must never leave a detached wrapper nobody tracks. If tracking
+    # cannot be persisted and a completion was promised to an origin
+    # chat, fail closed instead of starting untracked work.
+    durable = await background_work.record_start(
+        work_id=process_id, kind="process", origin=origin,
+        summary=command, payload={"command": command, "cwd": str(cwd)},
+        pid=None, pgid=None, log_path=log_path, exit_path=exit_path,
+    )
+    if origin and not durable:
+        raise RuntimeError(
+            "could not persist background process tracking; "
+            "not starting an untracked process"
+        )
     try:
         proc = await asyncio.create_subprocess_exec(
-            sys.executable, "-c", _WRAPPER, log_path, exit_path, "--", *argv,
+            sys.executable, "-c", _WRAPPER, log_path, exit_path,
+            started_path, "--", *argv,
             cwd=str(cwd),
             env=env,
             stdin=asyncio.subprocess.DEVNULL,
@@ -606,9 +718,66 @@ async def process_start(args: dict[str, Any], ctx: dict[str, Any]) -> Any:
             start_new_session=True,
         )
     except OSError as exc:
+        await background_work.record_terminal(
+            process_id, "failed",
+            {"process_id": process_id, "command": command,
+             "error": f"wrapper spawn failed: {exc}", "origin": origin})
+        await background_work.finish_delivery(process_id, True)
         raise OSError(
             f"could not start {argv[0]!r}: {exc.strerror or exc}"
         ) from exc
+    try:
+        pgid = os.getpgid(proc.pid)
+    except (OSError, AttributeError):
+        pgid = proc.pid
+    if durable:
+        await background_work.update_spawn(
+            process_id, pid=proc.pid, pgid=pgid)
+    # Handshake: the wrapper writes the started file once the real child
+    # exists, or the exit file with a spawn-error marker if Popen failed
+    # inside it. Surface that failure to the caller (as a direct spawn
+    # would) instead of delivering a fake completion later.
+    handshake_deadline = time.monotonic() + 5.0
+    while not Path(started_path).exists():
+        exit_code = background_work.read_exit_code(exit_path)
+        if exit_code is not None:
+            log_tail = background_work.read_log_tail(log_path)
+            await background_work.record_terminal(
+                process_id, "failed",
+                {"process_id": process_id, "command": command,
+                 "exit_code": exit_code, "log_tail": log_tail,
+                 "origin": origin},
+                exit_code=exit_code)
+            await background_work.finish_delivery(process_id, True)
+            marker = next(
+                (line for line in log_tail.splitlines()
+                 if line.startswith(SPAWN_ERROR_MARKER)), "")
+            detail = marker[len(SPAWN_ERROR_MARKER):].strip()
+            if detail.startswith("FileNotFoundError"):
+                raise FileNotFoundError(
+                    f"command not found: {argv[0]!r} ({detail})")
+            if detail.startswith("PermissionError"):
+                raise PermissionError(
+                    f"not permitted to execute {argv[0]!r} ({detail})")
+            raise OSError(f"could not start {argv[0]!r}: {detail or exit_code}")
+        if proc.returncode is not None:
+            await background_work.record_terminal(
+                process_id, "failed",
+                {"process_id": process_id, "command": command,
+                 "error": "wrapper exited before confirming spawn",
+                 "origin": origin})
+            await background_work.finish_delivery(process_id, True)
+            raise OSError(
+                f"could not start {argv[0]!r}: wrapper exited early")
+        if time.monotonic() >= handshake_deadline:
+            _signal_group(proc.pid, signal.SIGKILL, pgid=pgid)
+            await background_work.record_terminal(
+                process_id, "failed",
+                {"process_id": process_id, "command": command,
+                 "error": "wrapper did not confirm spawn", "origin": origin})
+            await background_work.finish_delivery(process_id, True)
+            raise OSError(f"could not start {argv[0]!r}: wrapper timed out")
+        await asyncio.sleep(0.01)
     handle = ProcessHandle(
         id=process_id,
         command=command,
@@ -621,17 +790,9 @@ async def process_start(args: dict[str, Any], ctx: dict[str, Any]) -> Any:
         log_path=log_path,
         exit_path=exit_path,
     )
-    handle.origin = _origin_from_ctx(ctx)
-    handle.on_complete = _completion_handler(ctx)
-    try:
-        pgid = os.getpgid(proc.pid)
-    except OSError:
-        pgid = proc.pid
-    handle.durable = await background_work.record_start(
-        work_id=handle.id, kind="process", origin=handle.origin,
-        summary=command, payload={"command": command, "cwd": str(cwd)},
-        pid=proc.pid, pgid=pgid, log_path=log_path, exit_path=exit_path,
-    )
+    handle.origin = origin
+    handle.on_complete = on_complete
+    handle.durable = durable
     table.add(handle)
     handle.reader = asyncio.create_task(_drain(handle))
     # Watcher always runs: it persists terminal state even poll-only.
@@ -655,10 +816,16 @@ async def process_status(args: dict[str, Any], ctx: dict[str, Any]) -> Any:
             row = await background_work.get(str(process_id))
             if row is None or row["kind"] != "process":
                 raise LookupError(f"unknown process: {process_id}")
+            exit_code = background_work.read_exit_code(row["exit_path"])
+            if exit_code is None:
+                exit_code = row["exit_code"]
+            state = row["status"]
+            if state == "running" and exit_code is not None:
+                state = "exited"
             return {
                 "process_id": row["id"], "command": row["summary"],
-                "pid": row["pid"], "state": row["status"],
-                "exit_code": row["exit_code"], "durable": True,
+                "pid": row["pid"], "state": state,
+                "exit_code": exit_code, "durable": True,
                 "delivery_state": row["delivery_state"],
             }
         table.refresh()
@@ -688,9 +855,14 @@ async def process_log(args: dict[str, Any], ctx: dict[str, Any]) -> Any:
         lines = max(1, min(lines, MAX_LOG_LINES))
         tail = background_work.read_log_tail(
             row["log_path"], MAX_LOG_CHARS).splitlines()[-lines:]
-        return {"process_id": row["id"], "state": row["status"],
-                "exit_code": row["exit_code"], "lines": tail,
-                "returned": len(tail), "durable": True}
+        exit_code = background_work.read_exit_code(row["exit_path"])
+        state = row["status"]
+        if state == "running" and exit_code is not None:
+            state = "exited"
+        return {"process_id": row["id"], "state": state,
+                "exit_code": exit_code if exit_code is not None
+                else row["exit_code"],
+                "lines": tail, "returned": len(tail), "durable": True}
     table.refresh()
     try:
         lines = int(args.get("lines", DEFAULT_LOG_LINES))
@@ -716,26 +888,139 @@ async def process_log(args: dict[str, Any], ctx: dict[str, Any]) -> Any:
     }
 
 
-def _signal_group(pid: int, sig: int) -> str:
+def _signal_group(pid: int, sig: int, pgid: int | None = None) -> str:
     """Signal the process group led by ``pid``; fall back to the process alone.
 
-    process_start spawns each child with ``start_new_session=True``, so the
-    child's pid is also its process-group id and signalling the group reaches
-    every descendant the command spawned (a shell pipeline, a server's
-    workers), which signalling the direct child alone would leave running.
-    Returns which target was signalled, for the tool result.
+    process_start spawns each wrapper with ``start_new_session=True``, so
+    the wrapper's pid is also its process-group id and signalling the
+    group reaches every descendant the command spawned, which signalling
+    the wrapper alone would leave running. Returns which target was
+    signalled, for the tool result.
     """
+    if sys.platform == "win32":
+        try:
+            # CTRL_BREAK goes to the new process group; SIGTERM maps to
+            # TerminateProcess for the escalation path.
+            os.kill(pid, signal.CTRL_BREAK_EVENT if sig == signal.SIGTERM else sig)
+            return "process group"
+        except (ProcessLookupError, PermissionError, OSError):
+            return "none"
     try:
-        os.killpg(os.getpgid(pid), sig)
+        os.killpg(pgid or os.getpgid(pid), sig)
         return "process group"
     except (ProcessLookupError, PermissionError):
-        # The group (or leader) is already gone; fall back to the direct child,
-        # which may still exist if the leader changed groups.
+        # The group (or leader) is already gone; fall back to the direct
+        # process, which may still exist if the leader changed groups.
         try:
             os.kill(pid, sig)
             return "process"
         except ProcessLookupError:
             return "none"
+
+
+async def _stop_durable(row: Any, ctx: dict[str, Any]) -> dict[str, Any]:
+    """Stop a process known only from its durable row (after a restart).
+
+    Identity is verified before signalling, so a reused pid is never
+    killed. On a verified stop the terminal state is persisted and the
+    completion is delivered once through the claim, racing safely with
+    the recovery reattach poller if one is running.
+    """
+    process_id = row["id"]
+    exit_code = background_work.read_exit_code(row["exit_path"])
+    if exit_code is not None or row["status"] != "running":
+        return {
+            "process_id": process_id,
+            "state": "exited" if exit_code is not None else row["status"],
+            "exit_code": exit_code if exit_code is not None else row["exit_code"],
+            "stopped": False, "reason": "process already exited",
+            "durable": True,
+        }
+    identity = background_work.identity_state(row)
+    pid = row["pid"]
+    if identity in ("dead", "mismatch"):
+        return {
+            "process_id": process_id, "state": row["status"],
+            "exit_code": None, "stopped": False,
+            "reason": (
+                "process is no longer running"
+                if identity == "dead"
+                else "recorded pid now belongs to a different process; "
+                     "refusing to signal it"
+            ),
+            "durable": True,
+        }
+    if identity != "match" or not pid:
+        return {
+            "process_id": process_id, "state": row["status"],
+            "exit_code": None, "stopped": False,
+            "reason": "cannot verify the recorded process identity on "
+                      "this platform; refusing to signal an unverified pid",
+            "durable": True,
+        }
+    pgid = row["pgid"] or pid
+    signalled = _signal_group(int(pid), signal.SIGTERM, pgid=int(pgid))
+    signal_sent = "SIGTERM"
+    for escalation in (None, signal.SIGKILL):
+        deadline = time.monotonic() + STOP_GRACE_SECONDS
+        while time.monotonic() < deadline:
+            exit_code = background_work.read_exit_code(row["exit_path"])
+            if exit_code is not None:
+                break
+            if background_work.pid_alive(int(pid)) is False:
+                break
+            await asyncio.sleep(0.05)
+        exit_code = background_work.read_exit_code(row["exit_path"])
+        if exit_code is not None or escalation is not None:
+            break
+        _signal_group(int(pid), signal.SIGKILL, pgid=int(pgid))
+        signal_sent = "SIGKILL"
+    exit_code = background_work.read_exit_code(row["exit_path"])
+    if exit_code is None:
+        # Wrapper may be dead without an exit file (SIGKILL): one last
+        # check after a short settle, then report honestly.
+        await asyncio.sleep(0.1)
+        exit_code = background_work.read_exit_code(row["exit_path"])
+    if exit_code is None and background_work.pid_alive(int(pid)):
+        return {
+            "process_id": process_id, "state": "running",
+            "exit_code": None, "stopped": False,
+            "reason": "process did not exit after SIGKILL",
+            "signal": signal_sent, "signalled": signalled,
+            "durable": True,
+        }
+    origin = background_work.row_origin(row)
+    payload = {
+        "process_id": process_id, "command": row["summary"],
+        "cwd": background_work.row_payload(row).get("cwd", ""),
+        "exit_code": exit_code,
+        "uptime_seconds": "unknown (stopped after restart)",
+        "log_tail": background_work.read_log_tail(
+            row["log_path"], COMPLETION_LOG_CHARS),
+        "origin": origin,
+    }
+    await background_work.record_terminal(
+        process_id, "exited", payload, exit_code=exit_code)
+    handler = _completion_handler(ctx)
+    if handler is not None and origin:
+        try:
+            await background_work.deliver_once(process_id, handler, payload)
+        except Exception as exc:  # noqa: BLE001 - recovery redelivers
+            _LOG.warning(
+                "durable process stop completion delivery failed",
+                extra={"process_id": process_id,
+                       "error": f"{type(exc).__name__}: {exc}"[:200]},
+            )
+    elif not origin:
+        await background_work.finish_delivery(process_id, True)
+    return {
+        "process_id": process_id, "state": "exited",
+        "exit_code": exit_code, "stopped": True,
+        "signal": signal_sent, "signalled": signalled,
+        "durable": True,
+        "lines": background_work.read_log_tail(
+            row["log_path"], MAX_LOG_CHARS).splitlines()[-DEFAULT_LOG_LINES:],
+    }
 
 
 async def process_stop(args: dict[str, Any], ctx: dict[str, Any]) -> Any:
@@ -746,16 +1031,7 @@ async def process_stop(args: dict[str, Any], ctx: dict[str, Any]) -> Any:
         row = await background_work.get(str(args.get("process_id") or ""))
         if row is None or row["kind"] != "process":
             raise LookupError(f"unknown process: {args.get('process_id')}")
-        try:
-            lines = int(args.get("lines", DEFAULT_LOG_LINES))
-        except (TypeError, ValueError):
-            lines = DEFAULT_LOG_LINES
-        lines = max(1, min(lines, MAX_LOG_LINES))
-        tail = background_work.read_log_tail(
-            row["log_path"], MAX_LOG_CHARS).splitlines()[-lines:]
-        return {"process_id": row["id"], "state": row["status"],
-                "exit_code": row["exit_code"], "lines": tail,
-                "returned": len(tail), "durable": True}
+        return await _stop_durable(row, ctx)
     table.refresh()
     if not handle.running:
         return {**_view(handle), "stopped": False, "reason": "process already exited"}
@@ -813,7 +1089,7 @@ _SPECS: tuple[tuple[ToolSpec, Any], ...] = (
                 "the follow-through when that handoff arrives; do not promise to "
                 "check back on the user's next message. Tracking is durable: "
                 "if LEO restarts mid-run, completion or an interrupted report "
-                "still arrives in this chat exactly once."
+                "still arrives in this chat (exactly once in normal operation)."
             ),
             category="process",
             risk=RiskLevel.MEDIUM,

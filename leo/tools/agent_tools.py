@@ -319,11 +319,19 @@ async def agent_delegate(args: dict[str, Any], ctx: dict[str, Any], fallback: An
     }
     _DELEGATIONS[delegation_id] = record
     _prune_delegations()
-    await background_work.record_start(
+    durable = await background_work.record_start(
         work_id=delegation_id, kind="agent", origin=origin,
         summary=str(args["objective"]),
         payload={"objective": record["objective"], "agent_id": agent_id},
     )
+    if not durable:
+        # A completion was promised to the origin chat; do not spawn
+        # work a restart would silently lose.
+        _DELEGATIONS.pop(delegation_id, None)
+        raise RuntimeError(
+            "could not persist delegation tracking; not spawning "
+            "untracked work"
+        )
 
     async def _runner() -> None:
         try:

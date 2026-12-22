@@ -257,3 +257,196 @@ async def test_terminal_delegation_undelivered_recovers_result(env):
     listing = await process_tools.process_status({}, _ctx(env))
     ids = {row["id"] for row in listing["background_work"]}
     assert "deleg_done" in ids
+
+
+async def test_process_stop_after_restart_actually_stops_and_delivers_once(env):
+    calls = []
+    done = asyncio.Event()
+
+    async def handler(payload):
+        calls.append(payload)
+        done.set()
+
+    started = await process_tools.process_start(
+        {"command": f"{sys.executable} -c \"import time; time.sleep(60)\"",
+         "cwd": str(env.tmp_path)},
+        _ctx(env, handler=None),
+    )
+    row = await background_work.get(started["process_id"])
+    pid = row["pid"]
+    assert background_work.pid_alive(pid)
+    process_tools.reset_process_table()  # restart: only the durable row
+
+    stopped = await process_tools.process_stop(
+        {"process_id": started["process_id"]}, _ctx(env, handler))
+    assert stopped["stopped"] is True
+    assert stopped["state"] == "exited"
+    assert stopped["exit_code"] not in (0, None)
+    for _ in range(100):
+        if not background_work.pid_alive(pid):
+            break
+        await asyncio.sleep(0.05)
+    assert not background_work.pid_alive(pid)
+    await asyncio.wait_for(done.wait(), timeout=10)
+    assert len(calls) == 1
+    assert calls[0]["process_id"] == started["process_id"]
+    # Recovery afterwards delivers nothing a second time.
+    app = _app_stub()
+    assert await app._recover_background_work() == 0
+    # Stopping again is an honest no-op.
+    again = await process_tools.process_stop(
+        {"process_id": started["process_id"]}, _ctx(env, handler))
+    assert again["stopped"] is False
+    assert len(calls) == 1
+
+
+async def test_spawn_validation_against_target_cwd_and_env(env):
+    sub = env.tmp_path / "sub"
+    sub.mkdir()
+    script = sub / "hello.sh"
+    script.write_text("#!/bin/sh\necho from-script\n")
+    script.chmod(0o755)
+    calls = []
+    done = asyncio.Event()
+
+    async def handler(payload):
+        calls.append(payload)
+        done.set()
+
+    # ./script resolves against the requested cwd, not LEO's cwd.
+    started = await process_tools.process_start(
+        {"command": "./hello.sh", "cwd": str(sub)}, _ctx(env, handler))
+    await asyncio.wait_for(done.wait(), timeout=10)
+    assert calls[0]["exit_code"] == 0
+    assert "from-script" in calls[0]["log_tail"]
+
+    # Relative PATH entries also resolve against the target cwd.
+    bin_dir = sub / "bin"
+    bin_dir.mkdir()
+    tool = bin_dir / "mytool"
+    tool.write_text("#!/bin/sh\necho from-path\n")
+    tool.chmod(0o755)
+    calls.clear()
+    done.clear()
+    await process_tools.process_start(
+        {"command": "mytool", "cwd": str(sub),
+         "env": {"PATH": "bin:/usr/bin:/bin"}},
+        _ctx(env, handler))
+    await asyncio.wait_for(done.wait(), timeout=10)
+    assert "from-path" in calls[0]["log_tail"]
+
+    # Non-executable file: refused to the caller, no fake completion.
+    plain = sub / "plain.sh"
+    plain.write_text("#!/bin/sh\necho nope\n")
+    plain.chmod(0o644)
+    calls.clear()
+    with pytest.raises(PermissionError, match="not executable"):
+        await process_tools.process_start(
+            {"command": "./plain.sh", "cwd": str(sub)}, _ctx(env, handler))
+    with pytest.raises(FileNotFoundError, match="command not found"):
+        await process_tools.process_start(
+            {"command": "./missing.sh", "cwd": str(sub)}, _ctx(env, handler))
+    await asyncio.sleep(0.2)
+    assert calls == []
+
+
+async def test_wrapper_spawn_failure_surfaces_to_caller(env):
+    # Executable file whose interpreter does not exist: validation
+    # passes, the wrapper's Popen fails, and the caller must hear it.
+    bad = env.tmp_path / "bad.sh"
+    bad.write_text("#!/nonexistent/interpreter-xyz\necho nope\n")
+    bad.chmod(0o755)
+    calls = []
+
+    async def handler(payload):
+        calls.append(payload)
+
+    with pytest.raises((FileNotFoundError, PermissionError, OSError)):
+        await process_tools.process_start(
+            {"command": "./bad.sh", "cwd": str(env.tmp_path)},
+            _ctx(env, handler))
+    await asyncio.sleep(0.2)
+    assert calls == []
+    # The row is closed out, so recovery does not announce it later.
+    app = _app_stub()
+    assert await app._recover_background_work() == 0
+    assert app.asked == []
+
+
+async def test_identity_unavailable_live_wrapper_not_consumed(env, monkeypatch):
+    started = await process_tools.process_start(
+        {"command": f"{sys.executable} -c \"import time; time.sleep(1); "
+                    f"print('still-alive')\"",
+         "cwd": str(env.tmp_path)},
+        _ctx(env, handler=None),
+    )
+    process_tools.reset_process_table()
+    # Simulate a platform where identity cannot be verified.
+    monkeypatch.setattr(background_work, "proc_identity", lambda pid: None)
+    app = _app_stub()
+    assert await app._recover_background_work() == 0
+    assert app.asked == []  # not consumed as interrupted
+    for _ in range(200):
+        if app.asked:
+            break
+        await asyncio.sleep(0.05)
+    assert len(app.asked) == 1
+    assert "finished successfully" in app.asked[0][0]
+    assert "still-alive" in app.asked[0][0]
+    assert await app._recover_background_work() == 0
+
+
+async def test_claim_heartbeat_prevents_reclaim_during_long_handler(
+        env, monkeypatch):
+    monkeypatch.setattr(background_work, "CLAIM_STALE_SECONDS", 0.3)
+    await background_work.record_start(
+        work_id="proc_slow_wake", kind="process", origin=dict(ORIGIN),
+        summary="slow")
+    second_claims = []
+
+    async def slow_handler(payload):
+        await asyncio.sleep(0.8)
+        second_claims.append(
+            await background_work.claim_delivery("proc_slow_wake"))
+
+    assert await background_work.deliver_once(
+        "proc_slow_wake", slow_handler, {"process_id": "proc_slow_wake"})
+    assert second_claims == [False]
+
+
+async def test_prune_delivered_removes_old_rows_and_files(env):
+    log_path = env.tmp_path / "old.log"
+    exit_path = env.tmp_path / "old.exit"
+    log_path.write_text("old output")
+    exit_path.write_text("0")
+    await background_work.record_start(
+        work_id="proc_old", kind="process", origin=dict(ORIGIN),
+        summary="old", log_path=str(log_path), exit_path=str(exit_path))
+    await background_work.finish_delivery("proc_old", True)
+    await db.execute(
+        "UPDATE background_work SET updated_at='2020-01-01T00:00:00+00:00'"
+        " WHERE id='proc_old'")
+    assert await background_work.prune_delivered() == 1
+    assert await background_work.get("proc_old") is None
+    assert not log_path.exists() and not exit_path.exists()
+
+
+async def test_chatty_process_log_file_is_bounded(env):
+    calls = []
+    done = asyncio.Event()
+
+    async def handler(payload):
+        calls.append(payload)
+        done.set()
+
+    started = await process_tools.process_start(
+        {"command": f"{sys.executable} -c \"print('x' * 1200000); "
+                    f"print('TAIL-MARKER')\"",
+         "cwd": str(env.tmp_path)},
+        _ctx(env, handler),
+    )
+    await asyncio.wait_for(done.wait(), timeout=20)
+    row = await background_work.get(started["process_id"])
+    size = os.path.getsize(row["log_path"])
+    assert size <= 1_100_000, size
+    assert "TAIL-MARKER" in calls[0]["log_tail"]

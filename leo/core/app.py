@@ -2304,6 +2304,7 @@ class LeoApp:
         are never resurrected. Returns rows delivered this pass.
         """
         delivered = 0
+        await background_work.prune_delivered()
         try:
             rows = await background_work.undelivered()
         except Exception as exc:  # noqa: BLE001 - never block startup
@@ -2342,9 +2343,24 @@ class LeoApp:
         if kind == "process":
             exit_code = background_work.read_exit_code(row["exit_path"])
             if status == "running" and exit_code is None:
-                if background_work.identity_matches(row):
-                    # Still alive: reattach and deliver at real exit.
-                    asyncio.create_task(self._reattach_process(work_id))
+                snapshot = dict(row)
+                if not snapshot.get("pid") and row["exit_path"]:
+                    # Row persisted before spawn and LEO died before the
+                    # pid update: the wrapper's started file names it.
+                    try:
+                        with open(f"{row['exit_path']}.started",
+                                  encoding="utf-8") as fh:
+                            snapshot["pid"] = int(fh.read().split()[0])
+                    except (OSError, ValueError, IndexError):
+                        pass
+                if background_work.identity_state(snapshot) in (
+                        "match", "unknown"):
+                    # Still alive (verified, or identity unverifiable on
+                    # this platform): reattach and deliver at real exit.
+                    # Unknown must not consume the delivery as a false
+                    # interrupted report for a live wrapper.
+                    asyncio.create_task(
+                        self._reattach_process(work_id, snapshot))
                     return False
                 payload = {
                     "process_id": work_id, "command": row["summary"],
@@ -2443,19 +2459,30 @@ class LeoApp:
             "origin": origin,
         }
 
-    async def _reattach_process(self, work_id: str) -> None:
-        """Watch a wrapper that survived restart until it really exits."""
-        while True:
+    async def _reattach_process(
+        self, work_id: str, snapshot: dict[str, Any] | None = None,
+    ) -> None:
+        """Watch a wrapper that survived restart until it really exits.
+
+        Polls the exit file and identity from the snapshot (no database
+        polling); the durable row is re-read once at the end, and the
+        delivery claim makes racing a durable process_stop safe.
+        """
+        if snapshot is None:
             row = await background_work.get(work_id)
-            if row is None or row["delivery_state"] == "delivered":
+            if row is None:
                 return
-            if background_work.read_exit_code(row["exit_path"]) is not None:
+            snapshot = dict(row)
+        while True:
+            if background_work.read_exit_code(
+                    snapshot.get("exit_path")) is not None:
                 break
-            if not background_work.identity_matches(row):
+            if background_work.identity_state(snapshot) in (
+                    "dead", "mismatch"):
                 break
-            await asyncio.sleep(0.25)
+            await asyncio.sleep(1.0)
         row = await background_work.get(work_id)
-        if row is not None:
+        if row is not None and row["delivery_state"] != "delivered":
             await self._recover_background_row(row)
 
     async def _background_completed(
