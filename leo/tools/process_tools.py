@@ -13,6 +13,15 @@ A background process is a real local subprocess launched with
 * the working directory is confined to the configured allowed roots with the
   same resolver the filesystem tools use.
 
+Completion is delivered, not polled: when the starting turn has an origin
+chat and the host injected a ``process_completion`` service, exit (success,
+failure, killed or stopped) invokes that handler exactly once with the exit
+code and a bounded log tail. The host wakes the agent in the originating
+conversation (or folds the result into a live turn there), so a promised
+"next message" follow-through happens without the user writing again.
+Processes are in-process: they do not survive a LEO restart, and no
+completion is promised across one.
+
 State is deliberately small and bounded:
 
 * at most :data:`MAX_TRACKED_PROCESSES` handles are kept, so a model that
@@ -54,6 +63,9 @@ MAX_ENV_VARS = 32
 MAX_ENV_VALUE_CHARS = 4096
 MAX_COMMAND_CHARS = 8192
 STOP_GRACE_SECONDS = 3.0
+# Log tail handed to the completion handler; the full bounded tail stays
+# available through process_log.
+COMPLETION_LOG_CHARS = 4000
 # After the direct child exits, a grandchild that inherited the output pipe can
 # keep it open forever. The reader gets this long to reach EOF before the pipe
 # is closed underneath it, so the exit is never held hostage by such a holder.
@@ -145,6 +157,17 @@ class ProcessHandle:
     log: str = ""
     log_chars: int = 0  # total characters ever written (tail is kept only)
     reader: asyncio.Task[Any] | None = field(default=None, repr=False)
+    # Origin chat of the starting turn and the host completion handler.
+    # Both are captured at start: the turn that asked is where the result
+    # belongs, even if the user has moved to another chat by exit time.
+    origin: dict[str, str] = field(default_factory=dict)
+    on_complete: Any = field(default=None, repr=False)
+    completion_notified: bool = False
+    # True only once the handler returned successfully. Until then reap()
+    # keeps the exited handle, so a failed wake/delivery stays readable
+    # via process_status/process_log instead of vanishing on the next poll.
+    completion_delivered: bool = False
+    watcher: asyncio.Task[Any] | None = field(default=None, repr=False)
     # The child's stdout transport, kept so the pipe can be closed after the
     # child exits even when a grandchild still holds the write end open.
     transport: Any = field(default=None, repr=False)
@@ -195,11 +218,22 @@ class ProcessTable:
         return list(self._items.values())
 
     def reap(self) -> int:
-        """Drop exited processes whose reader has finished; return the count."""
+        """Drop exited processes whose reader has finished; return the count.
+
+        An exited handle whose completion delivery has not succeeded yet
+        is kept: it is the only readable record of the result when the
+        wake/delivery failed, so a routine status/list poll must not drop
+        it before anyone has seen the completion.
+        """
         self.refresh()
         gone = [
             key for key, handle in self._items.items()
-            if not handle.running and (handle.reader is None or handle.reader.done())
+            if not handle.running
+            and (handle.reader is None or handle.reader.done())
+            and not (
+                handle.origin and handle.on_complete is not None
+                and not handle.completion_delivered
+            )
         ]
         for key in gone:
             self._items.pop(key, None)
@@ -215,6 +249,16 @@ class ProcessTable:
     def claim_slot(self) -> str | None:
         """Make room for one more process; return a refusal reason or None."""
         self.reap()
+        if len(self._items) < self.max_processes:
+            return None
+        # Undelivered exited handles are kept for readability, but they must
+        # not pin the table forever: under slot pressure the oldest such
+        # handle is evicted before a new spawn is refused.
+        for key, handle in list(self._items.items()):
+            if len(self._items) < self.max_processes:
+                break
+            if not handle.running:
+                self._items.pop(key, None)
         if len(self._items) < self.max_processes:
             return None
         # Full of live processes: refuse rather than evict something running.
@@ -371,6 +415,90 @@ def _view(handle: ProcessHandle) -> dict[str, Any]:
     }
 
 
+def _origin_from_ctx(ctx: Mapping[str, Any]) -> dict[str, str]:
+    """Origin chat of the starting turn, from trusted context only.
+
+    The executor stamps ``origin_context`` from the TurnContext; direct
+    callers may pass the same shape. Model arguments never reach here, so a
+    process cannot redirect its completion to a chat it did not start in.
+    """
+    raw = ctx.get("origin_context")
+    if not isinstance(raw, Mapping):
+        turn = ctx.get("turn_context")
+        raw = turn if isinstance(turn, Mapping) else {}
+    origin = {
+        "channel": str(raw.get("channel") or ""),
+        "target": str(raw.get("target") or ""),
+        "conversation_id": str(raw.get("conversation_id") or ""),
+        "thread_id": str(ctx.get("thread_id") or raw.get("thread_id") or ""),
+    }
+    return origin if (origin["conversation_id"] or (origin["channel"] and origin["target"])) else {}
+
+
+def _completion_handler(ctx: Mapping[str, Any]) -> Any:
+    services = ctx.get("services")
+    handler = services.get("process_completion") if isinstance(services, Mapping) else None
+    return handler if callable(handler) else None
+
+
+async def _watch_completion(handle: ProcessHandle) -> None:
+    """Invoke the completion handler exactly once when the process exits.
+
+    Only an observed exit delivers: the reader finishing is not proof
+    (process_stop cancels it after its drain timeout, which is also the
+    path for an unkillable child, and a child can close stdout and keep
+    running), so after the reader ends this waits for the direct child's
+    real returncode. The reader is shielded, so cancelling this watcher
+    does not cancel the reader, and the watcher's own cancellation
+    (``cancelling() > 0``) propagates instead of being mistaken for the
+    reader's. ``completion_notified`` is flipped before the handler runs,
+    so stop/poll/reap racing the exit can never deliver twice; a handler
+    failure is logged, never raised into the loop, and the handle stays
+    tracked (see :meth:`ProcessTable.reap`) so the result remains
+    readable via process_status/log until delivery succeeds.
+    """
+    try:
+        if handle.reader is not None:
+            await asyncio.shield(handle.reader)
+    except asyncio.CancelledError:
+        current = asyncio.current_task()
+        if current is not None and current.cancelling():
+            raise
+        # The reader itself was cancelled (e.g. process_stop's drain
+        # timeout). That is not an exit; fall through to the real wait.
+    except Exception:  # noqa: BLE001 - reader already records the exit
+        pass
+    _record_exit(handle)
+    while handle.proc.returncode is None:
+        # No exit observed yet: never announce "exited with code None"
+        # for a process that is still running.
+        await asyncio.shield(handle.proc.wait())
+        _record_exit(handle)
+    if handle.completion_notified or handle.on_complete is None or not handle.origin:
+        return
+    handle.completion_notified = True
+    payload = {
+        "process_id": handle.id,
+        "command": handle.command,
+        "cwd": handle.cwd,
+        "exit_code": handle.exit_code,
+        "uptime_seconds": round(handle.uptime(), 3),
+        "log_tail": handle.log[-COMPLETION_LOG_CHARS:],
+        "origin": dict(handle.origin),
+    }
+    try:
+        await handle.on_complete(payload)
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:  # noqa: BLE001 - delivery must not crash the host
+        _LOG.warning(
+            "background process completion delivery failed",
+            extra={"process_id": handle.id, "error": f"{type(exc).__name__}: {exc}"[:200]},
+        )
+    else:
+        handle.completion_delivered = True
+
+
 async def process_start(args: dict[str, Any], ctx: dict[str, Any]) -> Any:
     """Start one policy-checked background process and return its id."""
     command = args.get("command")
@@ -438,9 +566,17 @@ async def process_start(args: dict[str, Any], ctx: dict[str, Any]) -> Any:
         started_at=time.monotonic(),
         transport=proc._transport.get_pipe_transport(1),
     )
+    handle.origin = _origin_from_ctx(ctx)
+    handle.on_complete = _completion_handler(ctx)
     table.add(handle)
     handle.reader = asyncio.create_task(_drain(handle))
-    return _view(handle)
+    if handle.origin and handle.on_complete is not None:
+        handle.watcher = asyncio.create_task(_watch_completion(handle))
+    view = _view(handle)
+    view["completion_delivery"] = (
+        "origin_chat" if handle.watcher is not None else "poll_only"
+    )
+    return view
 
 
 async def process_status(args: dict[str, Any], ctx: dict[str, Any]) -> Any:
@@ -576,7 +712,12 @@ _SPECS: tuple[tuple[ToolSpec, Any], ...] = (
                 "dangerous commands need approval. cwd is confined to the workspace. "
                 "env adds at most 32 non-secret variables (values are never echoed). "
                 f"At most {MAX_TRACKED_PROCESSES} processes are tracked; output keeps "
-                f"the last {MAX_LOG_CHARS} characters."
+                f"the last {MAX_LOG_CHARS} characters. When completion_delivery is "
+                "'origin_chat', exit (success, failure or stop) wakes you in this "
+                "chat with the exit code and log tail, so finish the turn and do "
+                "the follow-through when that handoff arrives; do not promise to "
+                "check back on the user's next message. Processes do not survive "
+                "a LEO restart."
             ),
             category="process",
             risk=RiskLevel.MEDIUM,
