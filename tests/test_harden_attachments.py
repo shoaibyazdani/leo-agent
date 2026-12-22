@@ -316,3 +316,49 @@ async def test_content_endpoint_revalidates_file_and_row(tmp_path: Path, monkeyp
     with pytest.raises(HTTPException) as size_error:
         await api.attachment_content(record["id"])
     assert size_error.value.status_code == 404
+
+
+# --------------------------------------------------------------------------- #
+# inbound video (Telegram inline video / WhatsApp video)
+# --------------------------------------------------------------------------- #
+
+MP4 = b"\x00\x00\x00\x18ftypisom" + b"\x00" * 64
+MOV = b"\x00\x00\x00\x14ftypqt  " + b"\x00" * 64
+WEBM = b"\x1a\x45\xdf\xa3" + b"\x00" * 64
+
+
+async def test_video_containers_are_stored_as_video(tmp_path: Path) -> None:
+    store = make_store(tmp_path)
+    for name, mime, raw in (
+        ("video.mp4", "video/mp4", MP4),
+        ("clip.mov", "video/quicktime", MOV),
+        ("clip.webm", "video/webm", WEBM),
+    ):
+        record = await store.save(name, mime, b64(raw))
+        assert record["kind"] == "video"
+        assert Path(record["path"]).is_file()
+        assert store.resolve_content(record) is not None
+
+
+async def test_fake_video_is_rejected(tmp_path: Path) -> None:
+    store = make_store(tmp_path)
+    with pytest.raises(AttachmentError):
+        await store.save("video.mp4", "video/mp4", b64(b"MZ" + b"\x00" * 64))
+    with pytest.raises(AttachmentError):
+        await store.save("video.mp4", "video/mp4", b64(PNG))
+    # QuickTime brand declared as mp4 (and vice versa) is a mismatch.
+    with pytest.raises(AttachmentError):
+        await store.save("video.mp4", "video/mp4", b64(MOV))
+
+
+async def test_video_size_cap_is_20mb_not_10mb(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = make_store(tmp_path)
+    monkeypatch.setattr(att, "MAX_BYTES", 1024)
+    monkeypatch.setattr(att, "MAX_VIDEO_BYTES", 4096)
+    # Over the generic cap, under the video cap: stored.
+    record = await store.save("video.mp4", "video/mp4", b64(MP4 + b"\x00" * 2000))
+    assert record["kind"] == "video"
+    with pytest.raises(AttachmentError, match="too large|exceeds"):
+        await store.save("video.mp4", "video/mp4", b64(MP4 + b"\x00" * 5000))

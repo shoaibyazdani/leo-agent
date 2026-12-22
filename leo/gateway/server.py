@@ -699,26 +699,52 @@ async def store_inbound_attachments(
     descriptors: list[dict[str, Any]] | None,
     sink: Any | None,
 ) -> list[str]:
-    """Turn provider descriptors into store-issued attachment ids.
+    """Turn provider descriptors into store-issued attachment ids."""
+    ids, _notes = await store_inbound_attachments_with_failures(channel, descriptors, sink)
+    return ids
+
+
+async def store_inbound_attachments_with_failures(
+    channel: str,
+    descriptors: list[dict[str, Any]] | None,
+    sink: Any | None,
+) -> tuple[list[str], list[str]]:
+    """Store descriptors, returning (ids, turn-visible failure notes).
 
     In a split deployment the gateway polls the transport but the worker owns
     the attachment store. A descriptor (a bare file_id) cannot cross that gap:
     the worker rejects it as "attachments must reference a stored attachment
     id" and the photo becomes an empty turn. Download + store here, in the
     process that holds the adapters, and admit only store-issued ids. A failed
-    download drops the attachment, never the message.
+    download drops the attachment, never the message — but it is named in the
+    turn, so the model never claims only text was sent.
     """
+    from ..integrations.gateway import attachment_failure_note
+    from ..integrations.messaging import MessagingError
+
     ids: list[str] = []
-    if not descriptors or sink is None:
-        return ids
+    notes: list[str] = []
+    if not descriptors:
+        return ids, notes
     for descriptor in descriptors:
-        try:
-            stored = await sink(channel, descriptor)
-        except Exception:  # one bad attachment must not drop the message
-            stored = None
+        stored = None
+        reason = ""
+        if sink is None:
+            reason = "no attachment store is installed"
+        else:
+            try:
+                stored = await sink(channel, descriptor)
+            except Exception as exc:  # one bad attachment must not drop the message
+                reason = (
+                    str(exc)
+                    if isinstance(exc, (MessagingError, ValueError))
+                    else type(exc).__name__
+                )
         if stored:
             ids.append(str(stored))
-    return ids
+        elif str(descriptor.get("kind")) not in {"voice", "audio"}:
+            notes.append(attachment_failure_note(descriptor, reason or "download failed"))
+    return ids, notes
 
 
 async def transcribe_inbound_voice(
@@ -805,9 +831,14 @@ async def poll_loop(store: GatewayStore, adapters: dict[str, Any],
                 non_voice = [
                     d for d in (message.attachments or []) if d.get("kind") != "voice"
                 ]
-                attachment_ids = await store_inbound_attachments(
-                    message.channel, non_voice, attachment_sink
+                attachment_ids, failure_notes = (
+                    await store_inbound_attachments_with_failures(
+                        message.channel, non_voice, attachment_sink
+                    )
                 )
+                if failure_notes:
+                    joined = "\n".join(failure_notes)
+                    turn_text = f"{turn_text}\n\n{joined}".strip() if turn_text else joined
                 await store.admit(
                     channel=message.channel,
                     subject=message.conversation_ref or message.sender_id,
@@ -903,19 +934,19 @@ def run_gateway(host: str = "127.0.0.1", port: int = 8766) -> None:
             adapter = adapters.get(channel)
             download = getattr(adapter, "download", None)
             if download is None:
-                return None
+                raise ValueError(f"no download path for channel {channel}")
             try:
                 raw, mime, name = await download(descriptor)
             except Exception as exc:
                 _LOG.warning("channel attachment download failed",
                              extra={"channel": channel, "error": str(exc)})
-                return None
+                raise
             try:
                 record = await _attachments.save(name, mime, base64.b64encode(raw).decode("ascii"))
             except Exception as exc:
                 _LOG.warning("channel attachment store failed",
                              extra={"channel": channel, "error": str(exc)})
-                return None
+                raise
             attachment_id = record.get("id") if isinstance(record, dict) else None
             return str(attachment_id) if attachment_id else None
 

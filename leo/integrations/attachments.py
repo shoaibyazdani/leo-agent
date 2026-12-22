@@ -22,14 +22,22 @@ from ..config import Settings
 from ..contracts import new_id, utcnow
 
 MAX_BYTES = 10 * 1024 * 1024
+# Videos get Telegram's Bot API download ceiling: a normal inline video is
+# routinely 10-20 MB, and rejecting it at the store recreated the silent drop
+# one layer down. Other types keep the tighter cap.
+MAX_VIDEO_BYTES = 20 * 1024 * 1024
 TEXT_MIME = {
     "text/plain", "text/markdown", "text/csv", "application/json",
     "application/xml", "text/xml",
 }
+VIDEO_MIME = {
+    "video/mp4", "video/quicktime", "video/webm", "video/x-matroska",
+    "video/3gpp", "video/x-msvideo",
+}
 ALLOWED_MIME = TEXT_MIME | {
     "image/png", "image/jpeg", "image/webp", "image/gif",
     "application/pdf",
-}
+} | VIDEO_MIME
 IMAGE_MIME = {"image/png", "image/jpeg", "image/webp", "image/gif"}
 MAX_IMAGE_PAYLOAD = 5 * 1024 * 1024
 _MAGIC = (
@@ -61,6 +69,33 @@ def _sniff_mime(raw: bytes) -> str | None:
         if signature in raw:
             return mime
     return None
+
+
+def _video_container_ok(raw: bytes, mime: str) -> bool:
+    """Check the container signature matches the declared video type.
+
+    ISO-BMFF (mp4/mov/3gp) carries an ftyp box at offset 4 with a brand;
+    WebM/Matroska share the EBML header; AVI is RIFF. A renamed executable or
+    image must not enter the store as a "video" the model later feeds ffmpeg.
+    """
+    if mime in {"video/mp4", "video/quicktime", "video/3gpp"}:
+        if len(raw) < 12 or raw[4:8] != b"ftyp":
+            return False
+        brand = raw[8:12].decode("ascii", "replace").strip().lower()
+        if mime == "video/quicktime":
+            return brand.startswith("qt")
+        if mime == "video/3gpp":
+            return brand.startswith("3g")
+        return bool(brand) and not brand.startswith(("qt", "3g"))
+    if mime in {"video/webm", "video/x-matroska"}:
+        return raw[:4] == b"\x1a\x45\xdf\xa3"
+    if mime == "video/x-msvideo":
+        return len(raw) >= 12 and raw[:4] == b"RIFF" and raw[8:12] == b"AVI "
+    return False
+
+
+def max_bytes_for(mime: str) -> int:
+    return MAX_VIDEO_BYTES if mime in VIDEO_MIME else MAX_BYTES
 
 
 class AttachmentError(ValueError):
@@ -108,7 +143,8 @@ class AttachmentStore:
             raise AttachmentError(f"unsupported attachment type: {mime_value}")
         if not isinstance(data_base64, str) or not data_base64:
             raise AttachmentError("attachment data must be base64 encoded")
-        if len(data_base64) > int(MAX_BYTES * 4 / 3) + 16:
+        limit = max_bytes_for(mime_value)
+        if len(data_base64) > int(limit * 4 / 3) + 16:
             raise AttachmentError("encoded attachment is too large")
         try:
             raw = base64.b64decode(data_base64, validate=True)
@@ -116,14 +152,18 @@ class AttachmentStore:
             raise AttachmentError("invalid base64 attachment data") from exc
         if not raw:
             raise AttachmentError("attachment is empty")
-        if len(raw) > MAX_BYTES:
-            raise AttachmentError(f"attachment exceeds {MAX_BYTES // (1024 * 1024)} MB limit")
+        if len(raw) > limit:
+            raise AttachmentError(f"attachment exceeds {limit // (1024 * 1024)} MB limit")
 
-        sniffed = _sniff_mime(raw)
-        if sniffed is not None and sniffed != mime_value:
-            raise AttachmentError("file content does not match its declared type")
-        if sniffed is None and mime_value not in TEXT_MIME:
-            raise AttachmentError("unrecognised or unsupported file content")
+        if mime_value in VIDEO_MIME:
+            if not _video_container_ok(raw, mime_value):
+                raise AttachmentError("file content does not match its declared type")
+        else:
+            sniffed = _sniff_mime(raw)
+            if sniffed is not None and sniffed != mime_value:
+                raise AttachmentError("file content does not match its declared type")
+            if sniffed is None and mime_value not in TEXT_MIME:
+                raise AttachmentError("unrecognised or unsupported file content")
         # Scan every byte, not just the first 4 KiB: a NUL later in the file
         # must not smuggle binary data into a "text" preview.
         if mime_value in TEXT_MIME and b"\x00" in raw:
@@ -165,7 +205,11 @@ class AttachmentStore:
             "sha256": digest,
             "path": str(path),
             "text_preview": preview,
-            "kind": "image" if mime_value in IMAGE_MIME else "file",
+            "kind": (
+                "image" if mime_value in IMAGE_MIME
+                else "video" if mime_value in VIDEO_MIME
+                else "file"
+            ),
             "created_at": utcnow(),
         }
         sql = (
@@ -203,7 +247,11 @@ class AttachmentStore:
             return None
         record = dict(row)
         mime = str(record.get("mime", "")).lower()
-        record["kind"] = "image" if mime in IMAGE_MIME else "file"
+        record["kind"] = (
+            "image" if mime in IMAGE_MIME
+            else "video" if mime in VIDEO_MIME
+            else "file"
+        )
         return record
 
     def resolve_content(self, record: dict[str, Any]) -> Path | None:
@@ -241,7 +289,7 @@ class AttachmentStore:
             info = resolved.stat()
         except OSError:
             return None
-        if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_BYTES:
+        if not stat.S_ISREG(info.st_mode) or info.st_size > max_bytes_for(str(record.get("mime"))):
             return None
         expected = record.get("size")
         if (

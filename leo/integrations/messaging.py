@@ -48,6 +48,10 @@ OUTBOUND_MEDIA_DIRNAME = ".leo/media/outbound"
 # Telegram's Bot API caps a bot upload at 50 MB for both sendPhoto and
 # sendDocument. Refuse locally: a 413 from the API wastes the whole upload.
 TELEGRAM_MAX_MEDIA_BYTES = 50 * 1024 * 1024
+# Telegram's Bot API refuses getFile downloads over 20 MB. A video the operator
+# sends inline can be far larger, so the limit is named in the failure the turn
+# sees instead of the file silently never arriving.
+TELEGRAM_MAX_DOWNLOAD_BYTES = 20 * 1024 * 1024
 # Extensions Telegram renders inline; everything else goes as a document so the
 # file arrives intact instead of being re-encoded as an image.
 _MEDIA_PHOTO_SUFFIXES = frozenset({
@@ -391,9 +395,11 @@ def _ref(value: Any) -> str | None:
     return None if value is None else str(value)
 
 
-# Telegram media that carries neither text nor a downloadable descriptor. The
-# operator still sent something, and a turn of "" makes the agent look dead, so
-# each shape is named in plain words the model can answer.
+# Telegram media that carries neither text nor a usable downloadable descriptor
+# (video/video_note/animation normally produce descriptors below; these labels
+# are the fallback when file_id is missing). The operator still sent something,
+# and a turn of "" makes the agent look dead, so each shape is named in plain
+# words the model can answer.
 _UNSUPPORTED_MEDIA_LABELS: tuple[tuple[str, str], ...] = (
     ("sticker", "[sent a sticker]"),
     ("animation", "[sent a GIF]"),
@@ -410,10 +416,11 @@ _UNSUPPORTED_MEDIA_LABELS: tuple[tuple[str, str], ...] = (
 def _unsupported_media_label(message: dict[str, Any]) -> str:
     """Name media this adapter cannot download, so the turn is never empty.
 
-    Stickers, GIFs and videos were dropped as an empty message: the operator saw
-    the agent reply to nothing. Returning a short label keeps the turn real and
-    tells the model what actually arrived. Media that *is* handled elsewhere
-    (photo, document, voice, audio) is never labelled here.
+    Stickers were dropped as an empty message: the operator saw the agent reply
+    to nothing. Returning a short label keeps the turn real and tells the model
+    what actually arrived. Media that produced a descriptor (photo, document,
+    voice, audio, video, video_note, animation) is never labelled here because
+    the label only runs when there are no attachments.
     """
     for key, label in _UNSUPPORTED_MEDIA_LABELS:
         if isinstance(message.get(key), dict):
@@ -1151,8 +1158,9 @@ class TelegramAdapter(MessagingAdapter):
                     # answering an empty message.
                     body = "New topic, fresh start \U0001F440 What are we building?"
                 else:
-                    # A sticker, GIF or video carries no text and no descriptor of
-                    # its own, so it used to enter the gateway as "". The operator
+                    # A sticker (or media missing its file_id) carries no text
+                    # and no descriptor, so it used to enter the gateway as "".
+                    # The operator
                     # saw the agent answer nothing at all, which reads as a dead
                     # bot. Name the media instead of staying silent.
                     body = _unsupported_media_label(message)
@@ -1182,7 +1190,12 @@ class TelegramAdapter(MessagingAdapter):
 
     @staticmethod
     def _attachments_from_message(message: dict[str, Any]) -> list[dict[str, Any]]:
-        """Provider descriptors for a photo/document — else a photo is an empty message."""
+        """Provider descriptors for downloadable media.
+
+        Without a descriptor the gateway has nothing to download: a captioned
+        video used to arrive as caption-only text and the model truthfully
+        reported that no video file existed.
+        """
         out: list[dict[str, Any]] = []
         photos = message.get("photo")
         if isinstance(photos, list) and photos:
@@ -1201,10 +1214,12 @@ class TelegramAdapter(MessagingAdapter):
                 })
         document = message.get("document")
         if isinstance(document, dict) and document.get("file_id"):
+            doc_mime = str(document.get("mime_type") or "application/octet-stream")
             out.append({
-                "kind": "document",
+                "kind": "video" if doc_mime.startswith("video/") else "document",
+                "media_kind": "document",
                 "file_id": str(document["file_id"]),
-                "mime": str(document.get("mime_type") or "application/octet-stream"),
+                "mime": doc_mime,
                 "name": str(document.get("file_name") or "document"),
                 "size": int(document.get("file_size") or 0),
             })
@@ -1221,6 +1236,27 @@ class TelegramAdapter(MessagingAdapter):
                 "size": int(voice.get("file_size") or 0),
                 "duration": int(voice.get("duration") or 0),
             })
+        # Normal Telegram videos are not documents: they arrive under video /
+        # video_note / animation with their own file_id. Extracting only
+        # document meant "send as file" was the only route that worked.
+        for field, kind, default_name in (
+            ("video", "video", "video.mp4"),
+            ("video_note", "video", "video-note.mp4"),
+            ("animation", "video", "animation.mp4"),
+        ):
+            media = message.get(field)
+            if isinstance(media, dict) and media.get("file_id"):
+                out.append({
+                    "kind": kind,
+                    "media_kind": field,
+                    "file_id": str(media["file_id"]),
+                    "mime": str(media.get("mime_type") or "video/mp4"),
+                    "name": str(media.get("file_name") or default_name),
+                    "size": int(media.get("file_size") or 0),
+                    "duration": int(media.get("duration") or 0),
+                    "width": int(media.get("width") or media.get("length") or 0),
+                    "height": int(media.get("height") or media.get("length") or 0),
+                })
         audio = message.get("audio")
         if isinstance(audio, dict) and audio.get("file_id"):
             out.append({
@@ -1241,22 +1277,49 @@ class TelegramAdapter(MessagingAdapter):
         file_id = str(descriptor.get("file_id") or "")
         if not file_id:
             raise MessagingError("telegram download blocked: descriptor has no file_id")
+        declared = int(descriptor.get("size") or 0)
+        if declared > TELEGRAM_MAX_DOWNLOAD_BYTES:
+            raise MessagingError(
+                f"telegram download blocked: file is {declared / (1024 * 1024):.1f} MB, "
+                "over Telegram's 20 MB bot download limit; "
+                "please resend a smaller or compressed copy"
+            )
         meta_url = f"{self.API_BASE}/bot{token}/getFile"
         response = await self._http().post(meta_url, json={"file_id": file_id}, timeout=self.timeout)
         if response.status_code >= 400:
-            raise MessagingError(f"telegram getFile failed: HTTP {response.status_code}")
+            detail = ""
+            try:
+                detail = str((response.json() or {}).get("description") or "")[:160]
+            except ValueError:
+                detail = ""
+            suffix = f": {detail}" if detail else ""
+            raise MessagingError(f"telegram getFile failed: HTTP {response.status_code}{suffix}")
         try:
             meta = response.json()
         except ValueError as exc:
             raise MessagingError("telegram getFile failed: invalid response") from exc
-        path = str(((meta or {}).get("result") or {}).get("file_path") or "")
+        result = (meta or {}).get("result") or {}
+        path = str(result.get("file_path") or "")
         if not path:
             raise MessagingError("telegram getFile failed: no file_path")
+        reported = int(result.get("file_size") or 0)
+        if reported > TELEGRAM_MAX_DOWNLOAD_BYTES:
+            raise MessagingError(
+                f"telegram download blocked: file is {reported / (1024 * 1024):.1f} MB, "
+                "over Telegram's 20 MB bot download limit; "
+                "please resend a smaller or compressed copy"
+            )
         blob = await self._http().get(
             f"{self.API_BASE}/file/bot{token}/{path}", timeout=max(self.timeout, 30.0)
         )
         if blob.status_code >= 400:
             raise MessagingError(f"telegram download failed: HTTP {blob.status_code}")
+        if len(blob.content) > TELEGRAM_MAX_DOWNLOAD_BYTES:
+            raise MessagingError(
+                f"telegram download blocked: file is {len(blob.content) / (1024 * 1024):.1f} MB, "
+                "over Telegram's 20 MB bot download limit; "
+                "please resend a smaller or compressed copy"
+            )
         return (
             blob.content,
             str(descriptor.get("mime") or "application/octet-stream"),
