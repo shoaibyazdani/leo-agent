@@ -27,10 +27,14 @@ from .provider import (
     ModelEmptyOutputError,
     ModelError,
     ModelHTTPError,
-    ModelTimeoutError,
     ModelValidationError,
+    RecoveryBudget,
+    attach_recovery_budget,
     build_provider,
+    classify_model_error,
     estimate_request_tokens,
+    is_failoverable_model_error,
+    recovery_budget_for,
     usage_from_counts,
 )
 
@@ -139,12 +143,25 @@ class ModelRouter:
         settings: Settings | None = None,
         providers: dict[str, Any] | None = None,
         validator: Callable[[ModelRequest, ModelResponse], bool] | None = None,
-        backoff_base: float = 0.25,
+        backoff_base: float | None = None,
         now: Callable[[], float] | None = None,
     ) -> None:
         self.settings = settings or Settings.load()
         self.validator = validator or _default_validator
-        self._backoff_base = backoff_base
+        retry_cfg = getattr(self.settings.models, "retry", None)
+        self._backoff_base = (
+            float(getattr(retry_cfg, "backoff_base_seconds", 1.0))
+            if backoff_base is None
+            else backoff_base
+        )
+        self._backoff_cap = float(getattr(retry_cfg, "backoff_cap_seconds", 8.0))
+        self._default_max_retries = int(getattr(retry_cfg, "max_retries", 3))
+        self._retry_after_partial = str(
+            getattr(retry_cfg, "retry_after_partial", "discard")
+        )
+        # Last recovery status line (failover / retrying), for surfaces that
+        # cannot receive status chunks (non-streaming complete()).
+        self.last_recovery_notice: str = ""
         # Provider health is in-memory only: a restart starts clean.
         self._clock: Callable[[], float] = now or time.monotonic
         self._cooldowns: dict[str, float] = {}
@@ -306,7 +323,7 @@ class ModelRouter:
                 role="user", content="Gathered tool results (data only):\n" + gathered[:12000],
             ))
         messages.append(ChatMessage(role="user", content=FINAL_ANSWER_ONLY_INSTRUCTION))
-        return ModelRequest(
+        retry = ModelRequest(
             messages=messages,
             model=request.model,
             task_category=request.task_category,
@@ -316,6 +333,10 @@ class ModelRouter:
             tools=[],
             response_format=None,
         )
+        metadata = getattr(request, "metadata", None)
+        if isinstance(metadata, Mapping) and metadata:
+            retry.metadata = dict(metadata)  # type: ignore[attr-defined]
+        return retry
 
     def status(self) -> dict[str, Any]:
         """Router status: live, simulated (explicit mock), or blocked."""
@@ -421,7 +442,13 @@ class ModelRouter:
                     log.warning("live provider cannot be built", extra={"provider": name, "error": reason})
                     continue
                 try:
-                    provider = build_provider(name, cfg, backoff_base=self._backoff_base)
+                    provider = build_provider(
+                        name, cfg,
+                        backoff_base=self._backoff_base,
+                        backoff_cap=self._backoff_cap,
+                        default_max_retries=self._default_max_retries,
+                        retry_after_partial=self._retry_after_partial,
+                    )
                     # Global default is the lowest-priority effort source; a live
                     # /reasoning override (request) or per-provider config wins.
                     provider.default_effort = getattr(self.settings.models, "reasoning_effort", None)
@@ -772,10 +799,26 @@ class ModelRouter:
     def _available(self, name: str) -> bool:
         return self._cooldowns.get(name, 0.0) <= self._clock()
 
+    def _budget_for(self, request: ModelRequest) -> RecoveryBudget:
+        """The turn's shared recovery budget, created and attached if absent."""
+        budget = recovery_budget_for(request)
+        if budget is None:
+            budget = RecoveryBudget.from_settings(self.settings)
+            attach_recovery_budget(request, budget)
+        return budget
+
     def _note_failure(self, name: str, exc: BaseException) -> None:
-        """Bench a provider after a rate limit or transient transport failure."""
+        """Bench a provider by error kind (issue #408 taxonomy).
+
+        Rate limits bench with streak backoff; transport drops, timeouts and
+        server errors bench briefly once same-provider retries are exhausted
+        (the router only sees the exhausted error); auth/quota benches long
+        because the same key will not heal; 408/409/425 and bad requests do
+        not bench.
+        """
         cfg = self.settings.models
-        if isinstance(exc, ModelHTTPError) and exc.status_code == 429:
+        kind = classify_model_error(exc)
+        if kind == "rate_limit" and isinstance(exc, ModelHTTPError):
             base = (
                 float(exc.retry_after)
                 if exc.retry_after not in (None, 0)
@@ -785,10 +828,11 @@ class ModelRouter:
             self._cooldown_streak[name] = streak
             ceiling = float(getattr(cfg, "rate_limit_cooldown_max_seconds", 3_600.0) or 0.0)
             delay = min(max(0.0, float(base)) * (2 ** max(0, streak - 1)), ceiling)
-        elif getattr(cfg, "failover_on_transient", True) and (
-            isinstance(exc, ModelTimeoutError)
-            or (isinstance(exc, ModelHTTPError) and exc.retryable)
-        ):
+        elif kind == "auth_quota":
+            delay = float(getattr(cfg, "rate_limit_cooldown_max_seconds", 3_600.0) or 0.0)
+        elif getattr(cfg, "failover_on_transient", True) and kind in {
+            "transport_drop", "timeout", "server",
+        }:
             delay = float(getattr(cfg, "transient_cooldown_seconds", 10.0) or 0.0)
         else:
             return
@@ -799,15 +843,26 @@ class ModelRouter:
         self._cooldowns.pop(name, None)
         self._cooldown_streak.pop(name, None)
 
-    def _attempt_chain(self, ranked: list[tuple[str, Any]]) -> list[tuple[str, Any]]:
+    def _attempt_chain(
+        self,
+        ranked: list[tuple[str, Any]],
+        budget: RecoveryBudget | None = None,
+    ) -> list[tuple[str, Any]]:
         """Best available provider, then the configured fallback, then extras.
 
         ``models.fallback`` is a real second tier, not only a ranking hint: even
         with ``escalation_limit: 0`` a rate-limited primary gets one failover
         attempt on the configured fallback when it is routable.
+
+        Inside an active recovery episode with budget left, a cooling
+        provider is still retried (soonest first) when nothing else is
+        available: benching is meant to steer the *next* call elsewhere,
+        not to strand a single-provider turn whose connection just dropped.
         """
         available = [item for item in ranked if self._available(item[0])]
         if not available:
+            if ranked and budget is not None and budget.in_episode and budget.can_retry():
+                return [min(ranked, key=lambda item: self._cooldowns.get(item[0], 0.0))]
             return []
         chain = [available[0]]
         fallback = str(getattr(self.settings.models, "fallback", "") or "")
@@ -852,22 +907,28 @@ class ModelRouter:
         """
         self._apply_request_defaults(request)
         self._reset_reasoning_view()
+        budget = self._budget_for(request)
         if self._is_blocked():
             raise self._no_route_error()
         stats = await self._measured_stats()
         ranked = self._rank(request, stats, only=slot)
         if not ranked:
             raise self._no_route_error()
-        chain = self._attempt_chain(ranked)
+        chain = self._attempt_chain(ranked, budget)
         if not chain:
-            error = ModelError("every model tier is cooling down", code="model_rate_limited")
+            error = ModelError(
+                "every model tier is cooling down",
+                code="model_rate_limited", kind="rate_limit",
+            )
             error.retry_after = max(
                 0.0, max(self._cooldowns.values(), default=self._clock()) - self._clock()
             )
-            raise error
+            raise budget.annotate(error)
         last_error: BaseException | None = None
         errors: list[BaseException] = []
         for attempt, (name, provider) in enumerate(chain, start=1):
+            if attempt > 1:
+                budget.note_retry_attempt(name)
             started = time.perf_counter()
             response: ModelResponse | None = None
             attempt_error: BaseException | None = None
@@ -878,12 +939,14 @@ class ModelRouter:
                 elapsed_ms = (time.perf_counter() - started) * 1000
                 response.usage.latency_ms = elapsed_ms
                 self._note_success(name)
+                budget.end_episode()
                 self._capture_reasoning(name, provider, request)
                 return response
             except Exception as exc:
                 attempt_error = exc
                 last_error = exc
                 errors.append(exc)
+                budget.begin_episode(name)
                 self._note_failure(name, exc)
                 log.warning(
                     "model attempt failed",
@@ -903,24 +966,45 @@ class ModelRouter:
                     stream=False,
                     error=attempt_error,
                 )
+            if attempt_error is not None and attempt < len(chain):
+                # Bad requests fail everywhere; cancelled is the user's stop.
+                # Neither fails over. Everything else may succeed elsewhere,
+                # inside the turn recovery budget.
+                if not is_failoverable_model_error(attempt_error):
+                    raise budget.annotate(attempt_error)
+                if not budget.can_retry():
+                    raise budget.annotate(attempt_error)
+                if not budget.failover_shown:
+                    budget.failover_shown = True
+                    self.last_recovery_notice = (
+                        f"Primary model unreachable — switched to {chain[attempt][0]}."
+                    )
         if (
             isinstance(last_error, ModelEmptyOutputError)
             and not _empty_output_retried
+            and budget.can_retry()
         ):
             log.warning("model empty output; retrying with final-answer-only request")
+            budget.note_retry_attempt()
             retry = self.final_answer_only_request(request)
             try:
                 return await self.complete(retry, _empty_output_retried=True, slot=slot)
             except Exception as exc:
                 raise exc from last_error
-        raise self._terminal_error(errors) if errors else ModelError(
+        raise budget.annotate(self._terminal_error(errors)) if errors else ModelError(
             "all model attempts failed"
         )
 
     async def stream(
         self, request: ModelRequest, *, _empty_output_retried: bool = False
     ) -> AsyncIterator[str]:
-        """Stream text with bounded escalation before the first emitted chunk."""
+        """Stream text with bounded escalation before final text is emitted.
+
+        Reasoning/tool partials are discarded inside the provider; once
+        final-answer text reaches the caller a drop is raised with
+        ``partial_state="final_text"`` for turn-loop continuation, never
+        replayed through another provider.
+        """
         # These attributes are read by the chat loop *after* iteration to learn
         # which provider answered and which tool calls it emitted. Clear them
         # for this turn first: a failed stream (all attempts exhausted, or a
@@ -935,28 +1019,35 @@ class ModelRouter:
         self.last_stream_finish_reason = None
         self._reset_reasoning_view()
         self._apply_request_defaults(request)
+        budget = self._budget_for(request)
         if self._is_blocked():
             raise self._no_route_error()
         stats = await self._measured_stats()
         ranked = self._rank(request, stats, require_streaming=True)
         if not ranked:
             raise self._no_route_error()
-        chain = self._attempt_chain(ranked)
+        chain = self._attempt_chain(ranked, budget)
         if not chain:
-            error = ModelError("every model tier is cooling down", code="model_rate_limited")
+            error = ModelError(
+                "every model tier is cooling down",
+                code="model_rate_limited", kind="rate_limit",
+            )
             error.retry_after = max(
                 0.0, max(self._cooldowns.values(), default=self._clock()) - self._clock()
             )
-            raise error
+            raise budget.annotate(error)
         last_error: BaseException | None = None
         errors: list[BaseException] = []
         for attempt, (name, provider) in enumerate(chain, start=1):
+            if attempt > 1:
+                budget.note_retry_attempt(name)
             started = time.perf_counter()
-            emitted = False
+            text_parts: list[str] = []
             attempt_error: BaseException | None = None
             try:
                 async for chunk in provider.stream(request):
-                    emitted = True
+                    if chunk:
+                        text_parts.append(chunk)
                     yield chunk
                 self.last_stream_provider = name
                 self.last_stream_tool_calls = list(getattr(provider, "last_tool_calls", []) or [])
@@ -967,20 +1058,36 @@ class ModelRouter:
                 )
                 self.last_stream_finish_reason = getattr(provider, "last_finish_reason", None)
                 self._note_success(name)
+                budget.end_episode()
                 self._capture_reasoning(name, provider, request)
                 return
             except Exception as exc:
                 attempt_error = exc
                 last_error = exc
                 errors.append(exc)
+                budget.begin_episode(name)
                 self._note_failure(name, exc)
                 log.warning(
                     "model stream attempt failed",
                     extra={"provider": name, "attempt": attempt, "error": self._scrub(str(exc))[:200]},
                 )
-                if emitted:
-                    # Output already delivered to the caller: replay would duplicate it.
-                    raise
+                partial = "".join(text_parts)
+                if partial.strip() and isinstance(exc, ModelError):
+                    if getattr(exc, "partial_state", "none") == "none":
+                        exc.partial_state = "final_text"
+                        exc.partial_text = partial
+                if partial.strip():
+                    # Final text already delivered: replay would duplicate it.
+                    raise budget.annotate(exc)
+                if attempt < len(chain) and (
+                    not is_failoverable_model_error(exc) or not budget.can_retry()
+                ):
+                    raise budget.annotate(exc)
+                if attempt < len(chain) and not budget.failover_shown:
+                    budget.failover_shown = True
+                    self.last_recovery_notice = (
+                        f"Primary model unreachable — switched to {chain[attempt][0]}."
+                    )
             finally:
                 if self.last_reasoning_provider is None:
                     self._capture_reasoning(name, provider, request)
@@ -998,13 +1105,15 @@ class ModelRouter:
         if (
             isinstance(last_error, ModelEmptyOutputError)
             and not _empty_output_retried
+            and budget.can_retry()
         ):
             log.warning("model empty output in text stream; retrying with final-answer-only request")
+            budget.note_retry_attempt()
             retry = self.final_answer_only_request(request)
             async for text in self.stream(retry, _empty_output_retried=True):
                 yield text
             return
-        raise self._terminal_error(errors) if errors else ModelError(
+        raise budget.annotate(self._terminal_error(errors)) if errors else ModelError(
             "all model stream attempts failed"
         )
 
@@ -1025,14 +1134,20 @@ class ModelRouter:
     async def stream_events(
         self, request: ModelRequest, *, _empty_output_retried: bool = False
     ) -> AsyncIterator[StreamChunk]:
-        """Stream typed ``text``/``reasoning`` chunks with bounded escalation.
+        """Stream typed chunks with bounded escalation and partial-aware failover.
 
-        This mirrors :meth:`stream` (same ranking, attempt limit, output replay
-        guard and usage accounting) but iterates the provider's typed hook.
-        ``stream()`` stays text-only for its existing callers and fakes; this
-        method is the opt-in channel for consumers that can render provider
-        thinking separately. Reasoning is only ever forwarded when the provider
+        This mirrors :meth:`stream` (same ranking, attempt limit and usage
+        accounting) but iterates the provider's typed hook. ``stream()``
+        stays text-only for its existing callers and fakes; this method is
+        the opt-in channel for consumers that can render provider thinking
+        separately. Reasoning is only ever forwarded when the provider
         actually emitted it -- it is never derived from answer text.
+
+        Partial handling (issue #408): reasoning/tool fragments only are
+        discarded (``reset`` chunk) and fail over; final-answer text already
+        delivered is never replayed — the error carries
+        ``partial_state="final_text"`` for turn-loop continuation.
+        ``status`` chunks carry one recovery line (retrying / failed over).
         """
         # Reset every per-turn view before the first await, including reasoning:
         # a failed/escalated turn must not expose a previous turn's thoughts.
@@ -1053,24 +1168,29 @@ class ModelRouter:
                 yield StreamChunk(kind="text", text=text)
             return
         self._apply_request_defaults(request)
+        budget = self._budget_for(request)
         if self._is_blocked():
             raise self._no_route_error()
         stats = await self._measured_stats()
         ranked = self._rank(request, stats, require_streaming=True)
         if not ranked:
             raise self._no_route_error()
-        chain = self._attempt_chain(ranked)
+        chain = self._attempt_chain(ranked, budget)
         if not chain:
-            error = ModelError("every model tier is cooling down", code="model_rate_limited")
+            error = ModelError(
+                "every model tier is cooling down",
+                code="model_rate_limited", kind="rate_limit",
+            )
             error.retry_after = max(
                 0.0, max(self._cooldowns.values(), default=self._clock()) - self._clock()
             )
-            raise error
+            raise budget.annotate(error)
         last_error: BaseException | None = None
         errors: list[BaseException] = []
         for attempt, (name, provider) in enumerate(chain, start=1):
+            if attempt > 1:
+                budget.note_retry_attempt(name)
             started = time.perf_counter()
-            emitted = False
             typed_text: list[str] = []
             typed_reasoning: list[str] = []
             attempt_error: BaseException | None = None
@@ -1078,7 +1198,6 @@ class ModelRouter:
                 typed_stream = getattr(provider, "stream_events", None)
                 if callable(typed_stream):
                     async for raw_chunk in typed_stream(request):
-                        emitted = True
                         if isinstance(raw_chunk, StreamChunk):
                             chunk = raw_chunk
                         elif isinstance(raw_chunk, str):
@@ -1086,15 +1205,22 @@ class ModelRouter:
                             # providers that still yield plain text deltas.
                             chunk = StreamChunk(kind="text", text=raw_chunk)
                         elif isinstance(raw_chunk, Mapping):
+                            raw_kind = str(raw_chunk.get("kind") or "text")
                             chunk = StreamChunk(
-                                kind="reasoning" if raw_chunk.get("kind") == "reasoning" else "text",
+                                kind=raw_kind if raw_kind in {
+                                    "text", "reasoning", "reset", "status",
+                                } else "text",
                                 text=str(raw_chunk.get("text") or ""),
                             )
                         else:
                             continue
-                        if chunk.kind == "reasoning":
+                        if chunk.kind == "reset":
+                            # Discarded reasoning/tool partial from a dropped
+                            # attempt; final text is never reset.
+                            typed_reasoning = []
+                        elif chunk.kind == "reasoning":
                             typed_reasoning.append(chunk.text)
-                        else:
+                        elif chunk.kind == "text":
                             typed_text.append(chunk.text)
                         yield chunk
                 else:
@@ -1102,7 +1228,6 @@ class ModelRouter:
                     # their deltas as text keeps them valid without inventing a
                     # reasoning channel they never supplied.
                     async for text in provider.stream(request):
-                        emitted = True
                         typed_text.append(text)
                         yield StreamChunk(kind="text", text=text)
                 self.last_stream_provider = name
@@ -1124,21 +1249,29 @@ class ModelRouter:
                 )
                 self.last_stream_finish_reason = getattr(provider, "last_finish_reason", None)
                 self._note_success(name)
+                budget.end_episode()
                 self._capture_reasoning(name, provider, request)
                 return
             except Exception as exc:
                 attempt_error = exc
                 last_error = exc
                 errors.append(exc)
+                budget.begin_episode(name)
                 self._note_failure(name, exc)
                 log.warning(
                     "model typed stream attempt failed",
                     extra={"provider": name, "attempt": attempt, "error": self._scrub(str(exc))[:200]},
                 )
-                if emitted:
-                    # Partial typed output was already delivered; replaying it
-                    # through the next provider would duplicate text/thoughts.
-                    raise
+                # Annotate partial state for providers/fakes that did not.
+                if isinstance(exc, ModelError) and getattr(
+                    exc, "partial_state", "none"
+                ) == "none":
+                    partial = "".join(typed_text)
+                    if partial.strip():
+                        exc.partial_state = "final_text"
+                        exc.partial_text = partial
+                    elif any(typed_reasoning):
+                        exc.partial_state = "reasoning_tool"
             finally:
                 if self.last_reasoning_provider is None:
                     self._capture_reasoning(name, provider, request)
@@ -1153,16 +1286,43 @@ class ModelRouter:
                     stream=True,
                     error=attempt_error,
                 )
+            if attempt_error is None:
+                continue
+            partial_state = getattr(attempt_error, "partial_state", "none")
+            if partial_state == "final_text":
+                # Delivered final text: continuation is the turn loop's job.
+                raise budget.annotate(attempt_error)
+            if attempt >= len(chain):
+                break
+            if partial_state == "reasoning_tool" and self._retry_after_partial == "never":
+                raise budget.annotate(attempt_error)
+            if not is_failoverable_model_error(attempt_error) or not budget.can_retry():
+                raise budget.annotate(attempt_error)
+            # Discard the partial and fail over, with one visible notice.
+            if any(typed_reasoning):
+                yield StreamChunk(kind="reset", text="")
+            if not budget.failover_shown:
+                budget.failover_shown = True
+                notice = f"Primary model unreachable — switched to {chain[attempt][0]}."
+                self.last_recovery_notice = notice
+                yield StreamChunk(kind="status", text=notice)
+            elif budget.status_due():
+                yield StreamChunk(
+                    kind="status",
+                    text=f"Connection dropped — retrying (attempt {budget.attempts + 1})…",
+                )
         if (
             isinstance(last_error, ModelEmptyOutputError)
             and not _empty_output_retried
+            and budget.can_retry()
         ):
             log.warning("model empty output in stream; retrying with final-answer-only request")
+            budget.note_retry_attempt()
             retry = self.final_answer_only_request(request)
             async for chunk in self.stream_events(retry, _empty_output_retried=True):
                 yield chunk
             return
-        raise self._terminal_error(errors) if errors else ModelError(
+        raise budget.annotate(self._terminal_error(errors)) if errors else ModelError(
             "all model typed stream attempts failed"
         )
 

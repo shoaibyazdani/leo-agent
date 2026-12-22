@@ -278,7 +278,14 @@ async def sanitize_stream(chunks: AsyncIterator[StreamChunk]) -> AsyncIterator[S
     """
     sanitizer = AnswerStreamSanitizer()
     async for chunk in chunks:
-        if str(getattr(chunk, "kind", "text") or "text") == "reasoning":
+        kind = str(getattr(chunk, "kind", "text") or "text")
+        if kind == "reset":
+            # Discarded partial (reasoning/tool only): held sanitizer state
+            # belongs to the dead attempt and must not leak into the retry.
+            sanitizer = AnswerStreamSanitizer()
+            yield chunk
+            continue
+        if kind in {"reasoning", "status"}:
             yield chunk
             continue
         visible = sanitizer.feed(str(getattr(chunk, "text", "") or ""))

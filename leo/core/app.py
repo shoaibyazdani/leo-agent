@@ -44,7 +44,16 @@ from ..models.output_guard import (
     strip_internal_markers,
     tool_markup_index,
 )
-from ..models.provider import CHARS_PER_TOKEN, ModelEmptyOutputError, ModelError, estimate_tokens
+from ..models.provider import (
+    CHARS_PER_TOKEN,
+    ModelEmptyOutputError,
+    ModelError,
+    RecoveryBudget,
+    attach_recovery_budget,
+    classify_model_error,
+    estimate_tokens,
+    is_retryable_model_error,
+)
 from ..models.overflow import is_context_overflow
 from ..models.router import FINAL_ANSWER_ONLY_INSTRUCTION
 from ..security import ApprovalRequired, PermissionManagerImpl
@@ -146,6 +155,7 @@ _MODEL_ERROR_TEXT_BY_CODE = {
     "model_rate_limited": "The model is rate limited right now; try again shortly.",
     "model_transient": "The model service had a transient error; try again shortly.",
     "model_upstream_error": "The model service returned an upstream error; try again shortly.",
+    "model_transport_error": "The model connection dropped.",
 }
 
 
@@ -4788,21 +4798,37 @@ class LeoApp:
             break
         if target is None:
             return None
-        assistant = await db.fetchone(
+        assistants = await db.fetchall(
             "SELECT metadata FROM messages WHERE conversation_id=? AND role='assistant' "
-            "AND id>? ORDER BY id ASC LIMIT 1",
+            "AND id>? ORDER BY id DESC LIMIT 40",
             (conversation_id, int(target["id"])),
         )
-        state: dict[str, Any] = {}
-        if assistant is not None:
+        # Prefer the newest resumable/error row (a model-drop terminal row
+        # after completed tool rounds); otherwise the oldest state row, as
+        # before. Completed tool results are already in durable history and
+        # replay into the resumed request, so resume never re-runs them.
+        chosen: dict[str, Any] = {}
+        fallback: dict[str, Any] = {}
+        for row in assistants:
             try:
-                metadata = json.loads(assistant["metadata"] or "{}")
+                metadata = json.loads(row["metadata"] or "{}")
             except (TypeError, ValueError):
                 metadata = {}
-            state = {
-                "run_status": metadata.get("run_status"),
-                "tool_calls_pending": list(metadata.get("tool_calls_pending") or []),
-            }
+            if not isinstance(metadata, dict):
+                continue
+            fallback = metadata
+            if metadata.get("resumable") or metadata.get("run_status") in {
+                "error", "failed", "incomplete",
+            }:
+                chosen = metadata
+                break
+        metadata = chosen or fallback
+        state = {
+            "run_status": metadata.get("run_status"),
+            "tool_calls_pending": list(metadata.get("tool_calls_pending") or []),
+            "resumable": bool(metadata.get("resumable")),
+            "completed_tool_steps": int(metadata.get("completed_tool_steps") or 0),
+        }
         return {
             "objective_id": int(target["id"]),
             "text": str(target["content"] or "")[:4_000],
@@ -5707,11 +5733,80 @@ class LeoApp:
         retry_after = getattr(exc, "retry_after", None)
         if isinstance(retry_after, (int, float)) and retry_after > 0:
             suffix += f"; retry after {int(retry_after)}s"
+        attempts = int(getattr(exc, "attempts", 0) or 0)
+        providers = list(getattr(exc, "providers_tried", []) or [])
+        if attempts > 1 and classify_model_error(exc) in {
+            "transport_drop", "timeout", "rate_limit", "server",
+            "request_timeout_conflict", "stream_parse",
+        }:
+            models = len(providers) or 1
+            text = (
+                f"{text.rstrip('.')} - model connection kept dropping "
+                f"({attempts} attempts, {models} model{'s' if models != 1 else ''}). "
+                "Completed steps are saved — send 'continue' to resume."
+            )
         return code, text + suffix
+
+    def _new_recovery_budget(self) -> RecoveryBudget:
+        """One recovery budget per user turn (issue #408)."""
+        return RecoveryBudget.from_settings(self.settings)
+
+    def _recovery_decision(
+        self, exc: BaseException, budget: RecoveryBudget
+    ) -> str:
+        """'retry' | 'continue' | 'terminal' for a failed model call.
+
+        The retry unit is the model call, never the turn: completed tool
+        results are already in ``request.messages`` and executed-call
+        dedupe stays authoritative, so re-issuing cannot re-run tools.
+        Final-answer text already delivered is continued, never replayed.
+        Cancelled/bad-request/auth/empty failures are terminal here —
+        failover for auth/empty already happened in the router.
+        """
+        if not is_retryable_model_error(exc):
+            return "terminal"
+        if not budget.can_retry():
+            return "terminal"
+        retry_after = getattr(exc, "retry_after", None)
+        if isinstance(retry_after, (int, float)) and retry_after > 0:
+            # A wait past the interactive cap or the remaining budget ends
+            # the turn honestly instead of blocking it.
+            if retry_after > 60 or retry_after > budget.remaining():
+                return "terminal"
+        if getattr(exc, "partial_state", "none") == "final_text":
+            return "continue"
+        return "retry"
+
+    async def _recovery_sleep(
+        self,
+        exc: BaseException,
+        budget: RecoveryBudget,
+        conversation_id: str,
+        turn_started: str,
+    ) -> None:
+        """Backoff before a turn-loop re-entry; a user stop cancels it."""
+        retry_cfg = getattr(self.settings.models, "retry", None)
+        base = float(getattr(retry_cfg, "backoff_base_seconds", 1.0))
+        cap = float(getattr(retry_cfg, "backoff_cap_seconds", 8.0))
+        retry_after = getattr(exc, "retry_after", None)
+        if isinstance(retry_after, (int, float)) and retry_after > 0:
+            delay = float(retry_after)
+        else:
+            delay = min(base * (2 ** max(0, budget.attempts - 1)), cap)
+            delay *= 0.75  # mid-jitter; exact spread is the provider's job
+        deadline = delay
+        while deadline > 0:
+            step = min(0.25, deadline)
+            await asyncio.sleep(step)
+            deadline -= step
+            if await self._turn_stop_requested(conversation_id, turn_started):
+                requested_by = await self._turn_stop_requested_by(conversation_id)
+                await self._clear_turn_stop(conversation_id)
+                raise TurnStopped(conversation_id, requested_by)
 
     async def _terminal_model_error(
         self, conversation_id: str, channel: str, exc: BaseException,
-        memories: Any, budget: int,
+        memories: Any, budget: int, *, completed_tool_steps: int = 0,
     ) -> dict[str, Any]:
         """Persist a truthful terminal error row and return a ChatResponse shape."""
         code, content = self._model_error_content(exc)
@@ -5721,6 +5816,9 @@ class LeoApp:
              json.dumps({
                  "provider": "", "model": "", "tool_calls": [],
                  "tool_calls_pending": [], "run_status": "error",
+                 "resumable": is_retryable_model_error(exc),
+                 "recovery_attempts": int(getattr(exc, "attempts", 0) or 0),
+                 "completed_tool_steps": int(completed_tool_steps or 0),
                  "error": {"code": code, "message": self._redact(str(exc))[:300]},
              }, default=str), utcnow()),
         )
@@ -6581,6 +6679,8 @@ class LeoApp:
             reasoning_show=selection["show"],
             reasoning_source=selection["effort_source"],
         )
+        recovery_budget = self._new_recovery_budget()
+        attach_recovery_budget(request, recovery_budget)
         # Durable compaction runs before the per-turn optimizer so the summary
         # replaces history instead of being re-derived on every request.
         request.messages = await self._maybe_auto_compact(
@@ -6643,9 +6743,30 @@ class LeoApp:
                 if final_call and not final_instruction_added:
                     self._append_final_answer_instruction(request)
                     final_instruction_added = True
-                response = await self._await_with_stop(
-                    self.router.complete(request), conversation_id, turn_started
-                )
+                # Turn-loop recovery (issue #408 Gap 3): provider retries and
+                # router failover already ran; if the model call still failed
+                # transiently and budget remains, re-issue only this model
+                # call. Completed tool results stay in request.messages and
+                # executed-call dedupe prevents any tool re-run.
+                while True:
+                    try:
+                        response = await self._await_with_stop(
+                            self.router.complete(request), conversation_id, turn_started
+                        )
+                        break
+                    except ModelError as exc:
+                        recovery_budget.begin_episode()
+                        if self._recovery_decision(exc, recovery_budget) == "terminal":
+                            raise recovery_budget.annotate(exc)
+                        if recovery_budget.status_due():
+                            self.progress.narrate(
+                                "Connection dropped — retrying "
+                                f"(attempt {recovery_budget.attempts + 1})…"
+                            )
+                        await self._recovery_sleep(
+                            exc, recovery_budget, conversation_id, turn_started
+                        )
+                        recovery_budget.note_retry_attempt()
                 # Match ask_stream: model output is redacted before it reaches
                 # durable storage, the provider payload or the caller.
                 content = self._redact(response.content)
@@ -7088,7 +7209,8 @@ class LeoApp:
             # A failed model turn is terminal, not an opaque FastAPI 500: the
             # transcript gets one error row and the API gets a ChatResponse.
             return await self._terminal_model_error(
-                conversation_id, channel, exc, memories, budget
+                conversation_id, channel, exc, memories, budget,
+                completed_tool_steps=len(locals().get("executed_calls") or []),
             )
         finally:
             reset_current_reasoning(reasoning_token)
@@ -7424,6 +7546,8 @@ class LeoApp:
                 reasoning_show=selection["show"],
                 reasoning_source=selection["effort_source"],
             )
+            recovery_budget = self._new_recovery_budget()
+            attach_recovery_budget(request, recovery_budget)
             # Durable compaction runs once, before the per-turn optimizer.
             request.messages = await self._maybe_auto_compact(
                 conversation_id,
@@ -7597,79 +7721,151 @@ class LeoApp:
                 # content is sanitized once as a whole, where a block whose
                 # opener the template consumed can still be recognized.
                 raw_text: list[str] = []
+                # Final text delivered before a mid-stream drop, continued
+                # (never replayed) by the recovery loop below.
+                carried_partial = ""
+                while True:
+                    try:
+                        raw_text = []
 
-                async def _record_raw(source: AsyncIterator[StreamChunk]) -> AsyncIterator[StreamChunk]:
-                    async for item in source:
-                        if str(getattr(item, "kind", "text") or "text") == "text":
-                            raw_text.append(str(getattr(item, "text", "") or ""))
-                        yield item
+                        async def _record_raw(source: AsyncIterator[StreamChunk]) -> AsyncIterator[StreamChunk]:
+                            async for item in source:
+                                if str(getattr(item, "kind", "text") or "text") == "text":
+                                    raw_text.append(str(getattr(item, "text", "") or ""))
+                                yield item
 
-                chunks = sanitize_stream(_record_raw(_guarded_chunks(
-                    typed_stream(request) if callable(typed_stream) else _text_only_chunks(request)
-                )))
-                async for chunk in chunks:
-                    cancellation_guard()  # (a) inside the async chunk loop
-                    delta = str(getattr(chunk, "text", "") or "")
-                    if str(getattr(chunk, "kind", "text") or "text") == "reasoning":
-                        if not delta:
-                            continue
-                        # Display is opt-in. When off, no reasoning event is
-                        # emitted at all; the provider should already have sent
-                        # only an omitted/summary channel, never raw thought.
-                        if not selection.get("show"):
-                            continue
-                        # Reasoning has its own redaction state and 128-char
-                        # tail. It is NEVER appended to `pieces`, `tail`,
-                        # content or a message.delta event.
-                        safe_thought = self._redact(reason_tail + delta)
-                        if len(safe_thought) > 128:
-                            thought, reason_tail = safe_thought[:-128], safe_thought[-128:]
+                        chunks = sanitize_stream(_record_raw(_guarded_chunks(
+                            typed_stream(request) if callable(typed_stream) else _text_only_chunks(request)
+                        )))
+                        async for chunk in chunks:
+                            cancellation_guard()  # (a) inside the async chunk loop
+                            delta = str(getattr(chunk, "text", "") or "")
+                            chunk_kind = str(getattr(chunk, "kind", "text") or "text")
+                            if chunk_kind == "reset":
+                                # Discarded reasoning/tool partial from a dropped
+                                # attempt: clear per-attempt reasoning buffers.
+                                reason_tail = ""
+                                continue
+                            if chunk_kind == "status":
+                                # One recovery line on the progress card; never
+                                # answer text, never persisted as content.
+                                reporter.narrate(delta)
+                                yield ev(type="status", status="retrying", message=delta,
+                                         message_id=conversation_id)
+                                continue
+                            if chunk_kind == "reasoning":
+                                if not delta:
+                                    continue
+                                # Display is opt-in. When off, no reasoning event is
+                                # emitted at all; the provider should already have sent
+                                # only an omitted/summary channel, never raw thought.
+                                if not selection.get("show"):
+                                    continue
+                                # Reasoning has its own redaction state and 128-char
+                                # tail. It is NEVER appended to `pieces`, `tail`,
+                                # content or a message.delta event.
+                                safe_thought = self._redact(reason_tail + delta)
+                                if len(safe_thought) > 128:
+                                    thought, reason_tail = safe_thought[:-128], safe_thought[-128:]
+                                    round_reasoning_seen = True
+                                    yield ev(type="thinking.delta", delta=thought, message_id=conversation_id)
+                                else:
+                                    reason_tail = safe_thought
+                                continue
+                            safe = self._redact(tail + delta)
+                            if markup_seen:
+                                # Already inside a tool-markup block: keep the raw text
+                                # for parsing at the end of the round, never stream it.
+                                pieces.append(safe)
+                                held.append(safe)
+                                tail = ""
+                                continue
+                            if contains_tool_markup(safe):
+                                # Hold everything from the opener on. Text before it
+                                # is ordinary prose and may still be delivered now.
+                                marker = tool_markup_index(safe)
+                                lead = safe[:marker]
+                                if lead:
+                                    await reporter.stream(lead)
+                                    yield ev(type="message.delta", delta=lead,
+                                             message_id=conversation_id)
+                                pieces.append(safe)
+                                held.append(safe[marker:])
+                                tail = ""
+                                markup_seen = True
+                                continue
+                            if len(safe) > 128:
+                                chunk_text, tail = safe[:-128], safe[-128:]
+                                pieces.append(chunk_text)
+                                await reporter.stream(chunk_text)
+                                yield ev(type="message.delta", delta=chunk_text, message_id=conversation_id)
+                            else:
+                                tail = safe
+                        if reason_tail and selection.get("show"):
                             round_reasoning_seen = True
-                            yield ev(type="thinking.delta", delta=thought, message_id=conversation_id)
-                        else:
-                            reason_tail = safe_thought
-                        continue
-                    safe = self._redact(tail + delta)
-                    if markup_seen:
-                        # Already inside a tool-markup block: keep the raw text
-                        # for parsing at the end of the round, never stream it.
-                        pieces.append(safe)
-                        held.append(safe)
+                            final_thought = self._redact(reason_tail)
+                            yield ev(
+                                type="thinking.delta", delta=final_thought,
+                                message_id=conversation_id,
+                            )
+                        if tail:
+                            final_chunk = self._redact(tail)
+                            pieces.append(final_chunk)
+                            await reporter.stream(final_chunk)
+                            yield ev(type="message.delta", delta=final_chunk, message_id=conversation_id)
+                    except ModelError as exc:
+                        # Turn-loop recovery (issue #408 Gap 3): re-issue
+                        # only this model call inside the shared budget.
+                        # Completed tool results stay in request.messages;
+                        # executed-call dedupe prevents any tool re-run,
+                        # and approval cards are minted during tool
+                        # execution, so a model retry cannot duplicate one.
+                        recovery_budget.begin_episode()
+                        delivered = "".join(raw_text) or ("".join(pieces) + tail)
+                        decision = self._recovery_decision(exc, recovery_budget)
+                        if decision == "retry" and delivered.strip():
+                            decision = "continue"
+                        if decision == "terminal":
+                            raise recovery_budget.annotate(exc)
+                        if decision == "continue":
+                            partial = str(
+                                getattr(exc, "partial_text", "") or delivered
+                            )
+                            if contains_tool_markup(partial):
+                                # Partial tool markup is not trustworthy
+                                # enough to continue from; resume instead.
+                                raise recovery_budget.annotate(exc)
+                            carried_partial += self._redact(partial)
+                            request.messages.append(
+                                ChatMessage(role="assistant", content=partial)
+                            )
+                            request.messages.append(ChatMessage(
+                                role="user",
+                                content=(
+                                    "The connection dropped mid-response. "
+                                    "Continue exactly where you stopped, "
+                                    "without repeating text already delivered."
+                                ),
+                            ))
+                        pieces = []
                         tail = ""
+                        held = []
+                        markup_seen = False
+                        reason_tail = ""
+                        if recovery_budget.status_due():
+                            notice = (
+                                "Connection dropped — retrying "
+                                f"(attempt {recovery_budget.attempts + 1})…"
+                            )
+                            reporter.narrate(notice)
+                            yield ev(type="status", status="retrying",
+                                     message=notice, message_id=conversation_id)
+                        await self._recovery_sleep(
+                            exc, recovery_budget, conversation_id, turn_started
+                        )
+                        recovery_budget.note_retry_attempt()
                         continue
-                    if contains_tool_markup(safe):
-                        # Hold everything from the opener on. Text before it
-                        # is ordinary prose and may still be delivered now.
-                        marker = tool_markup_index(safe)
-                        lead = safe[:marker]
-                        if lead:
-                            await reporter.stream(lead)
-                            yield ev(type="message.delta", delta=lead,
-                                     message_id=conversation_id)
-                        pieces.append(safe)
-                        held.append(safe[marker:])
-                        tail = ""
-                        markup_seen = True
-                        continue
-                    if len(safe) > 128:
-                        chunk_text, tail = safe[:-128], safe[-128:]
-                        pieces.append(chunk_text)
-                        await reporter.stream(chunk_text)
-                        yield ev(type="message.delta", delta=chunk_text, message_id=conversation_id)
-                    else:
-                        tail = safe
-                if reason_tail and selection.get("show"):
-                    round_reasoning_seen = True
-                    final_thought = self._redact(reason_tail)
-                    yield ev(
-                        type="thinking.delta", delta=final_thought,
-                        message_id=conversation_id,
-                    )
-                if tail:
-                    final_chunk = self._redact(tail)
-                    pieces.append(final_chunk)
-                    await reporter.stream(final_chunk)
-                    yield ev(type="message.delta", delta=final_chunk, message_id=conversation_id)
+                    break
                 reasoning_seen = reasoning_seen or round_reasoning_seen
                 # Explicit final state for this model segment: an empty
                 # `delta` with no fabricated thinking when the provider sent
@@ -7687,7 +7883,7 @@ class LeoApp:
                 # the reply to the current question. The raw text channel is
                 # sanitized as a whole here, so reasoning that leaked inline
                 # (with or without its opening tag) never becomes the answer.
-                content = (
+                content = carried_partial + (
                     self._redact("".join(raw_text)) if raw_text else "".join(pieces)
                 )
                 # A DSML tool-call block is model plumbing, not an answer: keep
@@ -8290,6 +8486,11 @@ class LeoApp:
                 error_meta = {
                     "provider": "", "model": "", "tool_calls": [],
                     "tool_calls_pending": [], "run_status": status,
+                    "resumable": is_retryable_model_error(exc),
+                    "recovery_attempts": int(getattr(exc, "attempts", 0) or 0),
+                    "completed_tool_steps": len(
+                        locals().get("executed_calls") or []
+                    ),
                     "error": {"code": code, "message": message},
                 }
                 if final_row_id is not None:

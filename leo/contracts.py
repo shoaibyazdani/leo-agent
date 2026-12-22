@@ -492,10 +492,17 @@ class StreamChunk(BaseRecord):
     ``text`` carries exactly one kind of provider output. Reasoning is only ever
     present when the provider actually sent it; it is never derived from answer
     text, and it must never be appended to message content by consumers.
+
+    ``reset`` means: the partial output streamed so far for this model call
+    (reasoning/tool fragments only — never final-answer text) was discarded
+    after a dropped connection and the call is being retried; consumers clear
+    their per-call reasoning/partial buffers. ``status`` carries one
+    human-readable recovery line (retrying / failed over); it is not answer
+    text and must never be persisted as content.
     """
 
-    kind: Literal["text", "reasoning"] = "text"
-    text: str
+    kind: Literal["text", "reasoning", "reset", "status"] = "text"
+    text: str = ""
 
 
 class ModelResponse(BaseRecord):

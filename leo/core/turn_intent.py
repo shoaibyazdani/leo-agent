@@ -65,11 +65,22 @@ def build_resume_instruction(
     state = state or {}
     status = str(state.get("run_status") or "").strip()
     pending = state.get("tool_calls_pending") or []
-    if status or pending:
+    completed = int(state.get("completed_tool_steps") or 0)
+    if status or pending or completed or state.get("resumable"):
         lines.append("")
         lines.append("Last known state:")
         if status:
             lines.append(f"- run_status: {status}")
+        if completed:
+            lines.append(
+                f"- {completed} tool step(s) already completed; their results "
+                "are in this conversation — do not re-run them"
+            )
+        elif state.get("resumable"):
+            lines.append(
+                "- the model connection dropped; any completed tool results "
+                "are in this conversation — do not re-run completed steps"
+            )
         if pending:
             names = ", ".join(str(item) for item in list(pending)[:8])
             lines.append(f"- tools that were requested but not executed: {names}")
