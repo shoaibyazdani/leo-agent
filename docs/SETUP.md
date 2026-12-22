@@ -274,7 +274,13 @@ exact model id. Change `models.default` to any of those keys — or pick one in
 the dashboard's Model & providers dialog — to switch models. Per-model context
 windows (256k–1.05M), vision flags and pricing come from models.dev's
 `opencode-go` metadata. `escalation_limit: 0` keeps a failed turn from silently
-moving to another model. A provider name is a local routing key only — never put
+moving to another model. Transient model failures (connection drops, timeouts,
+429/5xx) retry on the same provider, then fail over to `models.fallback`, then
+the turn loop re-issues the failed model call — bounded by `models.retry`
+(defaults: 3 retries, 1s/2s/4s backoff capped at 8s, 90s / 8-attempt turn
+recovery budget; see `leo.yaml`). Failover only has a target when `fallback`
+names a different slot than `default`; completed tool steps are never re-run,
+and an exhausted recovery can be resumed by sending `continue`. A provider name is a local routing key only — never put
 a model alias in the provider slot or a different vendor's model ID in `model`,
 or traffic goes to the wrong backend. `mock` provider is always available for
 offline use and tests. Never put a secret value in config, prompts, logs or

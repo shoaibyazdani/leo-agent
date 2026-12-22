@@ -322,7 +322,9 @@ class ModelProviderConfig(BaseModel):
     cost_per_million_input: float = 0.0
     cost_per_million_output: float = 0.0
     timeout_seconds: float = 120.0
-    max_retries: int = 2
+    # Same-provider retries for transient failures. None inherits the global
+    # models.retry.max_retries default (3); set explicitly to override per slot.
+    max_retries: int | None = Field(default=None, ge=0, le=10)
     # A provider's Retry-After above this cap fails over immediately instead of
     # blocking an interactive turn.
     max_retry_after_seconds: float = Field(default=60.0, ge=0.0, le=600.0)
@@ -411,6 +413,32 @@ class VisionConfig(BaseModel):
         return value
 
 
+class ModelRetryConfig(BaseModel):
+    """Model-call retry / failover / turn-recovery policy (issue #408).
+
+    One dropped connection must not kill a turn: transient failures retry on
+    the same provider, then fail over, then the turn loop recovers the failed
+    model call — all inside one wall-clock/attempt budget so a dead provider
+    cannot hang an interactive turn. Per-provider ``max_retries``,
+    ``max_retry_after_seconds`` and ``retry_jitter`` remain overrides.
+    """
+
+    # Same-provider retries (so 4 attempts) for transport/timeout/server drops.
+    max_retries: int = Field(default=3, ge=0, le=10)
+    # Backoff 1s, 2s, 4s with jitter, capped here.
+    backoff_base_seconds: float = Field(default=1.0, ge=0.0, le=60.0)
+    backoff_cap_seconds: float = Field(default=8.0, ge=0.0, le=300.0)
+    # Whole-turn recovery ceiling across providers and model-call rounds.
+    turn_recovery_budget_seconds: float = Field(default=90.0, ge=0.0, le=3_600.0)
+    turn_recovery_max_attempts: int = Field(default=8, ge=1, le=100)
+    # Reasoning/tool fragments only (no final-answer text): discard the partial
+    # and retry/fail over. "never" restores the old any-output-stops-retry rule.
+    retry_after_partial: Literal["discard", "never"] = "discard"
+    # One status line only when recovery runs longer than this (failover is
+    # always announced once).
+    status_after_seconds: float = Field(default=5.0, ge=0.0, le=600.0)
+
+
 class ModelConfig(BaseModel):
     default: str = "opencode-go"
     # No implicit mock fallback: an unset fallback means exactly that. Mock is
@@ -424,6 +452,8 @@ class ModelConfig(BaseModel):
     rate_limit_cooldown_seconds: float = Field(default=30.0, ge=0.0, le=3_600.0)
     rate_limit_cooldown_max_seconds: float = Field(default=3_600.0, ge=0.0, le=86_400.0)
     transient_cooldown_seconds: float = Field(default=10.0, ge=0.0, le=3_600.0)
+    # Retry/failover/turn-recovery policy; see ModelRetryConfig.
+    retry: ModelRetryConfig = Field(default_factory=ModelRetryConfig)
     # Images are read by their own provider/model, never by the chat model unless
     # it declares vision AND the operator asks for native routing.
     vision: VisionConfig = Field(default_factory=VisionConfig)

@@ -15,6 +15,19 @@ models:
   allow_mock_fallback: false
   # 0 = one attempt only. Raise to opt into cross-model escalation.
   escalation_limit: 0
+  # Model-call retry resilience (#408). Transient drops retry on the same
+  # provider, then fail over to `fallback` (only if it names a DIFFERENT slot
+  # than `default` — same-slot fallback has nowhere to fail over to), then the
+  # turn loop re-issues the failed model call inside this budget. Completed
+  # tool steps are never re-run. These are the defaults; shown for tuning.
+  retry:
+    max_retries: 3
+    backoff_base_seconds: 1.0
+    backoff_cap_seconds: 8.0
+    turn_recovery_budget_seconds: 90
+    turn_recovery_max_attempts: 8
+    retry_after_partial: discard
+    status_after_seconds: 5
   # Images are read by their own slot: the chat model is chosen for reasoning and
   # need not be multimodal, so a photo goes here and the turn gets the description.
   # `mode: native` sends pixels to the chat model instead (only if it declares vision),

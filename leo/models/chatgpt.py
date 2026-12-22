@@ -12,15 +12,27 @@ import httpx
 from leo.chatgpt import RESOURCE, PlanError, manage
 from leo.config import ModelProviderConfig
 from leo.contracts import ModelRequest, ModelResponse, StreamChunk
-from leo.models.provider import ModelEmptyOutputError, ModelError, OpenAIResponsesProvider, iter_sse
+from leo.models.provider import (
+    ModelEmptyOutputError,
+    ModelError,
+    ModelTransportError,
+    OpenAIResponsesProvider,
+    iter_sse,
+)
 
 
 def _failure(error: Any) -> ModelError:
     code = error.get("code") if isinstance(error, dict) else None
     if code == "subscription_sharing_usage_limit_exceeded":
-        return ModelError("ChatGPT plan limit reached. Wait for reset or switch with /model.", code=code)
+        return ModelError(
+            "ChatGPT plan limit reached. Wait for reset or switch with /model.",
+            code=code, kind="auth_quota",
+        )
     if code == "subscription_sharing_usage_unavailable":
-        return ModelError("ChatGPT plan usage unavailable. Check plan access or switch with /model.", code=code)
+        return ModelError(
+            "ChatGPT plan usage unavailable. Check plan access or switch with /model.",
+            code=code, kind="auth_quota",
+        )
     return ModelError("ChatGPT request failed. Check the connection and model under Models.")
 
 
@@ -75,11 +87,11 @@ class ChatGPTProvider(OpenAIResponsesProvider):
                             yield StreamChunk(kind="text", text=text)
                         for text in self._event_reasoning(event, state):
                             yield StreamChunk(kind="reasoning", text=text)
-                    raise ModelError("ChatGPT stream interrupted before completion.")
+                    raise ModelTransportError("ChatGPT stream interrupted — connection dropped mid-response.")
         except PlanError as exc:
             raise ModelError(str(exc)) from None
         except httpx.HTTPError:
-            raise ModelError("ChatGPT connection interrupted.") from None
+            raise ModelTransportError("ChatGPT connection interrupted.") from None
 
     async def complete(self, request: ModelRequest) -> ModelResponse:
         result = None
@@ -95,13 +107,30 @@ class ChatGPTProvider(OpenAIResponsesProvider):
         self.last_tool_calls = []
         self.last_content = ""
         self.last_finish_reason = None
-        async for item in self._events(request):
-            if isinstance(item, StreamChunk):
-                yield item
-            else:
+        text_parts: list[str] = []
+        reasoning_yielded = False
+        try:
+            async for item in self._events(request):
+                if isinstance(item, StreamChunk):
+                    if item.kind == "text" and item.text:
+                        text_parts.append(item.text)
+                    elif item.kind == "reasoning" and item.text:
+                        reasoning_yielded = True
+                    yield item
+                    continue
                 self.last_usage = item.usage
                 self.last_content = item.content
                 self.last_tool_calls = item.tool_calls
                 self.last_finish_reason = item.finish_reason
                 self.last_reasoning = item.reasoning
                 self.last_reasoning_summary = item.reasoning_summary
+        except ModelError as error:
+            # Same three-state contract as the HTTP providers, so the turn
+            # loop can discard/continue instead of replaying delivered text.
+            partial = "".join(text_parts)
+            if partial.strip():
+                error.partial_state = "final_text"
+                error.partial_text = partial
+            elif reasoning_yielded:
+                error.partial_state = "reasoning_tool"
+            raise

@@ -204,20 +204,48 @@ class ModelError(RuntimeError):
     ``code`` is a stable, provider-independent machine-readable reason. It is
     safe to surface to API clients; the human-readable text is redacted by the
     provider and again by the composition root.
+
+    ``kind`` is the retry taxonomy shared by provider, router and turn loop
+    (see :func:`classify_model_error`): it decides same-provider retry,
+    failover and provider benching. ``partial_state`` records how much of a
+    streamed model call had been emitted when it failed — ``none``,
+    ``reasoning_tool`` (discardable) or ``final_text`` (never replayed) —
+    with ``partial_text`` carrying the delivered final text for continuation.
     """
 
     code = "model_error"
+    kind = "unknown"
+    retryable = False
 
-    def __init__(self, message: str = "", *, code: str | None = None) -> None:
+    def __init__(
+        self,
+        message: str = "",
+        *,
+        code: str | None = None,
+        kind: str | None = None,
+        retryable: bool | None = None,
+    ) -> None:
         super().__init__(message)
         if code:
             self.code = code
+        if kind:
+            self.kind = kind
+        if retryable is not None:
+            self.retryable = retryable
+        self.partial_state: str = "none"
+        self.partial_text: str = ""
+        # Recovery bookkeeping, filled in by the router/turn loop so the
+        # terminal message can name attempts and providers truthfully.
+        self.attempts: int = 0
+        self.providers_tried: list[str] = []
+        self.recovery_exhausted: bool = False
 
 
 class ModelEmptyOutputError(ModelError):
     """A provider ended on the token limit without emitting any usable output."""
 
     code = "model_empty_output"
+    kind = "empty_output"
 
     def __init__(self, provider: str = "model", finish_reason: str | None = None) -> None:
         reason = f" (finish_reason={finish_reason})" if finish_reason else ""
@@ -229,9 +257,13 @@ class ModelEmptyOutputError(ModelError):
 class ModelValidationError(ModelError):
     """A provider response failed local validation."""
 
+    kind = "validation"
+
 
 class ModelUnsupportedError(ModelValidationError):
     """The request needs a capability the configured provider does not advertise."""
+
+    kind = "unsupported"
 
 
 class ModelHTTPError(ModelError):
@@ -273,10 +305,316 @@ class ModelHTTPError(ModelError):
             self.code = "model_context_too_large"
         elif status_code == 400:
             self.code = "model_bad_request"
+        self.kind = _http_error_kind(status_code, message, retry_after)
+
+
+def _http_error_kind(
+    status_code: int, message: str = "", retry_after: float | None = None
+) -> str:
+    """Retry-taxonomy kind for an HTTP status (see classify_model_error)."""
+    if status_code == 429:
+        # A quota/billing 429 with no wait hint will not clear by retrying the
+        # same key; a different key/model may still work, so it fails over.
+        text = str(message or "").lower()
+        if retry_after is None and any(
+            marker in text
+            for marker in ("quota", "billing", "insufficient", "credit", "balance")
+        ):
+            return "auth_quota"
+        return "rate_limit"
+    if status_code in {408, 409, 425}:
+        return "request_timeout_conflict"
+    if status_code >= 500:
+        return "server"
+    if status_code in {401, 402, 403}:
+        return "auth_quota"
+    if status_code in {400, 404, 413, 422}:
+        return "bad_request"
+    return "unknown"
 
 
 class ModelTimeoutError(ModelError):
     """A request timed out."""
+
+    kind = "timeout"
+    retryable = True
+
+
+class ModelTransportError(ModelError):
+    """The connection dropped or never landed (httpx transport failure).
+
+    This type exists because wrapping httpx errors into a plain
+    :class:`ModelError` discarded retryability: ``ReadError`` /
+    ``RemoteProtocolError`` / ``ConnectError`` were never retried, even
+    before any output (issue #408, Gap 1). ``kind`` is ``transport_drop``
+    for connection failures and ``stream_parse`` for malformed stream data.
+    """
+
+    code = "model_transport_error"
+    kind = "transport_drop"
+    retryable = True
+
+    def __init__(self, message: str = "", *, kind: str = "transport_drop") -> None:
+        super().__init__(message, kind=kind, retryable=True)
+
+
+#: Kinds that may retry on the same provider (bounded by max_retries/budget).
+RETRYABLE_KINDS: frozenset[str] = frozenset(
+    {"transport_drop", "timeout", "rate_limit", "server",
+     "request_timeout_conflict", "stream_parse"}
+)
+#: Kinds where trying a different provider/model can plausibly succeed.
+#: bad_request fails everywhere with the same request; cancelled is the
+#: user's own stop and must never be retried or failed over.
+FAILOVER_KINDS: frozenset[str] = RETRYABLE_KINDS | {
+    "auth_quota", "empty_output", "validation", "unsupported", "unknown",
+}
+
+
+def classify_model_error(exc: BaseException) -> str:
+    """One classifier for provider, router and turn loop (issue #408).
+
+    Returns one of: transport_drop, timeout, rate_limit, server,
+    request_timeout_conflict, auth_quota, bad_request, empty_output,
+    stream_parse, validation, unsupported, cancelled, unknown.
+    """
+    import asyncio as _asyncio
+
+    if isinstance(exc, (_asyncio.CancelledError, KeyboardInterrupt)):
+        return "cancelled"
+    kind = getattr(exc, "kind", None)
+    if isinstance(exc, ModelError) and kind and kind != "unknown":
+        return str(kind)
+    if isinstance(exc, ModelHTTPError):
+        return _http_error_kind(
+            exc.status_code, str(exc), getattr(exc, "retry_after", None)
+        )
+    if isinstance(exc, httpx.TimeoutException):
+        return "timeout"
+    if isinstance(exc, httpx.DecodingError):
+        return "stream_parse"
+    if isinstance(exc, httpx.TransportError):
+        return "transport_drop"
+    if isinstance(exc, ModelError):
+        code = str(getattr(exc, "code", "") or "")
+        if code in {"model_rate_limited"}:
+            return "rate_limit"
+        if "plan limit" in str(exc).lower() or "usage unavailable" in str(exc).lower():
+            return "auth_quota"
+        return str(kind or "unknown")
+    return "unknown"
+
+
+def is_retryable_model_error(exc: BaseException) -> bool:
+    """True when re-issuing the same model call may succeed.
+
+    An explicit ``retryable=False`` on an HTTP error (e.g. x-should-retry:
+    false) wins over the kind table.
+    """
+    if isinstance(exc, ModelHTTPError):
+        return bool(exc.retryable)
+    if classify_model_error(exc) not in RETRYABLE_KINDS:
+        return False
+    return bool(getattr(exc, "retryable", True))
+
+
+def is_failoverable_model_error(exc: BaseException) -> bool:
+    """True when a different provider/model may succeed where this one failed."""
+    return classify_model_error(exc) in FAILOVER_KINDS
+
+
+def stream_error_kind(detail: Any, message: str = "") -> str:
+    """Taxonomy kind for an in-stream (SSE) error event.
+
+    Providers deliver real failures as stream events — Anthropic
+    ``overloaded_error`` / ``authentication_error``, OpenAI
+    ``rate_limit_exceeded`` / ``insufficient_quota``, Responses
+    ``response.failed`` codes. Classifying every one as ``stream_parse``
+    retried and failed over bad-request/auth errors against the #408
+    invariants. Only an error with no recognisable type/code is treated
+    as malformed stream data.
+    """
+    fields: list[str] = []
+    if isinstance(detail, Mapping):
+        for key in ("type", "code", "status", "error_type"):
+            value = detail.get(key)
+            if value is not None:
+                fields.append(str(value))
+    elif detail is not None:
+        fields.append(str(detail))
+    # Type/code fields are authoritative when present; free-text message
+    # is only a fallback (a garbled-frame message mentioning "upstream"
+    # must not become a server error).
+    text = " ".join(fields).lower() if fields else (message or "").lower()
+    if any(m in text for m in (
+        "insufficient_quota", "billing", "quota", "credit", "balance",
+        "authentication", "permission", "invalid_api_key", "unauthorized",
+        "auth_error",
+    )):
+        return "auth_quota"
+    if any(m in text for m in (
+        "rate_limit", "too_many_requests", "throttl", "429",
+    )):
+        return "rate_limit"
+    if any(m in text for m in (
+        "invalid_request", "invalid_prompt", "not_found", "context_length",
+        "content_filter", "bad_request", "400", "404", "413", "422",
+    )):
+        return "bad_request"
+    if any(m in text for m in ("timeout", "timed_out", "408", "409", "425")):
+        return "request_timeout_conflict"
+    if any(m in text for m in (
+        "overloaded", "api_error", "server_error", "internal",
+        "service_unavailable", "upstream", "500", "502", "503", "529",
+    )):
+        return "server"
+    return "stream_parse"
+
+
+class RecoveryBudget:
+    """Whole-turn ceiling for model-call recovery (issue #408, Phase 2).
+
+    Shared across provider retries, router failover and turn-loop recovery
+    for one user turn, via ``request.metadata["recovery_budget"]``. The
+    retry unit is always the model call, never the turn: completed tool
+    results stay in context and are never re-run.
+
+    ``attempts`` counts recovery-sequence attempts (the attempt that first
+    failed plus every retry/failover/re-entry); ordinary successful model
+    calls in a long tool turn do not consume it. Wall clock is accumulated
+    recovery time across episodes, so tool execution between two separate
+    drops does not eat the budget, but a dead provider cannot hang one
+    recovery — or the turn's recoveries in total — past the ceiling.
+    """
+
+    def __init__(
+        self,
+        *,
+        budget_seconds: float = 90.0,
+        max_attempts: int = 8,
+        status_after_seconds: float = 5.0,
+        clock: Callable[[], float] | None = None,
+    ) -> None:
+        self.budget_seconds = max(0.0, float(budget_seconds))
+        self.max_attempts = max(1, int(max_attempts))
+        self.status_after_seconds = max(0.0, float(status_after_seconds))
+        self._clock = clock or time.monotonic
+        self.attempts = 0
+        self.providers_tried: list[str] = []
+        self.status_shown = False
+        self.failover_shown = False
+        self.parse_retry_used = False
+        self._accumulated = 0.0
+        self._episode_started: float | None = None
+
+    @classmethod
+    def from_settings(cls, settings: Any) -> "RecoveryBudget":
+        retry = getattr(getattr(settings, "models", None), "retry", None)
+        return cls(
+            budget_seconds=float(getattr(retry, "turn_recovery_budget_seconds", 90.0)),
+            max_attempts=int(getattr(retry, "turn_recovery_max_attempts", 8)),
+            status_after_seconds=float(getattr(retry, "status_after_seconds", 5.0)),
+        )
+
+    @property
+    def in_episode(self) -> bool:
+        return self._episode_started is not None
+
+    def elapsed(self) -> float:
+        """Accumulated recovery seconds, including the live episode."""
+        total = self._accumulated
+        if self._episode_started is not None:
+            total += max(0.0, self._clock() - self._episode_started)
+        return total
+
+    def remaining(self) -> float:
+        if self.budget_seconds <= 0:
+            return float("inf")
+        return max(0.0, self.budget_seconds - self.elapsed())
+
+    def exhausted(self) -> bool:
+        if self.attempts >= self.max_attempts:
+            return True
+        return self.budget_seconds > 0 and self.elapsed() >= self.budget_seconds
+
+    def _note_provider(self, provider: str) -> None:
+        if provider and provider not in self.providers_tried:
+            self.providers_tried.append(provider)
+
+    def begin_episode(self, provider: str = "") -> None:
+        """Record the first failure of a model call (counts that attempt)."""
+        self._note_provider(provider)
+        if self._episode_started is None:
+            self._episode_started = self._clock()
+            self.attempts += 1
+
+    def note_retry_attempt(self, provider: str = "") -> None:
+        """Count one retry / failover / turn-loop re-entry attempt."""
+        self._note_provider(provider)
+        if self._episode_started is None:
+            self._episode_started = self._clock()
+        self.attempts += 1
+
+    def end_episode(self) -> None:
+        """A model call succeeded; bank the recovery time and close."""
+        # A later, separate drop in the same turn is a new episode and
+        # gets its own single malformed-data retry.
+        self.parse_retry_used = False
+        if self._episode_started is not None:
+            self._accumulated += max(0.0, self._clock() - self._episode_started)
+            self._episode_started = None
+
+    def can_retry(self) -> bool:
+        """Whether one more recovery attempt fits the budget."""
+        return not self.exhausted()
+
+    def claim_parse_retry(self) -> bool:
+        """Claim the episode's single malformed-data retry, if unused.
+
+        The allowance lives on the shared budget so provider retry, router
+        failover and turn-loop re-entry together retry malformed stream
+        data at most once per recovery episode (review of #409): a
+        deterministic stream error must surface, not loop to the attempt cap.
+        """
+        if self.parse_retry_used:
+            return False
+        self.parse_retry_used = True
+        return True
+
+    def status_due(self) -> bool:
+        """One status line, only once recovery runs past the threshold."""
+        if self.status_shown or not self.in_episode:
+            return False
+        episode = self._clock() - (self._episode_started or self._clock())
+        if episode >= self.status_after_seconds and self.attempts >= 1:
+            self.status_shown = True
+            return True
+        return False
+
+    def annotate(self, error: BaseException) -> BaseException:
+        """Stamp attempt/provider truth onto a terminal error."""
+        if isinstance(error, ModelError):
+            error.attempts = self.attempts
+            error.providers_tried = list(self.providers_tried)
+            error.recovery_exhausted = self.exhausted()
+        return error
+
+
+def recovery_budget_for(request: ModelRequest) -> RecoveryBudget | None:
+    """The turn's shared budget from request metadata, if one was attached."""
+    metadata = getattr(request, "metadata", None)
+    if isinstance(metadata, Mapping):
+        budget = metadata.get("recovery_budget")
+        if isinstance(budget, RecoveryBudget):
+            return budget
+    return None
+
+
+def attach_recovery_budget(request: ModelRequest, budget: RecoveryBudget) -> None:
+    metadata = getattr(request, "metadata", None)
+    merged = dict(metadata) if isinstance(metadata, Mapping) else {}
+    merged["recovery_budget"] = budget
+    request.metadata = merged  # type: ignore[attr-defined]
 
 
 # Gateways spell "ran out of output tokens" differently. These are all the
@@ -506,8 +844,10 @@ class BaseHTTPProvider:
     """Shared HTTP, retry, usage, and streaming machinery for adapters.
 
     Subclasses provide the endpoint path, auth headers, request body, response
-    parser, and SSE event handler. Retries apply only before any streamed text
-    has been emitted, so a partially consumed stream is never replayed.
+    parser, and SSE event handler. A partially consumed stream is never
+    replayed: final-answer text already emitted stops same-provider retry,
+    while reasoning/tool fragments only are discarded and retried (issue
+    #408) unless ``retry_after_partial="never"``.
     """
 
     style = "base"
@@ -518,10 +858,12 @@ class BaseHTTPProvider:
         config: ModelProviderConfig,
         name: str | None = None,
         client: httpx.AsyncClient | None = None,
-        backoff_base: float = 0.25,
-        backoff_cap: float = 2.0,
+        backoff_base: float = 1.0,
+        backoff_cap: float = 8.0,
         sleep: Callable[[float], Any] | None = None,
         rand: Callable[[], float] | None = None,
+        default_max_retries: int = 3,
+        retry_after_partial: str = "discard",
     ) -> None:
         self.config = config
         self._parallel_rejected = False
@@ -529,7 +871,16 @@ class BaseHTTPProvider:
         self.model = config.model
         self.capabilities: frozenset[str] = frozenset(config.capabilities)
         self.context_window = config.context_window
-        self.max_retries = max(0, config.max_retries)
+        configured_retries = getattr(config, "max_retries", None)
+        self.max_retries = max(
+            0,
+            int(default_max_retries)
+            if configured_retries is None
+            else int(configured_retries),
+        )
+        self.retry_after_partial = (
+            "never" if str(retry_after_partial).lower() == "never" else "discard"
+        )
         self.timeout = config.timeout_seconds
         self.backoff_base = max(0.0, backoff_base)
         self.backoff_cap = max(0.0, backoff_cap)
@@ -959,30 +1310,80 @@ class BaseHTTPProvider:
 
     @staticmethod
     def _is_retryable(exc: BaseException) -> bool:
-        if isinstance(exc, ModelTimeoutError):
-            return True
-        if isinstance(exc, ModelHTTPError):
-            return exc.retryable
-        return isinstance(exc, (httpx.TimeoutException, httpx.TransportError))
+        return is_retryable_model_error(exc)
+
+    def _wrap_transport_error(self, exc: BaseException) -> ModelError:
+        """Wrap an httpx failure without losing retryability (Gap 1)."""
+        if isinstance(exc, ModelError):
+            return exc
+        if isinstance(exc, httpx.TimeoutException):
+            described = self._describe_transport_error(exc)
+            if "timed out" not in described.lower():
+                described = f"{described} — request timed out"
+            error: ModelError = ModelTimeoutError(described)
+        elif isinstance(exc, httpx.DecodingError):
+            error = ModelTransportError(
+                self._describe_transport_error(exc), kind="stream_parse"
+            )
+        else:
+            error = ModelTransportError(self._describe_transport_error(exc))
+        error.__cause__ = exc
+        return error
+
+    def _stream_error(self, detail: Any, label: str = "stream error") -> ModelError:
+        """Build a correctly classified error from an SSE error event."""
+        if isinstance(detail, Mapping):
+            message = detail.get("message") or detail.get("type") or detail.get("code")
+        else:
+            message = detail
+        kind = stream_error_kind(detail, str(message or ""))
+        codes = {
+            "rate_limit": "model_rate_limited",
+            "auth_quota": "model_unauthorized",
+            "bad_request": "model_bad_request",
+            "server": "model_upstream_error",
+        }
+        return ModelError(
+            self._redact(f"{self.name}: {label}: {message}"),
+            code=codes.get(kind, "model_transport_error"),
+            kind=kind,
+            retryable=kind in RETRYABLE_KINDS,
+        )
 
     async def _backoff(self, attempt: int, retry_after: float | None = None) -> None:
+        """Sleep before retry ``attempt`` (1-based): 1s, 2s, 4s, cap 8s.
+
+        Jitter is uniform 0.5–1.0x so concurrent turns do not retry in
+        lockstep, while the first retry still waits long enough for a
+        dropped gateway connection to be worth re-issuing. An explicit
+        provider Retry-After wins; its cap is applied by the retry loop
+        before we ever sleep. Cancellation during the sleep propagates:
+        a user stop in backoff cancels the turn immediately.
+        """
         if retry_after is not None:
-            # An explicit provider wait wins; the provider cap is applied by the
-            # retry loop before we ever sleep.
             delay = min(max(0.0, float(retry_after)), MAX_RETRY_AFTER_SECONDS)
         else:
-            delay = min(self.backoff_base * (2**attempt), self.backoff_cap)
+            delay = min(
+                self.backoff_base * (2 ** max(0, attempt - 1)), self.backoff_cap
+            )
             if self.retry_jitter:
-                delay *= self._rand()
+                delay *= 0.5 + 0.5 * self._rand()
         if delay > 0:
             await self._sleep(delay)
 
     async def complete(self, request: ModelRequest) -> ModelResponse:
-        """Send one completion request with bounded retries and backoff."""
+        """Send one completion request with bounded retries and backoff.
+
+        Transport drops retry on this provider (issue #408 Gap 1); the
+        shared turn recovery budget, when attached to the request, caps
+        total recovery attempts/time across providers.
+        """
         headers = self._with_extra_headers(self._headers())
         started = time.perf_counter()
+        budget = recovery_budget_for(request)
         attempt = 0
         max_attempts = self.max_retries + 1
+        parse_retried = False
         while attempt < max_attempts:
             attempt += 1
             # Rebuilt per attempt: a rejected reasoning parameter is removed
@@ -1015,6 +1416,8 @@ class BaseHTTPProvider:
                 self.last_content = result.content
                 self.last_reasoning = result.reasoning
                 self.last_reasoning_summary = result.reasoning_summary
+                if budget is not None:
+                    budget.end_episode()
                 log.info(
                     "model complete",
                     extra={
@@ -1026,15 +1429,16 @@ class BaseHTTPProvider:
                     },
                 )
                 return result
-            except (httpx.TimeoutException) as exc:
-                error: ModelError = ModelTimeoutError(f"{self.name}: request to {self.path} timed out")
-                error.__cause__ = exc
-            except (httpx.HTTPError, ModelHTTPError, ModelTimeoutError) as exc:
-                error = exc if isinstance(exc, ModelError) else ModelError(
-                    self._describe_transport_error(exc)
-                )
+            except ModelEmptyOutputError:
+                raise
+            except (httpx.HTTPError, ModelError) as exc:
+                error = self._wrap_transport_error(exc)
+            if budget is not None:
+                budget.begin_episode(self.name)
             if self._drop_rejected_parallel_hint(error, body):
                 max_attempts += 1
+                if budget is not None:
+                    budget.note_retry_attempt(self.name)
                 continue
             if self._is_reasoning_rejection(error, request):
                 # A provider that does not understand the reasoning parameter
@@ -1042,6 +1446,8 @@ class BaseHTTPProvider:
                 # rejection for every later call to this provider.
                 self._mark_reasoning_rejected(self.last_reasoning_requested)
                 max_attempts += 1
+                if budget is not None:
+                    budget.note_retry_attempt(self.name)
                 log.warning(
                     "model reasoning parameter rejected; retrying without it",
                     extra={"provider": self.name, "attempt": attempt,
@@ -1056,29 +1462,74 @@ class BaseHTTPProvider:
             ):
                 # Too long to wait interactively: let the router fail over now.
                 raise error
-            if not self._is_retryable(error) or attempt >= max_attempts:
+            # Malformed payloads get exactly one retry per recovery
+            # episode, claimed on the shared budget so router failover and
+            # turn-loop re-entry cannot each add another; a second parse
+            # failure is a provider bug, not a transient drop. This covers
+            # validation failures and stream_parse (e.g. response.failed)
+            # alike — neither gets the full same-provider retry count.
+            parse_candidate = (
+                isinstance(error, ModelValidationError)
+                or classify_model_error(error) == "stream_parse"
+            )
+            parse_retry = parse_candidate and (
+                budget.claim_parse_retry() if budget is not None
+                else not parse_retried
+            )
+            if parse_retry:
+                parse_retried = True
+                max_attempts += 1
+            retryable = parse_retry or (
+                self._is_retryable(error)
+                and classify_model_error(error) != "stream_parse"
+            )
+            if not retryable or attempt >= max_attempts:
+                raise error
+            if budget is not None and not budget.can_retry():
+                raise budget.annotate(error)
+            if (
+                budget is not None
+                and retry_after is not None
+                and retry_after > budget.remaining()
+            ):
+                # Waiting would eat the whole recovery budget; fail over.
                 raise error
             log.warning(
                 "model request retry",
                 extra={"provider": self.name, "attempt": attempt, "error": self._redact(str(error))[:200]},
             )
+            if budget is not None:
+                budget.note_retry_attempt(self.name)
             await self._backoff(attempt, retry_after)
         raise ModelError(f"{self.name}: retries exhausted")
 
     async def stream_events(self, request: ModelRequest) -> AsyncIterator[StreamChunk]:
-        """Stream typed text and reasoning deltas; retries stop after any output.
+        """Stream typed text and reasoning deltas with partial-aware retry.
+
+        Three partial states per model call (issue #408 Gap 2): nothing
+        emitted retries/fails over freely; reasoning/tool fragments only are
+        discarded (a ``reset`` chunk tells consumers to clear partial
+        buffers — no tool has executed, no final text was delivered) and
+        retried; final-answer text already delivered is never replayed, the
+        error carries ``partial_state="final_text"`` plus ``partial_text``
+        so the turn loop can continue instead of duplicating.
 
         Reasoning chunks are emitted only when the provider actually supplied
         a readable summary. Raw chain-of-thought is never forwarded.
         """
         headers = self._with_extra_headers(self._headers())
+        budget = recovery_budget_for(request)
         attempt = 0
         max_attempts = self.max_retries + 1
+        parse_retried = False
+        recovery_started: float | None = None
+        status_shown = False
         while attempt < max_attempts:
             attempt += 1
             body = self._body(request, stream=True)
             state = self._new_state(request)
-            emitted = False
+            text_parts: list[str] = []
+            reasoning_yielded = False
             started = time.perf_counter()
             try:
                 async with self._client.stream(
@@ -1090,26 +1541,18 @@ class BaseHTTPProvider:
                     self._raise_for_status(response)
                     async for event in iter_sse(response):
                         for text in self._event_chunks(event, state):
-                            emitted = True
+                            if text:
+                                text_parts.append(text)
                             yield StreamChunk(kind="text", text=text)
                         for reasoning in self._event_reasoning(event, state):
-                            emitted = True
+                            if reasoning:
+                                reasoning_yielded = True
                             yield StreamChunk(kind="reasoning", text=reasoning)
-                        # Tool fragments and reasoning are observable output too.
-                        # Counting only yielded text would let a retry replay a
-                        # stream that already announced tools or thoughts.
-                        if state.get("text") or state.get("tools") or state.get("reasoning"):
-                            emitted = True
-            except (httpx.TimeoutException) as exc:
-                error: BaseException = ModelTimeoutError(f"{self.name}: stream to {self.path} timed out")
-                error.__cause__ = exc
             except (httpx.HTTPError, ModelError) as exc:
                 # ModelError includes SSE error events raised by _event_chunks;
                 # catching it lets the bookkeeping below record partial output
-                # before the error is re-raised.
-                error = exc if isinstance(exc, ModelError) else ModelError(
-                    self._describe_transport_error(exc)
-                )
+                # before the error is re-raised or the partial discarded.
+                error = self._wrap_transport_error(exc)
             else:
                 self._record_stream_state(state, request, (time.perf_counter() - started) * 1000)
                 blank_reason = empty_output_reason(
@@ -1117,22 +1560,50 @@ class BaseHTTPProvider:
                 )
                 if blank_reason:
                     raise ModelEmptyOutputError(self.name, blank_reason)
+                if budget is not None:
+                    budget.end_episode()
                 log.info(
                     "model stream complete",
                     extra={"provider": self.name, "task_id": request.task_id, "attempt": attempt},
                 )
                 return
-            if not emitted and self._drop_rejected_parallel_hint(error, body):
+            # Classify how much of this call reached the consumer.
+            state_text = "".join(state.get("text") or [])
+            partial_text = state_text or "".join(text_parts)
+            if partial_text.strip():
+                partial_state = "final_text"
+            elif reasoning_yielded or state.get("tools") or state.get("reasoning"):
+                partial_state = "reasoning_tool"
+            else:
+                partial_state = "none"
+            error.partial_state = partial_state
+            error.partial_text = partial_text if partial_state == "final_text" else ""
+            if budget is not None:
+                budget.begin_episode(self.name)
+            if recovery_started is None:
+                recovery_started = time.monotonic()
+            discardable = partial_state != "final_text" and (
+                partial_state == "none" or self.retry_after_partial == "discard"
+            )
+            if discardable and self._drop_rejected_parallel_hint(error, body):
                 max_attempts += 1
+                if budget is not None:
+                    budget.note_retry_attempt(self.name)
+                if reasoning_yielded:
+                    yield StreamChunk(kind="reset", text="")
                 continue
-            if not emitted and self._is_reasoning_rejection(error, request):
+            if discardable and self._is_reasoning_rejection(error, request):
                 self._mark_reasoning_rejected(self.last_reasoning_requested)
                 max_attempts += 1
+                if budget is not None:
+                    budget.note_retry_attempt(self.name)
                 log.warning(
                     "model stream reasoning parameter rejected; retrying without it",
                     extra={"provider": self.name, "attempt": attempt,
                            "error": self._redact(str(error))[:200]},
                 )
+                if reasoning_yielded:
+                    yield StreamChunk(kind="reset", text="")
                 continue
             retry_after = getattr(error, "retry_after", None)
             too_long = (
@@ -1140,13 +1611,66 @@ class BaseHTTPProvider:
                 and self.max_retry_after > 0
                 and retry_after > self.max_retry_after
             )
-            if too_long or emitted or not self._is_retryable(error) or attempt >= max_attempts:
+            # Malformed stream data retries exactly once per recovery
+            # episode, claimed on the shared budget (see complete()).
+            parse_retry = (
+                classify_model_error(error) == "stream_parse"
+                and discardable
+                and (
+                    budget.claim_parse_retry() if budget is not None
+                    else not parse_retried
+                )
+            )
+            if parse_retry:
+                parse_retried = True
+                max_attempts += 1
+            retryable = self._is_retryable(error) and (
+                classify_model_error(error) != "stream_parse" or parse_retry
+            )
+            if (
+                too_long
+                or not discardable
+                or not retryable
+                or attempt >= max_attempts
+            ):
+                self._record_stream_state(state, request, (time.perf_counter() - started) * 1000)
+                raise error
+            if budget is not None and not budget.can_retry():
+                self._record_stream_state(state, request, (time.perf_counter() - started) * 1000)
+                raise budget.annotate(error)
+            if (
+                budget is not None
+                and retry_after is not None
+                and retry_after > budget.remaining()
+            ):
                 self._record_stream_state(state, request, (time.perf_counter() - started) * 1000)
                 raise error
             log.warning(
                 "model stream retry",
                 extra={"provider": self.name, "attempt": attempt, "error": self._redact(str(error))[:200]},
             )
+            # Discard the partial: no tool executed, and stale partial tool
+            # calls must never be visible to the caller during the retry.
+            self.last_tool_calls = []
+            self.last_content = ""
+            self.last_reasoning = ""
+            self.last_reasoning_summary = ""
+            if reasoning_yielded:
+                yield StreamChunk(kind="reset", text="")
+            # One status line, only when recovery is no longer instant.
+            status_due = budget.status_due() if budget is not None else (
+                not status_shown
+                and recovery_started is not None
+                and time.monotonic() - recovery_started >= 5.0
+            )
+            if status_due:
+                status_shown = True
+                yield StreamChunk(
+                    kind="status",
+                    text=f"Connection dropped — retrying (attempt {attempt + 1})…",
+                )
+            if budget is not None:
+                budget.note_retry_attempt(self.name)
             await self._backoff(attempt, retry_after)
 
     async def stream(self, request: ModelRequest) -> AsyncIterator[str]:
@@ -1345,11 +1869,7 @@ class AnthropicProvider(BaseHTTPProvider):
     def _event_chunks(self, event: Mapping[str, Any], state: dict[str, Any]) -> list[str]:
         kind = event.get("type")
         if kind == "error" or event.get("error"):
-            detail = event.get("error") or {}
-            message = detail.get("message") if isinstance(detail, Mapping) else str(detail)
-            if message is None and isinstance(detail, Mapping):
-                message = detail.get("type")
-            raise ModelError(self._redact(f"{self.name}: stream error: {message}"))
+            raise self._stream_error(event.get("error") or {})
         if kind == "message_start":
             message = event.get("message") if isinstance(event.get("message"), Mapping) else {}
             usage = message.get("usage") if isinstance(message.get("usage"), Mapping) else {}
@@ -1613,9 +2133,7 @@ class OpenAIProvider(BaseHTTPProvider):
 
     def _event_chunks(self, event: Mapping[str, Any], state: dict[str, Any]) -> list[str]:
         if event.get("error"):
-            error = event["error"]
-            detail = error.get("message") if isinstance(error, Mapping) else str(error)
-            raise ModelError(self._redact(f"{self.name}: stream error: {detail}"))
+            raise self._stream_error(event["error"])
         usage = event.get("usage") if isinstance(event.get("usage"), Mapping) else {}
         if "prompt_tokens" in usage:
             state["input_tokens"] = usage["prompt_tokens"]
@@ -1897,8 +2415,7 @@ class OpenAIResponsesProvider(BaseHTTPProvider):
         status = str(payload.get("status") or "")
         if status == "failed":
             error = payload.get("error") if isinstance(payload.get("error"), Mapping) else {}
-            detail = str(error.get("message") or error.get("code") or "response failed")
-            raise ModelError(self._redact(f"{self.name}: response failed: {detail}"))
+            raise self._stream_error(error or "response failed", "response failed")
         content_parts: list[str] = []
         reasoning_parts: list[str] = []
         raw_calls: list[dict[str, Any]] = []
@@ -1957,15 +2474,12 @@ class OpenAIResponsesProvider(BaseHTTPProvider):
 
     def _event_chunks(self, event: Mapping[str, Any], state: dict[str, Any]) -> list[str]:
         if event.get("error"):
-            error = event["error"]
-            detail = error.get("message") if isinstance(error, Mapping) else str(error)
-            raise ModelError(self._redact(f"{self.name}: stream error: {detail}"))
+            raise self._stream_error(event["error"])
         event_type = str(event.get("type") or "")
         if event_type == "response.failed":
             response = event.get("response") if isinstance(event.get("response"), Mapping) else {}
             error = response.get("error") if isinstance(response.get("error"), Mapping) else {}
-            detail = str(error.get("message") or error.get("code") or "response failed")
-            raise ModelError(self._redact(f"{self.name}: response failed: {detail}"))
+            raise self._stream_error(error or "response failed", "response failed")
         if event_type == "response.completed":
             response = event.get("response") if isinstance(event.get("response"), Mapping) else {}
             self._record_completed_response(response, state)
@@ -2104,12 +2618,19 @@ __all__ = [
     "ModelError",
     "ModelHTTPError",
     "ModelTimeoutError",
+    "ModelTransportError",
     "ModelUnsupportedError",
     "ModelValidationError",
     "OpenAIProvider",
     "OpenAIResponsesProvider",
+    "RecoveryBudget",
     "StreamChunk",
+    "attach_recovery_budget",
     "build_provider",
+    "classify_model_error",
+    "is_failoverable_model_error",
+    "is_retryable_model_error",
+    "recovery_budget_for",
     "empty_output_reason",
     "estimate_tokens",
     "normalize_tool_calls",
