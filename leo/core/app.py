@@ -2123,6 +2123,79 @@ class LeoApp:
         return True
 
 
+    async def _deliver_completion_fallback(
+        self, *, kind: str, item_id: str, summary: str, channel: str,
+        target: str, thread_id: str | None, conversation_id: str,
+    ) -> bool:
+        """Send the plain completion summary when the wake turn failed.
+
+        The wake/delivery failure must not recreate the silent-completion
+        bug: the user still gets the exit/result summary in the origin
+        chat. The fallback key is deterministic but distinct from the
+        main send's: a failed main send may already have recorded an
+        idempotency receipt, and replaying that exact key would return
+        the recorded failure without sending anything. Local origins
+        (no channel/target) get the summary persisted in the origin
+        conversation instead. Returns False when no route delivered, so
+        the caller can surface the failure and keep the result readable /
+        pending rather than marking it delivered.
+        """
+        from .restart_notice import LOCAL_CHANNELS
+
+        gateway = getattr(self, "gateway", None)
+        if channel and target and channel not in LOCAL_CHANNELS:
+            if gateway is None or channel not in getattr(gateway, "adapters", {}):
+                return False
+            try:
+                sent = await gateway.send(
+                    channel, target, summary,
+                    subject=f"{kind}:{item_id}",
+                    idempotency_key=f"{kind}-completion:{item_id}:fallback",
+                    thread_id=thread_id,
+                )
+            except Exception:  # noqa: BLE001 - reported via False
+                _LOG.warning(
+                    "background completion fallback send failed",
+                    extra={"kind": kind, "item_id": item_id}, exc_info=True,
+                )
+                return False
+            return not (isinstance(sent, dict) and sent.get("success") is False)
+        if not conversation_id:
+            return False
+        try:
+            exists = await db.fetchone(
+                "SELECT id FROM conversations WHERE id=?", (conversation_id,)
+            )
+            if exists is None:
+                return False
+            now = utcnow()
+            await db.execute(
+                "INSERT INTO messages(conversation_id,role,content,metadata,created_at) "
+                "VALUES(?,?,?,?,?)",
+                (
+                    conversation_id, "assistant", summary,
+                    json.dumps({
+                        "provider": "system", "model": "",
+                        "run_status": "completed", "tool_calls": [],
+                        "tool_calls_pending": [],
+                        "background_completion_fallback": True,
+                        "kind": kind, "item_id": item_id,
+                    }, default=str),
+                    now,
+                ),
+            )
+            await db.execute(
+                "UPDATE conversations SET updated_at=? WHERE id=?",
+                (now, conversation_id),
+            )
+        except Exception:  # noqa: BLE001 - reported via False
+            _LOG.warning(
+                "background completion fallback persist failed",
+                extra={"kind": kind, "item_id": item_id}, exc_info=True,
+            )
+            return False
+        return True
+
     async def _process_completed(self, payload: dict[str, Any]) -> None:
         """Wake the originating chat when a background process exits (#412).
 
@@ -2134,7 +2207,10 @@ class LeoApp:
         sending another message. The answer is delivered to the originating
         channel/target only; local origins keep it in that conversation's
         transcript. Exactly-once is the process table's job; the gateway
-        idempotency key is the second line of defence.
+        idempotency key is the second line of defence. If the wake turn
+        or its delivery fails, the plain summary is sent to the origin
+        chat instead; only if that also fails does this raise, so the
+        caller keeps the result readable rather than dropping it.
         """
         origin = payload.get("origin") if isinstance(payload.get("origin"), dict) else {}
         channel = str(origin.get("channel") or "")
@@ -2156,64 +2232,82 @@ class LeoApp:
         )
         if log_tail:
             summary += f"\nLast output:\n{log_tail}"
-        if conversation_id and await self._conversation_turn_live(conversation_id):
-            deliver = (
-                {"channel": channel, "address": target, "thread_id": thread_id}
-                if channel and target
-                else {"conversation_id": conversation_id}
+        try:
+            if conversation_id and await self._conversation_turn_live(conversation_id):
+                deliver = (
+                    {"channel": channel, "address": target, "thread_id": thread_id}
+                    if channel and target
+                    else {"conversation_id": conversation_id}
+                )
+                if await self._fold_background_result(
+                    conversation_id, summary, source="process",
+                    task_id=process_id, name="Background process", deliver=deliver,
+                ):
+                    return
+            if not conversation_id:
+                conversation_id = await self._conversation_for_target(
+                    channel, target, thread_id
+                ) or new_id("conv")
+            prompt = (
+                "[Background process completion handoff — not a user message]\n"
+                f"{summary}\n\n"
+                "This process was started from this conversation and the user has "
+                "not written since. Do the follow-through the starting turn "
+                "promised: verify the result (output file, log, status) before "
+                "claiming success, deliver what the user asked for, and report "
+                "failure honestly with the exit code and relevant output. Do not "
+                "start unrelated work. If the result was already delivered in "
+                "this conversation, say nothing new."
             )
-            if await self._fold_background_result(
-                conversation_id, summary, source="process",
-                task_id=process_id, name="Background process", deliver=deliver,
+            turn = TurnContext(
+                principal="automation:background-process",
+                channel=channel or "cli",
+                conversation_id=conversation_id,
+                target=target or None,
+                thread_id=thread_id,
+                surface=self._default_surface(channel or "cli"),
+                origin="background",
+                source="chat",
+            )
+            answer = await self.ask(
+                prompt, channel=channel or "cli", subject=target or None,
+                conversation_id=conversation_id, turn=turn,
+            )
+            # An empty answer is the prompt's "already delivered, say
+            # nothing new" escape hatch; do not override it with the summary.
+            content = str(answer.get("content") or "").strip()
+            gateway = getattr(self, "gateway", None)
+            if (
+                content and gateway is not None and channel and target
+                and channel in getattr(gateway, "adapters", {})
+            ):
+                sent = await gateway.send(
+                    channel, target, content,
+                    subject=f"process:{process_id}",
+                    idempotency_key=f"process-completion:{process_id}",
+                    thread_id=thread_id,
+                    # ask() already persisted the answer in this conversation.
+                    persist_message=False,
+                )
+                if isinstance(sent, dict) and sent.get("success") is False:
+                    raise RuntimeError(
+                        f"process completion delivery failed: {sent.get('error')}"
+                    )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            _LOG.warning(
+                "background process completion wake failed; sending summary",
+                extra={"process_id": process_id,
+                       "error": f"{type(exc).__name__}: {exc}"[:200]},
+            )
+            if await self._deliver_completion_fallback(
+                kind="process", item_id=process_id, summary=summary,
+                channel=channel, target=target, thread_id=thread_id,
+                conversation_id=conversation_id,
             ):
                 return
-        if not conversation_id:
-            conversation_id = await self._conversation_for_target(
-                channel, target, thread_id
-            ) or new_id("conv")
-        prompt = (
-            "[Background process completion handoff — not a user message]\n"
-            f"{summary}\n\n"
-            "This process was started from this conversation and the user has "
-            "not written since. Do the follow-through the starting turn "
-            "promised: verify the result (output file, log, status) before "
-            "claiming success, deliver what the user asked for, and report "
-            "failure honestly with the exit code and relevant output. Do not "
-            "start unrelated work. If the result was already delivered in "
-            "this conversation, say nothing new."
-        )
-        turn = TurnContext(
-            principal="automation:background-process",
-            channel=channel or "cli",
-            conversation_id=conversation_id,
-            target=target or None,
-            thread_id=thread_id,
-            surface=self._default_surface(channel or "cli"),
-            origin="background",
-            source="chat",
-        )
-        answer = await self.ask(
-            prompt, channel=channel or "cli", subject=target or None,
-            conversation_id=conversation_id, turn=turn,
-        )
-        content = str(answer.get("content") or "").strip() or summary
-        gateway = getattr(self, "gateway", None)
-        if (
-            gateway is not None and channel and target
-            and channel in getattr(gateway, "adapters", {})
-        ):
-            sent = await gateway.send(
-                channel, target, content,
-                subject=f"process:{process_id}",
-                idempotency_key=f"process-completion:{process_id}",
-                thread_id=thread_id,
-                # ask() already persisted the answer in this conversation.
-                persist_message=False,
-            )
-            if isinstance(sent, dict) and sent.get("success") is False:
-                raise RuntimeError(
-                    f"process completion delivery failed: {sent.get('error')}"
-                )
+            raise
 
     @staticmethod
     def _delivery_text(task: Any, status: str, context: dict[str, Any]) -> str:

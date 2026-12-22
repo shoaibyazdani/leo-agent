@@ -163,6 +163,10 @@ class ProcessHandle:
     origin: dict[str, str] = field(default_factory=dict)
     on_complete: Any = field(default=None, repr=False)
     completion_notified: bool = False
+    # True only once the handler returned successfully. Until then reap()
+    # keeps the exited handle, so a failed wake/delivery stays readable
+    # via process_status/process_log instead of vanishing on the next poll.
+    completion_delivered: bool = False
     watcher: asyncio.Task[Any] | None = field(default=None, repr=False)
     # The child's stdout transport, kept so the pipe can be closed after the
     # child exits even when a grandchild still holds the write end open.
@@ -214,11 +218,22 @@ class ProcessTable:
         return list(self._items.values())
 
     def reap(self) -> int:
-        """Drop exited processes whose reader has finished; return the count."""
+        """Drop exited processes whose reader has finished; return the count.
+
+        An exited handle whose completion delivery has not succeeded yet
+        is kept: it is the only readable record of the result when the
+        wake/delivery failed, so a routine status/list poll must not drop
+        it before anyone has seen the completion.
+        """
         self.refresh()
         gone = [
             key for key, handle in self._items.items()
-            if not handle.running and (handle.reader is None or handle.reader.done())
+            if not handle.running
+            and (handle.reader is None or handle.reader.done())
+            and not (
+                handle.origin and handle.on_complete is not None
+                and not handle.completion_delivered
+            )
         ]
         for key in gone:
             self._items.pop(key, None)
@@ -234,6 +249,16 @@ class ProcessTable:
     def claim_slot(self) -> str | None:
         """Make room for one more process; return a refusal reason or None."""
         self.reap()
+        if len(self._items) < self.max_processes:
+            return None
+        # Undelivered exited handles are kept for readability, but they must
+        # not pin the table forever: under slot pressure the oldest such
+        # handle is evicted before a new spawn is refused.
+        for key, handle in list(self._items.items()):
+            if len(self._items) < self.max_processes:
+                break
+            if not handle.running:
+                self._items.pop(key, None)
         if len(self._items) < self.max_processes:
             return None
         # Full of live processes: refuse rather than evict something running.
@@ -419,23 +444,36 @@ def _completion_handler(ctx: Mapping[str, Any]) -> Any:
 async def _watch_completion(handle: ProcessHandle) -> None:
     """Invoke the completion handler exactly once when the process exits.
 
-    The reader finishing is the exit signal (it records the direct child's
-    returncode and drains the bounded tail). ``completion_notified`` is
-    flipped before the handler runs, so stop/poll/reap racing the exit can
-    never deliver twice; a handler failure is logged, never raised into
-    the loop, and the result remains readable via process_status/log.
+    Only an observed exit delivers: the reader finishing is not proof
+    (process_stop cancels it after its drain timeout, which is also the
+    path for an unkillable child, and a child can close stdout and keep
+    running), so after the reader ends this waits for the direct child's
+    real returncode. The reader is shielded, so cancelling this watcher
+    does not cancel the reader, and the watcher's own cancellation
+    (``cancelling() > 0``) propagates instead of being mistaken for the
+    reader's. ``completion_notified`` is flipped before the handler runs,
+    so stop/poll/reap racing the exit can never deliver twice; a handler
+    failure is logged, never raised into the loop, and the handle stays
+    tracked (see :meth:`ProcessTable.reap`) so the result remains
+    readable via process_status/log until delivery succeeds.
     """
     try:
         if handle.reader is not None:
-            await handle.reader
+            await asyncio.shield(handle.reader)
     except asyncio.CancelledError:
-        # A reader cancelled by process_stop's drain timeout still means
-        # the process exited; only this watcher's own cancellation ends it.
-        if handle.reader is None or not handle.reader.cancelled():
+        current = asyncio.current_task()
+        if current is not None and current.cancelling():
             raise
+        # The reader itself was cancelled (e.g. process_stop's drain
+        # timeout). That is not an exit; fall through to the real wait.
     except Exception:  # noqa: BLE001 - reader already records the exit
         pass
     _record_exit(handle)
+    while handle.proc.returncode is None:
+        # No exit observed yet: never announce "exited with code None"
+        # for a process that is still running.
+        await asyncio.shield(handle.proc.wait())
+        _record_exit(handle)
     if handle.completion_notified or handle.on_complete is None or not handle.origin:
         return
     handle.completion_notified = True
@@ -457,6 +495,8 @@ async def _watch_completion(handle: ProcessHandle) -> None:
             "background process completion delivery failed",
             extra={"process_id": handle.id, "error": f"{type(exc).__name__}: {exc}"[:200]},
         )
+    else:
+        handle.completion_delivered = True
 
 
 async def process_start(args: dict[str, Any], ctx: dict[str, Any]) -> Any:

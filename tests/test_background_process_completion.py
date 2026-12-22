@@ -209,3 +209,165 @@ async def test_failed_completion_wakes_with_exit_code():
     assert "exited with code 3" in prompt
     assert "ffmpeg exploded" in prompt
     assert "report failure honestly" in prompt
+
+
+async def test_reader_cancelled_without_exit_delivers_nothing_until_real_exit(env):
+    """Reader cancellation is not an exit (unkillable-child path)."""
+    calls = []
+    done = asyncio.Event()
+
+    async def handler(payload):
+        calls.append(payload)
+        done.set()
+
+    origin = {"channel": "telegram", "target": "12345",
+              "conversation_id": "conv-reader-cancel"}
+    started = await process_tools.process_start(
+        {"command": f"{sys.executable} -c \"import time; time.sleep(60)\"",
+         "cwd": str(env.tmp_path)},
+        _ctx(env, handler, origin),
+    )
+    handle = process_tools._table(_ctx(env, handler, origin)).get(
+        started["process_id"])
+    assert handle is not None and handle.reader is not None
+    handle.reader.cancel()
+    await asyncio.sleep(0.3)
+    assert calls == []
+    assert handle.exit_code is None
+    # The real exit still delivers exactly once, with the real code.
+    await process_tools.process_stop(
+        {"process_id": started["process_id"]}, _ctx(env, handler, origin))
+    await asyncio.wait_for(done.wait(), timeout=10)
+    assert len(calls) == 1
+    assert calls[0]["exit_code"] not in (0, None)
+
+
+async def test_watcher_cancellation_delivers_nothing(env):
+    """Cancelling the watcher must not be swallowed as a completion."""
+    calls = []
+
+    async def handler(payload):
+        calls.append(payload)
+
+    origin = {"channel": "telegram", "target": "12345",
+              "conversation_id": "conv-watcher-cancel"}
+    started = await process_tools.process_start(
+        {"command": f"{sys.executable} -c \"import time; time.sleep(60)\"",
+         "cwd": str(env.tmp_path)},
+        _ctx(env, handler, origin),
+    )
+    handle = process_tools._table(_ctx(env, handler, origin)).get(
+        started["process_id"])
+    assert handle is not None and handle.watcher is not None
+    handle.watcher.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await handle.watcher
+    await process_tools.process_stop(
+        {"process_id": started["process_id"]}, _ctx(env, handler, origin))
+    await asyncio.sleep(0.3)
+    assert calls == []
+
+
+async def test_raising_handler_keeps_handle_readable_after_reap(env):
+    """A failed delivery must not let reap() drop the only result record."""
+    calls = []
+
+    async def handler(payload):
+        calls.append(payload)
+        raise RuntimeError("wake failed")
+
+    origin = {"channel": "telegram", "target": "12345",
+              "conversation_id": "conv-handler-raises"}
+    started = await process_tools.process_start(
+        {"command": f"{sys.executable} -c \"print('kept'); import sys; sys.exit(2)\"",
+         "cwd": str(env.tmp_path)},
+        _ctx(env, handler, origin),
+    )
+    for _ in range(100):
+        if calls:
+            break
+        await asyncio.sleep(0.05)
+    assert len(calls) == 1
+    await asyncio.sleep(0.1)
+    # Routine listing (which reaps) must not drop the undelivered handle.
+    listed = await process_tools.process_status({}, _ctx(env, handler, origin))
+    assert started["process_id"] in {
+        p["process_id"] for p in listed["processes"]}
+    status = await process_tools.process_status(
+        {"process_id": started["process_id"]}, _ctx(env, handler, origin))
+    assert status["exit_code"] == 2
+    log = await process_tools.process_log(
+        {"process_id": started["process_id"]}, _ctx(env, handler, origin))
+    assert "kept" in log["lines"]
+
+
+async def test_failed_wake_sends_plain_summary_to_origin():
+    app = _app_stub(live=False)
+
+    async def failing_ask(prompt, **kwargs):
+        raise RuntimeError("model unavailable")
+
+    app.ask = failing_ask
+    await app._process_completed(dict(_PAYLOAD))
+    assert len(app.sent) == 1
+    channel, target, content, send_kwargs = app.sent[0]
+    assert (channel, target) == ("telegram", "12345")
+    assert "Background process proc_abc finished successfully" in content
+    assert "render complete" in content
+    assert send_kwargs["idempotency_key"] == (
+        "process-completion:proc_abc:fallback")
+
+
+async def test_failed_gateway_send_falls_back_to_summary():
+    app = _app_stub(live=False)
+    attempts = []
+
+    async def flaky_send(channel, target, content, **kwargs):
+        attempts.append((content, kwargs))
+        if len(attempts) == 1:
+            return {"success": False, "error": "adapter down"}
+        return {"success": True, "message_id": "m2"}
+
+    app.gateway = SimpleNamespace(
+        adapters={"telegram": object()}, send=flaky_send)
+    await app._process_completed(dict(_PAYLOAD))
+    assert len(attempts) == 2
+    assert attempts[0][0] == "Render verified and delivered."
+    assert "Background process proc_abc" in attempts[1][0]
+    assert attempts[1][1]["idempotency_key"] == (
+        "process-completion:proc_abc:fallback")
+
+
+async def test_empty_wake_answer_sends_nothing_new():
+    app = _app_stub(live=False)
+
+    async def quiet_ask(prompt, **kwargs):
+        return {"content": "  "}
+
+    app.ask = quiet_ask
+    await app._process_completed(dict(_PAYLOAD))
+    assert app.sent == []
+
+
+async def test_failed_wake_local_origin_persists_summary(env):
+    await db.execute(
+        "INSERT INTO conversations(id,channel,subject,created_at,updated_at) "
+        "VALUES(?,?,?,?,?)",
+        ("conv-local", "cli", None, "2026-01-01", "2026-01-01"),
+    )
+    app = _app_stub(live=False)
+
+    async def failing_ask(prompt, **kwargs):
+        raise RuntimeError("model unavailable")
+
+    app.ask = failing_ask
+    payload = dict(_PAYLOAD)
+    payload["origin"] = {"channel": "cli", "target": "",
+                         "conversation_id": "conv-local", "thread_id": ""}
+    await app._process_completed(payload)
+    row = await db.fetchone(
+        "SELECT content FROM messages WHERE conversation_id=?",
+        ("conv-local",),
+    )
+    assert row is not None
+    assert "Background process proc_abc finished successfully" in row["content"]
