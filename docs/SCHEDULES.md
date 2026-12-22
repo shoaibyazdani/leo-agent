@@ -467,3 +467,32 @@ The Phase 0 baseline command is documented in
 recorded baseline commit and lock hash. The current full-suite and honesty
 receipt is LEO-owned and lives in
 `scripts/release/evidence/receipt.json`.
+
+## Proactive look (opt-in, default off)
+
+Separate from the dial, `automation.proactive_look` enables a periodic
+judgment pass over LEO's own durable state (pending approvals, goal
+deadlines, stale goals, recently failed/blocked tasks). It sends at most
+one labelled message per look, only inside the allowed window
+(default 09:00-21:30 Asia/Karachi, looks at 09:30/13:30/19:30), only when
+an item clears the worth-it bar, and never re-raises the same unchanged
+item. Daily cap (default 2) and minimum gap (default 3h) bias toward
+silence. The look performs no outward action; anything the operator asks
+for in reply goes through the ordinary approval path.
+
+```yaml
+automation:
+  proactive_look:
+    enabled: true
+    channel: telegram   # or rely on home_channels / approval-notify target
+    target: "<operator chat id>"
+    disabled_topics: [stale_goals]   # approvals|deadlines|stale_goals|failures
+```
+
+`/proactive-look status|on|off|dismiss|topic <topic> on|off` controls it at
+runtime; changes take effect on the next scheduler tick. `status` shows the
+resolved destination (or that none is configured, in which case looks send
+nothing); `dismiss` permanently suppresses the most recently raised item.
+Approvals are only surfaced after they have waited 4h (fresh ones are
+already mirrored by the approval notifier), and
+`max_messages_per_day: 0` means send nothing.

@@ -3782,6 +3782,56 @@ async def briefing_command(ctx: CommandContext) -> CommandResult:
     )
 
 
+async def proactive_look_command(ctx: CommandContext) -> CommandResult:
+    """Control the opt-in proactive look; changes take effect immediately."""
+    service = _require_service(ctx, "proactive_look")
+    sub = ctx.argv[0].lower() if ctx.argv else "status"
+    usage = ("usage: /proactive-look [status|on|off|dismiss|"
+             "topic <approvals|deadlines|stale_goals|failures> on|off]")
+    if sub == "status":
+        status = await service.status()
+        destination = status.get("destination")
+        destination_text = (f"{destination['channel']}:{destination['target']}"
+                            if destination else "none configured")
+        return _summary(ctx, "proactive-look",
+                        f"Proactive look enabled={status['enabled']} "
+                        f"destination={destination_text} "
+                        f"times={status['times']} window={status['window']} "
+                        f"disabled_topics={status['disabled_topics']}",
+                        {"status": status})
+    if sub == "dismiss":
+        dismissed = await service.dismiss_last()
+        await _audit(ctx, "slash.proactive_look.dismiss", "last",
+                     "proactive item dismissed via slash")
+        return _summary(ctx, "proactive-look",
+                        "Dismissed — I won't raise that item again unchanged."
+                        if dismissed else
+                        "Nothing to dismiss: no proactive item has been raised.",
+                        {"dismissed": dismissed})
+    if sub in ("on", "off"):
+        await service.set_enabled(sub == "on")
+        await _audit(ctx, "slash.proactive_look.set_enabled", sub,
+                     "proactive look toggled via slash")
+        message = (f"Proactive look {'on' if sub == 'on' else 'off'} "
+                   "(effective immediately)")
+        if sub == "on" and not (await service.status()).get("destination"):
+            message += (" — but no destination is configured, so looks "
+                        "will send nothing until channel/target (or "
+                        "home_channels / approval-notify) is set")
+        return _summary(ctx, "proactive-look", message, {})
+    if sub == "topic" and len(ctx.argv) >= 3 and ctx.argv[2].lower() in ("on", "off"):
+        topic, state = ctx.argv[1].lower(), ctx.argv[2].lower()
+        try:
+            await service.set_topic(topic, state == "on")
+        except ValueError as exc:
+            raise ValueError(str(exc)) from None
+        await _audit(ctx, "slash.proactive_look.set_topic", topic,
+                     f"proactive topic {state} via slash")
+        return _summary(ctx, "proactive-look",
+                        f"Proactive topic {topic} {state} (effective immediately)", {})
+    raise ValueError(usage)
+
+
 async def loop_command(ctx: CommandContext) -> CommandResult:
     """Map /loop onto the durable scheduler, without claiming in-session loops."""
     scheduler = _require_service(ctx, "scheduler")
@@ -4382,6 +4432,12 @@ def register_builtins(registry: CommandRegistry | None = None) -> CommandRegistr
         "briefing", "Create an opt-in briefing/digest schedule through the consent path",
         briefing_command,
         args_hint="create --sources <urls/paths/topics> [--cadence daily] [--at 08:00] [--deliver home]",
+        category="automation", risk=RiskLevel.MEDIUM,
+    ))
+    registry.register(_spec(
+        "proactive-look", "Control the opt-in proactive look (status/on/off/dismiss/topic)",
+        proactive_look_command,
+        args_hint="[status|on|off|dismiss|topic <topic> on|off]",
         category="automation", risk=RiskLevel.MEDIUM,
     ))
     registry.register(_spec(

@@ -1024,6 +1024,14 @@ class LeoApp:
         # but nothing told the operator one was waiting: a gated action stalled
         # until it expired. The notifier mirrors the event to the operator's own
         # channel and never resolves anything.
+        from ..proactive_look import ProactiveLookService
+
+        self.proactive_look = ProactiveLookService(
+            self.settings,
+            lambda channel, target, text, *, idempotency_key=None: self.gateway.send(
+                channel, target, text, idempotency_key=idempotency_key),
+        )
+        services.update(proactive_look=self.proactive_look)
         self.approval_notifier = ApprovalNotifier(
             self.gateway, self.settings, events=self.events
         )
@@ -1474,6 +1482,10 @@ class LeoApp:
                 await self._maybe_evolution_catchup()
                 # Deterministic authored-skill lifecycle (interval + idle gated).
                 await self._maybe_curator()
+                # Opt-in proactive look (default off; silence unless worth it).
+                look = getattr(self, "proactive_look", None)
+                if look is not None:
+                    await look.maybe_run()
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # keep the runtime alive; errors are logged and audited
