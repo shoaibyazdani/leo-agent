@@ -1026,7 +1026,8 @@ class LeoApp:
 
         self.proactive_look = ProactiveLookService(
             self.settings,
-            lambda channel, target, text: self.gateway.send(channel, target, text),
+            lambda channel, target, text, *, idempotency_key=None: self.gateway.send(
+                channel, target, text, idempotency_key=idempotency_key),
         )
         services.update(proactive_look=self.proactive_look)
         self.approval_notifier = ApprovalNotifier(

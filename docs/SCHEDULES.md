@@ -489,5 +489,10 @@ automation:
     disabled_topics: [stale_goals]   # approvals|deadlines|stale_goals|failures
 ```
 
-`/proactive-look status|on|off|topic <topic> on|off` controls it at
-runtime; changes take effect on the next scheduler tick.
+`/proactive-look status|on|off|dismiss|topic <topic> on|off` controls it at
+runtime; changes take effect on the next scheduler tick. `status` shows the
+resolved destination (or that none is configured, in which case looks send
+nothing); `dismiss` permanently suppresses the most recently raised item.
+Approvals are only surfaced after they have waited 4h (fresh ones are
+already mirrored by the approval notifier), and
+`max_messages_per_day: 0` means send nothing.

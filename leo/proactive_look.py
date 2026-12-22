@@ -30,6 +30,13 @@ _KV_PREFIX = "proactive_look:"
 # A candidate must clear this bar; routine/stale items score below it.
 WORTH_IT_SCORE = 50
 _SEEN_RETENTION_DAYS = 30
+# Approvals are already mirrored by the approval notifier when they appear;
+# only re-surface one that has waited past this tier (the existing 4h tier).
+_APPROVAL_MIN_AGE_HOURS = 4.0
+# A failed send is retried within the same slot after a backoff, a bounded
+# number of times, instead of burning the slot or hammering every tick.
+_SEND_MAX_ATTEMPTS = 3
+_SEND_RETRY_MINUTES = 15
 
 
 @dataclass(frozen=True)
@@ -102,13 +109,20 @@ def select_candidate(
     *,
     disabled_topics: set[str],
     seen: dict[str, str],
+    dismissed: dict[str, str] | None = None,
 ) -> Candidate | None:
-    """Highest-scoring worthwhile, enabled, not-previously-raised candidate."""
+    """Highest-scoring worthwhile, enabled, not-previously-raised candidate.
+
+    ``dismissed`` fingerprints are excluded permanently (no retention
+    expiry): an item the operator dismissed is never re-raised unchanged.
+    """
+    dismissed = dismissed or {}
     eligible = [
         c for c in candidates
         if c.topic not in disabled_topics
         and c.score >= WORTH_IT_SCORE
         and c.fingerprint not in seen
+        and c.fingerprint not in dismissed
     ]
     return max(eligible, key=lambda c: c.score) if eligible else None
 
@@ -120,8 +134,8 @@ def render_message(candidate: Candidate) -> str:
         f"{candidate.title}\n"
         f"Why now: {candidate.why_now}\n"
         f"Prepared next step: {candidate.next_step}\n\n"
-        "Reply with what you'd like me to do, or \"not now\" and I won't "
-        "raise this again unchanged. "
+        "Reply with what you'd like me to do, or /proactive-look dismiss "
+        "and I won't raise this again unchanged. "
         f"(/proactive-look topic {candidate.topic} off stops this topic; "
         "/proactive-look off stops proactive messages.)"
     )
@@ -141,6 +155,15 @@ async def _kv_set(key: str, value: str, *, now: datetime) -> None:
     )
 
 
+async def _kv_delete(key: str) -> None:
+    await db.execute("DELETE FROM kv WHERE key=?", (_KV_PREFIX + key,))
+
+
+def _cfg_number(value: Any, fallback: float) -> float:
+    """Config number honouring an explicit 0 (``or`` would replace it)."""
+    return fallback if value is None else float(value)
+
+
 def _json_obj(raw: str | None) -> dict[str, Any]:
     try:
         loaded = json.loads(raw or "{}")
@@ -155,7 +178,9 @@ class ProactiveLookService:
     def __init__(
         self,
         settings: Any,
-        send: Callable[[str, str, str], Awaitable[Any]],
+        # send(channel, target, text, *, idempotency_key=...) — the
+        # gateway's send; the key makes a retried look replay-safe.
+        send: Callable[..., Awaitable[Any]],
     ) -> None:
         self.settings = settings
         self._send = send
@@ -174,27 +199,46 @@ class ProactiveLookService:
         topic = topic.strip().lower()
         if topic not in TOPICS:
             raise ValueError(f"unknown proactive topic {topic!r}; topics: {', '.join(TOPICS)}")
+        # Store the explicit on/off so a kv override can override the
+        # config file in both directions (re-enabling a config-disabled
+        # topic included); merely popping the override cannot.
         overrides = _json_obj(await _kv_get("disabled_topics"))
-        if enabled:
-            overrides.pop(topic, None)
-        else:
-            overrides[topic] = True
+        overrides[topic] = not enabled
         await _kv_set("disabled_topics", json.dumps(overrides),
                       now=now or datetime.now(timezone.utc))
 
     async def dismiss(self, fingerprint: str, *, now: datetime | None = None) -> None:
-        """Record 'not now': the item is never re-raised unchanged."""
+        """Record a dismissal: the item is never re-raised unchanged.
+
+        Dismissed fingerprints live in their own kv entry with no
+        retention expiry, unlike ``seen`` (30 days), so the promise in
+        the message holds indefinitely.
+        """
         moment = now or datetime.now(timezone.utc)
+        dismissed = _json_obj(await _kv_get("dismissed"))
+        dismissed[fingerprint] = moment.isoformat()
+        await _kv_set("dismissed", json.dumps(dismissed), now=moment)
         seen = _json_obj(await _kv_get("seen"))
         seen[fingerprint] = moment.isoformat()
         await _kv_set("seen", json.dumps(seen), now=moment)
         count = int(_json_obj(await _kv_get("stats")).get("dismissals", 0)) + 1
         await _kv_set("stats", json.dumps({"dismissals": count}), now=moment)
 
+    async def dismiss_last(self, *, now: datetime | None = None) -> bool:
+        """Dismiss the most recently raised item; False if none was raised."""
+        fingerprint = await _kv_get("last_fingerprint")
+        if not fingerprint:
+            return False
+        await self.dismiss(fingerprint, now=now)
+        return True
+
     async def status(self) -> dict[str, Any]:
         cfg = self.config
         override = await _kv_get("enabled")
+        destination = self._destination()
         return {
+            "destination": ({"channel": destination[0], "target": destination[1]}
+                            if destination else None),
             "configured_enabled": bool(getattr(cfg, "enabled", False)),
             "enabled": (override == "1") if override is not None
                        else bool(getattr(cfg, "enabled", False)),
@@ -209,12 +253,18 @@ class ProactiveLookService:
         }
 
     async def _disabled_topics(self) -> set[str]:
-        cfg_topics = {
+        disabled = {
             str(t).strip().lower()
             for t in (getattr(self.config, "disabled_topics", None) or [])
         }
-        overrides = {k for k, v in _json_obj(await _kv_get("disabled_topics")).items() if v}
-        return (cfg_topics | overrides) & set(TOPICS)
+        # Explicit kv overrides win over config in both directions.
+        for topic, is_disabled in _json_obj(
+                await _kv_get("disabled_topics")).items():
+            if is_disabled:
+                disabled.add(str(topic).strip().lower())
+            else:
+                disabled.discard(str(topic).strip().lower())
+        return disabled & set(TOPICS)
 
     async def _enabled(self) -> bool:
         override = await _kv_get("enabled")
@@ -232,6 +282,10 @@ class ProactiveLookService:
         ):
             created = _parse_dt(row["created_at"]) or now
             age_h = max(0.0, (now - created).total_seconds() / 3600)
+            if age_h < _APPROVAL_MIN_AGE_HOURS:
+                # Fresh approvals were already mirrored by the approval
+                # notifier; re-announcing them is the nagging failure mode.
+                continue
             out.append(Candidate(
                 topic="approvals", key=str(row["id"]),
                 title=f"Approval waiting: {row['action']}"
@@ -239,10 +293,10 @@ class ProactiveLookService:
                 why_now=f"it has been waiting {age_h:.0f}h and the work is stalled on it",
                 next_step="open the approval card and approve or deny; "
                           "nothing runs until you decide",
-                score=90 if age_h >= 4 else 60,
+                score=90,
             ))
-        deadline_h = float(getattr(cfg, "deadline_within_hours", 48) or 48)
-        stale_days = float(getattr(cfg, "stale_goal_days", 7) or 7)
+        deadline_h = _cfg_number(getattr(cfg, "deadline_within_hours", 48), 48)
+        stale_days = _cfg_number(getattr(cfg, "stale_goal_days", 7), 7)
         for row in await db.fetchall(
             "SELECT id,text,status,metadata,updated_at FROM goals "
             "WHERE status='active' ORDER BY updated_at LIMIT 50"
@@ -298,9 +352,10 @@ class ProactiveLookService:
         if channel and target:
             return channel, target
         for raw in getattr(self.settings.automation, "home_channels", None) or []:
-            parts = str(raw).split(":")
-            if len(parts) >= 2 and parts[0] and parts[1]:
-                return parts[0], parts[1]
+            # Split once: targets may themselves contain colons.
+            channel_part, sep, target_part = str(raw).partition(":")
+            if sep and channel_part and target_part:
+                return channel_part, target_part
         notify = getattr(self.settings.security, "notify", None)
         if getattr(notify, "enabled", False) and notify.channel and notify.target:
             return str(notify.channel), str(notify.target)
@@ -323,19 +378,33 @@ class ProactiveLookService:
         ):
             return {"ran": False, "reason": "outside allowed window"}
         slot = due_slot(moment, times=list(getattr(cfg, "times", []) or []), zone=zone)
-        if slot is None or slot == await _kv_get("last_slot"):
+        previous_slot = await _kv_get("last_slot")
+        if slot is None or slot == previous_slot:
             return {"ran": False, "reason": "no slot due"}
-        await _kv_set("last_slot", slot, now=moment)
+        # A failed send in this slot retries after a backoff, not on
+        # every scheduler tick.
+        attempt = _json_obj(await _kv_get("send_attempt"))
+        if attempt.get("slot") == slot:
+            retry_at = _parse_dt(attempt.get("next_retry_at"))
+            if retry_at is not None and moment < retry_at:
+                return {"ran": False, "reason": "send retry pending"}
+
+        async def consume_slot() -> None:
+            await _kv_set("last_slot", slot, now=moment)
 
         # Frequency caps: per-day count and minimum gap, biased to silence.
+        # An explicit max_messages_per_day of 0 means send nothing.
         history = _json_obj(await _kv_get("history"))
         today = moment.astimezone(zone).date().isoformat()
         sent_today = int(history.get(today, 0))
-        if sent_today >= int(getattr(cfg, "max_messages_per_day", 2) or 2):
+        if sent_today >= int(_cfg_number(
+                getattr(cfg, "max_messages_per_day", 2), 2)):
+            await consume_slot()
             return {"ran": True, "sent": False, "reason": "daily cap"}
         last_sent = _parse_dt(history.get("last_sent_at"))
-        gap_h = float(getattr(cfg, "min_gap_hours", 3) or 0)
+        gap_h = _cfg_number(getattr(cfg, "min_gap_hours", 3), 3)
         if last_sent and (moment - last_sent) < timedelta(hours=gap_h):
+            await consume_slot()
             return {"ran": True, "sent": False, "reason": "minimum gap"}
 
         seen = {
@@ -346,23 +415,88 @@ class ProactiveLookService:
             await self.collect(moment),
             disabled_topics=await self._disabled_topics(),
             seen=seen,
+            dismissed=_json_obj(await _kv_get("dismissed")),
         )
         if candidate is None:
+            await consume_slot()
             return {"ran": True, "sent": False, "reason": "nothing worthwhile"}
         destination = self._destination()
         if destination is None:
             _LOG.warning("proactive look found a candidate but no destination "
                          "channel/target is configured")
+            await consume_slot()
             return {"ran": True, "sent": False, "reason": "no destination"}
         channel, target = destination
-        await self._send(channel, target, render_message(candidate))
+
+        # Persist seen/history/last_slot/last_fingerprint BEFORE sending:
+        # a crash between send and kv write then biases to silence (no
+        # duplicate), and the deterministic idempotency key makes a
+        # retried send replay-safe at the gateway. A send that is known
+        # to have failed (raises, or reports success=False) rolls the
+        # reservation back and retries within the slot after a backoff,
+        # so the look is not simply lost.
+        prior_history = dict(history)
+        prior_fingerprint = await _kv_get("last_fingerprint")
         seen[candidate.fingerprint] = moment.isoformat()
         await _kv_set("seen", json.dumps(seen), now=moment)
+        # Prune per-day history keys older than a week.
+        cutoff = (moment.astimezone(zone).date() - timedelta(days=7)).isoformat()
+        history = {k: v for k, v in history.items()
+                   if k == "last_sent_at" or k >= cutoff}
         history[today] = sent_today + 1
         history["last_sent_at"] = moment.isoformat()
         await _kv_set("history", json.dumps(history), now=moment)
-        return {"ran": True, "sent": True, "topic": candidate.topic,
-                "fingerprint": candidate.fingerprint}
+        await _kv_set("last_fingerprint", candidate.fingerprint, now=moment)
+        await consume_slot()
+        error: str | None = None
+        try:
+            result = await self._send(
+                channel, target, render_message(candidate),
+                idempotency_key=f"proactive-look:{slot}:{candidate.fingerprint}",
+            )
+            if isinstance(result, dict) and result.get("success") is False:
+                error = str(result.get("error") or "gateway reported failure")
+        except Exception as exc:  # noqa: BLE001 - recorded, retried, not raised
+            error = str(exc) or exc.__class__.__name__
+        if error is None:
+            if attempt:
+                await _kv_delete("send_attempt")
+            return {"ran": True, "sent": True, "topic": candidate.topic,
+                    "fingerprint": candidate.fingerprint}
+
+        _LOG.warning("proactive look send failed (slot %s): %s", slot, error)
+        attempts = (int(attempt.get("attempts", 0))
+                    if attempt.get("slot") == slot else 0) + 1
+        # Roll back the reservation so the retry can re-raise the item;
+        # the idempotency key covers a send that actually landed.
+        seen.pop(candidate.fingerprint, None)
+        await _kv_set("seen", json.dumps(seen), now=moment)
+        await _kv_set("history", json.dumps(prior_history), now=moment)
+        if prior_fingerprint is None:
+            await _kv_delete("last_fingerprint")
+        else:
+            await _kv_set("last_fingerprint", prior_fingerprint, now=moment)
+        if attempts >= _SEND_MAX_ATTEMPTS:
+            # Give up on this slot (it stays consumed); the next slot
+            # may try again. Seen was rolled back, so the item is not
+            # permanently suppressed by a delivery failure.
+            await _kv_delete("send_attempt")
+            return {"ran": True, "sent": False, "reason": "send failed",
+                    "attempts": attempts, "error": error}
+        if previous_slot is None:
+            await _kv_delete("last_slot")
+        else:
+            await _kv_set("last_slot", previous_slot, now=moment)
+        await _kv_set("send_attempt", json.dumps({
+            "slot": slot,
+            "fingerprint": candidate.fingerprint,
+            "attempts": attempts,
+            "next_retry_at": (moment + timedelta(
+                minutes=_SEND_RETRY_MINUTES)).isoformat(),
+            "error": error,
+        }), now=moment)
+        return {"ran": True, "sent": False, "reason": "send failed",
+                "attempts": attempts, "error": error}
 
 
 __all__ = [
