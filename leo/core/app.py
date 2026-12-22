@@ -900,6 +900,8 @@ class LeoApp:
             "commands": self.commands,
             "app": self,
             "ask": self.ask,
+            # Background-process exit wakes the originating chat (issue #412).
+            "process_completion": self._process_completed,
             "simulated": self._model_provenance()[0],
             "model_status": self._model_provenance()[1],
         }
@@ -2119,6 +2121,99 @@ class LeoApp:
             _LOG.debug("could not fold background result", exc_info=True)
             return False
         return True
+
+
+    async def _process_completed(self, payload: dict[str, Any]) -> None:
+        """Wake the originating chat when a background process exits (#412).
+
+        A live turn in that conversation absorbs the result through the
+        background-steer fold (with recorded delivery if it ends first).
+        Otherwise a new turn runs there with the completion handoff, so the
+        follow-through the starting turn promised — verify the output,
+        deliver the file, report the failure — happens without the user
+        sending another message. The answer is delivered to the originating
+        channel/target only; local origins keep it in that conversation's
+        transcript. Exactly-once is the process table's job; the gateway
+        idempotency key is the second line of defence.
+        """
+        origin = payload.get("origin") if isinstance(payload.get("origin"), dict) else {}
+        channel = str(origin.get("channel") or "")
+        target = str(origin.get("target") or "")
+        conversation_id = str(origin.get("conversation_id") or "")
+        thread_id = str(origin.get("thread_id") or "") or None
+        process_id = str(payload.get("process_id") or "")
+        exit_code = payload.get("exit_code")
+        command = str(payload.get("command") or "")
+        uptime = payload.get("uptime_seconds")
+        log_tail = str(payload.get("log_tail") or "").strip()
+        outcome = (
+            "finished successfully" if exit_code == 0
+            else f"exited with code {exit_code}"
+        )
+        summary = (
+            f"Background process {process_id} {outcome} after {uptime}s.\n"
+            f"Command: {command}"
+        )
+        if log_tail:
+            summary += f"\nLast output:\n{log_tail}"
+        if conversation_id and await self._conversation_turn_live(conversation_id):
+            deliver = (
+                {"channel": channel, "address": target, "thread_id": thread_id}
+                if channel and target
+                else {"conversation_id": conversation_id}
+            )
+            if await self._fold_background_result(
+                conversation_id, summary, source="process",
+                task_id=process_id, name="Background process", deliver=deliver,
+            ):
+                return
+        if not conversation_id:
+            conversation_id = await self._conversation_for_target(
+                channel, target, thread_id
+            ) or new_id("conv")
+        prompt = (
+            "[Background process completion handoff — not a user message]\n"
+            f"{summary}\n\n"
+            "This process was started from this conversation and the user has "
+            "not written since. Do the follow-through the starting turn "
+            "promised: verify the result (output file, log, status) before "
+            "claiming success, deliver what the user asked for, and report "
+            "failure honestly with the exit code and relevant output. Do not "
+            "start unrelated work. If the result was already delivered in "
+            "this conversation, say nothing new."
+        )
+        turn = TurnContext(
+            principal="automation:background-process",
+            channel=channel or "cli",
+            conversation_id=conversation_id,
+            target=target or None,
+            thread_id=thread_id,
+            surface=self._default_surface(channel or "cli"),
+            origin="background",
+            source="chat",
+        )
+        answer = await self.ask(
+            prompt, channel=channel or "cli", subject=target or None,
+            conversation_id=conversation_id, turn=turn,
+        )
+        content = str(answer.get("content") or "").strip() or summary
+        gateway = getattr(self, "gateway", None)
+        if (
+            gateway is not None and channel and target
+            and channel in getattr(gateway, "adapters", {})
+        ):
+            sent = await gateway.send(
+                channel, target, content,
+                subject=f"process:{process_id}",
+                idempotency_key=f"process-completion:{process_id}",
+                thread_id=thread_id,
+                # ask() already persisted the answer in this conversation.
+                persist_message=False,
+            )
+            if isinstance(sent, dict) and sent.get("success") is False:
+                raise RuntimeError(
+                    f"process completion delivery failed: {sent.get('error')}"
+                )
 
     @staticmethod
     def _delivery_text(task: Any, status: str, context: dict[str, Any]) -> str:
