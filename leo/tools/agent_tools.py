@@ -12,8 +12,9 @@ spawns the run, returns a delegation id immediately, and completion —
 success, failure, timeout or cancel — invokes the host handler exactly once
 so the agent wakes in the originating conversation. ``wait=true``, or a
 caller with no origin/handler, keeps the synchronous in-turn behaviour.
-Delegations are in-process: they do not survive a LEO restart, though the
-durable task/run rows remain readable by task id once created.
+Tracking is durable (issue #416): a restart mid-delegation delivers an
+interrupted report (with any terminal task result) to the originating
+chat exactly once instead of silence; work is never silently replayed.
 
 Services are injected by the composition root under ``ctx["services"]``. A
 ``services`` mapping passed to :func:`register` is used as a fallback for hosts
@@ -30,7 +31,7 @@ import time
 from collections.abc import Mapping
 from typing import Any
 
-from .. import db
+from .. import background_work, db
 from ..contracts import RiskLevel, TaskStatus, ToolSpec
 from ..logging import get_logger
 
@@ -299,8 +300,9 @@ async def agent_delegate(args: dict[str, Any], ctx: dict[str, Any], fallback: An
         return payload
 
     delegation_id = f"deleg_{secrets.token_hex(6)}"
-    # Unique correlation lets the cancel/failure path (and, later,
-    # restart recovery) find the durable task rows for this delegation.
+    # Unique correlation lets the cancel/failure path and restart
+    # recovery find the durable task rows for this delegation, even if
+    # LEO died before the runner learned its task id.
     context["correlation_id"] = delegation_id
     record: dict[str, Any] = {
         "delegation_id": delegation_id,
@@ -317,6 +319,19 @@ async def agent_delegate(args: dict[str, Any], ctx: dict[str, Any], fallback: An
     }
     _DELEGATIONS[delegation_id] = record
     _prune_delegations()
+    durable = await background_work.record_start(
+        work_id=delegation_id, kind="agent", origin=origin,
+        summary=str(args["objective"]),
+        payload={"objective": record["objective"], "agent_id": agent_id},
+    )
+    if not durable:
+        # A completion was promised to the origin chat; do not spawn
+        # work a restart would silently lose.
+        _DELEGATIONS.pop(delegation_id, None)
+        raise RuntimeError(
+            "could not persist delegation tracking; not spawning "
+            "untracked work"
+        )
 
     async def _runner() -> None:
         try:
@@ -352,7 +367,7 @@ async def agent_delegate(args: dict[str, Any], ctx: dict[str, Any], fallback: An
         if record["notified"]:
             return
         record["notified"] = True
-        await _deliver_delegation(record, handler, {
+        delivery = {
             "delegation_id": delegation_id,
             "objective": record["objective"],
             "agent_id": payload.get("agent_id") or agent_id,
@@ -364,7 +379,14 @@ async def agent_delegate(args: dict[str, Any], ctx: dict[str, Any], fallback: An
             "evidence": payload.get("evidence") or [],
             "runtime_seconds": round(record["finished_at"] - record["started_at"], 3),
             "origin": dict(origin),
-        })
+        }
+        await background_work.record_terminal(
+            delegation_id, record["status"], delivery)
+
+        async def _durable_handler(_payload: dict[str, Any]) -> None:
+            await background_work.deliver_once(delegation_id, handler, _payload)
+
+        await _deliver_delegation(record, _durable_handler, delivery)
 
     record["task"] = asyncio.create_task(_runner())
     return {
@@ -400,6 +422,13 @@ async def agent_status(args: dict[str, Any], ctx: dict[str, Any], fallback: Any 
             "finished_at": record.get("finished_at"),
             "async": True,
         }
+    row = await background_work.get(str(args["task_id"]))
+    if row is not None and row["kind"] == "agent":
+        payload = background_work.row_payload(row)
+        return {"delegation_id": row["id"], "task_id": payload.get("task_id"),
+                "objective": row["summary"], "status": row["status"],
+                "agent_id": payload.get("agent_id"), "durable": True,
+                "delivery_state": row["delivery_state"], "async": True}
     task = await _task_row(args["task_id"])
     runs = await _runs(args["task_id"])
     return {
@@ -433,6 +462,17 @@ async def agent_result(args: dict[str, Any], ctx: dict[str, Any], fallback: Any 
             "error": payload.get("error") if ready else None,
             "evidence": payload.get("evidence") or [],
         }
+    row = await background_work.get(str(args["task_id"]))
+    if row is not None and row["kind"] == "agent":
+        payload = background_work.row_payload(row)
+        ready = row["status"] != "running"
+        return {"delegation_id": row["id"], "task_id": payload.get("task_id"),
+                "agent_id": payload.get("agent_id"), "status": row["status"],
+                "ready": ready,
+                "success": bool(payload.get("success")) if ready else None,
+                "result": payload.get("output") if ready else None,
+                "error": payload.get("error") if ready else None,
+                "evidence": payload.get("evidence") or [], "durable": True}
     task = await _task_row(args["task_id"])
     result = _loads(task["result"], None)
     if result is None:
@@ -463,6 +503,20 @@ async def agent_cancel(args: dict[str, Any], ctx: dict[str, Any], fallback: Any 
     _service(ctx, fallback, _REGISTRY_KEYS)
     record = _DELEGATIONS.get(str(args["delegation_id"]))
     if record is None:
+        row = await background_work.get(str(args["delegation_id"]))
+        if row is not None and row["kind"] == "agent":
+            if row["status"] == "running":
+                await background_work.record_terminal(
+                    row["id"], "cancelled",
+                    {"delegation_id": row["id"], "objective": row["summary"],
+                     "status": "cancelled", "success": False,
+                     "error": "delegation cancelled", "origin": background_work.row_origin(row)})
+                return {"delegation_id": row["id"], "status": "cancelled",
+                        "cancelled": True,
+                        "note": "Recorded durably; recovery will report it, "
+                                "the work will not be resurrected."}
+            return {"delegation_id": row["id"], "status": row["status"],
+                    "cancelled": False}
         raise LookupError(f"unknown delegation: {args['delegation_id']}")
     if record["status"] != "running":
         return {"delegation_id": record["delegation_id"], "status": record["status"],
@@ -494,7 +548,7 @@ async def agent_cancel(args: dict[str, Any], ctx: dict[str, Any], fallback: Any 
             record["finished_at"] = time.time()
             handler = record.get("handler")
             if callable(handler):
-                await _deliver_delegation(record, handler, {
+                delivery = {
                     "delegation_id": record["delegation_id"],
                     "objective": record["objective"],
                     "agent_id": record.get("agent_id"),
@@ -504,7 +558,15 @@ async def agent_cancel(args: dict[str, Any], ctx: dict[str, Any], fallback: Any 
                     "runtime_seconds": round(
                         record["finished_at"] - record["started_at"], 3),
                     "origin": dict(record.get("origin") or {}),
-                })
+                }
+                await background_work.record_terminal(
+                    record["delegation_id"], "cancelled", delivery)
+
+                async def _durable_handler(_payload: dict[str, Any]) -> None:
+                    await background_work.deliver_once(
+                        record["delegation_id"], handler, _payload)
+
+                await _deliver_delegation(record, _durable_handler, delivery)
 
         asyncio.create_task(_ensure_delivery())
     return {"delegation_id": record["delegation_id"], "status": "cancelling",
@@ -531,7 +593,8 @@ _SPECS: tuple[tuple[ToolSpec, Any], ...] = (
                 "acknowledge and finish the turn — completion (success, failure or cancel) wakes you in this chat "
                 "with the result, so do not poll or promise to check on the user's next message. Multiple "
                 "delegations run in parallel. Set wait=true only for short work whose result this turn needs. "
-                "Delegations do not survive a LEO restart."),
+                "If LEO restarts mid-delegation, an interrupted report still arrives in this chat "
+                "(exactly once in normal operation)."),
             category="agents",
             risk=RiskLevel.MEDIUM,
             permissions=["agent:delegate"],
