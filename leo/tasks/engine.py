@@ -623,8 +623,11 @@ class DurableTaskEngine:
             _history(task, "transition", **{"from": previous}, to=target.value, note=note)
         else:
             _history(task, "status", **{"from": previous}, to=target.value, note=note or "unchanged")
-        if target is TaskStatus.COMPLETED:
-            task.completed_at = utcnow()
+        if target.terminal:
+            # Every terminal state stamps completion, not just COMPLETED:
+            # a cancelled/failed row with no completed_at reads as still
+            # open to status consumers.
+            task.completed_at = task.completed_at or utcnow()
         return previous
 
     async def _emit_transition(

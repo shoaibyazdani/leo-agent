@@ -902,6 +902,8 @@ class LeoApp:
             "ask": self.ask,
             # Background-process exit wakes the originating chat (issue #412).
             "process_completion": self._process_completed,
+            # Async subagent completion wakes the originating chat (#414).
+            "agent_completion": self._agent_completed,
             "simulated": self._model_provenance()[0],
             "model_status": self._model_provenance()[1],
         }
@@ -2149,7 +2151,6 @@ class LeoApp:
             return False
         return True
 
-
     async def _deliver_completion_fallback(
         self, *, kind: str, item_id: str, summary: str, channel: str,
         target: str, thread_id: str | None, conversation_id: str,
@@ -2224,41 +2225,106 @@ class LeoApp:
         return True
 
     async def _process_completed(self, payload: dict[str, Any]) -> None:
-        """Wake the originating chat when a background process exits (#412).
-
-        A live turn in that conversation absorbs the result through the
-        background-steer fold (with recorded delivery if it ends first).
-        Otherwise a new turn runs there with the completion handoff, so the
-        follow-through the starting turn promised — verify the output,
-        deliver the file, report the failure — happens without the user
-        sending another message. The answer is delivered to the originating
-        channel/target only; local origins keep it in that conversation's
-        transcript. Exactly-once is the process table's job; the gateway
-        idempotency key is the second line of defence. If the wake turn
-        or its delivery fails, the plain summary is sent to the origin
-        chat instead; only if that also fails does this raise, so the
-        caller keeps the result readable rather than dropping it.
-        """
-        origin = payload.get("origin") if isinstance(payload.get("origin"), dict) else {}
-        channel = str(origin.get("channel") or "")
-        target = str(origin.get("target") or "")
-        conversation_id = str(origin.get("conversation_id") or "")
-        thread_id = str(origin.get("thread_id") or "") or None
+        """Wake the originating chat when a background process exits (#412)."""
         process_id = str(payload.get("process_id") or "")
         exit_code = payload.get("exit_code")
-        command = str(payload.get("command") or "")
-        uptime = payload.get("uptime_seconds")
-        log_tail = str(payload.get("log_tail") or "").strip()
         outcome = (
             "finished successfully" if exit_code == 0
             else f"exited with code {exit_code}"
         )
         summary = (
-            f"Background process {process_id} {outcome} after {uptime}s.\n"
-            f"Command: {command}"
+            f"Background process {process_id} {outcome} "
+            f"after {payload.get('uptime_seconds')}s.\n"
+            f"Command: {payload.get('command') or ''}"
         )
+        log_tail = str(payload.get("log_tail") or "").strip()
         if log_tail:
             summary += f"\nLast output:\n{log_tail}"
+        await self._background_completed(
+            kind="process", item_id=process_id, summary=summary,
+            origin=payload.get("origin"), name="Background process",
+            principal="automation:background-process",
+            follow_through=(
+                "verify the result (output file, log, status) before "
+                "claiming success, deliver what the user asked for, and "
+                "report failure honestly with the exit code and relevant "
+                "output."
+            ),
+        )
+
+    async def _agent_completed(self, payload: dict[str, Any]) -> None:
+        """Wake the originating chat when an async subagent finishes (#414)."""
+        delegation_id = str(payload.get("delegation_id") or "")
+        status = str(payload.get("status") or "")
+        summary = (
+            f"Subagent delegation {delegation_id} {status} "
+            f"after {payload.get('runtime_seconds')}s.\n"
+            f"Agent: {payload.get('agent_id') or 'unknown'}\n"
+            f"Objective: {payload.get('objective') or ''}"
+        )
+        if payload.get("task_id"):
+            summary += f"\nTask: {payload['task_id']}"
+        output = payload.get("output")
+        if output is not None:
+            text = output if isinstance(output, str) else json.dumps(
+                output, ensure_ascii=False, default=str)
+            summary += f"\nResult:\n{text[:6000]}"
+            if len(text) > 6000:
+                summary += (
+                    f"\n[Result truncated: {len(text)} chars total; "
+                    "read the full result with agent_result.]"
+                )
+        evidence = payload.get("evidence")
+        if evidence:
+            evidence_text = json.dumps(
+                evidence, ensure_ascii=False, default=str)
+            summary += f"\nEvidence:\n{evidence_text[:2000]}"
+            if len(evidence_text) > 2000:
+                summary += (
+                    "\n[Evidence truncated; read it in full with "
+                    "agent_result.]"
+                )
+        if payload.get("error"):
+            summary += f"\nError: {payload['error']}"
+        await self._background_completed(
+            kind="agent", item_id=delegation_id, summary=summary,
+            origin=payload.get("origin"), name="Subagent delegation",
+            principal="automation:subagent",
+            follow_through=(
+                "deliver the subagent's result to the user, verify claims "
+                "against its evidence before presenting them as fact, and "
+                "report failure, cancellation or a blocker honestly. If "
+                "the subagent asked a question only the user can answer, "
+                "ask it plainly."
+            ),
+        )
+
+    async def _background_completed(
+        self, *, kind: str, item_id: str, summary: str, origin: Any,
+        name: str, principal: str, follow_through: str,
+    ) -> None:
+        """Deliver a background completion to its originating chat.
+
+        A live turn in that conversation absorbs the result through the
+        background-steer fold (with recorded delivery if it ends first).
+        Otherwise a new turn runs there with the completion handoff, so the
+        promised follow-through happens without the user sending another
+        message. The answer goes to the originating channel/target only;
+        local origins keep it in that conversation's transcript.
+        Exactly-once is the caller's job; the gateway idempotency key is
+        the second line of defence. The wake principal is internal
+        automation, never attributed as a user request; approvals raised
+        in the wake turn use the normal card path in that chat. If the
+        wake turn or its delivery fails, the plain summary is sent to
+        the origin chat instead; only if that also fails does this
+        raise, so the caller keeps the result readable/pending rather
+        than dropping it silently.
+        """
+        origin = origin if isinstance(origin, dict) else {}
+        channel = str(origin.get("channel") or "")
+        target = str(origin.get("target") or "")
+        conversation_id = str(origin.get("conversation_id") or "")
+        thread_id = str(origin.get("thread_id") or "") or None
         try:
             if conversation_id and await self._conversation_turn_live(conversation_id):
                 deliver = (
@@ -2267,8 +2333,8 @@ class LeoApp:
                     else {"conversation_id": conversation_id}
                 )
                 if await self._fold_background_result(
-                    conversation_id, summary, source="process",
-                    task_id=process_id, name="Background process", deliver=deliver,
+                    conversation_id, summary, source=kind,
+                    task_id=item_id, name=name, deliver=deliver,
                 ):
                     return
             if not conversation_id:
@@ -2276,18 +2342,15 @@ class LeoApp:
                     channel, target, thread_id
                 ) or new_id("conv")
             prompt = (
-                "[Background process completion handoff — not a user message]\n"
+                f"[Background {kind} completion handoff — not a user message]\n"
                 f"{summary}\n\n"
-                "This process was started from this conversation and the user has "
-                "not written since. Do the follow-through the starting turn "
-                "promised: verify the result (output file, log, status) before "
-                "claiming success, deliver what the user asked for, and report "
-                "failure honestly with the exit code and relevant output. Do not "
-                "start unrelated work. If the result was already delivered in "
-                "this conversation, say nothing new."
+                "This work was started from this conversation and the user has "
+                f"not written since. Do the follow-through: {follow_through} "
+                "Do not start unrelated work. If the result was already "
+                "delivered in this conversation, say nothing new."
             )
             turn = TurnContext(
-                principal="automation:background-process",
+                principal=principal,
                 channel=channel or "cli",
                 conversation_id=conversation_id,
                 target=target or None,
@@ -2301,7 +2364,7 @@ class LeoApp:
                 conversation_id=conversation_id, turn=turn,
             )
             # An empty answer is the prompt's "already delivered, say
-            # nothing new" escape hatch; do not override it with the summary.
+            # nothing new" escape hatch; do not override it.
             content = str(answer.get("content") or "").strip()
             gateway = getattr(self, "gateway", None)
             if (
@@ -2310,26 +2373,26 @@ class LeoApp:
             ):
                 sent = await gateway.send(
                     channel, target, content,
-                    subject=f"process:{process_id}",
-                    idempotency_key=f"process-completion:{process_id}",
+                    subject=f"{kind}:{item_id}",
+                    idempotency_key=f"{kind}-completion:{item_id}",
                     thread_id=thread_id,
                     # ask() already persisted the answer in this conversation.
                     persist_message=False,
                 )
                 if isinstance(sent, dict) and sent.get("success") is False:
                     raise RuntimeError(
-                        f"process completion delivery failed: {sent.get('error')}"
+                        f"{kind} completion delivery failed: {sent.get('error')}"
                     )
         except asyncio.CancelledError:
             raise
         except Exception as exc:
             _LOG.warning(
-                "background process completion wake failed; sending summary",
-                extra={"process_id": process_id,
+                "background completion wake failed; sending summary",
+                extra={"kind": kind, "item_id": item_id,
                        "error": f"{type(exc).__name__}: {exc}"[:200]},
             )
             if await self._deliver_completion_fallback(
-                kind="process", item_id=process_id, summary=summary,
+                kind=kind, item_id=item_id, summary=summary,
                 channel=channel, target=target, thread_id=thread_id,
                 conversation_id=conversation_id,
             ):
