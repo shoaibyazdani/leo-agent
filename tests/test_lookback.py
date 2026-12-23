@@ -78,7 +78,7 @@ def test_idle_trigger_sends_once_to_same_chat(isolated_db):
     assert outcome["sent"] == 1
     channel, target, text, thread_id = sent[0]
     assert (channel, target, thread_id) == ("telegram", "123", None)
-    assert text.startswith("Look-back")
+    assert text.startswith("Coming back to our chat") and "/" not in text
     # Restart survival: a fresh service over the same DB does not resend.
     service2, sent2 = _service()
     assert asyncio.run(service2.maybe_run(NOW + timedelta(hours=1)))["sent"] == 0

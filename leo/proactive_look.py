@@ -21,6 +21,7 @@ from datetime import datetime, time, timedelta, timezone
 from typing import Any, Awaitable, Callable
 
 from . import db
+from .judgment import load_preferences, record_natural_reply, sanitize_user_text
 from .logging import get_logger
 
 _LOG = get_logger("proactive_look")
@@ -147,17 +148,16 @@ def select_candidate(
 
 
 def render_message(candidate: Candidate) -> str:
-    return (
-        "Proactive look — I checked your open items and one is worth "
-        "surfacing.\n\n"
-        f"{candidate.title}\n"
-        f"Why now: {candidate.why_now}\n"
-        f"Prepared next step: {candidate.next_step}\n\n"
-        "Reply with what you'd like me to do, or /proactive-look dismiss "
-        "and I won't raise this again unchanged. "
-        f"(/proactive-look topic {candidate.topic} off stops this topic; "
-        "/proactive-look off stops proactive messages.)"
-    )
+    """One short natural message; no commands, menus or internal ids."""
+    title = sanitize_user_text(candidate.title)
+    why = sanitize_user_text(candidate.why_now)
+    step = sanitize_user_text(candidate.next_step)
+    parts = [title]
+    if why:
+        parts.append(f"This is worth a look now because {why}.")
+    if step:
+        parts.append(step[0].upper() + step[1:] + ("" if step.endswith(".") else "."))
+    return sanitize_user_text(" ".join(parts))
 
 
 async def _kv_get(key: str) -> str | None:
@@ -200,9 +200,11 @@ class ProactiveLookService:
         # send(channel, target, text, *, idempotency_key=...) — the
         # gateway's send; the key makes a retried look replay-safe.
         send: Callable[..., Awaitable[Any]],
+        judge: Callable[..., Awaitable[Any]] | None = None,
     ) -> None:
         self.settings = settings
         self._send = send
+        self._judge = judge
 
     @property
     def config(self) -> Any:
@@ -250,6 +252,15 @@ class ProactiveLookService:
             return False
         await self.dismiss(fingerprint, now=now)
         return True
+
+    async def handle_natural_reply(self, text: str) -> str | None:
+        """Record "drop it" / "stop this topic" style replies durably."""
+        action = await record_natural_reply(
+            text, topic=await _kv_get("last_topic"),
+            fingerprint=await _kv_get("last_fingerprint"))
+        if action in ("drop", "stop_topic"):
+            await self.dismiss_last()
+        return action
 
     async def status(self) -> dict[str, Any]:
         cfg = self.config
@@ -430,12 +441,41 @@ class ProactiveLookService:
             k: v for k, v in _json_obj(await _kv_get("seen")).items()
             if (_parse_dt(v) or moment) > moment - timedelta(days=_SEEN_RETENTION_DAYS)
         }
+        prefs = await load_preferences()
+        dismissed = _json_obj(await _kv_get("dismissed"))
+        for fp in prefs.get("dismissed", []):
+            dismissed.setdefault(str(fp), moment.isoformat())
+        candidates = await self.collect(moment)
         candidate = select_candidate(
-            await self.collect(moment),
-            disabled_topics=await self._disabled_topics(),
+            candidates,
+            disabled_topics=(await self._disabled_topics()
+                             | set(prefs.get("muted_topics", []))),
             seen=seen,
-            dismissed=_json_obj(await _kv_get("dismissed")),
+            dismissed=dismissed,
         )
+        message = None
+        if candidate is not None and self._judge is not None:
+            eligible = [c for c in candidates
+                        if c.score >= WORTH_IT_SCORE
+                        and c.fingerprint not in seen
+                        and c.fingerprint not in dismissed
+                        and c.topic not in prefs.get("muted_topics", [])]
+            decision = await self._judge(
+                [{"id": c.fingerprint, "topic": c.topic, "title": c.title,
+                  "why_now": c.why_now, "next_step": c.next_step,
+                  "score": c.score} for c in eligible], prefs)
+            if not decision or not decision.get("surface"):
+                await consume_slot()
+                return {"ran": True, "sent": False,
+                        "reason": "judgment: silence"}
+            chosen = next((c for c in eligible
+                           if c.fingerprint == decision["surface"]), None)
+            if chosen is None:
+                await consume_slot()
+                return {"ran": True, "sent": False,
+                        "reason": "judgment: silence"}
+            candidate = chosen
+            message = sanitize_user_text(decision.get("message")) or None
         if candidate is None:
             await consume_slot()
             return {"ran": True, "sent": False, "reason": "nothing worthwhile"}
@@ -466,11 +506,12 @@ class ProactiveLookService:
         history["last_sent_at"] = moment.isoformat()
         await _kv_set("history", json.dumps(history), now=moment)
         await _kv_set("last_fingerprint", candidate.fingerprint, now=moment)
+        await _kv_set("last_topic", candidate.topic, now=moment)
         await consume_slot()
         error: str | None = None
         try:
             result = await self._send(
-                channel, target, render_message(candidate),
+                channel, target, message or render_message(candidate),
                 idempotency_key=f"proactive-look:{slot}:{candidate.fingerprint}",
             )
             if isinstance(result, dict) and result.get("success") is False:
