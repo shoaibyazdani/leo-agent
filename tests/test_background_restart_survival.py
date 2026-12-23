@@ -335,6 +335,16 @@ async def test_spawn_validation_against_target_cwd_and_env(env):
     await asyncio.wait_for(done.wait(), timeout=10)
     assert "from-path" in calls[0]["log_tail"]
 
+    # An empty PATH entry means the target cwd, not LEO's cwd.
+    calls.clear()
+    done.clear()
+    await process_tools.process_start(
+        {"command": "hello.sh", "cwd": str(sub),
+         "env": {"PATH": ":/usr/bin:/bin"}},
+        _ctx(env, handler))
+    await asyncio.wait_for(done.wait(), timeout=10)
+    assert "from-script" in calls[0]["log_tail"]
+
     # Non-executable file: refused to the caller, no fake completion.
     plain = sub / "plain.sh"
     plain.write_text("#!/bin/sh\necho nope\n")
@@ -450,3 +460,129 @@ async def test_chatty_process_log_file_is_bounded(env):
     size = os.path.getsize(row["log_path"])
     assert size <= 1_100_000, size
     assert "TAIL-MARKER" in calls[0]["log_tail"]
+
+
+async def test_paced_chatty_completion_keeps_final_tail(env):
+    # Paced output lets the drain reader keep up with the wrapper, so
+    # its byte offset passes the rotation point: when the wrapper
+    # truncates the log to its last 256 KB past 1 MB, a stale offset
+    # would read empty forever and lose the final output.
+    script = env.tmp_path / "chatty.py"
+    script.write_text(
+        "import sys, time\n"
+        "for i in range(12):\n"
+        "    sys.stdout.write('x' * 100000 + '\\n')\n"
+        "    sys.stdout.flush()\n"
+        "    time.sleep(0.1)\n"
+        "print('TAIL-MARKER', flush=True)\n")
+    calls = []
+    done = asyncio.Event()
+
+    async def handler(payload):
+        calls.append(payload)
+        done.set()
+
+    started = await process_tools.process_start(
+        {"command": f"{sys.executable} {script}",
+         "cwd": str(env.tmp_path)},
+        _ctx(env, handler),
+    )
+    await asyncio.wait_for(done.wait(), timeout=30)
+    assert calls[0]["exit_code"] == 0
+    assert "TAIL-MARKER" in calls[0]["log_tail"]
+    log = await process_tools.process_log(
+        {"process_id": started["process_id"]}, _ctx(env, handler))
+    assert any("TAIL-MARKER" in line for line in log["lines"])
+    row = await background_work.get(started["process_id"])
+    assert os.path.getsize(row["log_path"]) <= 1_100_000
+
+
+async def test_durable_stop_without_sigkill_constant(env, monkeypatch):
+    # Windows has no signal.SIGKILL: durable stop must not raise
+    # AttributeError evaluating the escalation signal.
+    started = await process_tools.process_start(
+        {"command": f"{sys.executable} -c \"import time; time.sleep(60)\"",
+         "cwd": str(env.tmp_path)},
+        _ctx(env, handler=None),
+    )
+    row = await background_work.get(started["process_id"])
+    pid = row["pid"]
+    process_tools.reset_process_table()
+    monkeypatch.delattr(signal, "SIGKILL")
+    assert process_tools._sigkill() == 9
+    stopped = await process_tools.process_stop(
+        {"process_id": started["process_id"]}, _ctx(env, handler=None))
+    assert stopped["stopped"] is True
+    assert stopped["state"] == "exited"
+    for _ in range(100):
+        if not background_work.pid_alive(pid):
+            break
+        await asyncio.sleep(0.05)
+    assert not background_work.pid_alive(pid)
+
+
+async def test_pidless_row_status_and_stop_resolve_started_file(env):
+    # Row persisted before spawn, pid update never landed (LEO died in
+    # the window, or update_spawn failed): status must show the real
+    # pid and stop must stop the live wrapper, not report it gone.
+    calls = []
+    done = asyncio.Event()
+
+    async def handler(payload):
+        calls.append(payload)
+        done.set()
+
+    started = await process_tools.process_start(
+        {"command": f"{sys.executable} -c \"import time; time.sleep(60)\"",
+         "cwd": str(env.tmp_path)},
+        _ctx(env, handler=None),
+    )
+    row = await background_work.get(started["process_id"])
+    pid = row["pid"]
+    await db.execute(
+        "UPDATE background_work SET pid=NULL, pgid=NULL,"
+        " proc_start=NULL, cmdline_digest=NULL WHERE id=?",
+        (started["process_id"],))
+    process_tools.reset_process_table()
+
+    status = await process_tools.process_status(
+        {"process_id": started["process_id"]}, _ctx(env, handler))
+    assert status["pid"] == pid
+    assert status["state"] == "running"
+
+    stopped = await process_tools.process_stop(
+        {"process_id": started["process_id"]}, _ctx(env, handler))
+    assert stopped["stopped"] is True
+    assert stopped["state"] == "exited"
+    for _ in range(100):
+        if not background_work.pid_alive(pid):
+            break
+        await asyncio.sleep(0.05)
+    assert not background_work.pid_alive(pid)
+    await asyncio.wait_for(done.wait(), timeout=10)
+    assert len(calls) == 1
+
+
+async def test_update_spawn_failure_is_retried(env, monkeypatch):
+    real_update = background_work.update_spawn
+    attempts = []
+
+    async def flaky_update(work_id, *, pid, pgid=None):
+        attempts.append(work_id)
+        if len(attempts) == 1:
+            return False
+        return await real_update(work_id, pid=pid, pgid=pgid)
+
+    monkeypatch.setattr(background_work, "update_spawn", flaky_update)
+    started = await process_tools.process_start(
+        {"command": f"{sys.executable} -c \"import time; time.sleep(60)\"",
+         "cwd": str(env.tmp_path)},
+        _ctx(env, handler=None),
+    )
+    assert len(attempts) == 2
+    row = await background_work.get(started["process_id"])
+    assert row["pid"] is not None
+    process_tools.reset_process_table()
+    stopped = await process_tools.process_stop(
+        {"process_id": started["process_id"]}, _ctx(env, handler=None))
+    assert stopped["stopped"] is True

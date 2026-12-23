@@ -593,7 +593,8 @@ _SPECS: tuple[tuple[ToolSpec, Any], ...] = (
                 "acknowledge and finish the turn — completion (success, failure or cancel) wakes you in this chat "
                 "with the result, so do not poll or promise to check on the user's next message. Multiple "
                 "delegations run in parallel. Set wait=true only for short work whose result this turn needs. "
-                "If LEO restarts mid-delegation, an interrupted report still arrives in this chat exactly once."),
+                "If LEO restarts mid-delegation, an interrupted report still arrives in this chat "
+                "(exactly once in normal operation)."),
             category="agents",
             risk=RiskLevel.MEDIUM,
             permissions=["agent:delegate"],

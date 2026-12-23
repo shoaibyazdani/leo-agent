@@ -69,6 +69,17 @@ MAX_ENV_VARS = 32
 MAX_ENV_VALUE_CHARS = 4096
 MAX_COMMAND_CHARS = 8192
 STOP_GRACE_SECONDS = 3.0
+
+
+def _sigkill() -> int:
+    """SIGKILL where the platform has it; 9 elsewhere (Windows).
+
+    ``signal.SIGKILL`` does not exist on Windows, so evaluating it there
+    raises AttributeError mid-stop — after SIGTERM, before the terminal
+    record. ``os.kill(pid, 9)`` on Windows is TerminateProcess, which is
+    the escalation this is for.
+    """
+    return int(getattr(signal, "SIGKILL", 9))
 # Log tail handed to the completion handler; the full bounded tail stays
 # available through process_log.
 COMPLETION_LOG_CHARS = 4000
@@ -451,7 +462,10 @@ def _validate_executable(argv0: str, cwd: Path, env: Mapping[str, str]) -> None:
         return
     search_entries = []
     for entry in env.get("PATH", "").split(os.pathsep):
-        if entry and not Path(entry).is_absolute():
+        if not entry:
+            # An empty PATH entry means the child's cwd, not LEO's.
+            search_entries.append(str(cwd))
+        elif not Path(entry).is_absolute():
             search_entries.append(str(cwd / entry))
         else:
             search_entries.append(entry)
@@ -488,6 +502,35 @@ def _retire_output_pipe(handle: ProcessHandle) -> None:
         pass
 
 
+def _drain_chunk(handle: ProcessHandle, offset: int) -> tuple[bytes, int]:
+    """Read the next log chunk, resyncing after wrapper log rotation.
+
+    The wrapper bounds the durable log by truncating it to its last
+    256 KB past 1 MB, so the file can shrink below this reader's byte
+    offset; reading from the stale offset would return empty forever
+    and the final output would never reach the completion tail. On a
+    shrink, the in-memory tail is rebuilt from the file (the file is
+    authoritative) and reading resumes at the current end.
+    """
+    try:
+        size = os.path.getsize(handle.log_path)
+    except OSError:
+        return b"", offset
+    if size < offset:
+        tail = background_work.read_log_tail(handle.log_path, MAX_LOG_CHARS)
+        if tail:
+            handle.log = tail
+            handle.log_chars = max(handle.log_chars, len(tail))
+        return b"", size
+    try:
+        with open(handle.log_path, "rb") as fh:
+            fh.seek(offset)
+            chunk = fh.read(65536)
+            return chunk, fh.tell()
+    except OSError:
+        return b"", offset
+
+
 async def _drain(handle: ProcessHandle) -> None:
     """Tail the durable log file until the wrapper records the exit.
 
@@ -498,30 +541,28 @@ async def _drain(handle: ProcessHandle) -> None:
     offset = 0
     try:
         while True:
-            try:
-                with open(handle.log_path, "rb") as fh:
-                    fh.seek(offset)
-                    chunk = fh.read(65536)
-                    offset = fh.tell()
-            except OSError:
-                chunk = b""
+            chunk, offset = _drain_chunk(handle, offset)
             if chunk:
                 handle.append(chunk.decode("utf-8", errors="replace"))
                 continue
             _record_exit(handle)
             if not handle.running:
+                # Drain to EOF: output can land between the empty read
+                # and the exit file appearing.
+                while True:
+                    chunk, offset = _drain_chunk(handle, offset)
+                    if not chunk:
+                        break
+                    handle.append(chunk.decode("utf-8", errors="replace"))
                 break
             if handle.proc.returncode is not None:
                 # Wrapper died without an exit file (SIGKILL): give the
                 # file one last read, then record what we know.
                 await asyncio.sleep(0.05)
-                try:
-                    with open(handle.log_path, "rb") as fh:
-                        fh.seek(offset)
-                        chunk = fh.read(65536)
-                except OSError:
-                    chunk = b""
-                if chunk:
+                while True:
+                    chunk, offset = _drain_chunk(handle, offset)
+                    if not chunk:
+                        break
                     handle.append(chunk.decode("utf-8", errors="replace"))
                 _record_exit(handle)
                 if handle.running:
@@ -615,13 +656,18 @@ async def _watch_completion(handle: ProcessHandle) -> None:
     if handle.completion_notified:
         return
     handle.completion_notified = True
+    # The durable file is the authoritative tail: a chatty process can
+    # rotate it past the reader's offset, and the final output must
+    # still be what the completion reports.
+    file_tail = background_work.read_log_tail(
+        handle.log_path, COMPLETION_LOG_CHARS)
     payload = {
         "process_id": handle.id,
         "command": handle.command,
         "cwd": handle.cwd,
         "exit_code": handle.exit_code,
         "uptime_seconds": round(handle.uptime(), 3),
-        "log_tail": handle.log[-COMPLETION_LOG_CHARS:],
+        "log_tail": file_tail or handle.log[-COMPLETION_LOG_CHARS:],
         "origin": dict(handle.origin),
     }
     await background_work.record_terminal(
@@ -730,9 +776,18 @@ async def process_start(args: dict[str, Any], ctx: dict[str, Any]) -> Any:
         pgid = os.getpgid(proc.pid)
     except (OSError, AttributeError):
         pgid = proc.pid
-    if durable:
-        await background_work.update_spawn(
-            process_id, pid=proc.pid, pgid=pgid)
+    if durable and not await background_work.update_spawn(
+            process_id, pid=proc.pid, pgid=pgid):
+        # A pid-less row must not be silently accepted: retry once, and
+        # if it still fails, recovery/status/stop resolve the pid from
+        # the wrapper started file (background_work.resolve_spawn).
+        await asyncio.sleep(0.05)
+        if not await background_work.update_spawn(
+                process_id, pid=proc.pid, pgid=pgid):
+            _LOG.warning(
+                "background process pid not recorded; started-file "
+                "resolution will cover recovery and stop",
+                extra={"process_id": process_id, "pid": proc.pid})
     # Handshake: the wrapper writes the started file once the real child
     # exists, or the exit file with a spawn-error marker if Popen failed
     # inside it. Surface that failure to the caller (as a direct spawn
@@ -770,7 +825,7 @@ async def process_start(args: dict[str, Any], ctx: dict[str, Any]) -> Any:
             raise OSError(
                 f"could not start {argv[0]!r}: wrapper exited early")
         if time.monotonic() >= handshake_deadline:
-            _signal_group(proc.pid, signal.SIGKILL, pgid=pgid)
+            _signal_group(proc.pid, _sigkill(), pgid=pgid)
             await background_work.record_terminal(
                 process_id, "failed",
                 {"process_id": process_id, "command": command,
@@ -824,7 +879,8 @@ async def process_status(args: dict[str, Any], ctx: dict[str, Any]) -> Any:
                 state = "exited"
             return {
                 "process_id": row["id"], "command": row["summary"],
-                "pid": row["pid"], "state": state,
+                "pid": background_work.resolve_spawn(row).get("pid"),
+                "state": state,
                 "exit_code": exit_code, "durable": True,
                 "delivery_state": row["delivery_state"],
             }
@@ -870,7 +926,9 @@ async def process_log(args: dict[str, Any], ctx: dict[str, Any]) -> Any:
         lines = DEFAULT_LOG_LINES
     lines = max(1, min(lines, MAX_LOG_LINES))
     file_tail = background_work.read_log_tail(handle.log_path, MAX_LOG_CHARS)
-    if len(file_tail) > len(handle.log):
+    if file_tail and file_tail != handle.log:
+        # The file is authoritative (rotation can leave the in-memory
+        # tail stale even when it is the same length).
         handle.log = file_tail
         handle.log_chars = max(handle.log_chars, len(file_tail))
     all_lines = handle.log.splitlines()
@@ -924,8 +982,11 @@ async def _stop_durable(row: Any, ctx: dict[str, Any]) -> dict[str, Any]:
     Identity is verified before signalling, so a reused pid is never
     killed. On a verified stop the terminal state is persisted and the
     completion is delivered once through the claim, racing safely with
-    the recovery reattach poller if one is running.
+    the recovery reattach poller if one is running. A pid-less row (LEO
+    died, or the spawn update failed, before the pid was recorded)
+    resolves its pid from the wrapper started file, same as recovery.
     """
+    row = background_work.resolve_spawn(row)
     process_id = row["id"]
     exit_code = background_work.read_exit_code(row["exit_path"])
     if exit_code is not None or row["status"] != "running":
@@ -961,7 +1022,7 @@ async def _stop_durable(row: Any, ctx: dict[str, Any]) -> dict[str, Any]:
     pgid = row["pgid"] or pid
     signalled = _signal_group(int(pid), signal.SIGTERM, pgid=int(pgid))
     signal_sent = "SIGTERM"
-    for escalation in (None, signal.SIGKILL):
+    for escalation in (None, _sigkill()):
         deadline = time.monotonic() + STOP_GRACE_SECONDS
         while time.monotonic() < deadline:
             exit_code = background_work.read_exit_code(row["exit_path"])
@@ -973,7 +1034,7 @@ async def _stop_durable(row: Any, ctx: dict[str, Any]) -> dict[str, Any]:
         exit_code = background_work.read_exit_code(row["exit_path"])
         if exit_code is not None or escalation is not None:
             break
-        _signal_group(int(pid), signal.SIGKILL, pgid=int(pgid))
+        _signal_group(int(pid), _sigkill(), pgid=int(pgid))
         signal_sent = "SIGKILL"
     exit_code = background_work.read_exit_code(row["exit_path"])
     if exit_code is None:
@@ -1042,7 +1103,7 @@ async def process_stop(args: dict[str, Any], ctx: dict[str, Any]) -> Any:
         await asyncio.wait_for(proc.wait(), timeout=STOP_GRACE_SECONDS)
         signal_sent = "SIGTERM"
     except asyncio.TimeoutError:
-        _signal_group(pid, signal.SIGKILL)
+        _signal_group(pid, _sigkill())
         try:
             await asyncio.wait_for(proc.wait(), timeout=STOP_GRACE_SECONDS)
         except asyncio.TimeoutError:

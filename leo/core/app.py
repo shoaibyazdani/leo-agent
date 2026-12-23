@@ -2343,16 +2343,10 @@ class LeoApp:
         if kind == "process":
             exit_code = background_work.read_exit_code(row["exit_path"])
             if status == "running" and exit_code is None:
-                snapshot = dict(row)
-                if not snapshot.get("pid") and row["exit_path"]:
-                    # Row persisted before spawn and LEO died before the
-                    # pid update: the wrapper's started file names it.
-                    try:
-                        with open(f"{row['exit_path']}.started",
-                                  encoding="utf-8") as fh:
-                            snapshot["pid"] = int(fh.read().split()[0])
-                    except (OSError, ValueError, IndexError):
-                        pass
+                # Row persisted before spawn and LEO died (or the spawn
+                # update failed) before the pid was recorded: the
+                # wrapper's started file names it.
+                snapshot = background_work.resolve_spawn(row)
                 if background_work.identity_state(snapshot) in (
                         "match", "unknown"):
                     # Still alive (verified, or identity unverifiable on
@@ -2472,7 +2466,7 @@ class LeoApp:
             row = await background_work.get(work_id)
             if row is None:
                 return
-            snapshot = dict(row)
+            snapshot = background_work.resolve_spawn(row)
         while True:
             if background_work.read_exit_code(
                     snapshot.get("exit_path")) is not None:

@@ -208,13 +208,66 @@ def _row_value(row: Any, key: str) -> Any:
         return None
 
 
+def resolve_spawn(row: Any) -> dict[str, Any]:
+    """Row as a dict, with pid/pgid filled from the wrapper started file.
+
+    The durable row is persisted before spawn and the pid attached after
+    (``update_spawn``); a LEO death — or a failed update — in between
+    leaves a pid-less row for a live wrapper. The wrapper writes its own
+    pid (and the child's) to ``<exit_path>.started`` once the child
+    exists, so recovery, status and stop all resolve the pid from there
+    instead of reporting a live process as gone. The wrapper leads its
+    own process group, so pgid defaults to the wrapper pid.
+    """
+    try:
+        snapshot = dict(row)
+    except (TypeError, ValueError):
+        snapshot = {}
+    if not snapshot.get("pid") and snapshot.get("exit_path"):
+        try:
+            with open(f"{snapshot['exit_path']}.started",
+                      encoding="utf-8") as fh:
+                snapshot["pid"] = int(fh.read().split()[0])
+        except (OSError, ValueError, IndexError):
+            pass
+        else:
+            snapshot.setdefault("pgid", snapshot["pid"])
+            if not snapshot.get("pgid"):
+                snapshot["pgid"] = snapshot["pid"]
+    return snapshot
+
+
+def _proc_cmdline(pid: int) -> str | None:
+    """Live command line where the platform exposes it, else None."""
+    if sys.platform.startswith("linux"):
+        try:
+            with open(f"/proc/{int(pid)}/cmdline", "rb") as fh:
+                raw = fh.read()
+        except OSError:
+            return None
+        return raw.replace(b"\0", b" ").decode("utf-8", errors="replace")
+    if sys.platform == "darwin":
+        try:
+            out = subprocess.run(
+                ["ps", "-ww", "-p", str(int(pid)), "-o", "command="],
+                capture_output=True, text=True, timeout=5,
+            ).stdout.strip()
+        except (OSError, subprocess.SubprocessError):
+            return None
+        return out or None
+    return None
+
+
 def identity_state(row: Any) -> str:
     """``match`` / ``mismatch`` / ``dead`` / ``unknown`` for a durable row.
 
     Only ``match`` may be reattached as ours and only
     ``mismatch``/``dead`` may be reported interrupted. ``unknown`` (live
     pid, identity unverifiable on this platform or unrecorded) must not
-    consume the one delivery: the exit file is polled instead.
+    consume the one delivery: the exit file is polled instead. A row
+    whose pid came from the wrapper started file (no recorded identity)
+    still matches when the live command line names this row's unique
+    exit path — a reused pid cannot carry that.
     """
     pid = _row_value(row, "pid")
     if not pid:
@@ -229,8 +282,11 @@ def identity_state(row: Any) -> str:
     alive = pid_alive(int(pid))
     if alive is False:
         return "dead"
-    if alive is True:
-        return "unknown"
+    exit_path = str(_row_value(row, "exit_path") or "")
+    if exit_path:
+        cmdline = _proc_cmdline(int(pid))
+        if cmdline and exit_path in cmdline:
+            return "match"
     return "unknown"
 
 
