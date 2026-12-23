@@ -94,6 +94,43 @@ def test_judge_silence_sends_nothing(isolated_db):
     assert outcome["sent"] is False and sent == []
 
 
+def test_judge_failure_leaves_item_for_later_slot(isolated_db):
+    _seed()
+    calls = []
+
+    async def judge(items, prefs):
+        calls.append(items)
+        if len(calls) == 1:
+            return None  # provider failure/timeout, not a verdict
+        return {"surface": items[0]["id"], "message": "Bill is due soon."}
+
+    service, sent = _service(judge)
+    outcome = asyncio.run(service.maybe_run(NOW))
+    assert outcome["sent"] is False and sent == []
+    assert outcome["reason"] == "judgment: unavailable"
+    # Same slot again: consumed, no re-judge.
+    assert asyncio.run(service.maybe_run(NOW))["ran"] is False
+    assert len(calls) == 1
+    # A later slot still sees the item: failure did not mark it seen.
+    outcome = asyncio.run(service.maybe_run(NOW + timedelta(hours=4)))
+    assert outcome["sent"] is True and len(sent) == 1
+
+
+def test_judge_explicit_silence_is_terminal(isolated_db):
+    _seed()
+    calls = []
+
+    async def judge(items, prefs):
+        calls.append(items)
+        return {"surface": None, "message": ""}
+
+    service, sent = _service(judge)
+    assert asyncio.run(service.maybe_run(NOW))["sent"] is False
+    outcome = asyncio.run(service.maybe_run(NOW + timedelta(hours=4)))
+    assert outcome["sent"] is False and sent == []
+    assert len(calls) == 1  # unchanged item is not re-judged
+
+
 def test_judge_message_is_sanitised(isolated_db):
     _seed()
 

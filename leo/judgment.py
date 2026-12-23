@@ -213,7 +213,12 @@ _SYSTEM = (
 
 
 class ModelJudge:
-    """Bounded model judgment; any failure means silence."""
+    """Bounded model judgment.
+
+    Explicit silence returns ``{"surface": None}``; failure, timeout or
+    an invalid reply returns ``None``. Callers must not conflate them:
+    silence is a verdict, failure leaves items eligible for a later look.
+    """
 
     def __init__(self, provider: Any, *, timeout: float = 30.0) -> None:
         self.provider = provider

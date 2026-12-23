@@ -495,7 +495,24 @@ class LookbackService:
                         [{"id": item.fingerprint, "topic": "lookback",
                           "title": item.title, "kind": item.kind,
                           "score": item.score}], prefs)
-                    if not decision or decision.get("surface") != item.fingerprint:
+                    if not isinstance(decision, dict):
+                        # Judge failure/timeout/invalid reply (None),
+                        # not a verdict: stay silent now, but hold the
+                        # item for a later day instead of closing this
+                        # quiet period. One retry a day bounds the cost
+                        # while the judge is down. Only explicit
+                        # silence below is terminal.
+                        state[conv_id] = {
+                            "held_for": quiet_key,
+                            "held_reason": "judgment_unavailable",
+                            "held_on": today,
+                            "pending": item.to_pending(),
+                            **({"attempts": prior_entry["attempts"]}
+                               if prior_entry.get("attempts") else {}),
+                        }
+                        await write_state()
+                        continue
+                    if decision.get("surface") != item.fingerprint:
                         state[conv_id]["outcome"] = "judgment: silence"
                         await write_state()
                         continue
@@ -618,7 +635,8 @@ class LookbackService:
                     # cheaply while the hold still applies.
                     if entry.get("held_reason") == "window" and not in_window:
                         continue
-                    if (entry.get("held_reason") == "daily_cap"
+                    if (entry.get("held_reason") in (
+                            "daily_cap", "judgment_unavailable")
                             and entry.get("held_on") == today):
                         continue
                 if claimed:

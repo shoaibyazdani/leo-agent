@@ -467,9 +467,18 @@ class ProactiveLookService:
                 [{"id": c.fingerprint, "topic": c.topic, "title": c.title,
                   "why_now": c.why_now, "next_step": c.next_step,
                   "score": c.score} for c in eligible], prefs)
-            if not decision or not decision.get("surface"):
-                # Silence is terminal for these unchanged items, like
-                # look-back: do not re-judge (and re-pay) next slot.
+            if not isinstance(decision, dict):
+                # Judge failure/timeout/invalid reply (None), not a
+                # verdict: stay silent this look and consume the slot,
+                # but leave the items eligible for a later slot. Only
+                # explicit silence below marks them seen.
+                await consume_slot()
+                return {"ran": True, "sent": False,
+                        "reason": "judgment: unavailable"}
+            if not decision.get("surface"):
+                # Explicit silence is terminal for these unchanged
+                # items, like look-back: do not re-judge (and re-pay)
+                # next slot.
                 for c in eligible:
                     seen[c.fingerprint] = moment.isoformat()
                 await _kv_set("seen", json.dumps(seen), now=moment)
