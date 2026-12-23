@@ -57,8 +57,8 @@ def test_deadline_tomorrow_surfaces_once_with_next_step(isolated_db):
     assert len(sent) == 1
     channel, target, text = sent[0]
     assert (channel, target) == ("telegram", "123")
-    assert text.startswith("Proactive look")
-    assert "Why now:" in text and "Prepared next step:" in text
+    assert "/" not in text and "Proactive look" not in text
+    assert "due in" in text and "start it now" in text
     # Same slot again: no second message.
     assert asyncio.run(service.maybe_run(NOW))["ran"] is False
     # Later slot, same unchanged item: dedup keeps silence.
@@ -236,8 +236,7 @@ def test_dismissed_item_is_never_reraised_even_after_seen_expires(isolated_db):
     _seed_deadline_goal(NOW + timedelta(hours=20))
     service, sent = _service()
     assert asyncio.run(service.maybe_run(NOW))["sent"] is True
-    assert "/proactive-look dismiss" in sent[0][2]
-    assert '"not now"' not in sent[0][2]
+    assert "/" not in sent[0][2]  # no command menu in the message
     assert asyncio.run(service.dismiss_last(now=NOW)) is True
     # Age the seen entry past its 30-day retention; dismissal is permanent.
     async def age_seen():

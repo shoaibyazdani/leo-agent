@@ -1026,12 +1026,15 @@ class LeoApp:
         # but nothing told the operator one was waiting: a gated action stalled
         # until it expired. The notifier mirrors the event to the operator's own
         # channel and never resolves anything.
+        from ..judgment import ModelJudge
         from ..proactive_look import ProactiveLookService
 
+        judge = ModelJudge(self.router)
         self.proactive_look = ProactiveLookService(
             self.settings,
             lambda channel, target, text, *, idempotency_key=None: self.gateway.send(
                 channel, target, text, idempotency_key=idempotency_key),
+            judge=judge,
         )
         services.update(proactive_look=self.proactive_look)
         from ..lookback import LookbackService
@@ -1042,6 +1045,7 @@ class LeoApp:
             thread_id=None: self.gateway.send(
                 channel, target, text, idempotency_key=idempotency_key,
                 thread_id=thread_id),
+            judge=judge,
         )
         services.update(lookback=self.lookback)
         self.approval_notifier = ApprovalNotifier(
@@ -2542,7 +2546,9 @@ class LeoApp:
                 "This work was started from this conversation and the user has "
                 f"not written since. Do the follow-through: {follow_through} "
                 "Do not start unrelated work. If the result was already "
-                "delivered in this conversation, say nothing new."
+                "delivered in this conversation, say nothing new. "
+                "Never show the user internal identifiers (delegation, "
+                "task or run ids) or command menus."
             )
             turn = TurnContext(
                 principal=principal,
@@ -6812,7 +6818,11 @@ class LeoApp:
         self._goal_tasks.add(task)
         task.add_done_callback(self._goal_tasks.discard)
 
-    async def admit_turn(self, text: str) -> None:
+    async def admit_turn(
+        self, text: str, *, channel: str | None = None,
+        subject: str | None = None, conversation_id: str | None = None,
+        turn: Any = None,
+    ) -> None:
         """Refuse a new turn while the operator has paused the agent.
 
         One admission check shared by every turn entry point: HTTP chat (which
@@ -6832,6 +6842,22 @@ class LeoApp:
         from ..agents.profile import require_active
 
         await require_active()
+        # Natural replies to a proactive message ("drop it", "stop
+        # telling me about this") persist as preferences; the turn
+        # itself still runs normally.
+        look = getattr(self, "proactive_look", None)
+        principal = str(getattr(turn, "principal", "") or "")
+        source = str(getattr(turn, "source", "") or "")
+        internal = principal.split(":")[0] in {
+            "goal", "system", "agent", "schedule", "proactive", "internal",
+        } or source in {"schedule", "agent", "goal", "continuation"}
+        if look is not None and not internal and (channel or conversation_id):
+            try:
+                await look.handle_natural_reply(
+                    text, channel=channel, target=subject,
+                    conversation_id=conversation_id)
+            except Exception:  # noqa: BLE001 - never block a turn on this
+                pass
 
     async def ask(
         self,
@@ -6859,7 +6885,9 @@ class LeoApp:
         reply) that is not the user's request.
         """
         await self.initialize()
-        await self.admit_turn(text)
+        await self.admit_turn(
+            text, channel=channel, subject=subject,
+            conversation_id=conversation_id, turn=turn)
         text = self._redact(text)
         conversation_id = conversation_id or new_id("conv")
         turn = self._resolve_turn_context(
@@ -7754,7 +7782,9 @@ class LeoApp:
         (gateway ingress) instead of storing the same text twice.
         """
         await self.initialize()
-        await self.admit_turn(text)
+        await self.admit_turn(
+            text, channel=channel, subject=subject,
+            conversation_id=conversation_id, turn=turn)
         text = self._redact(text)
         conversation_id = conversation_id or new_id("conv")
         turn = self._resolve_turn_context(

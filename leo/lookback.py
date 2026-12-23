@@ -39,6 +39,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Awaitable, Callable
 
 from . import db
+from .judgment import load_preferences, record_raised, sanitize_user_text
 from .logging import get_logger
 from .proactive_look import (
     _parse_clock,
@@ -195,13 +196,16 @@ def find_carry_forward(messages: list[dict[str, Any]]) -> CarryForward | None:
 
 
 def render_message(item: CarryForward) -> str:
-    return (
-        "Look-back — I reviewed our recent chat and one thing is worth "
-        "carrying forward.\n\n"
-        f"{item.title}\n\n"
-        "Reply with what you'd like me to do, or ignore this and I won't "
-        "raise it again unchanged. (/lookback off stops look-backs.)"
-    )
+    """One short natural message; no commands, menus or internal ids."""
+    title = sanitize_user_text(item.title)
+    for prefix in ("Unanswered offer: ", "Follow-up from our chat: ",
+                   "Open thread: "):
+        if title.startswith(prefix):
+            title = title[len(prefix):]
+            break
+    return sanitize_user_text(
+        f"Coming back to our chat: {title} "
+        "Tell me how you'd like to handle it, or leave it with me.")
 
 
 def _destination(subject: str) -> tuple[str, str | None]:
@@ -248,9 +252,11 @@ class LookbackService:
         self,
         settings: Any,
         send: Callable[..., Awaitable[Any]],
+        judge: Callable[..., Awaitable[Any]] | None = None,
     ) -> None:
         self.settings = settings
         self._send = send
+        self._judge = judge
         self._last_scan_at: datetime | None = None
 
     @property
@@ -405,6 +411,13 @@ class LookbackService:
                 }
                 dismissed = _json_obj(
                     await _kv_get("dismissed", _PROACTIVE_KV_PREFIX))
+                prefs = await load_preferences()
+                if "lookback" in prefs.get("muted_topics", []):
+                    state[conv_id]["outcome"] = "muted topic"
+                    await write_state()
+                    continue
+                for fp in prefs.get("dismissed", []):
+                    dismissed.setdefault(str(fp), moment.isoformat())
                 existing_goal = await db.fetchone(
                     "SELECT id FROM goals WHERE conversation_id=? AND text=? "
                     "AND status='active' LIMIT 1", (conv_id, item.title))
@@ -476,6 +489,36 @@ class LookbackService:
                     await write_state()
                     continue
 
+                message = None
+                if self._judge is not None:
+                    decision = await self._judge(
+                        [{"id": item.fingerprint, "topic": "lookback",
+                          "title": item.title, "kind": item.kind,
+                          "score": item.score}], prefs)
+                    if not isinstance(decision, dict):
+                        # Judge failure/timeout/invalid reply (None),
+                        # not a verdict: stay silent now, but hold the
+                        # item for a later day instead of closing this
+                        # quiet period. One retry a day bounds the cost
+                        # while the judge is down. Only explicit
+                        # silence below is terminal.
+                        state[conv_id] = {
+                            "held_for": quiet_key,
+                            "held_reason": "judgment_unavailable",
+                            "held_on": today,
+                            "pending": item.to_pending(),
+                            **({"attempts": prior_entry["attempts"]}
+                               if prior_entry.get("attempts") else {}),
+                        }
+                        await write_state()
+                        continue
+                    if decision.get("surface") != item.fingerprint:
+                        state[conv_id]["outcome"] = "judgment: silence"
+                        await write_state()
+                        continue
+                    message = sanitize_user_text(
+                        decision.get("message")) or None
+
                 # Reserve dedup/cap before sending (crash biases to
                 # silence); a known send failure rolls back and
                 # retries with backoff.
@@ -492,7 +535,7 @@ class LookbackService:
                 error: str | None = None
                 try:
                     result = await self._send(
-                        channel, target, render_message(item),
+                        channel, target, message or render_message(item),
                         idempotency_key=f"lookback:{conv_id}:{item.fingerprint}",
                         thread_id=thread_id,
                     )
@@ -501,6 +544,11 @@ class LookbackService:
                 except Exception as exc:  # noqa: BLE001 - recorded, retried
                     error = str(exc) or exc.__class__.__name__
                 if error is None:
+                    await record_raised(
+                        topic="lookback", fingerprint=item.fingerprint,
+                        channel=channel, target=target,
+                        conversation_id=conv_id, source="lookback",
+                        now=moment)
                     state[conv_id]["outcome"] = "sent"
                     await write_state()
                     sent += 1
@@ -587,7 +635,8 @@ class LookbackService:
                     # cheaply while the hold still applies.
                     if entry.get("held_reason") == "window" and not in_window:
                         continue
-                    if (entry.get("held_reason") == "daily_cap"
+                    if (entry.get("held_reason") in (
+                            "daily_cap", "judgment_unavailable")
                             and entry.get("held_on") == today):
                         continue
                 if claimed:

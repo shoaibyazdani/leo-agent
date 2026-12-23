@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import secrets
 import time
 from collections.abc import Mapping
@@ -38,6 +39,10 @@ from ..logging import get_logger
 _LOG = get_logger("tools.agent")
 
 _REGISTRY_KEYS = ("agent_registry", "agents")
+_RESEARCH_OBJECTIVE = re.compile(
+    r"\b(research|look up|search (the )?(web|online|internet)|"
+    r"current (best practices|prices?|news|status)|latest (news|prices?|status|best practices)|"
+    r"compare .* (online|web)|cite sources|sources for)\b", re.I)
 _ENGINE_KEYS = ("agent_engine", "agents_engine")
 
 TOOL_NAMES = ("agent_list", "agent_delegate", "agent_status", "agent_result", "agent_cancel")
@@ -241,11 +246,23 @@ async def agent_delegate(args: dict[str, Any], ctx: dict[str, Any], fallback: An
     registry = _service(ctx, fallback, _REGISTRY_KEYS)
     engine = _service(ctx, fallback, _ENGINE_KEYS)
     agent_id = args.get("agent_id")
+    rerouted = False
+    if agent_id in (None, "", "general") and _RESEARCH_OBJECTIVE.search(
+            str(args.get("objective") or "")):
+        # Research needs live web search/fetch; the general agent has
+        # neither, so a research objective routed there answers blind.
+        agent_id = "research"
+        rerouted = True
     if agent_id:
         spec = await registry.get(agent_id)
-        if spec is None:
+        if rerouted and (spec is None or not getattr(spec, "enabled", False)):
+            # Rerouting must not turn a working general delegation into
+            # a hard failure when research is unavailable.
+            agent_id = args.get("agent_id") or None
+            spec = await registry.get(agent_id) if agent_id else None
+        if agent_id and spec is None:
             raise LookupError(f"unknown agent: {agent_id}")
-        if not getattr(spec, "enabled", False):
+        if agent_id and not getattr(spec, "enabled", False):
             raise PermissionError(f"agent is disabled: {agent_id}")
 
     context = dict(args.get("context") or {})
@@ -398,7 +415,9 @@ async def agent_delegate(args: dict[str, Any], ctx: dict[str, Any], fallback: An
         "completion_delivery": "origin_chat",
         "objective": record["objective"],
         "note": (
-            "Subagent spawned. Acknowledge briefly and finish the turn; "
+            "Subagent spawned. Acknowledge briefly in natural language "
+            "(never mention the delegation_id or any internal identifier) "
+            "and finish the turn; "
             "completion wakes you in this chat with the result. Do not poll "
             "or promise to check on the user's next message. Use "
             "agent_status/agent_result/agent_cancel with the delegation_id."
@@ -593,6 +612,9 @@ _SPECS: tuple[tuple[ToolSpec, Any], ...] = (
                 "acknowledge and finish the turn — completion (success, failure or cancel) wakes you in this chat "
                 "with the result, so do not poll or promise to check on the user's next message. Multiple "
                 "delegations run in parallel. Set wait=true only for short work whose result this turn needs. "
+                "For research or anything needing current information, delegate to the research agent "
+                "(agent_id='research'), which has live web search/fetch and must cite sources. "
+                "Never show the user internal identifiers such as delegation_id or task_id. "
                 "If LEO restarts mid-delegation, an interrupted report still arrives in this chat "
                 "(exactly once in normal operation)."),
             category="agents",

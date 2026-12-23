@@ -17,7 +17,7 @@ from leo.proactive_look import Candidate, select_candidate
 NOW = datetime(2026, 12, 23, 5, 0, tzinfo=timezone.utc)
 
 
-def _service(*, enabled=True, **cfg):
+def _service(*, enabled=True, judge=None, **cfg):
     settings = Settings()
     settings.automation.lookback = LookbackConfig(enabled=enabled, **cfg)
     sent = []
@@ -26,7 +26,7 @@ def _service(*, enabled=True, **cfg):
                    thread_id=None):
         sent.append((channel, target, text, thread_id))
 
-    return LookbackService(settings, send), sent
+    return LookbackService(settings, send, judge=judge), sent
 
 
 def _seed_chat(conv_id="c1", *, updated_at, messages, channel="telegram",
@@ -78,7 +78,7 @@ def test_idle_trigger_sends_once_to_same_chat(isolated_db):
     assert outcome["sent"] == 1
     channel, target, text, thread_id = sent[0]
     assert (channel, target, thread_id) == ("telegram", "123", None)
-    assert text.startswith("Look-back")
+    assert text.startswith("Coming back to our chat") and "/" not in text
     # Restart survival: a fresh service over the same DB does not resend.
     service2, sent2 = _service()
     assert asyncio.run(service2.maybe_run(NOW + timedelta(hours=1)))["sent"] == 0
@@ -368,6 +368,43 @@ def test_stale_claim_retried_fresh_claim_waits(isolated_db):
     service2, sent2 = _service()
     outcome = asyncio.run(service2.maybe_run(NOW + timedelta(minutes=10)))
     assert outcome["sent"] == 1 and len(sent2) == 1
+
+
+def test_judge_failure_holds_item_for_later_day(isolated_db):
+    _seed_chat(updated_at=NOW - timedelta(hours=2), messages=_OFFER_CHAT)
+    calls = []
+
+    async def judge(items, prefs):
+        calls.append(items)
+        if len(calls) == 1:
+            return None  # provider failure/timeout, not a verdict
+        return {"surface": items[0]["id"],
+                "message": "Coming back to the report labels."}
+
+    service, sent = _service(judge=judge)
+    outcome = asyncio.run(service.maybe_run(NOW))
+    assert outcome["sent"] == 0 and sent == []
+    # Same day: held, not re-judged on every scan.
+    outcome = asyncio.run(service.maybe_run(NOW + timedelta(hours=1)))
+    assert outcome["sent"] == 0 and sent == [] and len(calls) == 1
+    # A later day retries the held item instead of it being closed as
+    # judgment silence for this quiet period.
+    outcome = asyncio.run(service.maybe_run(NOW + timedelta(days=1)))
+    assert outcome["sent"] == 1 and len(sent) == 1 and len(calls) == 2
+
+
+def test_judge_explicit_silence_closes_quiet_period(isolated_db):
+    _seed_chat(updated_at=NOW - timedelta(hours=2), messages=_OFFER_CHAT)
+    calls = []
+
+    async def judge(items, prefs):
+        calls.append(items)
+        return {"surface": None, "message": ""}
+
+    service, sent = _service(judge=judge)
+    assert asyncio.run(service.maybe_run(NOW))["sent"] == 0
+    outcome = asyncio.run(service.maybe_run(NOW + timedelta(days=1)))
+    assert outcome["sent"] == 0 and sent == [] and len(calls) == 1
 
 
 def test_timezone_must_be_a_real_zone():
