@@ -1034,6 +1034,16 @@ class LeoApp:
                 channel, target, text, idempotency_key=idempotency_key),
         )
         services.update(proactive_look=self.proactive_look)
+        from ..lookback import LookbackService
+
+        self.lookback = LookbackService(
+            self.settings,
+            lambda channel, target, text, *, idempotency_key=None,
+            thread_id=None: self.gateway.send(
+                channel, target, text, idempotency_key=idempotency_key,
+                thread_id=thread_id),
+        )
+        services.update(lookback=self.lookback)
         self.approval_notifier = ApprovalNotifier(
             self.gateway, self.settings, events=self.events
         )
@@ -1488,6 +1498,11 @@ class LeoApp:
                 look = getattr(self, "proactive_look", None)
                 if look is not None:
                     await look.maybe_run()
+                # Opt-in conversation look-back (default off; silence
+                # unless a quiet chat has a carry-forward worth it).
+                lookback = getattr(self, "lookback", None)
+                if lookback is not None:
+                    await lookback.maybe_run()
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # keep the runtime alive; errors are logged and audited

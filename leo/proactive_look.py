@@ -56,6 +56,25 @@ class Candidate:
         return hashlib.sha256(body.encode("utf-8", "replace")).hexdigest()[:24]
 
 
+def goal_fingerprints(goal_id: str, text: Any) -> set[str]:
+    """Fingerprints ``collect`` would compute for one goal.
+
+    The conversation look-back (#424) prepares open threads as goals and
+    records these in the shared seen set, so a goal it created is not
+    raised again here as a stale goal or deadline. Title formats must
+    match the deadline/stale-goal candidates in ``collect``.
+    """
+    title = " ".join(str(text or "").split())[:160]
+    return {
+        Candidate(topic="stale_goals", key=str(goal_id),
+                  title=f"Goal gone quiet: {title}",
+                  why_now="", next_step="", score=0).fingerprint,
+        Candidate(topic="deadlines", key=str(goal_id),
+                  title=f"Deadline: {title}",
+                  why_now="", next_step="", score=0).fingerprint,
+    }
+
+
 def _parse_clock(value: Any, fallback: str) -> time:
     try:
         return time.fromisoformat(str(value)).replace(tzinfo=None)
@@ -501,5 +520,6 @@ class ProactiveLookService:
 
 __all__ = [
     "TOPICS", "Candidate", "ProactiveLookService", "due_slot",
-    "in_allowed_window", "render_message", "select_candidate",
+    "goal_fingerprints", "in_allowed_window", "render_message",
+    "select_candidate",
 ]
