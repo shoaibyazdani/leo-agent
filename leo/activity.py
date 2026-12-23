@@ -123,6 +123,7 @@ _TOOL_RULES: dict[str, _ToolRule] = {
     "agent_status": _ToolRule("Check a sub-agent", ("agent_id",)),
     "agent_result": _ToolRule("Read sub-agent result", ("agent_id",)),
     "agent_list": _ToolRule("List sub-agents"),
+    "agent_cancel": _ToolRule("Cancel a sub-agent", ("delegation_id",)),
     "channel_send": _ToolRule("Send a message to", ("channel",)),
     "send_message": _ToolRule("Send a message to", ("channel",)),
     "schedule_create": _ToolRule("Schedule a job", ("name",)),

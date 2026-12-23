@@ -5,37 +5,37 @@
       "prompt_chars": 6548,
       "prompt_sha256": "3256d21c07f2b73011a44d5f50d775d9cd4959766d7706bb6be8033b1ee89de9",
       "prompt_tokens_est": 1637,
-      "tool_chars": 104584,
-      "tool_count": 128,
-      "tool_tokens_est": 26146,
-      "tools_sha256": "947bccf19977441e4fad81539c920a56486dba8d8e3f9de228a9fcfd80297047"
+      "tool_chars": 105580,
+      "tool_count": 129,
+      "tool_tokens_est": 26395,
+      "tools_sha256": "4c35ba2b3dc7a4548169de974891aca53f82a81aafa9fdf89bc657ef39e5e987"
     },
     "interactive_proactive": {
       "prompt_chars": 7197,
       "prompt_sha256": "66aff0e64a60ba5d5408ff7d2f7b5972c541021a16d970c37bb5e7a9227d3893",
       "prompt_tokens_est": 1800,
-      "tool_chars": 104584,
-      "tool_count": 128,
-      "tool_tokens_est": 26146,
-      "tools_sha256": "947bccf19977441e4fad81539c920a56486dba8d8e3f9de228a9fcfd80297047"
+      "tool_chars": 105580,
+      "tool_count": 129,
+      "tool_tokens_est": 26395,
+      "tools_sha256": "4c35ba2b3dc7a4548169de974891aca53f82a81aafa9fdf89bc657ef39e5e987"
     },
     "interactive_proactive_off": {
       "prompt_chars": 5555,
       "prompt_sha256": "13bc9387802cdc0e1c2dc611d5e1787f8e074dfc56802b4892a28d246914613d",
       "prompt_tokens_est": 1389,
-      "tool_chars": 104584,
-      "tool_count": 128,
-      "tool_tokens_est": 26146,
-      "tools_sha256": "947bccf19977441e4fad81539c920a56486dba8d8e3f9de228a9fcfd80297047"
+      "tool_chars": 105580,
+      "tool_count": 129,
+      "tool_tokens_est": 26395,
+      "tools_sha256": "4c35ba2b3dc7a4548169de974891aca53f82a81aafa9fdf89bc657ef39e5e987"
     },
     "unattended_conversation": {
       "prompt_chars": 5555,
       "prompt_sha256": "13bc9387802cdc0e1c2dc611d5e1787f8e074dfc56802b4892a28d246914613d",
       "prompt_tokens_est": 1389,
-      "tool_chars": 104584,
-      "tool_count": 128,
-      "tool_tokens_est": 26146,
-      "tools_sha256": "947bccf19977441e4fad81539c920a56486dba8d8e3f9de228a9fcfd80297047"
+      "tool_chars": 105580,
+      "tool_count": 129,
+      "tool_tokens_est": 26395,
+      "tools_sha256": "4c35ba2b3dc7a4548169de974891aca53f82a81aafa9fdf89bc657ef39e5e987"
     }
   }
 }
