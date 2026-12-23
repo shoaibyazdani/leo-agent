@@ -21,7 +21,7 @@ from datetime import datetime, time, timedelta, timezone
 from typing import Any, Awaitable, Callable
 
 from . import db
-from .judgment import load_preferences, record_natural_reply, sanitize_user_text
+from .judgment import consume_natural_reply, load_preferences, record_raised, sanitize_user_text
 from .logging import get_logger
 
 _LOG = get_logger("proactive_look")
@@ -253,13 +253,17 @@ class ProactiveLookService:
         await self.dismiss(fingerprint, now=now)
         return True
 
-    async def handle_natural_reply(self, text: str) -> str | None:
-        """Record "drop it" / "stop this topic" style replies durably."""
-        action = await record_natural_reply(
-            text, topic=await _kv_get("last_topic"),
-            fingerprint=await _kv_get("last_fingerprint"))
-        if action in ("drop", "stop_topic"):
-            await self.dismiss_last()
+    async def handle_natural_reply(
+        self, text: str, *, channel: str | None = None,
+        target: str | None = None, conversation_id: str | None = None,
+        now: datetime | None = None,
+    ) -> str | None:
+        """Record a reply bound to the last raised message (see judgment)."""
+        action, marker = await consume_natural_reply(
+            text, channel=channel, target=target,
+            conversation_id=conversation_id, now=now)
+        if action in ("drop", "stop_topic") and marker:
+            await self.dismiss(str(marker["fingerprint"]), now=now)
         return action
 
     async def status(self) -> dict[str, Any]:
@@ -446,12 +450,11 @@ class ProactiveLookService:
         for fp in prefs.get("dismissed", []):
             dismissed.setdefault(str(fp), moment.isoformat())
         candidates = await self.collect(moment)
+        blocked_topics = (await self._disabled_topics()
+                          | set(prefs.get("muted_topics", [])))
         candidate = select_candidate(
-            candidates,
-            disabled_topics=(await self._disabled_topics()
-                             | set(prefs.get("muted_topics", []))),
-            seen=seen,
-            dismissed=dismissed,
+            candidates, disabled_topics=blocked_topics,
+            seen=seen, dismissed=dismissed,
         )
         message = None
         if candidate is not None and self._judge is not None:
@@ -459,12 +462,17 @@ class ProactiveLookService:
                         if c.score >= WORTH_IT_SCORE
                         and c.fingerprint not in seen
                         and c.fingerprint not in dismissed
-                        and c.topic not in prefs.get("muted_topics", [])]
+                        and c.topic not in blocked_topics]
             decision = await self._judge(
                 [{"id": c.fingerprint, "topic": c.topic, "title": c.title,
                   "why_now": c.why_now, "next_step": c.next_step,
                   "score": c.score} for c in eligible], prefs)
             if not decision or not decision.get("surface"):
+                # Silence is terminal for these unchanged items, like
+                # look-back: do not re-judge (and re-pay) next slot.
+                for c in eligible:
+                    seen[c.fingerprint] = moment.isoformat()
+                await _kv_set("seen", json.dumps(seen), now=moment)
                 await consume_slot()
                 return {"ran": True, "sent": False,
                         "reason": "judgment: silence"}
@@ -496,6 +504,7 @@ class ProactiveLookService:
         # so the look is not simply lost.
         prior_history = dict(history)
         prior_fingerprint = await _kv_get("last_fingerprint")
+        prior_topic = await _kv_get("last_topic")
         seen[candidate.fingerprint] = moment.isoformat()
         await _kv_set("seen", json.dumps(seen), now=moment)
         # Prune per-day history keys older than a week.
@@ -519,6 +528,10 @@ class ProactiveLookService:
         except Exception as exc:  # noqa: BLE001 - recorded, retried, not raised
             error = str(exc) or exc.__class__.__name__
         if error is None:
+            await record_raised(
+                topic=candidate.topic, fingerprint=candidate.fingerprint,
+                channel=channel, target=target, source="proactive",
+                now=moment)
             if attempt:
                 await _kv_delete("send_attempt")
             return {"ran": True, "sent": True, "topic": candidate.topic,
@@ -536,6 +549,10 @@ class ProactiveLookService:
             await _kv_delete("last_fingerprint")
         else:
             await _kv_set("last_fingerprint", prior_fingerprint, now=moment)
+        if prior_topic is None:
+            await _kv_delete("last_topic")
+        else:
+            await _kv_set("last_topic", prior_topic, now=moment)
         if attempts >= _SEND_MAX_ATTEMPTS:
             # Give up on this slot (it stays consumed); the next slot
             # may try again. Seen was rolled back, so the item is not

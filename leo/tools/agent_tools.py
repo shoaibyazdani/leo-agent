@@ -41,7 +41,7 @@ _LOG = get_logger("tools.agent")
 _REGISTRY_KEYS = ("agent_registry", "agents")
 _RESEARCH_OBJECTIVE = re.compile(
     r"\b(research|look up|search (the )?(web|online|internet)|"
-    r"current (best practices|prices?|news|status)|latest|"
+    r"current (best practices|prices?|news|status)|latest (news|prices?|status|best practices)|"
     r"compare .* (online|web)|cite sources|sources for)\b", re.I)
 _ENGINE_KEYS = ("agent_engine", "agents_engine")
 
@@ -246,16 +246,23 @@ async def agent_delegate(args: dict[str, Any], ctx: dict[str, Any], fallback: An
     registry = _service(ctx, fallback, _REGISTRY_KEYS)
     engine = _service(ctx, fallback, _ENGINE_KEYS)
     agent_id = args.get("agent_id")
+    rerouted = False
     if agent_id in (None, "", "general") and _RESEARCH_OBJECTIVE.search(
             str(args.get("objective") or "")):
         # Research needs live web search/fetch; the general agent has
         # neither, so a research objective routed there answers blind.
         agent_id = "research"
+        rerouted = True
     if agent_id:
         spec = await registry.get(agent_id)
-        if spec is None:
+        if rerouted and (spec is None or not getattr(spec, "enabled", False)):
+            # Rerouting must not turn a working general delegation into
+            # a hard failure when research is unavailable.
+            agent_id = args.get("agent_id") or None
+            spec = await registry.get(agent_id) if agent_id else None
+        if agent_id and spec is None:
             raise LookupError(f"unknown agent: {agent_id}")
-        if not getattr(spec, "enabled", False):
+        if agent_id and not getattr(spec, "enabled", False):
             raise PermissionError(f"agent is disabled: {agent_id}")
 
     context = dict(args.get("context") or {})

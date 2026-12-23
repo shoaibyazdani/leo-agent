@@ -13,7 +13,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from . import db
@@ -25,24 +25,32 @@ _LOG = get_logger("judgment")
 _KV_KEY = "judgment:preferences"
 _MAX_MESSAGE_CHARS = 600
 
-_SLASH_COMMAND = re.compile(r"/[a-z][a-z0-9_-]*(?:\s+[a-z][a-z0-9_-]*){0,3}", re.I)
+_KNOWN_COMMAND = re.compile(
+    r"/(?:proactive-look|lookback|stop|status|help|dismiss|mute|unmute)"
+    r"\b(?:\s+(?:dismiss|off|on|status|topic\s+\w+\s+(?:off|on)))?", re.I)
+# A clause/sentence advertising a known command is a menu, drop it whole.
+_MENU_CLAUSE = re.compile(
+    r"\(?[^.()\n]*?/(?:proactive-look|lookback)\b[^.()\n]*\)?\.?\s*", re.I)
+_LEADING_COMMAND = re.compile(r"^\s*/[a-z][a-z0-9_-]*\b[^\n]*$", re.I | re.M)
 _INTERNAL_ID = re.compile(
     r"\b(?:deleg|task|run|goal|approval|conv|msg)_[0-9a-f]{6,}\b"
     r"|\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b",
     re.I,
 )
-_MENU_LINE = re.compile(
-    r"^.*\b(?:dismiss|topic\s+\w+\s+off|stops?\s+(?:this|proactive|look))\b.*$",
-    re.I | re.M,
-)
 
 
 def sanitize_user_text(text: Any) -> str:
-    """Strip commands, internal ids and menu lines from user-facing text."""
-    cleaned = _SLASH_COMMAND.sub("", str(text or ""))
-    cleaned = _MENU_LINE.sub("", cleaned)
+    """Strip known commands, internal ids and menu clauses.
+
+    Ordinary slashes survive: URLs, paths, prices and and/or are content
+    a prepared message may legitimately carry.
+    """
+    cleaned = _MENU_CLAUSE.sub("", str(text or ""))
+    cleaned = _LEADING_COMMAND.sub("", cleaned)
+    cleaned = _KNOWN_COMMAND.sub("", cleaned)
     cleaned = _INTERNAL_ID.sub("", cleaned)
     cleaned = re.sub(r"\(\s*\)", "", cleaned)
+    cleaned = re.sub(r"\s+([.)])", r"\1", cleaned)
     cleaned = re.sub(r"[ \t]{2,}", " ", cleaned)
     cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip(" \n\t-")
     return cleaned[:_MAX_MESSAGE_CHARS].strip()
@@ -80,7 +88,8 @@ _STOP_TOPIC = re.compile(
     r"\b(stop telling me|stop (this|that|these)|don'?t (tell|show|raise|"
     r"remind) me|no more of (this|these)|band karo)\b", re.I)
 _ENGAGE = re.compile(
-    r"\b(retry|do it|go ahead|yes|haan|kar do|start it|pick it up)\b", re.I)
+    r"^(retry( it)?|do it|go ahead|yes|haan|kar do|start it|pick it up)"
+    r"[.! ]*$", re.I)
 
 
 def classify_natural_reply(text: Any) -> str | None:
@@ -118,8 +127,75 @@ async def record_natural_reply(
             prefs["muted_topics"].remove(topic)
         if topic not in prefs["engaged_topics"]:
             prefs["engaged_topics"].append(topic)
+    prefs["dismissed"] = prefs["dismissed"][-200:]
     await _save_preferences(prefs, moment)
     return action
+
+
+
+# -- last-raised marker: natural replies bind to one message --------------
+
+_RAISED_KEY = "judgment:last_raised"
+_REPLY_WINDOW = timedelta(hours=24)
+
+
+async def record_raised(*, topic: str, fingerprint: str, channel: str,
+                        target: str, conversation_id: str | None = None,
+                        source: str = "proactive",
+                        now: datetime | None = None) -> None:
+    moment = now or datetime.now(timezone.utc)
+    await db.execute(
+        "INSERT INTO kv(key,value,updated_at) VALUES(?,?,?) "
+        "ON CONFLICT(key) DO UPDATE SET value=excluded.value,"
+        "updated_at=excluded.updated_at",
+        (_RAISED_KEY, json.dumps({
+            "topic": topic, "fingerprint": fingerprint, "channel": channel,
+            "target": str(target), "conversation_id": conversation_id,
+            "source": source, "sent_at": moment.isoformat()}),
+         moment.astimezone(timezone.utc).isoformat()))
+
+
+async def consume_natural_reply(
+    text: Any, *, channel: str | None = None, target: str | None = None,
+    conversation_id: str | None = None, now: datetime | None = None,
+) -> tuple[str | None, dict[str, Any] | None]:
+    """Record a reply only if it answers the last raised message.
+
+    Bound to that message's conversation/destination and a 24h window;
+    the first matching turn consumes the marker whether or not it
+    classifies, so a later unrelated "yes" or "not now" records nothing.
+    """
+    if not channel and not conversation_id:
+        return None, None
+    row = await db.fetchone("SELECT value FROM kv WHERE key=?", (_RAISED_KEY,))
+    if not row:
+        return None, None
+    try:
+        marker = json.loads(row["value"])
+    except (TypeError, ValueError):
+        marker = None
+    if not isinstance(marker, dict):
+        return None, None
+    moment = now or datetime.now(timezone.utc)
+    try:
+        sent_at = datetime.fromisoformat(str(marker.get("sent_at")))
+    except ValueError:
+        sent_at = None
+    if sent_at is None or moment - sent_at > _REPLY_WINDOW:
+        await db.execute("DELETE FROM kv WHERE key=?", (_RAISED_KEY,))
+        return None, None
+    if marker.get("conversation_id") and conversation_id:
+        if str(marker["conversation_id"]) != str(conversation_id):
+            return None, None
+    elif channel and (str(marker.get("channel")) != str(channel)
+                      or (target is not None
+                          and str(marker.get("target")) != str(target))):
+        return None, None
+    await db.execute("DELETE FROM kv WHERE key=?", (_RAISED_KEY,))
+    action = await record_natural_reply(
+        text, topic=marker.get("topic"),
+        fingerprint=marker.get("fingerprint"), now=moment)
+    return action, marker
 
 
 # -- model judgment -----------------------------------------------------------
@@ -189,6 +265,7 @@ def parse_decision(
 
 
 __all__ = [
-    "ModelJudge", "classify_natural_reply", "load_preferences",
-    "parse_decision", "record_natural_reply", "sanitize_user_text",
+    "ModelJudge", "classify_natural_reply", "consume_natural_reply",
+    "load_preferences", "parse_decision", "record_natural_reply",
+    "record_raised", "sanitize_user_text",
 ]

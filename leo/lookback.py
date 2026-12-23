@@ -39,7 +39,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Awaitable, Callable
 
 from . import db
-from .judgment import load_preferences, sanitize_user_text
+from .judgment import load_preferences, record_raised, sanitize_user_text
 from .logging import get_logger
 from .proactive_look import (
     _parse_clock,
@@ -412,6 +412,10 @@ class LookbackService:
                 dismissed = _json_obj(
                     await _kv_get("dismissed", _PROACTIVE_KV_PREFIX))
                 prefs = await load_preferences()
+                if "lookback" in prefs.get("muted_topics", []):
+                    state[conv_id]["outcome"] = "muted topic"
+                    await write_state()
+                    continue
                 for fp in prefs.get("dismissed", []):
                     dismissed.setdefault(str(fp), moment.isoformat())
                 existing_goal = await db.fetchone(
@@ -523,6 +527,11 @@ class LookbackService:
                 except Exception as exc:  # noqa: BLE001 - recorded, retried
                     error = str(exc) or exc.__class__.__name__
                 if error is None:
+                    await record_raised(
+                        topic="lookback", fingerprint=item.fingerprint,
+                        channel=channel, target=target,
+                        conversation_id=conv_id, source="lookback",
+                        now=moment)
                     state[conv_id]["outcome"] = "sent"
                     await write_state()
                     sent += 1

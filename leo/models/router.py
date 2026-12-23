@@ -61,6 +61,7 @@ TASK_CATEGORIES: frozenset[str] = frozenset(
         "planning",
         "tool_execution",
         "verification",
+        "judgment",
     }
 )
 
@@ -614,6 +615,10 @@ class ModelRouter:
         return frozenset(str(item).strip().lower() for item in declared)
 
     def _preference_index(self, name: str, request: ModelRequest) -> int:
+        if getattr(request, "task_category", None) == "judgment":
+            # Bounded judgment pass: cheapest capable provider wins
+            # (cost is the ranking score), not the configured default.
+            return 0
         metadata = getattr(request, "metadata", None) or {}
         preferred = self._preference_tokens(metadata)
         count = len(preferred)
