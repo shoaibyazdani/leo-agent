@@ -1036,8 +1036,10 @@ class LeoApp:
 
         self.lookback = LookbackService(
             self.settings,
-            lambda channel, target, text, *, idempotency_key=None: self.gateway.send(
-                channel, target, text, idempotency_key=idempotency_key),
+            lambda channel, target, text, *, idempotency_key=None,
+            thread_id=None: self.gateway.send(
+                channel, target, text, idempotency_key=idempotency_key,
+                thread_id=thread_id),
         )
         services.update(lookback=self.lookback)
         self.approval_notifier = ApprovalNotifier(

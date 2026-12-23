@@ -502,17 +502,26 @@ already mirrored by the approval notifier), and
 `automation.lookback` adds one review pass after a conversation has been
 quiet for `idle_minutes` (default 45). A new message resets the idle
 clock, and each quiet period is reviewed exactly once — the claim is
-durable, so a restart neither loses nor duplicates a look-back. Silence
-is the default outcome. A concrete carry-forward is either prepared
-silently as a tracked goal (any hour) or, for an unanswered offer or an
-explicit follow-up request, sent as one short labelled message to the
-same chat inside the allowed window (default 09:00-21:30 Asia/Karachi;
-held until the window opens). Trivial chats (fewer than `min_messages`,
-default 4) are skipped, look-backs are capped per day (default 4), and
-fingerprint dedup plus the daily message cap are shared with the
-proactive look so the two never double-message about the same item. The
-look-back performs no outward action beyond that one message; anything
-asked for in reply goes through the ordinary approval path.
+durable, so a restart neither loses nor duplicates a look-back (a claim
+left outcome-less by a crash is retried once stale; the send idempotency
+key prevents a duplicate message). The scan runs at most once a minute
+and pages past already-claimed conversations, so old chats cannot
+starve newer ones. Silence is the default outcome: a reminder counts
+only from the operator's own turns, and a thread a later turn resolved
+(done, sorted, never mind) is not resurrected. A concrete carry-forward
+is either prepared silently as a tracked goal (any hour) or, for an
+unanswered offer or an explicit follow-up request, sent as one short
+labelled message to the same chat — forum topic included — inside the
+allowed window (default 09:00-21:30 Asia/Karachi; held as a pending item
+until the window opens, without re-reviewing on every tick). Trivial
+chats (fewer than `min_messages`, default 4) are claimed and skipped,
+look-backs are capped per day (default 4), and fingerprint dedup plus
+the daily message cap are shared with the proactive look: a goal
+prepared here records the fingerprints the proactive look would compute
+for it, so the two never double-message about the same item, and a
+message held by the daily cap is retried on a later day. The look-back
+performs no outward action beyond that one message; anything asked for
+in reply goes through the ordinary approval path.
 
 ```yaml
 automation:
@@ -522,4 +531,4 @@ automation:
 ```
 
 `/lookback status|on|off` controls it at runtime; changes take effect on
-the next scheduler tick.
+the next look-back scan (within a minute).

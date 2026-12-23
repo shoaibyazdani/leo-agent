@@ -952,6 +952,18 @@ class LookbackConfig(BaseModel):
         except ValueError as exc:
             raise ValueError("lookback window times must be HH:MM") from exc
 
+    @field_validator("timezone")
+    @classmethod
+    def _validate_timezone(cls, value):
+        from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+        try:
+            ZoneInfo(str(value))
+        except (ZoneInfoNotFoundError, ValueError) as exc:
+            raise ValueError(
+                "lookback timezone must be an IANA timezone name") from exc
+        return str(value)
+
 
 class AutomationConfig(BaseModel):
     tick_seconds: float = 1.0

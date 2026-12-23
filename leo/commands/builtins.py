@@ -3833,7 +3833,7 @@ async def proactive_look_command(ctx: CommandContext) -> CommandResult:
 
 
 async def lookback_command(ctx: CommandContext) -> CommandResult:
-    """Control the opt-in conversation look-back; effective immediately."""
+    """Control the opt-in conversation look-back; next scan applies it."""
     service = _require_service(ctx, "lookback")
     sub = ctx.argv[0].lower() if ctx.argv else "status"
     usage = "usage: /lookback [status|on|off]"
@@ -3851,7 +3851,7 @@ async def lookback_command(ctx: CommandContext) -> CommandResult:
                      "conversation look-back toggled via slash")
         return _summary(ctx, "lookback",
                         f"Look-back {'on' if sub == 'on' else 'off'} "
-                        "(effective immediately)", {})
+                        "(effective on the next look-back scan)", {})
     raise ValueError(usage)
 
 
