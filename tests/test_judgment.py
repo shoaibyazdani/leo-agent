@@ -149,7 +149,8 @@ def test_natural_dismissal_persists_and_mutes(isolated_db):
     assert asyncio.run(service.maybe_run(NOW))["sent"] is True
     action = asyncio.run(
         service.handle_natural_reply(
-        "stop telling me about this", channel="telegram", target="123"))
+        "stop telling me about this", channel="telegram", target="123",
+        now=NOW))
     assert action == "stop_topic"
     prefs = asyncio.run(load_preferences())
     assert "deadlines" in prefs["muted_topics"] and prefs["dismissed"]
@@ -196,13 +197,14 @@ def test_unrelated_reply_records_nothing(isolated_db):
     assert asyncio.run(service.maybe_run(NOW))["sent"] is True
     # Wrong conversation: not bound to the raised message.
     assert asyncio.run(service.handle_natural_reply(
-        "not now", channel="telegram", target="999")) is None
+        "not now", channel="telegram", target="999", now=NOW)) is None
     # First matching turn consumes the marker even when unrelated...
     assert asyncio.run(service.handle_natural_reply(
-        "what is the weather", channel="telegram", target="123")) is None
+        "what is the weather", channel="telegram", target="123",
+        now=NOW)) is None
     # ...so a later "not now" records nothing.
     assert asyncio.run(service.handle_natural_reply(
-        "not now", channel="telegram", target="123")) is None
+        "not now", channel="telegram", target="123", now=NOW)) is None
     prefs = asyncio.run(load_preferences())
     assert prefs["dismissed"] == [] and prefs["muted_topics"] == []
 
