@@ -510,6 +510,9 @@ class LeoApp:
         # Bounded, in-memory queue of completed-turn hints. Ideas are derived
         # from durable history only at scan time, and only once per batch.
         self._evolution_learning_pending: deque[dict[str, Any]] = deque()
+        # One queued compaction notice per committed compaction, drained by
+        # the streaming/blocking turn that caused it (#429).
+        self._pending_compaction_notices: dict[str, list[str]] = {}
         self._evolution_learning_lock = asyncio.Lock()
         self._evolution_learning_completed = 0
         self._evolution_learning_last_scan = 0
@@ -4875,16 +4878,49 @@ class LeoApp:
         await self._announce_compaction(conversation_id, result)
         return replay
 
-    async def _announce_compaction(self, conversation_id: str, result: Any) -> None:
-        """Make a committed compaction visible instead of log-only.
+    def _drain_compaction_notices(self, conversation_id: str) -> list[str]:
+        pending = getattr(self, "_pending_compaction_notices", None)
+        if not pending:
+            return []
+        return pending.pop(conversation_id, [])
 
-        Hermes tells the operator "Context was compacted"; LEO only wrote a log
-        line, so a long session appeared to change its memory silently. The
-        durable event is always emitted; the chat line follows the turn's own
-        channel and is suppressed by ``compaction.notice``.
+    async def _announce_compaction(self, conversation_id: str, result: Any) -> None:
+        """Show exactly one notice for one committed compaction (#429).
+
+        Every surface gets the same line: Telegram/WhatsApp via the gateway
+        adapter, web/desktop/TUI via the queued ``compaction.notice`` stream
+        event drained by the running turn, and every surface's history via
+        one persisted transcript row. Exactly-once is keyed by the durable
+        compaction id: a repeat call finds the persisted row (and the
+        gateway send carries a deterministic idempotency key), so later
+        messages never repeat the notice. ``compaction.notice=false`` is
+        the operator opt-out. ``result`` may be a CompactionResult or the
+        compact_conversation payload dict (overflow path).
         """
-        summarized = int(getattr(result, "messages_summarized", 0) or 0)
-        degraded = bool(getattr(result, "degraded", False))
+        def _field(name: str, default: Any = 0) -> Any:
+            if isinstance(result, dict):
+                if name in result:
+                    return result.get(name)
+                details = result.get("details")
+                if isinstance(details, dict):
+                    return details.get(name, default)
+                return default
+            value = getattr(result, name, None)
+            if value is None:
+                details = getattr(result, "details", None)
+                if isinstance(details, dict):
+                    return details.get(name, default)
+                return default
+            return value
+
+        summarized = int(_field("messages_summarized") or 0)
+        kept = int(_field("messages_kept") or 0)
+        before = int(_field("tokens_before") or 0)
+        after = int(_field("tokens_after") or 0)
+        degraded = bool(_field("degraded", False))
+        compaction_id = _field("compaction_id", None)
+        upto = _field("upto_message_id", None)
+        notice_key = str(compaction_id or upto or "")
         try:
             self.progress.note("compaction", {"summarized": summarized}, True)
         except Exception:  # noqa: BLE001 - progress is cosmetic
@@ -4894,6 +4930,9 @@ class LeoApp:
                 "compaction.completed",
                 conversation_id=conversation_id,
                 summarized=summarized,
+                kept=kept,
+                tokens_before=before,
+                tokens_after=after,
                 degraded=degraded,
                 actor="compaction",
             )
@@ -4901,32 +4940,86 @@ class LeoApp:
             _LOG.warning("compaction notice event failed", extra={"error": str(exc)})
         if not bool(getattr(self.settings.compaction, "notice", True)):
             return
-        turn = current_turn_context()
-        if turn is None or str(getattr(turn, "source", "") or "") != "gateway":
-            return
-        channel = str(getattr(turn, "channel", "") or "")
-        target = getattr(turn, "target", None)
-        gateway = getattr(self, "gateway", None)
-        if not channel or not target or gateway is None:
-            return
-        if channel not in getattr(gateway, "adapters", {}):
-            return
+        # Exactly once per compaction: the persisted notice row is the
+        # durable marker, checked before any send/queue.
+        if notice_key:
+            try:
+                existing = await db.fetchone(
+                    "SELECT id FROM messages WHERE conversation_id=? "
+                    "AND metadata LIKE ? LIMIT 1",
+                    (conversation_id, f'%"compaction_notice_id": "{notice_key}"%'),
+                )
+            except Exception:  # noqa: BLE001 - marker check is best effort
+                existing = None
+            if existing is not None:
+                return
         from ..models.compaction import compaction_notice
 
         text = compaction_notice(
-            summarized=summarized,
-            before=int(getattr(result, "tokens_before", 0) or 0),
-            after=int(getattr(result, "tokens_after", 0) or 0),
+            summarized=summarized, kept=kept, before=before, after=after,
             degraded=degraded,
         )
+        turn = current_turn_context()
+        is_gateway = (
+            turn is not None
+            and str(getattr(turn, "source", "") or "") == "gateway"
+        )
+        if is_gateway:
+            channel = str(getattr(turn, "channel", "") or "")
+            target = getattr(turn, "target", None)
+            gateway = getattr(self, "gateway", None)
+            if channel and target and gateway is not None and channel in getattr(gateway, "adapters", {}):
+                try:
+                    await gateway.send(
+                        channel, str(target), text,
+                        idempotency_key=(
+                            f"compaction:{conversation_id}:{notice_key}"
+                            if notice_key else f"compaction:{conversation_id}:{new_id('notice')}"
+                        ),
+                        persist_message=False,
+                    )
+                except Exception as exc:  # noqa: BLE001 - never fail the turn
+                    _LOG.warning(
+                        "compaction notice delivery failed",
+                        extra={"error": str(exc)},
+                    )
+        else:
+            # Web/desktop/TUI/API: the running turn drains this queue and
+            # emits it on its own stream; the row below covers history.
+            pending = getattr(self, "_pending_compaction_notices", None)
+            if pending is None:
+                pending = self._pending_compaction_notices = {}
+            pending.setdefault(conversation_id, []).append(text)
         try:
-            await gateway.send(
-                channel, str(target), text,
-                idempotency_key=f"compaction:{conversation_id}:{new_id('notice')}",
-                persist_message=False,
+            await db.execute(
+                "INSERT OR IGNORE INTO conversations(id,channel,subject,created_at,updated_at) "
+                "VALUES(?,?,?,?,?)",
+                (
+                    conversation_id,
+                    str(getattr(turn, "channel", "") or "cli"),
+                    str(getattr(turn, "target", "") or ""),
+                    utcnow(), utcnow(),
+                ),
             )
-        except Exception as exc:  # noqa: BLE001 - a notice must never fail the turn
-            _LOG.warning("compaction notice delivery failed", extra={"error": str(exc)})
+            await db.execute(
+                "INSERT INTO messages(conversation_id,role,content,metadata,created_at) "
+                "VALUES(?,?,?,?,?)",
+                (
+                    conversation_id, "assistant", text,
+                    json.dumps(
+                        {
+                            "compaction_notice": True,
+                            "compaction_notice_id": notice_key or None,
+                            "run_status": "completed",
+                            "tool_calls": [], "tool_calls_pending": [],
+                        },
+                        default=str,
+                    ),
+                    utcnow(),
+                ),
+            )
+        except Exception as exc:  # noqa: BLE001 - notice must never fail the turn
+            _LOG.warning("compaction notice row failed", extra={"error": str(exc)})
 
     def _context_budget(self, provider: str | None = None) -> int:
         """Estimated-token budget from the configured provider context window."""
@@ -6993,6 +7086,9 @@ class LeoApp:
                 "conversation_id": conversation_id,
             })
             return False
+        # Overflow compaction is a committed compaction like any other:
+        # exactly one notice, same line, on the asking surface (#429).
+        await self._announce_compaction(conversation_id, result)
         return True
 
     async def _ask_turn(
@@ -7687,6 +7783,7 @@ class LeoApp:
                 **phases.summary(),
                 "tool_calls_pending": pending_names,
                 "status": final_status,
+                "compaction_notices": self._drain_compaction_notices(conversation_id),
                 # Truthful provenance: a mock-backed answer is never presented as
                 # a live model result.
                 "simulated": self._model_provenance()[0],
@@ -8089,6 +8186,11 @@ class LeoApp:
                 pending_user=user_message,
                 pending_user_id=user_row_id,
             )
+            for _notice in self._drain_compaction_notices(conversation_id):
+                yield ev(
+                    type="compaction.notice", message=_notice,
+                    content=_notice, conversation_id=conversation_id,
+                )
             request.messages = self.context.optimize(request.messages, budget=budget, memories=memories, provider=self.router)
             turn_breakdown = await self._record_context_breakdown(
                 conversation_id, system, tool_specs, request.messages, user_message
@@ -8935,6 +9037,11 @@ class LeoApp:
                 usage.model_dump() if hasattr(usage, "model_dump") else {}
             )
             usage_payload["peak_input_tokens"] = turn_peak_input
+            for _notice in self._drain_compaction_notices(conversation_id):
+                yield ev(
+                    type="compaction.notice", message=_notice,
+                    content=_notice, conversation_id=conversation_id,
+                )
             yield ev(
                 type="message.finished", content=self._redact(content),
                 provider=provider_name, model=model_name,

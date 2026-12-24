@@ -229,3 +229,26 @@ async def test_a_failed_send_is_counted_not_raised(env) -> None:
     finally:
         reset_turn_context(token)
     assert env.notice.failed == 1
+
+
+def test_compaction_flush_records_never_announce() -> None:
+    """#429: no Memory-saved spam, ids or snippets from compaction flush."""
+    assert render("created", {"content": "a fact", "source": "compaction"}) == ""
+    assert render(
+        "created",
+        {"content": "Compacted conversation conv_abc123: secret snippet"},
+    ) == ""
+    assert render("updated", {"content": "x", "source": "compaction"}) == ""
+    assert render("deleted", {"content": "x", "source": "compaction"}) == ""
+
+
+async def test_compaction_event_is_not_sent(env) -> None:
+    turn = TurnContext(principal="chat", channel="telegram", target="525083981")
+    token = set_turn_context(turn)
+    try:
+        event = _event("created", "Compacted conversation conv_abc: snippet")
+        event.payload["source"] = "compaction"
+        assert await env.notice.on_changed(event) is False
+    finally:
+        reset_turn_context(token)
+    assert env.adapter.sent == []

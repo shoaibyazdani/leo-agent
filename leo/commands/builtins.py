@@ -1937,6 +1937,7 @@ async def compact_command(ctx: CommandContext) -> CommandResult:
 
     message = compaction_notice(
         summarized=summarized,
+        kept=int(data.get("messages_kept") or 0),
         before=before,
         after=after,
         degraded=degraded,

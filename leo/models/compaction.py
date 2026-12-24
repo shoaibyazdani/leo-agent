@@ -123,39 +123,47 @@ class CompactionConfig:
             )
 
 
+def _friendly_tokens(value: int) -> str:
+    """182000 -> "182k", 24400 -> "24k", 1500 -> "1.5k", 900 -> "900"."""
+    tokens = max(0, int(value or 0))
+    if tokens < 1000:
+        return f"{tokens:,}"
+    if tokens < 10_000:
+        text = f"{tokens / 1000:.1f}".rstrip("0").rstrip(".")
+        return f"{text}k"
+    return f"{round(tokens / 1000):,}k"
+
+
 def compaction_notice(
     *,
     summarized: int,
+    kept: int = 0,
     before: int = 0,
     after: int = 0,
     degraded: bool = False,
     preview: bool = False,
 ) -> str:
-    """One human, chat-sized line for a manual or automatic compaction.
+    """The single chat notice for one committed compaction (#429).
 
-    Hermes says "Context was compacted"; LEO's raw numbers ("784072 -> 30383
-    tokens") read like a log line. Keep the same facts, but say what happened
-    and what the operator should do when quality was degraded.
+    Exact shape, with real in/out numbers filled in per compaction:
+
+        🗜️ Conversation compacted. 1,240 messages summarized, last 40 kept.
+        Context 182k → 24k tokens. Continuing seamlessly.
+
+    No conversation ids, no snippets, no extra sentences. ``degraded`` is
+    recorded in the compaction details/event, not appended here, so every
+    surface shows the same one line. A preview is not a compaction and says
+    so, with the same numbers.
     """
-    count = int(summarized or 0)
-    plural = "" if count == 1 else "s"
-    head = (
-        f"🧠 Preview — would summarize {count:,} older message{plural}."
-        if preview
-        else f"🧠 Context compacted — {count:,} older message{plural} summarized."
+    count = max(0, int(summarized or 0))
+    kept_count = max(0, int(kept or 0))
+    verb = "would summarize" if preview else "summarized"
+    head = "🗜️ Conversation compaction preview." if preview else "🗜️ Conversation compacted."
+    return (
+        f"{head} {count:,} messages {verb}, last {kept_count:,} kept. "
+        f"Context {_friendly_tokens(before)} → {_friendly_tokens(after)} tokens. "
+        "Continuing seamlessly."
     )
-    parts = [head]
-    if before > 0 and after > 0:
-        parts.append(
-            f"Context is now about {int(after):,} tokens instead of {int(before):,}."
-        )
-    parts.append("The full transcript is still on disk; nothing was deleted.")
-    if degraded:
-        parts.append(
-            "Some older details may be missing from the summary — resend anything "
-            "important, or start fresh with /new."
-        )
-    return " ".join(parts)
 
 
 @dataclass
@@ -166,6 +174,8 @@ class CompactionResult:
     summary: str = ""
     upto_message_id: int | None = None
     messages_summarized: int = 0
+    messages_kept: int = 0
+    messages_before: int = 0
     tokens_before: int = 0
     tokens_after: int = 0
     degraded: bool = False
@@ -176,6 +186,8 @@ class CompactionResult:
         return {
             "ok": self.ok,
             "messages_summarized": self.messages_summarized,
+            "messages_kept": self.messages_kept,
+            "messages_before": self.messages_before,
             "tokens_before": self.tokens_before,
             "tokens_after": self.tokens_after,
             "degraded": self.degraded,
@@ -741,18 +753,39 @@ class CompactionEngine:
             if not facts:
                 return {"memory_flush": "empty"}
             written = 0
+            skipped = 0
             for fact in facts:
+                # Never embed the conversation id or a "Compacted
+                # conversation ..." prefix in the record: that text reached
+                # the chat as Memory-saved spam (#429). Provenance is the
+                # source field; the notice layer suppresses this source.
+                try:
+                    existing = await db.fetchone(
+                        "SELECT id FROM memory_items "
+                        "WHERE source='compaction' AND content=? LIMIT 1",
+                        (fact,),
+                    )
+                except Exception:  # noqa: BLE001 - dedupe is best effort
+                    existing = None
+                if existing is not None:
+                    skipped += 1
+                    continue
                 await self.memory.add(
                     MemoryRecord(
                         category=MemoryCategory.PROJECT,
                         kind=MemoryKind.UNVERIFIED,
-                        content=f"Compacted conversation {conversation_id}: {fact}",
+                        content=fact,
                         confidence=0.4,
                         source="compaction",
+                        conversation_id=conversation_id,
                     )
                 )
                 written += 1
-            return {"memory_flush": "ok", "memory_written": written}
+            return {
+                "memory_flush": "ok",
+                "memory_written": written,
+                "memory_skipped_duplicates": skipped,
+            }
         except Exception as exc:  # noqa: BLE001 - maintenance never blocks
             log.warning("compaction memory flush failed", extra={"error": str(exc)[:200]})
             return {"memory_flush": "failed", "memory_error": str(exc)[:200]}
@@ -836,7 +869,10 @@ class CompactionEngine:
         if not transcript.strip():
             return CompactionResult(False, reason="empty summarizer input", tokens_before=before)
 
-        flush = await self._flush_memory(conversation_id, older) if not preview else {}
+        # Memory flush runs only once a summary exists (below): flushing
+        # before summarization re-wrote the same facts on every failed
+        # attempt, and each write announced itself in chat (#429).
+        flush: dict[str, Any] = {}
 
         summary = ""
         degraded = False
@@ -929,6 +965,9 @@ class CompactionEngine:
         if audit_note is not None:
             degraded = True
 
+        if not preview:
+            flush = await self._flush_memory(conversation_id, older)
+
         after = sum(estimate_tokens(m.content) for m in recent) + estimate_tokens(summary) + 2
         details = {
             **flush,
@@ -939,6 +978,8 @@ class CompactionEngine:
             "focus": focus[:200] or None,
             "quality_degraded": degraded,
             "split_index": split,
+            "messages_before": len(messages),
+            "messages_kept": len(recent),
             "original_objective": objective or None,
             "latest_request": latest_request or None,
             "summarized_span": [0, split],
@@ -949,6 +990,8 @@ class CompactionEngine:
                 True,
                 summary=summary,
                 messages_summarized=split,
+                messages_kept=len(recent),
+                messages_before=len(messages),
                 tokens_before=before,
                 tokens_after=after,
                 degraded=degraded,
@@ -978,6 +1021,8 @@ class CompactionEngine:
             summary=summary,
             upto_message_id=max(boundary_ids),
             messages_summarized=split,
+            messages_kept=len(recent),
+            messages_before=len(messages),
             tokens_before=before,
             tokens_after=after,
             degraded=degraded,

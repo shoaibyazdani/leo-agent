@@ -122,16 +122,31 @@ async def test_compaction_commits_a_visible_chat_notice(app, monkeypatch):
         surface="telegram", source="gateway", conversation_id="conv-notice",
     )
     with turn_context(turn):
-        await app._announce_compaction(
-            "conv-notice", SimpleNamespace(messages_summarized=7, degraded=False)
+        result = SimpleNamespace(
+            messages_summarized=1240, messages_kept=40,
+            tokens_before=182_000, tokens_after=24_000, degraded=False,
+            details={"compaction_id": 4291},
         )
+        await app._announce_compaction("conv-notice", result)
+        # Exactly once per compaction: a repeat call sends/queues nothing.
+        await app._announce_compaction("conv-notice", result)
 
-    assert captured[-1]["summarized"] == 7
-    assert sent
+    assert captured[-1]["summarized"] == 1240
+    assert len(sent) == 1
     channel, target, text, kwargs = sent[-1]
     assert channel == "telegram" and target == "525083981"
-    assert "Context compacted" in text and "7 older" in text
+    assert text == (
+        "🗜️ Conversation compacted. 1,240 messages summarized, last 40 kept. "
+        "Context 182k → 24k tokens. Continuing seamlessly."
+    )
     assert kwargs["persist_message"] is False
+    assert kwargs["idempotency_key"] == "compaction:conv-notice:4291"
+    rows = await db.fetchall(
+        "SELECT content FROM messages WHERE conversation_id=? "
+        "AND metadata LIKE '%compaction_notice%'",
+        ("conv-notice",),
+    )
+    assert [row["content"] for row in rows] == [text]
 
 
 async def test_compaction_notice_can_be_disabled(app, monkeypatch):
@@ -356,7 +371,8 @@ async def test_slash_compact_command_runs_and_audits(app):
     )
 
     assert result.success, result.message
-    assert "🧠 Context compacted" in result.message
+    assert result.message.startswith("🗜️ Conversation compacted.")
+    assert "messages summarized, last" in result.message
     assert await compaction.latest(conversation_id) is not None
     audit = await db.fetchone(
         "SELECT action FROM audit_log WHERE action='slash.compact' ORDER BY id DESC LIMIT 1"
@@ -463,3 +479,36 @@ async def test_auto_compaction_after_a_prior_summary_keeps_ids_aligned(app):
         "SELECT id FROM messages WHERE id=?", (second_boundary.upto_message_id,)
     )
     assert row is not None, "the stored boundary must name a real summarized row"
+
+
+@pytest.mark.asyncio
+async def test_compaction_notice_queues_for_non_gateway_surfaces(app):
+    """Web/desktop/TUI turns get the same single notice via the queue (#429)."""
+    from types import SimpleNamespace
+
+    from leo.contracts import TurnContext, turn_context
+
+    for surface, channel, source in (
+        ("web", "dashboard", "api"),
+        ("tui", "cli", "chat"),
+    ):
+        conversation_id = f"conv-notice-{surface}"
+        turn = TurnContext(
+            principal="chat", channel=channel, surface=surface, source=source,
+            conversation_id=conversation_id,
+        )
+        result = SimpleNamespace(
+            messages_summarized=10, messages_kept=3,
+            tokens_before=20_000, tokens_after=4_000, degraded=False,
+            details={"compaction_id": 5000 + len(surface)},
+        )
+        with turn_context(turn):
+            await app._announce_compaction(conversation_id, result)
+            await app._announce_compaction(conversation_id, result)
+        notices = app._drain_compaction_notices(conversation_id)
+        assert notices == [
+            "🗜️ Conversation compacted. 10 messages summarized, last 3 kept. "
+            "Context 20k → 4k tokens. Continuing seamlessly."
+        ]
+        # Drained: following messages get no repeat.
+        assert app._drain_compaction_notices(conversation_id) == []

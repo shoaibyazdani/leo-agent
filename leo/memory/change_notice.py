@@ -63,12 +63,28 @@ def _gist(text: Any) -> str:
     return clean.replace('"', "'")
 
 
+def _is_compaction_record(data: Mapping[str, Any]) -> bool:
+    """Compaction memory-flush records are internal maintenance (#429).
+
+    They must never reach chat as "Memory saved — Compacted conversation
+    conv_...: <snippet>", on any surface, including legacy records written
+    before the flush stopped embedding the conversation id.
+    """
+    if str(data.get("source") or "").strip().lower() == "compaction":
+        return True
+    return str(data.get("content") or "").lstrip().startswith(
+        "Compacted conversation "
+    )
+
+
 def render(action: str, record: Mapping[str, Any] | None) -> str:
     """The exact chat line for one change, or "" when it is housekeeping."""
     verb = _VERBS.get(str(action or "").strip().lower())
     if not verb:
         return ""
     data = record if isinstance(record, Mapping) else {}
+    if _is_compaction_record(data):
+        return ""
     gist = _gist(data.get("content"))
     if not gist:
         return ""
@@ -190,6 +206,9 @@ class MemoryChangeNotice:
             self.skipped += 1
             _LOG.info("memory change notice skipped: %s", "disabled",
                       extra={"reason": "disabled", "action": payload.get("action")})
+            return False
+        if str(payload.get("source") or "").strip().lower() == "compaction":
+            self.skipped += 1
             return False
         body = render(payload.get("action"), payload.get("record"))
         if not body:
