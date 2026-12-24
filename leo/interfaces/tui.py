@@ -478,6 +478,10 @@ class ChatTUI:
                     f"{(' — ' + detail) if detail else ''}",
                     style=style,
                 ))
+            elif kind == "compaction.notice":
+                text = str(event.get("message") or event.get("content") or "")
+                if text:
+                    self.console.print(Text(clean(text), style=self.theme.style("muted")))
             elif kind == "approval.required":
                 info = describe_approval(
                     action=event.get("action"),

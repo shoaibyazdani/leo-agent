@@ -982,6 +982,10 @@ class InteractiveTUI(ChatTUI):
                     )
                     tool.detail = first_line(event.get("result"))
                     break
+        elif kind == "compaction.notice":
+            text = str(event.get("message") or event.get("content") or "")
+            if text:
+                self._commit(Text(text, style=self.theme.style("muted")))
         elif kind == "approval.required":
             asyncio.create_task(self._open_tool_approval(event))
         elif kind == "message.finished":

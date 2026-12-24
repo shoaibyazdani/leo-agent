@@ -2303,6 +2303,12 @@ async def _run_turn(
                 approval_id = str(event.get("approval_id") or "")
                 if approval_id:
                     await _present_approval(conn, session_id, approval_id)
+            elif kind == "compaction.notice":
+                text = str(event.get("message") or event.get("content") or "")
+                if text:
+                    await conn.event("status.update", session_id, {
+                        "kind": "compaction", "text": text[:500],
+                    })
             elif kind == "command.progress":
                 text = str(event.get("message") or "")
                 if text:
