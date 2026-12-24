@@ -619,6 +619,17 @@ def test_system_prompt_asks_for_a_readable_answer() -> None:
     assert "Do not narrate your process" in prompt
     assert "Match the user's language" in prompt
     assert "one clear recommendation over a menu of options" in prompt
+    assert "Keep the tone warm and conversational" in prompt
+    assert "For partial results, give what you found and briefly name what is missing" in prompt
+    assert (
+        "Skip provider comparisons, API paths, fallback attempts and pricing "
+        "unless requested or needed for a decision" in prompt
+    )
+    assert (
+        "Before spending without prior authorization, state the expected cost "
+        "if known and ask for approval" in prompt
+    )
+    assert "End with a question only when you need the user's input to proceed" in prompt
 
 
 # --- N+1 invariant: a finite tool sequence must reach a real model answer ---
