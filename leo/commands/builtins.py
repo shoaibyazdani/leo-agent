@@ -3562,6 +3562,7 @@ async def maintenance_command(ctx: CommandContext) -> CommandResult:
                 "failed_delivery_days": getattr(cfg, "failed_delivery_days", 30),
                 "task_days": cfg.task_days,
                 "large_output_hours": getattr(cfg, "large_output_hours", 0),
+                "retention_batch_size": getattr(cfg, "retention_batch_size", 50),
                 "task_retention_days": getattr(cfg, "task_retention_days", 0),
                 "agent_run_days": getattr(cfg, "agent_run_days", 0),
                 "message_days": getattr(cfg, "message_days", 0),

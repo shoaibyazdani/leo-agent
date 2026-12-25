@@ -389,3 +389,70 @@ async def test_capped_row_with_lost_metadata_is_not_recapped(env) -> None:
         "SELECT content FROM messages WHERE conversation_id='conv-meta'"
     )
     assert row["content"] == original
+
+
+async def test_batches_resume_after_commit_and_protect_pending_events(env, monkeypatch, caplog):
+    import logging
+
+    env.settings.storage.retention_batch_size = 2
+    for i in range(12):
+        await _event(str(i), _iso(45))
+        if i >= 5:
+            await _delivery(str(i), "processing", _iso(45))
+    original = maintenance._commit_batch
+    commits = []
+
+    async def interrupt(conn, table, changed, total):
+        await original(conn, table, changed, total)
+        assert not conn.in_transaction
+        commits.append((table, changed))
+        if len(commits) == 1:
+            raise InterruptedError("simulated stop after first commit")
+
+    monkeypatch.setattr(maintenance, "_commit_batch", interrupt)
+    caplog.set_level(logging.INFO, logger="leo.maintenance")
+    preview = await maintenance.run_retention(env.settings, dry_run=True)
+    assert preview.counts["events"] == 5 and not commits
+    with pytest.raises(InterruptedError):
+        await maintenance.run_retention(env.settings)
+    assert len(await db.fetchall("SELECT id FROM events")) == 10
+    assert not await db.fetchall("SELECT * FROM storage_samples")
+    assert "wal_bytes=" in caplog.text
+    report = await maintenance.run_retention(env.settings)
+    assert report.counts["events"] == 3
+    assert commits == [("events", 2), ("events", 2), ("events", 1)]
+    assert {r[0] for r in await db.fetchall("SELECT id FROM events")} == {str(i) for i in range(5, 12)}
+    assert (await maintenance.run_retention(env.settings)).counts["events"] == 0
+
+
+async def test_batch_rechecks_tasks_between_commits(env, monkeypatch):
+    env.settings.storage.retention_batch_size = 1
+    for i in range(3):
+        await db.execute(
+            "INSERT INTO tasks(id,objective,status,result,created_at,updated_at) "
+            "VALUES(?, 'test','completed',?,?,?)", (str(i), "x" * 5000, _iso(50), _iso(50)),
+        )
+    original = maintenance._commit_batch
+
+    async def resume_task(conn, table, changed, total):
+        await original(conn, table, changed, total)
+        if table == "tasks" and total == 1:
+            await db.execute("UPDATE tasks SET status='running' WHERE id='1'")
+
+    monkeypatch.setattr(maintenance, "_commit_batch", resume_task)
+    report = await maintenance.run_retention(env.settings)
+    assert report.counts["tasks"] == 2
+    assert (await db.fetchone("SELECT result FROM tasks WHERE id='1'"))[0] == "x" * 5000
+
+
+async def test_batch_checkpoint_is_passive_and_after_commit(env, monkeypatch):
+    monkeypatch.setattr(maintenance, "_WAL_CHECKPOINT_BYTES", 1)
+    statements = []
+    async with db.connection() as conn:
+        await conn.set_trace_callback(statements.append)
+        try:
+            await conn.execute("UPDATE events SET source='test' WHERE 0")
+            await maintenance._commit_batch(conn, "events", 0, 0)
+        finally:
+            await conn.set_trace_callback(None)
+    assert statements.index("COMMIT") < statements.index("PRAGMA wal_checkpoint(PASSIVE)")
