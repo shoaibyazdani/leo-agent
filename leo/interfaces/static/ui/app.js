@@ -180,9 +180,71 @@
     state.timer = setInterval(loadAll, state.pollMs);
   }
 
+  function renderStorage(s) {
+    const host = $('storage-stats');
+    if (!host) return;
+    host.replaceChildren();
+    $('storage-preview').disabled = !s?.available || $('storage-preview').dataset.busy === 'yes';
+    $('storage-detail').textContent = '';
+    $('storage-state').textContent = 'Storage data unavailable';
+    if (!s?.available) return;
+    const size = (n) => {
+      if (!Number.isFinite(n)) return '—';
+      const unit = Math.abs(n) >= 2 ** 30 ? 30 : Math.abs(n) >= 2 ** 20 ? 20 : 10;
+      return (n / 2 ** unit).toFixed(1) + ({10:' KiB', 20:' MiB', 30:' GiB'})[unit];
+    };
+    const metrics = [
+      ['Database + WAL', size(s.total_bytes)], ['Artifacts', size(s.artifact_bytes)],
+      ['Chat & tool data', size(s.conversation_bytes)], ['Operations', size(s.operational_bytes)],
+      ['Reusable space', size(s.reclaimable_bytes)],
+      ['Daily change', s.daily_growth_bytes == null ? 'Pending' : size(s.daily_growth_bytes)],
+    ];
+    for (const [label, value] of metrics) {
+      const cell = document.createElement('div');
+      cell.className = 'stat';
+      cell.innerHTML = '<div class="stat__label"></div><div class="numeric"></div>';
+      cell.firstChild.textContent = label;
+      cell.lastChild.textContent = value;
+      host.append(cell);
+    }
+    const forecast = s.days_to_budget == null ? 'No forecast yet' :
+      s.pressure === 'critical' ? 'Budget reached' : s.days_to_budget + ' days to budget';
+    $('storage-state').textContent = [
+      size(s.managed_bytes) + ' of ' + size(s.budget_bytes), s.pressure, forecast,
+      s.budget_actions ? 'Budget actions enabled' : 'Monitoring only',
+    ].join(' · ');
+    const tables = (s.largest_tables || []).map(t => t.name + ' ' + size(t.bytes));
+    const last = s.last_retention_at ? new Date(s.last_retention_at * 1000).toLocaleString() : 'No record yet';
+    $('storage-detail').textContent = 'Last maintenance — ' + last +
+      (tables.length ? ' · Largest tables — ' + tables.join(', ') : '');
+  }
+
+  $('storage-preview')?.addEventListener('click', async (event) => {
+    const button = event.currentTarget;
+    const result = $('storage-result');
+    button.disabled = true;
+    button.dataset.busy = 'yes';
+    result.textContent = 'Checking eligible records…';
+    try {
+      const { counts } = await api('/maintenance/preview', {method: 'POST'});
+      const names = { messages: 'Tool outputs to shorten', messages_deleted: 'Messages to delete',
+        tasks: 'Tasks to compact', tasks_deleted: 'Tasks to delete', agent_results: 'Run results to shorten' };
+      const changes = Object.entries(counts).filter(([, n]) => n > 0)
+        .map(([key, n]) => (names[key] || key.replaceAll('_', ' ')) + ' ' + n);
+      result.textContent = (changes.length ? 'Estimated changes — ' + changes.join(' · ') :
+        'No eligible records.') + ' Nothing was changed.';
+    } catch (error) {
+      result.textContent = 'Preview unavailable. ' + error.message;
+    } finally {
+      delete button.dataset.busy;
+      button.disabled = false;
+    }
+  });
+
   function renderHealth() {
     const h = state.data.health || {};
     const ok = h.status === 'ok';
+    renderStorage(h.storage);
     const pill = $('health-pill'), rail = $('rail-status');
     pill.className = `status ${ok ? 'status--live' : 'status--danger'}`;
     pill.querySelector('.status__dot').style.background = ok ? 'var(--accent)' : 'var(--danger)';

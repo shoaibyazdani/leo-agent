@@ -4723,6 +4723,7 @@ class LeoApp:
                 "ok": False,
                 "reason": "this conversation has no messages to compact",
             }
+        rows = await tool_payloads.restore_outputs(rows)
         messages, message_ids = self._rows_to_messages_with_ids(list(rows))
         boundary = await compaction.latest(conversation_id)
         if boundary is not None:
