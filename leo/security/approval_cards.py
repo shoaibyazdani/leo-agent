@@ -29,6 +29,7 @@ from typing import Any, Literal
 
 from ..contracts import surface_capabilities
 from ..schedules.outcome import (
+    _is_placeholder_deny_reason,
     _model_deny_reason,  # one placeholder set for the model and chat surfaces
 )
 
@@ -726,13 +727,16 @@ def card_fits_surface(card: ApprovalCard | Mapping[str, Any], surface: str) -> b
     return 0 < len(card_pages(card, surface)) <= MAX_CARD_PAGES
 
 
-def schedule_card_text(card: ApprovalCard) -> str:
+def schedule_card_text(card: ApprovalCard, *, telegram: bool = False) -> str:
     """Full literal card copy for an answerable channel (never truncated)."""
     lines = [str(card.title or "Schedule approval"), str(card.body or "").rstrip()]
     deadline = str(card.deadline or "").strip()
+    if telegram and card.is_telegram_removal:
+        lines = [card.body]
     if deadline:
         lines += ["", deadline]
-    lines += ["", f"id: {card.approval_id}", "Tap a button below, or decide in the LEO app."]
+    if not telegram:
+        lines += ["", f"id: {card.approval_id}", "Tap a button below, or decide in the LEO app."]
     return "\n".join(line for line in lines if line is not None)
 
 
@@ -898,6 +902,14 @@ class ApprovalCard(BaseModel):
             acknowledged_surface=self.acknowledged_surface,
         )
 
+    @property
+    def is_telegram_removal(self) -> bool:
+        """Display hint only. The resolver always enforces the frozen choices."""
+        return (
+            self.kind == KIND_SCHEDULE_EDIT and self.origin == "telegram"
+            and self.title == "Delete schedule" and self.choice_labels == ["Delete", "Cancel"]
+        )
+
     def event_payload(self) -> dict[str, Any]:
         """Payload copied onto approval events; no secrets, no authority."""
         return {
@@ -947,6 +959,14 @@ def schedule_terminal_text(
     note: str | None = None,
 ) -> str:
     """Kind-preserving terminal rewrite: title + full literal body + outcome."""
+    if (
+        card.is_telegram_removal
+        and not (grant_label or note or card.jobs)
+        and (not card.deny_reason or _is_placeholder_deny_reason(card.deny_reason))
+        and status in {"approved", "denied", "expired"}
+    ):
+        result = {"approved": "Deletion approved", "denied": "Cancelled", "expired": "Expired"}[status]
+        return f"{card.body}\n\n{result}"
     config = kind_config(card.kind)
     if status == "approved":
         verdict = config.terminal_allow

@@ -2088,9 +2088,11 @@ class ScheduleService:
             if result is not None
             else config_revision
         )
+        deletion = proposal.operation == "remove" and proposal.origin == "telegram"
         card = await self.permissions.create_schedule_card(
             kind=KIND_SCHEDULE_EDIT,
-            body=render_edit_body(
+            removal=deletion,
+            body=f'Delete “{display_name(spec.name)}”?' if deletion else render_edit_body(
                 display_name(spec.name),
                 changes,
                 full_task=(
@@ -2100,7 +2102,7 @@ class ScheduleService:
                     else None
                 ),
             ),
-            title=f"\u270f\ufe0f Change \u2014 {display_name(spec.name)}",
+            title="Delete schedule" if deletion else f"\u270f\ufe0f Change \u2014 {display_name(spec.name)}",
             proposal_digest=proposal.digest,
             proposal_id=proposal.id,
             schedule_id=schedule_id,

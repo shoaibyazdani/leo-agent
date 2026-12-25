@@ -37,6 +37,7 @@ from .approval_cards import (
     choice_labels_for,
     current_card_presenter,
     deadline_text,
+    format_window,
     is_schedule_kind,
     kind_config,
     normalize_choice,
@@ -1274,6 +1275,7 @@ class PermissionManagerImpl:
         card_revision: int = 1,
         title: str | None = None,
         choices: Iterable[str] | None = None,
+        removal: bool = False,
         deny_only: bool = False,
         conversation_id: str | None = None,
         run_id: str | None = None,
@@ -1315,12 +1317,19 @@ class PermissionManagerImpl:
             raise ValueError("a schedule card needs a proposal digest")
         config = kind_config(kind)
         canonical = [str(item).strip().lower() for item in (choices or config.choices)]
+        deletion = removal and kind == KIND_SCHEDULE_EDIT and origin == "telegram"
+        if deletion:
+            canonical = [choice for choice in canonical if choice in {"once", "deny"}]
+            if not canonical:
+                raise ValueError("no valid removal choice")
         if deny_only:
             canonical = ["deny"]
         for choice in canonical:
             if normalize_choice(choice, kind) is None:
                 raise ValueError(f"invalid schedule card choice: {choice!r}")
         labels = choice_labels_for(kind, canonical)
+        if deletion:
+            labels = ["Delete" if choice == "once" else "Cancel" for choice in canonical]
         now = self._now()
         created = proposed_at or now.isoformat()
         timeout = float(
@@ -1359,7 +1368,10 @@ class PermissionManagerImpl:
             schedule_id=schedule_id,
             config_revision=config_revision,
             proposed_at=created,
-            deadline=deadline_text(kind, timeout),
+            deadline=(
+                f"No change if you don’t reply within {format_window(timeout)}."
+                if deletion else deadline_text(kind, timeout)
+            ),
             expires_at=expiry.isoformat(),
             shown_first_run=first_text,
             conversation_id=conversation_id,
@@ -1489,12 +1501,22 @@ class PermissionManagerImpl:
         row = await self._schedule_row(approval_id)
         if str(row["status"]) != "pending":
             raise ValueError(f"approval already {row['status']}")
+        card = card_from_row(row)
+        try:
+            await self._deliver_schedule_card(card, surface, capabilities)
+        except PermissionError:
+            if self.events and card.present_on_origin and current_card_presenter() is not None:
+                await self.events.emit("approval.presentation_failed", **card.event_payload())
+            raise
+        return await self._record_schedule_presentation(approval_id, surface)
+
+    async def _deliver_schedule_card(self, card: Any, surface: str, capabilities: Any) -> None:
+        approval_id = card.approval_id
         caps = capabilities if capabilities is not None else surface_capabilities(surface)
         if not caps.can_present_card or not caps.full_text:
             raise PermissionError(
                 f"surface {surface!r} cannot present a full approval card"
             )
-        card = card_from_row(row)
         if not card_fits_surface(card, surface):
             raise PermissionError(
                 f"approval card does not fit the {surface!r} presentation budget"
@@ -1511,6 +1533,8 @@ class PermissionManagerImpl:
                 ) from exc
             if not delivered:
                 raise PermissionError(f"card was not delivered on {surface!r}")
+
+    async def _record_schedule_presentation(self, approval_id: str, surface: str) -> Any:
         now = self._now_iso()
         # Two presenters can race on one card. Claim shown_at with a CAS on the
         # empty value instead of trusting the earlier read; a retry sees the

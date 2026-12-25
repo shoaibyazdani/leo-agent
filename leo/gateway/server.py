@@ -563,7 +563,7 @@ def create_api(
             card = await _card_for_transport(
                 request.approval_id, request.confirm_proposal_digest, channel
             )
-            text = schedule_card_text(card)
+            text = schedule_card_text(card, telegram=channel == "telegram")
             if len(text) > (surface_capabilities(channel).max_card_chars or len(text)):
                 raise HTTPException(409, "card exceeds this channel's size limit")
             keyboard = build_schedule_keyboard(
@@ -581,9 +581,9 @@ def create_api(
                 )
             except Exception as exc:  # noqa: BLE001 - transport failure is fail-closed
                 raise HTTPException(502, f"card delivery failed: {type(exc).__name__}") from exc
-            message_id = ""
-            if isinstance(result, Mapping):
-                message_id = str(result.get("message_id") or "")
+            if not isinstance(result, Mapping) or not result.get("success", True):
+                raise HTTPException(502, "card delivery failed")
+            message_id = str(result.get("message_id") or "")
             presented_cards[card.approval_id] = {
                 "admission_id": request.admission_id,
                 "message_id": message_id,
