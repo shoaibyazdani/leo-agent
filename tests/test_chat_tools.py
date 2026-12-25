@@ -614,12 +614,24 @@ def test_system_prompt_asks_for_a_readable_answer() -> None:
     """
     prompt = LeoApp.__new__(LeoApp)._conversation_system_prompt()
     assert "Lead with the answer in the first line" in prompt
-    assert "2-6 short lines" in prompt
+    assert "one sentence for simple questions" in prompt
     assert "code block only when the content IS code" in prompt
     assert "Do not narrate your process" in prompt
     assert "Match the user's language" in prompt
     assert "one clear recommendation over a menu of options" in prompt
-    assert "Keep the tone warm and conversational" in prompt
+    assert (
+        "Match their script and formality too, including Roman Urdu or mixed English"
+        in prompt
+    )
+    assert "Be warm and direct" in prompt
+    assert "Let humor follow their mood" in prompt
+    assert "If they're frustrated, acknowledge the specific problem" in prompt
+    assert "Skip canned praise, automatic agreement and unsolicited offers" in prompt
+    assert "explain its purpose in familiar words" in prompt
+    assert (
+        "Leave out setup details, account status and feature lists unless "
+        "they matter to the question" in prompt
+    )
     assert "For partial results, give what you found and briefly name what is missing" in prompt
     assert (
         "Skip provider comparisons, API paths, fallback attempts and pricing "
