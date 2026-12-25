@@ -19,7 +19,7 @@ from typing import Any, AsyncIterator
 
 from .tool_phases import ToolPhases
 from leo import __version__
-from .. import background_work, db
+from .. import background_work, db, tool_payloads
 from ..commands import create_registry
 from ..config import Settings, upstream_provider
 from ..contracts import (
@@ -4763,7 +4763,7 @@ class LeoApp:
             "WHERE conversation_id=? AND id>? ORDER BY id ASC LIMIT ?",
             (conversation_id, floor_id, cap),
         )
-        return list(rows)
+        return await tool_payloads.restore_outputs(list(rows))
 
     async def _stored_chars(self, conversation_id: str) -> int:
         """Characters in the durable span behind the boundary, without reading it.
@@ -4774,7 +4774,7 @@ class LeoApp:
         boundary = await compaction.latest(conversation_id)
         floor_id = boundary.upto_message_id if boundary is not None else 0
         row = await db.fetchone(
-            "SELECT COALESCE(SUM(LENGTH(content)), 0) AS chars FROM messages "
+            "SELECT COALESCE(SUM(COALESCE(l.chars, LENGTH(content))), 0) AS chars FROM messages LEFT JOIN tool_payload_links l ON l.message_id=messages.id "
             "WHERE conversation_id=? AND id>?",
             (conversation_id, floor_id),
         )
@@ -5672,6 +5672,7 @@ class LeoApp:
                 )
             if not batch:
                 break
+            batch = await tool_payloads.restore_outputs(batch)
             rows.extend(batch)
             used += sum(len(str(row["content"] or "")) for row in batch)
             if len(rows) < minimum_rows:
@@ -7765,10 +7766,9 @@ class LeoApp:
                             "id": call_id, "name": name, "arguments": arguments,
                         }
                         tool_meta["tool_round"] = round_token
-                    await db.execute(
-                        "INSERT INTO messages(conversation_id,role,content,metadata,created_at) VALUES(?,?,?,?,?)",
-                        (conversation_id, "tool", result_content,
-                         json.dumps(tool_meta, default=str), utcnow()),
+                    await tool_payloads.save_tool_output(
+                        conversation_id, result_content, tool_meta, utcnow(),
+                        getattr(getattr(self.settings, "storage", None), "inline_tool_bytes", 16384),
                     )
                     persisted_ids.add(call_id)
                 if stopped:
@@ -9027,10 +9027,9 @@ class LeoApp:
                             "id": call_id, "name": name, "arguments": arguments,
                         }
                         tool_meta["tool_round"] = round_token
-                    await db.execute(
-                        "INSERT INTO messages(conversation_id,role,content,metadata,created_at) VALUES(?,?,?,?,?)",
-                        (conversation_id, "tool", result_content,
-                         json.dumps(tool_meta, default=str), utcnow()),
+                    await tool_payloads.save_tool_output(
+                        conversation_id, result_content, tool_meta, utcnow(),
+                        getattr(getattr(self.settings, "storage", None), "inline_tool_bytes", 16384),
                     )
                     executed_ids.add(call_id)
                 if stopped:

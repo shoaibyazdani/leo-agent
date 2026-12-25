@@ -657,6 +657,7 @@ class StorageConfig(BaseModel):
     message_keep_recent: int = Field(default=200, ge=0, le=100_000)
     task_payload_chars: int = Field(default=4_000, ge=500, le=100_000)
     # Old tool output is data, not conversation: cap it after this window.
+    inline_tool_bytes: int = Field(default=16384, ge=1024, le=1048576)
     tool_content_days: int = Field(default=30, ge=1, le=3650)
     tool_content_chars: int = Field(default=4_000, ge=500, le=100_000)
     # The newest turns stay verbatim regardless of age: a session being read
