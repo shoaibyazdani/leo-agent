@@ -36,6 +36,7 @@ OUTBOX_SCHEMA: tuple[str, ...] = (
         attempts INTEGER NOT NULL DEFAULT 0, last_error TEXT,
         created_at TEXT NOT NULL, updated_at TEXT NOT NULL, delivered_at TEXT,
         PRIMARY KEY(subscription, event_id))""",
+    f"CREATE INDEX IF NOT EXISTS idx_delivery_event ON {DELIVERIES_TABLE}(event_id)",
     f"CREATE INDEX IF NOT EXISTS idx_event_deliveries_status ON {DELIVERIES_TABLE}(status, subscription, created_at)",
 )
 

@@ -271,8 +271,10 @@ async def reclaim_space(*, force: bool = False) -> ReclaimReport:
             # incremental_vacuum returns one row per released page. The
             # cursor must be drained: an open statement keeps a read lock and
             # the following checkpoint would block (or never truncate).
+            # Drain in bounded batches instead of materializing one Python row per page.
             cursor = await conn.execute("PRAGMA incremental_vacuum")
-            await cursor.fetchall()
+            while await cursor.fetchmany(1024):
+                pass
             report.checkpointed = await _checkpoint_wal(conn) and report.checkpointed
             report.status = "incremental"
             report.message = f"incremental_vacuum released {free_pages} free page(s)"
@@ -640,14 +642,35 @@ async def run_retention(settings: Any, *, dry_run: bool = False) -> RetentionRep
             )
 
         preview_args = (payload_cap, max(0, (payload_cap - 100) // 6))
-        if compact:
+        hours = getattr(cfg, "large_output_hours", 0)
+        if hours:
+            # Only shorten oversized fields before ordinary retention. Leave
+            # checkpoints, small evidence, delivery receipts and routing intact.
+            cutoff = _iso(hours / 24)
+            counts["large_task_outputs"] = await step(
+                conn, "tasks",
+                "status='completed' AND julianday(updated_at) < julianday(?) AND updated_at >= ? "
+                "AND NOT EXISTS (SELECT 1 FROM agent_runs r WHERE r.task_id=tasks.id "
+                "AND r.status IN ('running','pending','queued')) "
+                "AND (length(result)>? OR length(history)>? OR length(evidence)>?)",
+                (cutoff, task_cutoff, payload_cap, payload_cap, payload_cap),
+                set_clause=(
+                    "result=" + _RESULT_PREVIEW + ", "
+                    "history=CASE WHEN length(history)>? THEN '[]' ELSE history END, "
+                    "evidence=CASE WHEN length(evidence)>? THEN '[]' ELSE evidence END, "
+                    "version=version+1"
+                ),
+                set_params=(*preview_args, payload_cap, payload_cap),
+            )
+        if compact or hours:
+            agent_days = min(30, hours / 24) if compact and hours else (hours / 24 or 30)
             counts["agent_results"] = await step(
                 conn, "agent_runs",
                 "status IN ('completed','failed','cancelled','succeeded') "
-                "AND finished_at IS NOT NULL AND finished_at < ? AND length(result) > ? "
+                "AND julianday(finished_at) < julianday(?) AND length(result) > ? "
                 "AND NOT EXISTS (SELECT 1 FROM tasks t WHERE t.id=agent_runs.task_id "
                 "AND t.status NOT IN ('completed','failed','cancelled'))",
-                (_iso(30), payload_cap),
+                (_iso(agent_days), payload_cap),
                 set_clause="result=" + _RESULT_PREVIEW, set_params=preview_args,
             )
 
@@ -655,14 +678,14 @@ async def run_retention(settings: Any, *, dry_run: bool = False) -> RetentionRep
         # Only terminal rows past the window; a live task keeps everything.
         counts["tasks"] = await step(
             conn, "tasks",
-            f"status NOT IN ({_in_clause(LIVE_TASK_STATUSES)}) AND updated_at < ? "
+            "status IN ('completed','failed','cancelled') AND updated_at < ? "
             "AND NOT EXISTS (SELECT 1 FROM agent_runs r WHERE r.task_id=tasks.id "
             "AND r.status IN ('running','pending','queued')) "
             "AND (plan != '[]' OR history != '[]' OR checkpoints != '[]' "
             "OR evidence != '[]' OR length(result) > ?)",
-            (*LIVE_TASK_STATUSES, task_cutoff, payload_cap),
+            (task_cutoff, payload_cap),
             set_clause=(
-                "plan='[]', history='[]', checkpoints='[]', evidence='[]', "
+                "version=version+1, plan='[]', history='[]', checkpoints='[]', evidence='[]', "
                 "result=" + _RESULT_PREVIEW
             ),
             set_params=preview_args,

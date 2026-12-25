@@ -134,9 +134,22 @@ def _loads(value: Any, fallback: Any) -> Any:
         return fallback
 
 
+def _bounded_note(value: str | None) -> str | None:
+    # Notes fan out into several durable transition events and task history.
+    if isinstance(value, str) and len(value) > 4096:
+        return value[:4000] + f"… [note shortened from {len(value)} characters]"
+    return value
+
+
 def _history(task: TaskRecord, event: str, **details: Any) -> None:
     entry: dict[str, Any] = {"event": event, "at": utcnow()}
+    if "note" in details:
+        details["note"] = _bounded_note(details["note"])
     entry.update(details)
+    if event == "progress" and len(_dumps(entry)) > 16384:
+        entry = {key: entry[key] for key in ("event", "at", "note", "iteration", "max_iterations")
+                 if key in entry and isinstance(entry[key], (str, int, float, bool))}
+        entry["details_omitted"] = True
     task.history.append(entry)
 
 
@@ -609,6 +622,8 @@ class DurableTaskEngine:
         data: dict[str, Any] = {"task_id": task_id}
         if status_value is not None:
             data["status"] = status_value
+        if "note" in payload:
+            payload["note"] = _bounded_note(payload["note"])
         data.update(payload)
         await self.events.emit(topic, **data)
 

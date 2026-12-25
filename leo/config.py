@@ -655,6 +655,8 @@ class StorageConfig(BaseModel):
     failed_delivery_days: int = Field(default=30, ge=1, le=3650)
     # Terminal task payloads keep their identity and audit row, but the bulky
     # plan/history/evidence/result JSON is capped after this window.
+    # Optional earlier cap for oversized finished outputs, independent of disk pressure.
+    large_output_hours: int = Field(default=0, ge=0, le=87600)
     task_days: int = Field(default=180, ge=7, le=3650)
     # 0 disables deleting terminal task rows (the payload cap above still
     # applies). A task referenced by an agent run is kept until that run goes.
