@@ -74,14 +74,48 @@ def _json(value: Any) -> str:
     return json.dumps(value, default=str, ensure_ascii=False)
 
 
+def _bounded_value(value: Any, limit: int = 1024) -> Any:
+    """Keep small values verbatim; replace large ones with a marked preview."""
+    encoded = _json(value)
+    if len(encoded) <= limit:
+        return value
+    return {"truncated": True, "original_chars": len(encoded), "preview": encoded[:limit]}
+
+
 def _stored_shared(shared: dict[str, Any]) -> dict[str, Any]:
-    """Keep task lineage in durable metadata without copying the full dependency graph."""
-    results = shared.get("results")
-    if not isinstance(results, dict) or len(_json(results)) < 16384:
+    """Keep task lineage in durable metadata without copying the full graph.
+
+    Small shared state is stored as-is. Once it grows past the threshold,
+    dict results become child references, non-dict results are preserved
+    (bounded when large) rather than dropped, and message/artifact entries
+    are bounded so one delegation cannot bloat every task row it touches.
+    The live in-memory ``shared`` dict is never mutated.
+    """
+    if len(_json(shared)) < 16384:
         return shared
-    refs = {key: {k: value.get(k) for k in ("task_id", "agent_id", "success")}
-            for key, value in results.items() if isinstance(value, dict)}
-    return {**shared, "results": refs, "results_are_references": True}
+    stored = dict(shared)
+    results = shared.get("results")
+    if isinstance(results, dict):
+        stored["results"] = {
+            key: ({k: value.get(k) for k in ("task_id", "agent_id", "success")}
+                  if isinstance(value, dict) else _bounded_value(value))
+            for key, value in results.items()
+        }
+        stored["results_are_references"] = True
+    messages = shared.get("messages")
+    if isinstance(messages, list) and len(_json(messages)) >= 16384:
+        kept = [_bounded_value(message, 2048) for message in messages[-20:]]
+        stored["messages"] = kept
+        if len(messages) > len(kept):
+            stored["messages_truncated"] = len(messages) - len(kept)
+    artifacts = shared.get("artifacts")
+    if isinstance(artifacts, dict) and len(_json(artifacts)) >= 16384:
+        stored["artifacts"] = {key: _bounded_value(value, 2048)
+                               for key, value in artifacts.items()}
+    for key, value in list(stored.items()):
+        if key not in ("results", "messages", "artifacts") and len(_json(value)) >= 16384:
+            stored[key] = _bounded_value(value, 2048)
+    return stored
 
 
 def _stored_result(result: AgentResult) -> dict[str, Any]:

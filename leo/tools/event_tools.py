@@ -68,6 +68,17 @@ def _json_object(raw: Any) -> dict[str, Any]:
     return {}
 
 
+def _event_payload(raw: Any) -> dict[str, Any]:
+    """Expand a packed event; one corrupt row must not fail the whole page."""
+    try:
+        return _json_object(event_json(raw))
+    except Exception:  # noqa: BLE001 - degrade this row, keep the rest
+        envelope = _json_object(raw)
+        envelope.pop("_leo_zlib_v1", None)
+        envelope["corrupt"] = True
+        return envelope
+
+
 def _require_db() -> None:
     if not db.database_path_configured():
         raise RuntimeError(
@@ -103,7 +114,7 @@ async def event_query(args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, An
             "id": row["id"],
             "topic": row["topic"],
             "source": row["source"],
-            "payload": _json_object(event_json(row["payload"])),
+            "payload": _event_payload(row["payload"]),
             "correlation_id": row["correlation_id"],
             "created_at": row["created_at"],
         }
