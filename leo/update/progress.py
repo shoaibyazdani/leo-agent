@@ -29,7 +29,17 @@ STAGES = {
     "restart": "🔄 Scheduling restart",
     "rollback": "↩️ Restoring the previous version",
     "status": "📋 Reading update records",
+    # Compaction progress (#429): exact text on every surface, never the
+    # generic "working" line. Kept in step with
+    # leo.models.compaction.COMPACTION_PROGRESS_NOTICE by test.
+    "compacting": "🗜️ Compacting conversation…",
+    "compaction_failed": (
+        "🗜️ Compaction did not finish. Continuing with the full conversation."
+    ),
 }
+#: Stages whose label is exact and static: no elapsed suffix, and the
+#: heartbeat must not republish them (WhatsApp would get a fresh copy).
+EXACT_STAGES = frozenset({"compacting", "compaction_failed"})
 HEARTBEAT = 15.0
 SLOW_COMMAND = 2.0
 _sink: ContextVar[Callable[[str], None] | None] = ContextVar("update_progress", default=None)
@@ -41,18 +51,64 @@ def stage(name: str) -> None:
         sink(name)
 
 
+def has_sink() -> bool:
+    """Whether a surface is already listening for stage progress."""
+    return _sink.get() is not None
+
+
+@asynccontextmanager
+async def capture_stages(sink: Callable[[str], None]):
+    """Route stage() calls to ``sink`` for one block (stream turns).
+
+    A no-op when a sink is already installed: the outer surface owns
+    progress and must not be stolen by an inner helper.
+    """
+    if _sink.get() is not None:
+        yield False
+        return
+    token = _sink.set(sink)
+    try:
+        yield True
+    finally:
+        _sink.reset(token)
+
+
 def is_update(text: str) -> bool:
     return (text.split(maxsplit=1) or [""])[0].partition("@")[0].lower() == "/update"
 
 
+def is_compact(text: str) -> bool:
+    """A manual compaction command (not --clear, which summarizes nothing)."""
+    tokens = text.split()
+    if not tokens:
+        return False
+    if tokens[0].partition("@")[0].lower() not in {"/compact", "/compress"}:
+        return False
+    return not any(token in {"--clear", "--reset"} for token in tokens[1:])
+
+
 def label(name: str, elapsed: int) -> str:
+    if name in EXACT_STAGES:
+        return STAGES[name]
     return f"{STAGES[name]} · {elapsed}s"
 
 
 @asynccontextmanager
-async def follow(text: str, send: Callable[[str, int], Awaitable[None]] | None, *, channel: str = ""):
-    """Publish immediately for updates and only after a delay for slow commands."""
-    if not send or not text.lstrip().startswith("/") or _sink.get() is not None:
+async def follow(
+    text: str,
+    send: Callable[[str, int], Awaitable[None]] | None,
+    *,
+    channel: str = "",
+    watch_compaction: bool = False,
+):
+    """Publish immediately for updates and only after a delay for slow commands.
+
+    ``watch_compaction`` also installs the sink for a non-command turn so
+    an automatic compaction can announce itself (#429) without the
+    generic slow-command line ever appearing for ordinary chat.
+    """
+    slash = text.lstrip().startswith("/")
+    if not send or _sink.get() is not None or not (slash or watch_compaction):
         yield
         return
     loop = asyncio.get_running_loop()
@@ -76,6 +132,7 @@ async def follow(text: str, send: Callable[[str, int], Awaitable[None]] | None, 
             await asyncio.wait_for(send(name, int(loop.time() - started)), 3)
 
     update = is_update(text)
+    compact = is_compact(text)
     # The approval card is the acknowledgement for Telegram installs. Start
     # the log only on a real stage, or when no card reached this chat.
     # A bare /update now installs too, so it waits for the card like apply.
@@ -84,15 +141,24 @@ async def follow(text: str, send: Callable[[str, int], Awaitable[None]] | None, 
     )
     if update and not defer:
         await publish("received")
+    if compact:
+        # Compaction progress is the notice itself (#429): show it at once
+        # so the generic slow-command line never stands in for it, even
+        # when reading a huge history takes longer than SLOW_COMMAND.
+        await publish("compacting")
 
     async def pump():
-        current = None if defer else ("received" if update else "working")
-        delay = HEARTBEAT if update else SLOW_COMMAND
+        current = None if defer or not slash else (
+            "received" if update else "compacting" if compact else "working"
+        )
+        delay = HEARTBEAT if update or compact or not slash else SLOW_COMMAND
         while True:
             try:
                 item = await asyncio.wait_for(queue.get(), delay)
             except TimeoutError:
-                if current is not None:
+                # Exact static stages do not heartbeat: republishing would
+                # send WhatsApp a fresh copy of the same line every tick.
+                if current is not None and current not in EXACT_STAGES:
                     await publish(current)
             else:
                 if item is None:
@@ -163,7 +229,7 @@ class ChannelCard:
 
 async def stream_command(text, dispatch):
     """Yield transient UI status while the ordinary dispatch still owns the result."""
-    if not is_update(text) or _sink.get() is not None:
+    if not (is_update(text) or is_compact(text)) or _sink.get() is not None:
         yield await dispatch()
         return
     queue = asyncio.Queue()

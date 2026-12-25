@@ -478,7 +478,7 @@ class ChatTUI:
                     f"{(' — ' + detail) if detail else ''}",
                     style=style,
                 ))
-            elif kind == "compaction.notice":
+            elif kind in {"compaction.notice", "compaction.progress", "command.progress"}:
                 text = str(event.get("message") or event.get("content") or "")
                 if text:
                     self.console.print(Text(clean(text), style=self.theme.style("muted")))
@@ -930,7 +930,11 @@ class ChatTUI:
             from ..update.progress import follow
 
             command = "/" + name + (f" {' '.join(args)}" if args else "")
-            async with follow(command, self._command_progress if name == "update" else None):
+            async with follow(
+                command,
+                self._command_progress
+                if name in {"update", "compact", "compress"} else None,
+            ):
                 result = await dispatch(
                     command, app=self.app, principal="local", surface="cli", channel="cli",
                     conversation_id=self.conversation_id,

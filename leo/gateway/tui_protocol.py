@@ -78,6 +78,7 @@ class TuiEventOp(str, Enum):
     CLARIFY_CANCELLED = "clarify.cancelled"
     COMMAND_PROGRESS = "command.progress"
     COMPACTION_NOTICE = "compaction.notice"
+    COMPACTION_PROGRESS = "compaction.progress"
     ERROR = "error"
     RUN_FINISHED = "run.finished"
     EVENT = "event"
@@ -110,6 +111,7 @@ ENGINE_EVENT_OPS: dict[str, str] = {
     "approval.required": TuiEventOp.APPROVAL_REQUEST.value,
     "command.progress": TuiEventOp.COMMAND_PROGRESS.value,
     "compaction.notice": TuiEventOp.COMPACTION_NOTICE.value,
+    "compaction.progress": TuiEventOp.COMPACTION_PROGRESS.value,
     "status": TuiEventOp.STATUS.value,
     "error": TuiEventOp.ERROR.value,
     "run.finished": TuiEventOp.RUN_FINISHED.value,

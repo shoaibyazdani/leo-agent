@@ -1184,6 +1184,8 @@ export default function ChatView() {
         showRunStatus(statusLine(event));
         break;
       case 'command.progress':
+      case 'compaction.progress':
+      case 'compaction.notice':
         showRunStatus({ kind: 'thinking', text: String(event.message) });
         break;
       case 'message.delta':

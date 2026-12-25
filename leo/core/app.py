@@ -513,6 +513,10 @@ class LeoApp:
         # One queued compaction notice per committed compaction, drained by
         # the streaming/blocking turn that caused it (#429).
         self._pending_compaction_notices: dict[str, list[str]] = {}
+        # Progress lines that could not be delivered live (no stage sink,
+        # no gateway adapter): drained before the completion notice so
+        # the order progress -> completion always holds (#429).
+        self._pending_compaction_progress: dict[str, list[str]] = {}
         self._evolution_learning_lock = asyncio.Lock()
         self._evolution_learning_completed = 0
         self._evolution_learning_last_scan = 0
@@ -4733,6 +4737,7 @@ class LeoApp:
             preview=preview,
             previous=boundary,
             message_ids=message_ids,
+            on_start=lambda: self._announce_compaction_progress(conversation_id),
         )
         payload = result.payload()
         payload["command"] = "compact"
@@ -4819,6 +4824,14 @@ class LeoApp:
         if len(rows) < 3:
             return messages
         durable, message_ids = self._rows_to_messages_with_ids(list(rows))
+        progress_shown = False
+
+        async def _on_start() -> None:
+            nonlocal progress_shown
+            progress_shown = await self._announce_compaction_progress(
+                conversation_id
+            )
+
         try:
             result = await self.compaction.compact(
                 conversation_id,
@@ -4827,17 +4840,26 @@ class LeoApp:
                 budget=budget,
                 previous=await compaction.latest(conversation_id),
                 message_ids=message_ids,
+                on_start=_on_start,
             )
         except Exception as exc:  # noqa: BLE001 - maintenance must not break chat
             _LOG.warning("auto-compaction failed", extra={"error": str(exc)[:200]})
+            if progress_shown:
+                await self._announce_compaction_failed(conversation_id)
             return messages
         if not result.ok:
             _LOG.debug(
                 "auto-compaction skipped", extra={"reason": result.reason or "unknown"}
             )
+            if progress_shown:
+                # The progress notice already claimed work; resolve it
+                # instead of leaving it standing (#429).
+                await self._announce_compaction_failed(conversation_id)
             return messages
         boundary = await compaction.latest(conversation_id)
         if boundary is None:
+            if progress_shown:
+                await self._announce_compaction_failed(conversation_id)
             return messages
         # Rebuild from the durable rows that survived the boundary. The pending
         # user row is excluded here and re-appended from memory so images and
@@ -4883,6 +4905,75 @@ class LeoApp:
         if not pending:
             return []
         return pending.pop(conversation_id, [])
+
+    def _drain_compaction_progress(self, conversation_id: str) -> list[str]:
+        pending = getattr(self, "_pending_compaction_progress", None)
+        if not pending:
+            return []
+        return pending.pop(conversation_id, [])
+
+    async def _announce_compaction_progress(self, conversation_id: str) -> bool:
+        """Show "🗜️ Compacting conversation…" while compaction runs (#429).
+
+        Same delivery split as the completion notice: a live stage sink
+        (slash-command card/status on Telegram, WhatsApp, web, desktop,
+        TUI, or the streaming turn's pump) owns it transiently; a gateway
+        turn without a sink gets the exact line as its own message;
+        anything else queues it to drain ahead of the completion notice.
+        Returns whether a notice was shown or queued. The
+        ``compaction.notice=false`` opt-out covers progress too.
+        """
+        return await self._announce_compaction_line(
+            conversation_id, compaction.COMPACTION_PROGRESS_NOTICE, "compacting"
+        )
+
+    async def _announce_compaction_failed(self, conversation_id: str) -> bool:
+        """Resolve a shown progress notice when compaction did not commit."""
+        return await self._announce_compaction_line(
+            conversation_id, compaction.COMPACTION_FAILED_NOTICE, "compaction_failed"
+        )
+
+    async def _announce_compaction_line(
+        self, conversation_id: str, text: str, stage_name: str
+    ) -> bool:
+        if not bool(getattr(self.settings.compaction, "notice", True)):
+            return False
+        from ..update.progress import has_sink, stage
+
+        if has_sink():
+            stage(stage_name)
+            return True
+        turn = current_turn_context()
+        is_gateway = (
+            turn is not None
+            and str(getattr(turn, "source", "") or "") == "gateway"
+        )
+        if is_gateway:
+            channel = str(getattr(turn, "channel", "") or "")
+            target = getattr(turn, "target", None)
+            gateway = getattr(self, "gateway", None)
+            if channel and target and gateway is not None and channel in getattr(gateway, "adapters", {}):
+                try:
+                    await gateway.send(
+                        channel, str(target), text,
+                        idempotency_key=(
+                            f"compaction-progress:{conversation_id}:{new_id('progress')}"
+                        ),
+                        thread_id=getattr(turn, "thread_id", None),
+                        persist_message=False,
+                    )
+                    return True
+                except Exception as exc:  # noqa: BLE001 - never fail the turn
+                    _LOG.warning(
+                        "compaction progress delivery failed",
+                        extra={"error": str(exc)},
+                    )
+                    return False
+        pending = getattr(self, "_pending_compaction_progress", None)
+        if pending is None:
+            pending = self._pending_compaction_progress = {}
+        pending.setdefault(conversation_id, []).append(text)
+        return True
 
     async def _announce_compaction(self, conversation_id: str, result: Any) -> None:
         """Show exactly one notice for one committed compaction (#429).
@@ -4976,6 +5067,7 @@ class LeoApp:
                             f"compaction:{conversation_id}:{notice_key}"
                             if notice_key else f"compaction:{conversation_id}:{new_id('notice')}"
                         ),
+                        thread_id=getattr(turn, "thread_id", None),
                         persist_message=False,
                     )
                 except Exception as exc:  # noqa: BLE001 - never fail the turn
@@ -7794,6 +7886,7 @@ class LeoApp:
                 **phases.summary(),
                 "tool_calls_pending": pending_names,
                 "status": final_status,
+                "compaction_progress": self._drain_compaction_progress(conversation_id),
                 "compaction_notices": self._drain_compaction_notices(conversation_id),
                 # Truthful provenance: a mock-backed answer is never presented as
                 # a live model result.
@@ -8190,13 +8283,46 @@ class LeoApp:
             recovery_budget = self._new_recovery_budget()
             attach_recovery_budget(request, recovery_budget)
             # Durable compaction runs once, before the per-turn optimizer.
-            request.messages = await self._maybe_auto_compact(
-                conversation_id,
-                request.messages,
-                budget,
-                pending_user=user_message,
-                pending_user_id=user_row_id,
-            )
+            # It runs as a task behind a stage sink so the progress notice
+            # ("🗜️ Compacting conversation…", #429) reaches web/desktop/TUI
+            # clients while summarization is still running, not after it.
+            from ..update.progress import capture_stages, label as _stage_label
+
+            _progress_queue: asyncio.Queue[str | None] = asyncio.Queue()
+
+            def _report_stage(name: str) -> None:
+                _progress_queue.put_nowait(_stage_label(name, 0))
+
+            async def _run_auto_compact() -> list[ChatMessage]:
+                try:
+                    async with capture_stages(_report_stage):
+                        return await self._maybe_auto_compact(
+                            conversation_id,
+                            request.messages,
+                            budget,
+                            pending_user=user_message,
+                            pending_user_id=user_row_id,
+                        )
+                finally:
+                    _progress_queue.put_nowait(None)
+
+            _compact_task = asyncio.create_task(_run_auto_compact())
+            try:
+                while (_progress := await _progress_queue.get()) is not None:
+                    yield ev(
+                        type="compaction.progress", message=_progress,
+                        content=_progress, conversation_id=conversation_id,
+                    )
+                request.messages = await _compact_task
+            finally:
+                if not _compact_task.done():
+                    _compact_task.cancel()
+                    await asyncio.gather(_compact_task, return_exceptions=True)
+            for _progress in self._drain_compaction_progress(conversation_id):
+                yield ev(
+                    type="compaction.progress", message=_progress,
+                    content=_progress, conversation_id=conversation_id,
+                )
             for _notice in self._drain_compaction_notices(conversation_id):
                 yield ev(
                     type="compaction.notice", message=_notice,
@@ -9048,6 +9174,11 @@ class LeoApp:
                 usage.model_dump() if hasattr(usage, "model_dump") else {}
             )
             usage_payload["peak_input_tokens"] = turn_peak_input
+            for _progress in self._drain_compaction_progress(conversation_id):
+                yield ev(
+                    type="compaction.progress", message=_progress,
+                    content=_progress, conversation_id=conversation_id,
+                )
             for _notice in self._drain_compaction_notices(conversation_id):
                 yield ev(
                     type="compaction.notice", message=_notice,

@@ -982,7 +982,7 @@ class InteractiveTUI(ChatTUI):
                     )
                     tool.detail = first_line(event.get("result"))
                     break
-        elif kind == "compaction.notice":
+        elif kind in {"compaction.notice", "compaction.progress", "command.progress"}:
             text = str(event.get("message") or event.get("content") or "")
             if text:
                 self._commit(Text(text, style=self.theme.style("muted")))
