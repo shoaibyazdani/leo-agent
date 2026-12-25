@@ -40,6 +40,18 @@ log = get_logger("models.compaction")
 
 SUMMARY_NAME = "compaction"
 
+#: Shown on every surface while a compaction is actually running (#429).
+#: Exact text, no elapsed suffix, no ids: the completion notice that
+#: follows carries the in/out numbers.
+COMPACTION_PROGRESS_NOTICE = "🗜️ Compacting conversation…"
+
+#: Resolves a progress notice when an automatic compaction that already
+#: announced itself does not commit, so no surface is left claiming work
+#: that stopped. Manual /compact resolves through its command result.
+COMPACTION_FAILED_NOTICE = (
+    "🗜️ Compaction did not finish. Continuing with the full conversation."
+)
+
 # Summarizer input budget in characters. Matches the reference behaviour: the
 # summary request is bounded even when the session is enormous, so one long
 # conversation cannot produce an unbounded summarization prompt.
@@ -802,12 +814,15 @@ class CompactionEngine:
         preview: bool = False,
         previous: CompactionRecord | None = None,
         message_ids: Sequence[int] | None = None,
+        on_start: Any | None = None,
     ) -> CompactionResult:
         """Summarize the older span and persist the boundary.
 
         ``message_ids`` maps ``messages`` to durable row ids so the boundary is
         exact. When absent the boundary cannot be stored and the result is a
-        preview only.
+        preview only. ``on_start`` (async, optional) fires once the split is
+        validated and summarization is about to run — never for an early
+        decline, so a progress notice is only shown for real work (#429).
         """
         before = sum(estimate_tokens(m.content) for m in messages)
         if provider is None:
@@ -868,6 +883,16 @@ class CompactionEngine:
         )
         if not transcript.strip():
             return CompactionResult(False, reason="empty summarizer input", tokens_before=before)
+
+        # Point of no return: every cheap decline is behind us and the
+        # summarizer is about to run, so the surface may now truthfully
+        # show the progress notice (#429). Cosmetic only — a broken
+        # callback must never block compaction.
+        if on_start is not None:
+            try:
+                await on_start()
+            except Exception:  # noqa: BLE001 - progress is cosmetic
+                log.warning("compaction progress callback failed", exc_info=True)
 
         # Memory flush runs only once a summary exists (below): flushing
         # before summarization re-wrote the same facts on every failed
@@ -1086,6 +1111,8 @@ class CompactionEngine:
 
 
 __all__ = [
+    "COMPACTION_FAILED_NOTICE",
+    "COMPACTION_PROGRESS_NOTICE",
     "CompactionConfig",
     "CompactionEngine",
     "CompactionRecord",

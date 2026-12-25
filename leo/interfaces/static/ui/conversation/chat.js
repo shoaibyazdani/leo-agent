@@ -1533,6 +1533,10 @@
       setTurnState('warn', 'updating');
       setTurnStatus(event.message);
       setChatStatus('thinking', event.message);
+    } else if (event.type === 'compaction.progress' || event.type === 'compaction.notice') {
+      setTurnState('warn', 'compacting');
+      setTurnStatus(event.message);
+      setChatStatus('thinking', event.message);
     } else if (event.type === 'message.delta') {
       ensureAssistantNode();  // a delta after tool cards opens a new assistant block
       state.stream.buffer += event.delta || '';

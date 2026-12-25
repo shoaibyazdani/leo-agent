@@ -689,7 +689,7 @@ async def run_message_agent(
                     async def report(stage: str, elapsed: int) -> None:
                         await manager.send(owner_id=owner, to=reply_to, text=label(stage, elapsed), auth=auth)
 
-                    async with follow(body, report):
+                    async with follow(body, report, watch_compaction=True):
                         answer = await app.ask(
                             body,
                             channel=CHANNEL,
@@ -708,6 +708,16 @@ async def run_message_agent(
                     continue
                 finally:
                     await presence.stop()
+                # Compaction lines queued by the turn (#429): progress
+                # normally already went live through the stage sink, the
+                # single completion notice follows here, before the reply.
+                for notice in [
+                    *(answer.get("compaction_progress") or []),
+                    *(answer.get("compaction_notices") or []),
+                ]:
+                    await manager.send(
+                        owner_id=owner, to=reply_to, text=str(notice), auth=auth
+                    )
                 reply = str(answer.get("content") or "").strip()
                 if not reply:
                     result.ignored += 1

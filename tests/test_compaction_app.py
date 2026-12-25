@@ -512,3 +512,321 @@ async def test_compaction_notice_queues_for_non_gateway_surfaces(app):
         ]
         # Drained: following messages get no repeat.
         assert app._drain_compaction_notices(conversation_id) == []
+
+
+# ---------------------------------------------------------------------------
+# Progress notice while compaction runs (#429 follow-up)
+# ---------------------------------------------------------------------------
+
+PROGRESS_TEXT = "🗜️ Compacting conversation…"
+
+
+def test_compaction_progress_text_is_exact_everywhere():
+    from leo.update.progress import STAGES, is_compact, label
+
+    assert compaction.COMPACTION_PROGRESS_NOTICE == PROGRESS_TEXT
+    assert STAGES["compacting"] == PROGRESS_TEXT
+    # Exact text: no elapsed suffix on any surface.
+    assert label("compacting", 42) == PROGRESS_TEXT
+    assert label("compaction_failed", 42) == compaction.COMPACTION_FAILED_NOTICE
+    assert is_compact("/compact")
+    assert is_compact("/compact focus on dates")
+    assert is_compact("/compress@leo --preview")
+    assert not is_compact("/compact --clear")
+    assert not is_compact("/compaction")
+    assert not is_compact("compact please")
+
+
+def test_every_surface_renders_compaction_progress():
+    """Surface wiring pins: each renderer handles the progress event."""
+    from pathlib import Path
+
+    from leo.gateway.tui_protocol import ENGINE_EVENT_OPS
+
+    assert ENGINE_EVENT_OPS["compaction.progress"] == "compaction.progress"
+    root = Path(__file__).resolve().parents[1]
+    surfaces = {
+        "web": "leo/interfaces/static/ui/conversation/chat.js",
+        "desktop": "leo/interfaces/desktop/src/views/chat.tsx",
+        "dashboard": "leo/interfaces/dashboard_compat.py",
+        "tui": "leo/interfaces/tui.py",
+        "tui_interactive": "leo/interfaces/tui_interactive.py",
+        "ink_tui": "ui-tui/src/app.tsx",
+    }
+    for surface, relative in surfaces.items():
+        text = (root / relative).read_text(encoding="utf-8")
+        assert "compaction.progress" in text, surface
+
+
+async def test_manual_compact_stream_shows_progress_before_completion(app):
+    """Web/desktop/TUI stream: exact progress, then one completion notice."""
+    conversation_id = "conv-progress-manual-stream"
+    await _conversation(app, conversation_id)
+    await _history(app, conversation_id, 12)
+    app.router = StubRouter()
+    app.compaction.config = compaction.CompactionConfig(
+        keep_recent_tokens=50, memory_flush=False
+    )
+
+    events = [
+        event
+        async for event in app.ask_stream(
+            "/compact", channel="web", subject="owner",
+            conversation_id=conversation_id,
+        )
+    ]
+    progress = [e for e in events if e["type"] == "command.progress"]
+    assert [e["message"] for e in progress] == [PROGRESS_TEXT]
+    types = [e["type"] for e in events]
+    assert types.index("command.progress") < types.index("command.result")
+    result = next(e for e in events if e["type"] == "command.result")
+    assert result["content"].startswith("🗜️ Conversation compacted.")
+    assert "messages summarized" in result["content"]
+    assert all("Working on your command" not in str(e) for e in events)
+
+
+async def test_manual_compact_gateway_card_shows_progress_not_generic(app):
+    """Telegram/WhatsApp slash path: one exact progress stage, no generic."""
+    from leo.update.progress import ChannelCard, follow
+
+    conversation_id = "conv-progress-manual-gateway"
+    await _conversation(app, conversation_id)
+    await _history(app, conversation_id, 12)
+    app.router = StubRouter()
+    app.compaction.config = compaction.CompactionConfig(
+        keep_recent_tokens=50, memory_flush=False
+    )
+
+    sent: list[str] = []
+    edited: list[str] = []
+
+    class Adapter:
+        supports_threaded_text = False
+
+        async def send(self, target, text, **kwargs):
+            sent.append(text)
+            return {"success": True, "message_id": "7"}
+
+        async def edit_message_text(self, target, message_id, text, *args):
+            edited.append(text)
+            return True
+
+    card = ChannelCard(Adapter(), "chat-1")
+    async with follow("/compact", card.publish, channel="telegram"):
+        data = await app.compact_conversation(conversation_id)
+
+    assert data["ok"], data.get("reason")
+    assert sent == [PROGRESS_TEXT]
+    assert all("Working on your command" not in text for text in sent + edited)
+
+
+async def test_compact_progress_stage_does_not_heartbeat_repeat(monkeypatch):
+    """WhatsApp has no edits: the exact line must not repeat every tick."""
+    import asyncio
+
+    from leo.update import progress
+
+    monkeypatch.setattr(progress, "HEARTBEAT", 0.01)
+    seen: list[str] = []
+
+    async def send(name, elapsed):
+        seen.append(name)
+
+    async with progress.follow("/compact", send, channel="whatsapp"):
+        await asyncio.sleep(0.05)
+    assert seen == ["compacting"]
+
+
+def _gateway_turn(conversation_id, channel="telegram"):
+    from leo.contracts import TurnContext
+
+    return TurnContext(
+        principal=f"chat:{channel}", channel=channel, target="525083981",
+        surface=channel, source="gateway", conversation_id=conversation_id,
+    )
+
+
+async def _auto_compact_setup(app, conversation_id, **config_kwargs):
+    await _conversation(app, conversation_id)
+    await _history(app, conversation_id, 20)
+    app.router = StubRouter()
+    app.compaction.config = compaction.CompactionConfig(
+        keep_recent_tokens=50, memory_flush=False, threshold=0.0001,
+        **config_kwargs,
+    )
+    return await app._conversation_history(conversation_id)
+
+
+async def test_auto_compaction_gateway_progress_then_single_completion(
+    app, monkeypatch
+):
+    """Telegram/WhatsApp auto path: progress message, then one completion."""
+    from leo.contracts import turn_context
+
+    conversation_id = "conv-progress-auto-gateway"
+    messages = await _auto_compact_setup(app, conversation_id)
+    sent: list[tuple] = []
+
+    async def fake_send(channel, target, text, **kwargs):
+        sent.append((channel, target, text, kwargs))
+        return {"success": True}
+
+    monkeypatch.setattr(app.gateway, "send", fake_send)
+    app.gateway.adapters["telegram"] = object()
+    with turn_context(_gateway_turn(conversation_id)):
+        result = await app._maybe_auto_compact(
+            conversation_id, messages, budget=10_000
+        )
+
+    assert result and result[0].name == compaction.SUMMARY_NAME
+    assert [text for _c, _t, text, _k in sent][0] == PROGRESS_TEXT
+    completions = [s for s in sent if s[2].startswith("🗜️ Conversation compacted.")]
+    assert len(sent) == 2
+    assert len(completions) == 1
+    assert "messages summarized" in completions[0][2]
+    assert all(kwargs["persist_message"] is False for *_x, kwargs in sent)
+    assert all("Working on your command" not in s[2] for s in sent)
+
+
+async def test_auto_compaction_stream_progress_is_live(app):
+    """Web/desktop/TUI stream: progress arrives while summarizer still runs."""
+    import asyncio
+
+    conversation_id = "conv-progress-auto-stream"
+    await _auto_compact_setup(app, conversation_id)
+    release = asyncio.Event()
+
+    class BlockingRouter(StubRouter):
+        async def complete(self, request):
+            system = " ".join(
+                m.content for m in request.messages
+                if getattr(m, "role", "") == "system"
+            )
+            if "compress a conversation transcript" in system:
+                await release.wait()
+            return await super().complete(request)
+
+        async def stream(self, request):
+            response = await self.complete(request)
+            self.last_stream_provider = "stub"
+            self.last_stream_content = response.content
+            self.last_stream_tool_calls = []
+            self.last_stream_usage = Usage(estimated=True)
+            yield response.content
+
+    app.router = BlockingRouter()
+    events: list[dict] = []
+
+    async def collect():
+        async for event in app.ask_stream(
+            "hello again", channel="web", subject="owner",
+            conversation_id=conversation_id,
+        ):
+            events.append(event)
+
+    task = asyncio.create_task(collect())
+    try:
+        for _ in range(200):
+            if any(e["type"] == "compaction.progress" for e in events):
+                break
+            await asyncio.sleep(0.01)
+        progress = [e for e in events if e["type"] == "compaction.progress"]
+        assert [e["message"] for e in progress] == [PROGRESS_TEXT]
+        # Still running: no completion notice may exist yet.
+        assert not any(e["type"] == "compaction.notice" for e in events)
+    finally:
+        release.set()
+    await asyncio.wait_for(task, timeout=30)
+
+    types = [e["type"] for e in events]
+    assert types.index("compaction.progress") < types.index("compaction.notice"), events
+    assert "message.finished" in types, [e for e in events if e["type"] == "error"]
+    assert types.index("compaction.notice") < types.index("message.finished")
+    notices = [e for e in events if e["type"] == "compaction.notice"]
+    assert len(notices) == 1
+    assert "messages summarized" in notices[0]["message"]
+    assert all("Working on your command" not in str(e) for e in events)
+
+
+async def test_auto_compaction_failure_resolves_progress(app, monkeypatch):
+    """A shown progress notice is resolved, with no completion notice."""
+    from leo.contracts import turn_context
+
+    conversation_id = "conv-progress-auto-fail"
+    messages = await _auto_compact_setup(
+        app, conversation_id, on_timeout="keep_history", corrective_attempts=0
+    )
+
+    class FailingRouter(StubRouter):
+        async def complete(self, request):
+            raise RuntimeError("provider down")
+
+    app.router = FailingRouter()
+    sent: list[str] = []
+
+    async def fake_send(channel, target, text, **kwargs):
+        sent.append(text)
+        return {"success": True}
+
+    monkeypatch.setattr(app.gateway, "send", fake_send)
+    app.gateway.adapters["telegram"] = object()
+    with turn_context(_gateway_turn(conversation_id)):
+        result = await app._maybe_auto_compact(
+            conversation_id, messages, budget=10_000
+        )
+
+    assert result is messages
+    assert await compaction.latest(conversation_id) is None
+    assert sent == [PROGRESS_TEXT, compaction.COMPACTION_FAILED_NOTICE]
+
+
+async def test_auto_compaction_decline_before_start_shows_no_progress(
+    app, monkeypatch
+):
+    """Cheap declines never claim compaction is running."""
+    from leo.contracts import turn_context
+
+    conversation_id = "conv-progress-auto-decline"
+    messages = await _auto_compact_setup(app, conversation_id)
+    app.compaction.config = compaction.CompactionConfig(
+        keep_recent_tokens=100_000, memory_flush=False, threshold=0.0001
+    )
+    sent: list[str] = []
+
+    async def fake_send(channel, target, text, **kwargs):
+        sent.append(text)
+        return {"success": True}
+
+    monkeypatch.setattr(app.gateway, "send", fake_send)
+    app.gateway.adapters["telegram"] = object()
+    with turn_context(_gateway_turn(conversation_id)):
+        result = await app._maybe_auto_compact(
+            conversation_id, messages, budget=10_000
+        )
+
+    assert result is messages
+    assert sent == []
+    assert await compaction.latest(conversation_id) is None
+
+
+async def test_compaction_progress_respects_notice_opt_out(app, monkeypatch):
+    from leo.contracts import turn_context
+
+    conversation_id = "conv-progress-opt-out"
+    messages = await _auto_compact_setup(app, conversation_id)
+    app.settings.compaction.notice = False
+    sent: list[str] = []
+
+    async def fake_send(channel, target, text, **kwargs):
+        sent.append(text)
+        return {"success": True}
+
+    monkeypatch.setattr(app.gateway, "send", fake_send)
+    app.gateway.adapters["telegram"] = object()
+    with turn_context(_gateway_turn(conversation_id)):
+        result = await app._maybe_auto_compact(
+            conversation_id, messages, budget=10_000
+        )
+
+    assert result and result[0].name == compaction.SUMMARY_NAME
+    assert sent == []

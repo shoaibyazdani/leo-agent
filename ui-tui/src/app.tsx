@@ -542,6 +542,15 @@ export function App({
         case "status":
           setStatus(oneLine(data.message ?? data.status ?? "", 120));
           break;
+        case "command.progress":
+        case "compaction.progress":
+          setStatus(oneLine(data.message ?? data.content ?? "", 200));
+          break;
+        case "compaction.notice": {
+          const text = oneLine(data.message ?? data.content ?? "", 300);
+          if (text) pushRow("system", text);
+          break;
+        }
         case "event": {
           const kind = String(data.type ?? "");
           if (kind === "message.finished") finishStream();
