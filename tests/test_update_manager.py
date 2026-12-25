@@ -188,7 +188,7 @@ def test_receipt_write_failure_never_raises(home):
 # snapshot
 
 
-def test_snapshot_copies_integrity_checks_and_retains_five(tmp_path, home):
+def test_snapshot_copies_integrity_checks_and_retains_two(tmp_path, home):
     source = _make_db(tmp_path / "leo.db")
     kept: list[Path] = []
     for index in range(7):
@@ -205,8 +205,8 @@ def test_snapshot_copies_integrity_checks_and_retains_five(tmp_path, home):
         connection.close()
 
     remaining = sorted((home / "update-snapshots").glob("*.db"))
-    assert len(remaining) == 5
-    # Newest five survive; the two oldest are pruned.
+    assert remaining == kept[-2:]
+    # The two newest copies survive rotation.
     assert kept[0] not in remaining
     assert kept[1] not in remaining
     assert kept[-1] in remaining
@@ -284,6 +284,7 @@ def test_guard_keeps_other_refusals_and_accepts_fast_forward(root):
 
 def test_apply_dependency_failure_does_not_restart(root, home, tmp_path):
     database = _make_db(tmp_path / "leo.db")
+    previous = [snapshot_database(database, home, f"{i:012x}").path for i in range(2)]
     spawns: list[tuple[list[str], int]] = []
     manager = UpdateManager(_deps(
         root, home, _git_map({
@@ -305,6 +306,7 @@ def test_apply_dependency_failure_does_not_restart(root, home, tmp_path):
     assert report.data["restarted"] is False
     assert spawns == []
     assert "NOT restarted" in report.message
+    assert all(path.exists() for path in previous)
     receipt = ReceiptStore(home).latest()
     assert receipt.outcome == "failed"
     assert receipt.data["deps_ok"] is False
@@ -584,6 +586,10 @@ def test_supervisor_rolls_back_at_deadline(tmp_path):
             "deps_ok": None, "restarted": True, "verified": False,
             "rolled_back": False, "pid": 99999999, "supervisor_pid": None,
         }
+        source = _make_db(tmp_path / "source.db")
+        copies = [snapshot_database(source, receipts.parent, f"{i:012x}", keep=None).path
+                  for i in range(3)]
+        data.update(rollback_name=copies[-1].name, snapshot_keep=1)
         receipt_path.write_text(json.dumps(data))
         latest_path.write_text(json.dumps(data))
         script = verify.write_supervisor_script(receipts, rid)
@@ -602,9 +608,12 @@ def test_supervisor_rolls_back_at_deadline(tmp_path):
 
     assert done.returncode == 0, done.stderr
     assert git("rev-parse", "HEAD") == pre  # broken commit discarded
+    assert all(path.exists() for path in copies)
     assert final["outcome"] == "failed"
     assert final["rolled_back"] is True
     assert final["verified"] is False
+    assert final["snapshots_pruned"] == 0
+    assert final["pruned_snapshot_names"] == []
     assert any(step["name"] == "rollback" for step in final["steps"])
     assert "STILL DOWN" not in final["steps"][-1]["detail"]
 
@@ -996,3 +1005,84 @@ def test_apply_recovers_a_detached_head(root, home):
 
     assert report.ok is True
     assert ("switch", "main") in calls
+
+
+def test_verifier_rotates_only_its_current_rollback(tmp_path, home):
+    import runpy
+
+    source = _make_db(tmp_path / "db")
+    paths = [snapshot_database(source, home, f"{i:012x}", keep=None,
+                               now=datetime(2026, 1, 1, 0, 0, i, tzinfo=timezone.utc)).path
+             for i in range(4)]
+    store = ReceiptStore(home)
+    receipt = store.create(branch="main", from_commit="a" * 40, to_commit="b" * 40)
+    receipt.update(rollback_name=paths[-1].name, snapshot_keep=2)
+    script = verify.write_supervisor_script(store.directory, receipt.id)
+    rotate = runpy.run_path(str(script))["_rotate_verified"]
+    assert rotate(receipt.path, store.latest_path, "wrong") == []
+    assert all(p.exists() for p in paths)
+    assert rotate(receipt.path, store.latest_path, receipt.id) == [paths[1].name, paths[0].name]
+    assert [p for p in paths if p.exists()] == paths[-2:]
+
+
+@pytest.mark.parametrize("keep", [0, 101, -1, 1.5])
+def test_invalid_snapshot_keep_refused_before_apply(root, home, keep):
+    from leo.config import StorageConfig
+
+    with pytest.raises(ValueError):
+        StorageConfig(snapshot_keep=keep)
+    manager = UpdateManager(_deps(root, home, _git_map({})))
+    assert not manager.apply(snapshot_keep=keep).ok
+
+
+@pytest.mark.parametrize("mode", ["verified", "spawn_failed", "restart_failed", "no_units"])
+def test_rotation_receipt_and_unverified_paths(root, home, tmp_path, monkeypatch, mode):
+    import runpy
+    from types import SimpleNamespace
+
+    source = _make_db(tmp_path / "source.db")
+    home.mkdir(exist_ok=True)
+    directory = home / "update-snapshots"
+    if os.name != "nt":
+        external = tmp_path / "external"
+        external.mkdir()
+        directory.symlink_to(external, target_is_directory=True)
+    copies = [snapshot_database(source, home, f"{i:012x}", keep=None,
+                                now=datetime(2025, 1, 1, 0, 0, i, tzinfo=timezone.utc)).path
+              for i in range(4)]
+    def spawn(*args, **kwargs):
+        if mode == "spawn_failed":
+            raise OSError("simulated")
+        return _Process(4242)
+
+    monkeypatch.setattr("leo.update.manager._terminate", lambda pid: None)
+    manager = UpdateManager(_deps(
+        root, home, _git_map({
+            ("rev-list", "--count", "HEAD..origin/main"): (0, "1"),
+            ("log", "--oneline", "-n", "8", "HEAD..origin/main"): (0, "one"),
+            ("diff", "--name-only", "HEAD..origin/main"): (0, "leo/x.py"),
+        }),
+        db_path=lambda: source, popen=spawn, which=lambda name: "/usr/bin/systemctl",
+        restart_targets=lambda: ([] if mode == "no_units" else ["leo.service"], "test"),
+        spawn_restart=lambda units, delay: mode != "restart_failed",
+    ))
+    assert manager.apply(snapshot_keep=3).updated
+    store = ReceiptStore(home)
+    receipt = store.latest()
+    assert receipt.data["snapshot_keep"] == 3
+    if mode == "verified":
+        script = verify.write_supervisor_script(store.directory, receipt.id)
+        main = runpy.run_path(str(script))["main"]
+        pids = iter([1, 2])
+        clock = iter([0, 0, 0, 3, 3])
+        main.__globals__.update(_health=lambda url: {"pid": next(pids)},
+                                time=SimpleNamespace(monotonic=lambda: next(clock), sleep=lambda n: None))
+        assert main(["--install-root", str(root), "--pre-commit", "abc1234",
+                     "--receipt", str(receipt.path), "--latest", str(store.latest_path),
+                     "--receipt-id", receipt.id, "--health-url", "test",
+                     "--timeout", "10", "--restart-delay", "0"]) == 0
+    data = store.latest().data
+    expected = copies[:2] if mode in ("verified", "no_units") else []
+    assert data["snapshots_pruned"] == len(expected)
+    assert sorted(data["pruned_snapshot_names"]) == [p.name for p in expected]
+    assert [p for p in copies if not p.exists()] == expected

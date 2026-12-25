@@ -96,7 +96,7 @@ async def test_alerts_escalate_and_rearm_without_real_messages(monkeypatch):
 
 def test_upgrade_defaults_and_explicit_shrink(tmp_path, monkeypatch):
     cfg = Settings().storage
-    assert cfg.snapshot_keep == 5 and not cfg.snapshot_compress and not cfg.disk_alerts
+    assert cfg.snapshot_keep == 2 and not cfg.snapshot_compress and not cfg.disk_alerts
     folder = snapshot.snapshot_dir(tmp_path)
     folder.mkdir()
     legacy = [folder / f"20261101T00000{i}Z_1234567.db" for i in range(5)]
@@ -110,7 +110,7 @@ def test_upgrade_defaults_and_explicit_shrink(tmp_path, monkeypatch):
             now=datetime(2026, 12, 1, 0, 0, i, tzinfo=UTC), **kwargs)
         assert result.ok, result.reason
         return result
-    copies = [create(i) for i in range(5)]
+    copies = [create(i, keep=5) for i in range(5)]
     assert all(c.path.exists() and c.path.suffix == ".db" for c in copies)
     assert create(5, keep=2).pruned == 4
     assert all(path.read_bytes() == b"existing" for path in legacy)

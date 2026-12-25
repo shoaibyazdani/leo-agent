@@ -7,7 +7,7 @@ The copy is then opened and integrity-checked before it is accepted: an
 unreadable "backup" is worse than none, because it would be trusted during an
 incident.
 
-Retention is deliberately tiny (newest five automatic copies). These files contain the whole
+Retention is deliberately tiny (newest two automatic copies). These files contain the whole
 personal agent database, and an unbounded pile of them is both a disk and a
 privacy problem.
 """
@@ -16,9 +16,7 @@ from __future__ import annotations
 
 import gzip
 import hashlib
-import logging
 import os
-import re
 import shutil
 import sqlite3
 import stat
@@ -33,9 +31,9 @@ from typing import Any
 from . import space
 from .receipt import utc_stamp
 
-_log = logging.getLogger("leo.update.snapshot")
+from .rotation import _AUTO, _identity, _managed, _marker, _prune, _sidecars
 
-KEEP_DEFAULT = 5
+KEEP_DEFAULT = 2
 
 
 @dataclass(frozen=True)
@@ -112,7 +110,7 @@ def snapshot_database(
     home: Path,
     from_commit: str,
     *,
-    keep: int = KEEP_DEFAULT,
+    keep: int | None = KEEP_DEFAULT,
     compress: bool = False,
     now: datetime | None = None,
 ) -> SnapshotResult:
@@ -197,7 +195,7 @@ def snapshot_database(
             )
         return SnapshotResult(False, reason=f"snapshot failed: {exc}")
 
-    pruned = _prune(directory, max(1, int(keep)), target)
+    pruned = 0 if keep is None else len(_prune(directory, max(1, int(keep)), target))
     return SnapshotResult(True, path=target, size=size, pruned=pruned)
 
 
@@ -240,10 +238,6 @@ def restore_snapshot(source: Path, target: Path) -> None:
             shutil.copyfileobj(inp, out)
         _verify(raw)
         _publish(raw, target)
-
-
-def _sidecars(path: Path) -> bool:
-    return any(Path(str(path) + ext).exists() for ext in ("-wal", "-shm", "-journal"))
 
 
 def _disk_full(exc: BaseException) -> bool:
@@ -324,28 +318,6 @@ def inventory_snapshot_dir(home: Path) -> SnapshotInventory:
     )
 
 
-_AUTO = re.compile(r"(\d{8}T\d{6}Z)_[a-fA-F0-9]{7,12}(?:-\d+)?\.db(?:\.gz)?")
-
-
-def _marker(path: Path) -> Path:
-    return path.with_name(path.name + ".leo-owner")
-
-
-def _identity(path: Path) -> str:
-    stat = path.stat()
-    return f"{path.name}:{stat.st_dev}:{stat.st_ino}:{stat.st_size}:{stat.st_mtime_ns}"
-
-
-def _managed(path: Path) -> bool:
-    marker = _marker(path)
-    try:
-        return (not path.is_symlink() and path.is_file() and not marker.is_symlink()
-                and marker.is_file() and marker.stat().st_size < 512
-                and marker.read_bytes() == _identity(path).encode("ascii"))
-    except OSError:
-        return False
-
-
 def snapshot_status(home: Path, cfg) -> dict:
     """List protected exceptions without opening any database."""
     status = {"keep": cfg.snapshot_keep, "compress": cfg.snapshot_compress,
@@ -369,30 +341,3 @@ def snapshot_status(home: Path, cfg) -> dict:
     total, free = space.disk_usage(directory)
     status["volume"] = {"path": str(directory), "total_bytes": total, "free_bytes": free}
     return status
-
-
-def _prune(directory: Path, keep: int, current: Path) -> int:
-    """Only rotate updater-owned names. Always protect this update's rollback."""
-    removed = 0
-    try:
-        candidates = []
-        for path in directory.iterdir():
-            match = _AUTO.fullmatch(path.name)
-            if match and path != current and not path.is_symlink() and path.is_file():
-                try:
-                    datetime.strptime(match[1], "%Y%m%dT%H%M%SZ")
-                except ValueError:
-                    continue
-                if not _sidecars(path) and _managed(path):
-                    candidates.append((match[1], path.stat().st_mtime_ns, path))
-    except OSError:
-        return 0
-    for _, _, stale in sorted(candidates, reverse=True)[keep - 1:]:
-        try:
-            if not _sidecars(stale) and _managed(stale):
-                stale.unlink()
-                removed += 1
-                _marker(stale).unlink(missing_ok=True)
-        except OSError as exc:
-            _log.warning("Could not prune %s: %s", stale, exc)
-    return removed

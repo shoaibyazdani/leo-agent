@@ -626,7 +626,7 @@ class StorageConfig(BaseModel):
     removes already-delivered records; pending work and recent rows stay.
     """
 
-    snapshot_keep: int = Field(default=5, ge=1, le=100)
+    snapshot_keep: int = Field(default=2, ge=1, le=100)
     snapshot_compress: bool = False
     disk_alerts: bool = False
     # Watch, compact, reclaim and critical thresholds in MiB.

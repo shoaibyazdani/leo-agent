@@ -41,7 +41,7 @@ without changing this record's version.
 Retention and backups: ``MemoryStore.delete`` removes the live ``memory_items``
 row, its links and its ``memory_versions`` rows in one transaction, so active
 recall and this provenance view stop seeing it immediately. It cannot reach
-copies already taken. SQLite snapshots kept by the updater (five uncompressed
+copies already taken. SQLite snapshots kept by the updater (two uncompressed
 automatic snapshots by default; see ``docs/STORAGE.md``) and any off-host
 backup retain the old content until their own rotation. Treat backup retention
 as part of the memory-retention policy: shorten ``storage.snapshot_keep`` or
