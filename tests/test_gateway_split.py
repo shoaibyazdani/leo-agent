@@ -599,7 +599,10 @@ async def test_create_commits_proposal_and_card_before_split_gateway_presentatio
     assert out["status"] == "approval_required"
     card = out["card"]
     assert seen == [card["proposal_digest"]]
-    assert len(adapter.sent) == 1 and card["approval_id"] in adapter.sent[0][1]
+    assert len(adapter.sent) == 1
+    assert card["body"] in adapter.sent[0][1]
+    assert card["approval_id"] not in adapter.sent[0][1]
+    assert adapter.markup["inline_keyboard"]
     row = await db.fetchone(
         "SELECT status, shown_at FROM approvals WHERE id=?", (card["approval_id"],)
     )
@@ -835,7 +838,8 @@ async def test_worker_presents_through_gateway_waits_and_rewrites() -> None:
     assert brain.capabilities.can_present_card is True
     assert _Client.renewals >= 1, "the lease must renew while the card is pending"
     assert len(adapter.sent) == 2  # card, then the turn's final answer
-    assert brain.approval_id in adapter.sent[0][1]
+    assert 'Schedule "Water" (daily): Drink water.' in adapter.sent[0][1]
+    assert brain.approval_id not in adapter.sent[0][1]
     row = await db.fetchone("SELECT status, shown_at FROM approvals WHERE id=?", (brain.approval_id,))
     assert row["status"] == "approved" and row["shown_at"]
     assert len(adapter.edits) == 1

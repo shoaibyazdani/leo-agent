@@ -2274,3 +2274,82 @@ async def test_unattended_turn_never_uses_always_edit_grant(env):
     assert out["status"] == "approval_required"
     row = await db.fetchone("SELECT * FROM schedules WHERE name='job'")
     assert json.loads(row["payload"])["objective"] == "b"
+
+
+@pytest.mark.parametrize("decision", ["once", "deny", "expire"])
+async def test_telegram_delete_one_card_and_outcome(env, monkeypatch, decision):
+    from leo.core import LeoApp
+    from leo.security.approval_cards import presenting_cards_via
+
+    target = "525083981"
+    await env.service.create(
+        {"name": "Fog watch", "schedule": "1h", "prompt": "Water the plants.",
+         "enabled_toolsets": []},
+        actor=target, turn=_asked_turn(principal=target),
+    )
+    adapter = _RecordingAdapter()
+    await _notifying_env(env, monkeypatch, adapter)
+    app = SimpleNamespace(
+        permissions=env.permissions, gateway=SimpleNamespace(adapters={"telegram": adapter})
+    )
+    present = LeoApp._in_process_card_presenter(app, "telegram", target)
+    with presenting_cards_via(present):
+        pending = await env.service.remove(
+            name="Fog watch", actor=target, turn=_telegram_turn(target=target, thread_id=None)
+        )
+    approval_id = pending["card"]["approval_id"]
+    assert len(adapter.sent) == 1
+    text = adapter.sent[0][1]
+    assert "Fog Watch" in text and "Delete" in text and approval_id not in text
+    assert pending["card"]["choices"] == ["once", "deny"]
+    with pytest.raises(ValueError, match="not offered"):
+        await _resolve(env, approval_id, choice="always", digest=pending["card"]["proposal_digest"])
+    assert [b["text"] for row in adapter.markups[0]["inline_keyboard"] for b in row] == [
+        "Delete", "Cancel"
+    ]
+    if decision != "expire":
+        from leo.security.approval_cards import schedule_terminal_text
+
+        result = await _resolve(
+            env, approval_id, choice=decision, digest=pending["card"]["proposal_digest"]
+        )
+        updated = await env.permissions.get_schedule_card(approval_id)
+        terminal = schedule_terminal_text(updated, status=result.status)
+        assert terminal.endswith("Deletion approved" if decision == "once" else "Cancelled")
+        remaining = await db.fetchone("SELECT id FROM schedules WHERE name='Fog watch'")
+        assert (remaining is None) == (decision == "once")
+        return
+
+    edits = []
+
+    async def edit(chat, message, body, markup, **kwargs):
+        edits.append((chat, message, body, markup))
+        return True
+
+    adapter.edit_message_text = edit
+    env.clock.advance(seconds=16 * 60)
+    assert await env.permissions.expire_approval_if_stale(approval_id)
+    assert len(adapter.sent) == len(edits) == 1
+    assert edits[0][:2] == (target, "1")
+    assert "Expired" in edits[0][2]
+    assert edits[0][3] == {"inline_keyboard": []}
+    assert await db.fetchone("SELECT id FROM schedules WHERE name='Fog watch'")
+
+
+async def test_private_telegram_failed_presentation_falls_back_once(env, monkeypatch):
+    from leo.security.approval_cards import presenting_cards_via
+
+    adapter = _RecordingAdapter()
+    await _notifying_env(env, monkeypatch, adapter)
+
+    async def failed(approval_id, surface):
+        return False
+
+    with presenting_cards_via(failed), pytest.raises(PermissionError):
+        await env.service.create(
+            {"name": "water", "schedule": "every day at 8am", "prompt": "Drink water."},
+            actor="525083981", turn=_telegram_turn(target="525083981", thread_id=None),
+        )
+    assert len(adapter.sent) == 1
+    assert adapter.markups == [None]
+    assert "Notification only" in adapter.sent[0][1]

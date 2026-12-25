@@ -3089,7 +3089,7 @@ class LeoApp:
             card = await self.permissions.get_schedule_card(approval_id)
             if card is None or str(card.status or "") != "pending":
                 return False
-            text = schedule_card_text(card)
+            text = schedule_card_text(card, telegram=channel == "telegram")
             keyboard = build_schedule_keyboard(
                 card.approval_id,
                 approval_kind=card.kind,
@@ -3124,7 +3124,19 @@ class LeoApp:
                     },
                 )
                 return False
-            return bool(isinstance(result, Mapping) and result.get("success", True))
+            if not isinstance(result, Mapping) or not result.get("success", True):
+                return False
+            if channel == "telegram" and result.get("message_id"):
+                # Display receipt only. Never grant decision authority from it.
+                try:
+                    await db.execute(
+                        "UPDATE approvals SET metadata=json_set(COALESCE(metadata,'{}'),"
+                        "'$.telegram_card_target',?,'$.telegram_card_message',?) WHERE id=?",
+                        (str(target), str(result["message_id"]), approval_id),
+                    )
+                except Exception:
+                    _LOG.warning("Could not save Telegram approval display receipt")
+            return True
 
         return present
 

@@ -52,6 +52,7 @@ from .approval_cards import (
     KIND_COMMAND,
     choices_for_kind,
     command_risk_line,
+    current_card_presenter,
     command_shown as _command_shown,
     command_what as _friendly_what,
     is_schedule_kind,
@@ -214,6 +215,7 @@ class ApprovalNotifier:
             return False
         if not self._subscribed:
             self.events.subscribe(REQUESTED_TOPIC, self._on_requested)
+            self.events.subscribe("approval.presentation_failed", self._on_requested)
             self.events.subscribe(EXPIRED_TOPIC, self._on_expired)
             for topic in REVIEW_TOPICS:
                 self.events.subscribe(topic, self._on_review)
@@ -228,6 +230,7 @@ class ApprovalNotifier:
     def stop(self) -> None:
         if self._subscribed and self.events is not None:
             self.events.unsubscribe(REQUESTED_TOPIC, self._on_requested)
+            self.events.unsubscribe("approval.presentation_failed", self._on_requested)
             self.events.unsubscribe(EXPIRED_TOPIC, self._on_expired)
             for topic in REVIEW_TOPICS:
                 self.events.unsubscribe(topic, self._on_review)
@@ -391,6 +394,7 @@ class ApprovalNotifier:
         # delivery is unknown, so only the operator is told. (Presented
         # surface is channel-level: a same-channel different-target case is
         # not distinguished here; the delivered_target below is target-level.)
+        telegram_message = ""
         delivered_target = ""
         presented_surface = ""
         if approval_id:
@@ -408,6 +412,8 @@ class ApprovalNotifier:
                     metadata = {}
                 if isinstance(metadata, Mapping):
                     delivered_target = str(metadata.get("delivered_target") or "").strip()
+                    if metadata.get("telegram_card_target") == origin_target:
+                        telegram_message = str(metadata.get("telegram_card_message") or "")
                 presented_surface = str(row["presented_surface"] or "") if row["shown_at"] else ""
         origin_landed = bool(origin_channel and origin_target) and (
             delivered_target == origin_target
@@ -425,6 +431,21 @@ class ApprovalNotifier:
         for channel, target, thread_id in destinations:
             try:
                 adapter = self.gateway._adapter(channel)  # noqa: SLF001 - same package
+                if channel == "telegram" and target == origin_target and telegram_message:
+                    try:
+                        from .approval_cards import card_from_row, schedule_terminal_text
+
+                        stored = await db.fetchone("SELECT * FROM approvals WHERE id=?", (approval_id,))
+                        if stored and stored["status"] == "expired":
+                            card = card_from_row(stored)
+                            terminal = schedule_terminal_text(card, status="expired")
+                            if self._fits_card(channel, adapter, terminal) and await adapter.edit_message_text(
+                                target, telegram_message, terminal, {"inline_keyboard": []},
+                                plain_text=True, thread_id=thread_id,
+                            ):
+                                continue
+                    except Exception:  # best effort, fall back to the expiry notice
+                        _LOG.warning("Could not update expired Telegram approval")
                 await self._send_notice(
                     adapter, target, text, None,
                     plain=(channel == "telegram"), thread_id=thread_id,
@@ -693,14 +714,24 @@ class ApprovalNotifier:
             and origin_target
             and self._answerable(origin_channel)
         )
+        # The request event runs before the transport. Let a live presenter
+        # own this destination and use its failure event for the fallback.
+        same_chat = (
+            flow_presents and origin_channel == operator_channel == "telegram"
+            and origin_target == str(operator_target)
+            and not payload.get("origin_thread_id")
+        )
+        if event.topic == "approval.presentation_failed":
+            if not same_chat:
+                return
+        elif same_chat and current_card_presenter() is not None:
+            return
         announcement_to_operator = False
         if flow_presents:
             # The live turn's flow presenter already sends the full tappable
             # card to the origin chat. A second, buttonless copy there would
             # bury the operator's announcement, so this event announces to the
-            # operator instead. It still announces even when the origin is the
-            # operator's own chat: a presenter failure must never leave the
-            # job silent everywhere.
+            # operator instead when the destinations differ or delivery failed.
             channel, target, origin_notice = operator_channel, operator_target, None
             announcement_to_operator = True
         else:
