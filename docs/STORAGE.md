@@ -94,3 +94,7 @@ Thresholds are cumulative, evaluated at maintenance time. They do not enforce a 
 Existing shorter windows still apply. These actions never enable conversation, task or agent row deletion. Explicit row deletion settings remain independent. Pending deliveries and recent tool turns retain their existing protections. Compacted previews cannot recover discarded data.
 
 Large chat tool outputs use a compressed, shared SQLite copy and an inline preview. Conversation replay and compaction read full results until retention expires them. Search and raw transcript readers see previews. Existing rows are not migrated.
+
+## Preview in the web dashboard
+
+Open Settings → Storage and choose **Preview cleanup**. The preview shows estimated counts for the current policy and never applies changes. It uses the same API authentication as other dashboard actions. The table breakdown requires SQLite's dbstat extension.

@@ -711,6 +711,15 @@ async def api_auth(request: Request, call_next):
     return await call_next(request)
 
 
+@api.post("/maintenance/preview")
+async def preview_maintenance() -> dict[str, Any]:
+    """Only the dry run is exposed. Never accept a client-selected execution mode."""
+    from ..maintenance import run_retention
+
+    report = await run_retention(get_app().settings, dry_run=True)
+    return {"counts": report.counts}
+
+
 @api.get("/health")
 async def health() -> dict[str, Any]:
     return await get_app().health()

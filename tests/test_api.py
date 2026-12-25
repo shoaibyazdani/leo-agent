@@ -2143,3 +2143,22 @@ async def test_update_controls_use_approved_commit_and_respect_auto_check(
         assert git("rev-parse", "HEAD", cwd=checkout) == target
         receipt = (await client.post("/updates/status")).json()
         assert receipt["id"] == result["receipt_id"] and receipt["outcome"] == "success"
+
+
+async def test_storage_preview_is_authenticated_and_always_dry(offline_app, monkeypatch):
+    from leo import db
+
+    monkeypatch.setenv("LEO_API_TOKEN", "local-test")
+    await db.execute(
+        "INSERT INTO events(id,topic,source,payload,created_at) VALUES('old','test','cli','{}','2000-01-01')"
+    )
+    transport = httpx.ASGITransport(app=api_module.api)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        assert (await client.post("/maintenance/preview")).status_code == 401
+        response = await client.post(
+            "/maintenance/preview?dry_run=false", json={"dry_run": False},
+            headers={"Authorization": "Bearer local-test"},
+        )
+        assert response.status_code == 200
+        assert response.json()["counts"]["events"] >= 1
+        assert await db.fetchone("SELECT 1 FROM events WHERE id='old'")

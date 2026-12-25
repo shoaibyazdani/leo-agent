@@ -17,7 +17,7 @@
 <script src="/assets/ui/onboarding.js" defer></script>
 <script src="/assets/ui/activity.js?v=20261220a" defer></script>
 <script src="/assets/ui/approvals.js?v=20261219n" defer></script>
-<script src="/assets/ui/app.js?v=20261220a" defer></script>
+<script src="/assets/ui/app.js?v=20261225a" defer></script>
 <script src="/assets/ui/conversation/markdown.js?v=20261219f" defer></script>
 <script src="/assets/ui/conversation/chat.js?v=20261220a" defer></script>
   <link rel="stylesheet" href="/assets/ui/conversation/bubbles.css?v=20261219m">
@@ -296,6 +296,16 @@
           <div class="span-6"><div class="panel"><div class="panel__head"><span class="panel__title">API access</span><span class="badge" id="auth-badge">no token</span></div><div class="field"><label class="label" for="api-token">LEO_API_TOKEN</label><input class="input" id="api-token" type="password" autocomplete="off" placeholder="Only required when the server was started with a token" /><p class="hint">Stored in this browser session only, never on disk.</p><button class="btn btn--secondary" id="save-token"><svg class="icon icon--sm"><use href="#i-check"/></svg> Save token</button></div></div></div>
           <div class="span-6"><div class="panel"><div class="panel__head"><span class="panel__title">Display &amp; polling</span></div><div class="field"><label class="label" for="compact-toggle">Compact density</label><div class="form-row"><input class="switch" id="compact-toggle" type="checkbox" aria-label="Compact density" /><span class="hint">Tighter panels for small screens.</span></div></div><div class="field mt-5"><label class="label" for="poll-range">Refresh interval · <span id="poll-value">15</span>s</label><input class="range" id="poll-range" type="range" min="5" max="60" step="5" value="15" /></div></div></div>
         </div>
+        <section class="panel mt-4" aria-labelledby="storage-title">
+          <div class="panel__head">
+            <span class="panel__title" id="storage-title">Storage</span>
+            <button type="button" class="btn btn--secondary btn--sm" id="storage-preview" disabled>Preview cleanup</button>
+          </div>
+          <p class="lede" id="storage-state">Checking storage…</p>
+          <div class="stat-grid mt-4" id="storage-stats"></div>
+          <p class="hint" id="storage-detail"></p>
+          <p class="lede" role="status" id="storage-result"></p>
+        </section>
         <div class="panel mt-4"><div class="panel__head"><span class="panel__title">Runtime snapshot</span><button class="btn btn--ghost btn--sm" id="copy-health"><svg class="icon icon--sm"><use href="#i-copy"/></svg> Copy</button></div><pre class="code" id="settings-snapshot">Loading…</pre></div>
       </section>
     </main>
