@@ -131,3 +131,11 @@ New `tool.called` and `schedule.terminal` events can store a compressed JSON bod
 For large agent evidence, use the task's evidence column when the result contains `evidence_in_task`. This deduplication applies to completed delegations, where the evidence column is written. A failed delegation does not write that column, so its result keeps the evidence inline as the only copy on that row (a failed coordinator result can therefore repeat evidence already stored on its child tasks) until regular retention or the early pass compacts it. Large shared state in new task metadata stores child references for dict results, bounded previews for large non-dict results, messages and artifacts, and marks truncated entries. Full agent runs still follow their own retention policy.
 
 With `large_output_hours` enabled, the pass also clears oversized historical orchestrator result caches while retaining child IDs and delivery metadata. Scheduled tasks without all sent receipts are excluded from task payload compaction whether or not this setting is enabled, including regular task compaction and budget-driven agent-result compaction. Existing explicit row deletion settings remain independent. Review the dry run before enabling automatic maintenance. Counts for cache and output changes can refer to the same task.
+
+### Bounded maintenance transactions
+
+Set `storage.retention_batch_size` to 1–500 rows (default 50). For the first pass on a server with multi-megabyte rows, start with 10. This limits rows per write transaction, not bytes or SQLite trigger work. Preview counts still cover the full pass.
+
+Each batch commits independently and logs the table, rows changed, running step total and WAL file size. At 32 MiB the worker attempts a passive checkpoint. A busy reader can delay it, and SQLite may reuse the allocated WAL file. This is monitoring, not a disk quota.
+
+If interrupted, rerun the same retention command. It checks eligibility again, skips already compacted or deleted rows and keeps committed work. The new report counts only the remaining changes. The daily sample and optional space reclamation happen after the pass. Rolling back completed batches requires your verified backup.

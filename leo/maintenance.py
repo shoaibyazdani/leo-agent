@@ -59,7 +59,9 @@ transcript's recent user/assistant turns are never touched.
 
 from __future__ import annotations
 
+import asyncio
 import copy
+import logging
 import hashlib
 import json
 import shutil
@@ -535,6 +537,34 @@ def _delivery_safe_expr(column: str) -> str:
 _DELIVERY_SAFE = " AND (" + _delivery_safe_expr("metadata") + ") "
 
 
+_LOG = logging.getLogger(__name__)
+_WAL_CHECKPOINT_BYTES = 32 * 1024 * 1024
+
+
+async def _commit_batch(conn: Any, table: str, changed: int, total: int) -> None:
+    """Publish progress only after the commit. A retry re-evaluates eligibility."""
+    await conn.commit()
+    clear_storage_stats_cache()
+    path = db.get_db_path()
+    try:
+        wal = path.with_name(path.name + "-wal").stat().st_size
+    except FileNotFoundError:
+        wal = 0
+    except OSError:
+        wal = -1
+    _LOG.info("Retention batch committed table=%s changed=%d step_total=%d wal_bytes=%d",
+              table, changed, total, wal)
+    if wal >= _WAL_CHECKPOINT_BYTES:
+        try:
+            async with conn.execute("PRAGMA wal_checkpoint(PASSIVE)") as cursor:
+                checkpoint = await cursor.fetchone()
+            if checkpoint and (checkpoint[0] or checkpoint[1] > checkpoint[2]):
+                _LOG.warning("Retention WAL checkpoint incomplete table=%s wal_bytes=%d", table, wal)
+        except sqlite3.Error as exc:
+            _LOG.warning("Retention WAL checkpoint unavailable: %s", exc)
+    await asyncio.sleep(0)
+
+
 async def run_retention(settings: Any, *, dry_run: bool = False) -> RetentionReport:
     """Prune old terminal state, cap bulky payloads and reclaim pages.
 
@@ -550,6 +580,7 @@ async def run_retention(settings: Any, *, dry_run: bool = False) -> RetentionRep
     if cfg is None:
         return RetentionReport()
 
+    batch_size = max(1, min(500, int(getattr(cfg, "retention_batch_size", 50))))
     compact = reclaim_due = False
     if getattr(cfg, "budget_actions", False):
         async with db.connection() as conn:
@@ -596,8 +627,34 @@ async def run_retention(settings: Any, *, dry_run: bool = False) -> RetentionRep
             ).fetchone()
             return int(row[0] or 0) if row is not None else 0
         prefix = f"UPDATE {table} SET {set_clause} " if set_clause else f"DELETE FROM {table} "
-        cursor = await conn.execute(prefix + f"WHERE {where}", (*set_params, *params))
-        return max(0, int(cursor.rowcount or 0))
+        # Bound this pass even when new rows keep arriving. Select only keys,
+        # then repeat the full predicate under SQLite's write lock: a task or
+        # delivery can change state between the two statements.
+        ceiling = (await (await conn.execute(f"SELECT MAX(rowid) FROM {table}")).fetchone())[0]
+        last = None
+        total = 0
+        while ceiling is not None:
+            lower = "" if last is None else "rowid > ? AND "
+            bounds = (ceiling,) if last is None else (last, ceiling)
+            async with conn.execute(
+                f"SELECT rowid FROM {table} WHERE {lower}rowid <= ? AND ({where}) "
+                "ORDER BY rowid LIMIT ?", (*bounds, *params, batch_size),
+            ) as cursor:
+                ids = [row[0] for row in await cursor.fetchall()]
+            if not ids:
+                break
+            last = ids[-1]
+            marks = ",".join("?" for _ in ids)
+            async with conn.execute(
+                prefix + f"WHERE rowid IN ({marks}) AND ({where})",
+                (*set_params, *ids, *params),
+            ) as cursor:
+                changed = max(0, cursor.rowcount)
+            total += changed
+            await _commit_batch(conn, table, changed, total)
+            if len(ids) < batch_size:
+                break
+        return total
 
     async with db.connection() as conn:
         # Deliveries: pending/retrying rows may still be replayed and are kept
@@ -661,7 +718,10 @@ async def run_retention(settings: Any, *, dry_run: bool = False) -> RetentionRep
             counts["agent_runs"] = await step(
                 conn, "agent_runs",
                 f"status NOT IN ({_in_clause(LIVE_AGENT_RUN_STATUSES)}) "
-                "AND COALESCE(finished_at, started_at) < ?",
+                "AND COALESCE(finished_at, started_at) < ? "
+                "AND NOT EXISTS (SELECT 1 FROM tasks t WHERE t.id=agent_runs.task_id "
+                "AND (t.status NOT IN ('completed','failed','cancelled') "
+                "OR COALESCE((" + _delivery_safe_expr("t.metadata") + "), 0) = 0))",
                 (*LIVE_AGENT_RUN_STATUSES, _iso(agent_run_days)),
             )
 
@@ -748,7 +808,8 @@ async def run_retention(settings: Any, *, dry_run: bool = False) -> RetentionRep
             counts["tasks_deleted"] = await step(
                 conn, "tasks",
                 f"status NOT IN ({_in_clause(LIVE_TASK_STATUSES)}) AND updated_at < ? "
-                "AND NOT EXISTS (SELECT 1 FROM agent_runs r WHERE r.task_id = tasks.id)",
+                "AND NOT EXISTS (SELECT 1 FROM agent_runs r WHERE r.task_id = tasks.id)"
+                + _DELIVERY_SAFE,
                 (*LIVE_TASK_STATUSES, _iso(task_retention_days)),
             )
 
@@ -777,10 +838,10 @@ async def run_retention(settings: Any, *, dry_run: bool = False) -> RetentionRep
         # Inbound dedupe bookkeeping is pure ephemera; the table belongs to a
         # sibling change, so it is pruned only when present.
         counts["inbound_updates"] = await _prune_optional_table(
-            conn, OPTIONAL_INBOUND_TABLE, int(cfg.delivery_days), dry_run=dry_run
+            conn, OPTIONAL_INBOUND_TABLE, int(cfg.delivery_days), step=step
         )
         counts["gateway_dedupe"] = await _prune_gateway_dedupe(
-            conn, delivery_cutoff, dry_run=dry_run
+            conn, delivery_cutoff, step=step
         )
 
         # Model usage is a counter, not evidence: old rows only inflate the DB.
@@ -793,27 +854,15 @@ async def run_retention(settings: Any, *, dry_run: bool = False) -> RetentionRep
         # Tool output in durable history: the newest N turns stay verbatim.
         counts["messages"] = await _cap_tool_rows(
             conn, cutoff=tool_cutoff, cap=tool_cap, keep_recent_turns=keep_recent_turns,
-            marker=DEFAULT_CAP_MARKER, dry_run=dry_run,
+            marker=DEFAULT_CAP_MARKER, dry_run=dry_run, batch_size=batch_size,
+        )
+        keep = max(0, int(getattr(cfg, "context_breakdown_rows", 20_000)))
+        counts["context_breakdowns"] = await step(
+            conn, "context_breakdowns",
+            "id <= (SELECT id FROM context_breakdowns ORDER BY id DESC LIMIT 1 OFFSET ?)",
+            (keep,),
         )
         page_size, free_pages = await _reclaimable(conn)
-
-    # Per-turn breakdowns are one small row per turn but append forever. This
-    # lives in the single retention pass so the nightly schedule and the
-    # operator's /maintenance retention both bound the table.
-    keep_breakdowns = int(getattr(cfg, "context_breakdown_rows", 20_000))
-    if dry_run:
-        row = await db.fetchone(
-            "SELECT COUNT(*) AS n FROM context_breakdowns WHERE id NOT IN "
-            "(SELECT id FROM context_breakdowns ORDER BY id DESC LIMIT ?)",
-            (max(0, keep_breakdowns),),
-        )
-        counts["context_breakdowns"] = int(row["n"] or 0) if row is not None else 0
-    else:
-        from .models.breakdown import ContextBreakdownStore
-
-        counts["context_breakdowns"] = await ContextBreakdownStore().prune(
-            keep=keep_breakdowns
-        )
 
     if dry_run:
         reclaim = ReclaimReport(status="dry-run", message="no changes made")
@@ -827,8 +876,7 @@ async def run_retention(settings: Any, *, dry_run: bool = False) -> RetentionRep
         try:
             await record_storage_sample()
         except (OSError, sqlite3.Error) as exc:
-            import logging
-            logging.getLogger(__name__).warning("Storage sample unavailable: %s", exc)
+            _LOG.warning("Storage sample unavailable: %s", exc)
     reclaimed = page_size * free_pages
     if reclaim.db_bytes_after:
         reclaimed = max(reclaimed, max(0, reclaim.db_bytes_before - reclaim.db_bytes_after))
@@ -849,7 +897,7 @@ async def _table_exists(conn: Any, table: str) -> bool:
 
 
 async def _prune_optional_table(
-    conn: Any, table: str, days: int, *, dry_run: bool = False,
+    conn: Any, table: str, days: int, *, step: Any,
 ) -> int:
     """Prune an optional sibling-owned table by its timestamp column.
 
@@ -888,34 +936,20 @@ async def _prune_optional_table(
         value = cutoff.isoformat()
     else:
         return 0
-    where = f"{column} < ?"
-    if dry_run:
-        counted = await (
-            await conn.execute(f"SELECT COUNT(*) FROM {table} WHERE {where}", (value,))
-        ).fetchone()
-        return int(counted[0] or 0) if counted is not None else 0
-    cursor = await conn.execute(f"DELETE FROM {table} WHERE {where}", (value,))
-    return max(0, int(cursor.rowcount or 0))
+    return await step(conn, table, f"{column} < ?", (value,))
 
 
-async def _prune_gateway_dedupe(conn: Any, cutoff: str, *, dry_run: bool = False) -> int:
-    """Drop old ``gateway:message:*`` inbound-dedup keys from ``kv``."""
+async def _prune_gateway_dedupe(conn: Any, cutoff: str, *, step: Any) -> int:
+    """Drop old gateway deduplication keys in bounded transactions."""
     if not await _table_exists(conn, "kv"):
         return 0
-    where = "key LIKE ? AND updated_at < ?"
-    params = (GATEWAY_DEDUPE_PREFIX + "%", cutoff)
-    if dry_run:
-        row = await (
-            await conn.execute(f"SELECT COUNT(*) FROM kv WHERE {where}", params)
-        ).fetchone()
-        return int(row[0] or 0) if row is not None else 0
-    cursor = await conn.execute(f"DELETE FROM kv WHERE {where}", params)
-    return max(0, int(cursor.rowcount or 0))
+    return await step(conn, "kv", "key LIKE ? AND updated_at < ?",
+                      (GATEWAY_DEDUPE_PREFIX + "%", cutoff))
 
 
 async def _cap_tool_rows(
     conn: Any, *, cutoff: str, cap: int, keep_recent_turns: int, marker: str,
-    dry_run: bool = False,
+    dry_run: bool = False, batch_size: int = 50,
 ) -> int:
     """Replace old, large tool rows with a bounded, auditable marker.
 
@@ -957,51 +991,60 @@ async def _cap_tool_rows(
             floors[key] = min(floors.get(key, value), value)
 
     columns = "id, conversation_id" if dry_run else "id, conversation_id, content, metadata"
-    rows = await (
-        await conn.execute(
-            f"SELECT {columns} FROM messages "
-            "WHERE role='tool' AND created_at < ? AND COALESCE((SELECT chars FROM tool_payload_links WHERE message_id=messages.id), length(content)) > ? "
-            f"AND COALESCE(CASE WHEN json_valid(metadata) "
-            f"THEN json_extract(metadata,'$.{CAP_MARKER_KEY}') ELSE 0 END, 0) = 0 "
-            "AND substr(content, 1, ?) != ? "
-            "ORDER BY id",
-            (cutoff, cap, len(marker), marker),
-        )
-    ).fetchall()
+    capped = last = 0
+    ceiling = (await (await conn.execute("SELECT MAX(id) FROM messages")).fetchone())[0]
+    while ceiling is not None and last < ceiling:
+        rows = await (
+            await conn.execute(
+                f"SELECT {columns} FROM messages "
+                "WHERE role='tool' AND created_at < ? AND COALESCE((SELECT chars FROM tool_payload_links WHERE message_id=messages.id), length(content)) > ? "
+                f"AND COALESCE(CASE WHEN json_valid(metadata) "
+                f"THEN json_extract(metadata,'$.{CAP_MARKER_KEY}') ELSE 0 END, 0) = 0 "
+                "AND substr(content, 1, ?) != ? "
+                "AND id > ? AND id <= ? ORDER BY id LIMIT ?",
+                (cutoff, cap, len(marker), marker, last, ceiling, batch_size),
+            )
+        ).fetchall()
 
-    capped = 0
-    for row in rows:
-        row_id, conversation_id = int(row[0]), str(row[1] or "")
-        if row_id >= floors.get(conversation_id, 2**63 - 1):
-            # Inside this conversation's recent-turn floor: keep verbatim.
-            continue
-        if dry_run:
-            capped += 1
-            continue
-        content = str(row[2] or "")
-        try:
-            metadata = json.loads(row[3] or "{}")
-        except (TypeError, ValueError):
-            metadata = {}
-        if not isinstance(metadata, dict):
-            metadata = {}
-        link = await (await conn.execute(
-            "SELECT digest, chars FROM tool_payload_links WHERE message_id=?", (row_id,)
-        )).fetchone()
-        name = str(metadata.get("name") or metadata.get("tool") or "tool")
-        metadata.update({
-            CAP_MARKER_KEY: True,
-            "tool_name": name,
-            "original_chars": link[1] if link else len(content),
-            "content_digest": link[0][:16] if link else digest(content),
-            "capped_at": datetime.now(UTC).isoformat(),
-        })
-        text = _capped_text(marker, name, content, metadata["content_digest"], cap)
-        await conn.execute(
-            "UPDATE messages SET content=?, metadata=? WHERE id=?",
-            (text, json.dumps(metadata, default=str), row_id),
-        )
-        capped += 1
+        if not rows:
+            break
+        last = int(rows[-1][0])
+        before = capped
+        for row in rows:
+            row_id, conversation_id = int(row[0]), str(row[1] or "")
+            if row_id >= floors.get(conversation_id, 2**63 - 1):
+                # Inside this conversation's recent-turn floor: keep verbatim.
+                continue
+            if dry_run:
+                capped += 1
+                continue
+            content = str(row[2] or "")
+            try:
+                metadata = json.loads(row[3] or "{}")
+            except (TypeError, ValueError):
+                metadata = {}
+            if not isinstance(metadata, dict):
+                metadata = {}
+            link = await (await conn.execute(
+                "SELECT digest, chars FROM tool_payload_links WHERE message_id=?", (row_id,)
+            )).fetchone()
+            name = str(metadata.get("name") or metadata.get("tool") or "tool")
+            metadata.update({
+                CAP_MARKER_KEY: True,
+                "tool_name": name,
+                "original_chars": link[1] if link else len(content),
+                "content_digest": link[0][:16] if link else digest(content),
+                "capped_at": datetime.now(UTC).isoformat(),
+            })
+            text = _capped_text(marker, name, content, metadata["content_digest"], cap)
+            cursor = await conn.execute(
+                "UPDATE messages SET content=?, metadata=? WHERE id=? AND role='tool' "
+                "AND content=? AND metadata=? AND conversation_id=? AND created_at < ?",
+                (text, json.dumps(metadata, default=str), row_id, row[2], row[3], conversation_id, cutoff),
+            )
+            capped += cursor.rowcount
+        if not dry_run and conn.in_transaction:
+            await _commit_batch(conn, "messages", capped - before, capped)
     return capped
 
 

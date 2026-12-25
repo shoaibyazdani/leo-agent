@@ -640,6 +640,7 @@ class StorageConfig(BaseModel):
             raise ValueError("storage thresholds must be positive and strictly increasing")
         return values
 
+    retention_batch_size: int = Field(default=50, ge=1, le=500)
     retention_enabled: bool = True
     # Daily at 03:30 local (Asia/Karachi by default), after the nightly review.
     # The cron is wall-clock text; ``retention_timezone`` decides which clock.
