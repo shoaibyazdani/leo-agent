@@ -512,6 +512,29 @@ _RESULT_PREVIEW = """CASE WHEN length(result) > ? THEN
                 'preview', substr(result, 1, ?)) ELSE result END"""
 
 
+# A scheduled result can still be required after a restart. Match the
+# scheduler's receipt test and fail closed for absent or malformed receipts.
+def _delivery_safe_expr(column: str) -> str:
+    """True only for non-scheduled rows or schedules with all receipts sent.
+
+    Absent/malformed receipts and invalid metadata fail closed (NULL/false),
+    so callers must treat anything but true as protected.
+    """
+    return f"""CASE WHEN json_valid({column}) THEN
+    json_extract({column},'$.schedule') IS NULL OR (
+        json_type({column},'$."task.delivery"')='object'
+        AND EXISTS (SELECT 1 FROM json_each({column},'$."task.delivery"'))
+        AND NOT EXISTS (
+            SELECT 1 FROM json_each({column},'$."task.delivery"') AS receipt
+            WHERE CASE WHEN receipt.type='object'
+                THEN json_extract(receipt.value,'$.status') IS NOT 'sent' ELSE 1 END
+        )
+    ) END"""
+
+
+_DELIVERY_SAFE = " AND (" + _delivery_safe_expr("metadata") + ") "
+
+
 async def run_retention(settings: Any, *, dry_run: bool = False) -> RetentionReport:
     """Prune old terminal state, cap bulky payloads and reclaim pages.
 
@@ -559,6 +582,7 @@ async def run_retention(settings: Any, *, dry_run: bool = False) -> RetentionRep
         "events": 0, "deliveries": 0, "outbox": 0, "tasks": 0, "tasks_deleted": 0,
         "agent_runs": 0, "messages": 0, "messages_deleted": 0, "usage": 0,
         "inbound_updates": 0, "gateway_dedupe": 0,
+        "large_task_outputs": 0, "orchestrator_caches": 0, "agent_results": 0,
     }
 
     async def step(
@@ -649,10 +673,11 @@ async def run_retention(settings: Any, *, dry_run: bool = False) -> RetentionRep
             cutoff = _iso(hours / 24)
             counts["large_task_outputs"] = await step(
                 conn, "tasks",
-                "status='completed' AND julianday(updated_at) < julianday(?) AND updated_at >= ? "
+                "status IN ('completed','failed') AND julianday(updated_at) < julianday(?) AND updated_at >= ? "
                 "AND NOT EXISTS (SELECT 1 FROM agent_runs r WHERE r.task_id=tasks.id "
                 "AND r.status IN ('running','pending','queued')) "
-                "AND (length(result)>? OR length(history)>? OR length(evidence)>?)",
+                "AND (length(result)>? OR length(history)>? OR length(evidence)>?)"
+                + _DELIVERY_SAFE,
                 (cutoff, task_cutoff, payload_cap, payload_cap, payload_cap),
                 set_clause=(
                     "result=" + _RESULT_PREVIEW + ", "
@@ -662,6 +687,25 @@ async def run_retention(settings: Any, *, dry_run: bool = False) -> RetentionRep
                 ),
                 set_params=(*preview_args, payload_cap, payload_cap),
             )
+            # Only the coordinator's generated result cache is redundant.
+            # Preserve lineage, retry state, schedule configuration and receipts.
+            counts["orchestrator_caches"] = await step(
+                conn, "tasks",
+                "owner_agent='orchestrator' AND status IN ('completed','failed') "
+                "AND julianday(updated_at)<julianday(?) "
+                "AND NOT EXISTS (SELECT 1 FROM agent_runs r WHERE r.task_id=tasks.id "
+                "AND r.status IN ('running','pending','queued')) "
+                "AND CASE WHEN json_valid(metadata) THEN "
+                "json_type(metadata,'$.result_task_ids')='array' "
+                "AND json_type(metadata,'$.shared_state.results')='object' "
+                "AND length(json_extract(metadata,'$.shared_state.results')) > ? END"
+                + _DELIVERY_SAFE,
+                (cutoff, max(16384, payload_cap)),
+                set_clause=(
+                    "metadata=json_set(metadata,'$.shared_state.results',json('{}'),"
+                    "'$.shared_state.results_compacted',json('true')),version=version+1"
+                ),
+            )
         if compact or hours:
             agent_days = min(30, hours / 24) if compact and hours else (hours / 24 or 30)
             counts["agent_results"] = await step(
@@ -669,7 +713,11 @@ async def run_retention(settings: Any, *, dry_run: bool = False) -> RetentionRep
                 "status IN ('completed','failed','cancelled','succeeded') "
                 "AND julianday(finished_at) < julianday(?) AND length(result) > ? "
                 "AND NOT EXISTS (SELECT 1 FROM tasks t WHERE t.id=agent_runs.task_id "
-                "AND t.status NOT IN ('completed','failed','cancelled'))",
+                "AND t.status NOT IN ('completed','failed','cancelled')) "
+                # Budget/early compaction must not strip the result of a
+                # scheduled task whose delivery has not been confirmed.
+                "AND NOT EXISTS (SELECT 1 FROM tasks t WHERE t.id=agent_runs.task_id "
+                "AND COALESCE((" + _delivery_safe_expr("t.metadata") + "), 0) = 0)",
                 (_iso(agent_days), payload_cap),
                 set_clause="result=" + _RESULT_PREVIEW, set_params=preview_args,
             )
@@ -682,7 +730,10 @@ async def run_retention(settings: Any, *, dry_run: bool = False) -> RetentionRep
             "AND NOT EXISTS (SELECT 1 FROM agent_runs r WHERE r.task_id=tasks.id "
             "AND r.status IN ('running','pending','queued')) "
             "AND (plan != '[]' OR history != '[]' OR checkpoints != '[]' "
-            "OR evidence != '[]' OR length(result) > ?)",
+            "OR evidence != '[]' OR length(result) > ?)"
+            # Undelivered scheduled results stay intact regardless of the
+            # opt-in early window; only sent receipts release them.
+            + _DELIVERY_SAFE,
             (task_cutoff, payload_cap),
             set_clause=(
                 "version=version+1, plan='[]', history='[]', checkpoints='[]', evidence='[]', "

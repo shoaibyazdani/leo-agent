@@ -16,7 +16,7 @@ from typing import Any, Awaitable, Callable, Mapping
 
 from .. import db
 from ..config import Settings
-from ..contracts import TaskRecord, TaskStatus, new_id, utcnow
+from ..contracts import AgentResult, TaskRecord, TaskStatus, new_id, utcnow
 from ..events import EventBus
 from ..logging import get_logger
 from ..schedules.delivery import DeliveryPlan, task_delivery_plan
@@ -1166,6 +1166,13 @@ class DurableTaskEngine:
             wrapped = {}
         else:
             wrapped = {"value": task.result}
+        # Agent workers already committed this exact result through complete().
+        # Serializing the model again via default=str duplicates every tool output.
+        if isinstance(returned, AgentResult) and wrapped.get("evidence_in_task") is True:
+            data = returned.model_dump(mode="json")
+            evidence = data.pop("evidence", None)
+            if evidence == task.evidence and {**data, "evidence_in_task": True} == wrapped:
+                return task
         wrapped["_result"] = returned
         task.result = wrapped
         await self._save(task)
@@ -1763,6 +1770,8 @@ class DurableTaskEngine:
         self, task_id: str, channel: str, status: str, detail: Any, target: Any = None
     ) -> dict[str, Any]:
         """Persist a delivery receipt, including on terminal (absorbing) rows."""
+        if isinstance(detail, str):
+            detail = _bounded_note(detail)
         receipt = {"status": status, "target": target, "detail": detail, "at": utcnow()}
         task = await self._load(task_id)
         receipts = dict(task.metadata.get("task.delivery") or {})
