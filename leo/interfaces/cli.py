@@ -1579,7 +1579,7 @@ def maintenance_restore_snapshot(source: str, destination: str) -> None:
 def maintenance_status() -> None:
     """Report retention windows, database size and table sizes (read-only)."""
     from .. import db
-    from ..maintenance import storage_stats
+    from ..maintenance import budget_status, storage_stats
 
     async def _collect() -> dict[str, Any]:
         settings = Settings.load()
@@ -1594,6 +1594,8 @@ def maintenance_status() -> None:
             except Exception:  # noqa: BLE001 - a missing table is simply zero
                 row = None
             sizes[table] = int(row["n"] or 0) if row is not None else 0
+        stats = await storage_stats(max_age=0)
+        stats.update(budget_status(stats, cfg))
         return {
             "policy": {
                 "event_days": cfg.event_days,
@@ -1617,7 +1619,7 @@ def maintenance_status() -> None:
             "rows": sizes,
             "snapshots": snapshot_status(home, cfg),
             "total_rows": sum(sizes.values()),
-            "storage": await storage_stats(max_age=0),
+            "storage": stats,
         }
 
     with _handle_errors("maintenance status"):

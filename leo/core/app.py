@@ -4189,6 +4189,13 @@ class LeoApp:
         report = await run_retention(settings)
         counts = dict(report.counts)
         try:
+            from ..maintenance import budget_status, storage_stats
+
+            budget = budget_status(await storage_stats(), cfg)
+            self._storage_critical = budget["budget_actions"] and budget["pressure"] == "critical"
+            if budget["pressure"] == "critical":
+                _LOG.warning("Storage budget reached. Review Settings > Storage.")
+                await self.events.emit("storage.budget.critical", **budget)
             await self.events.emit(
                 "storage.retention.completed",
                 **counts,
@@ -5884,7 +5891,7 @@ class LeoApp:
                 user_message=user_message,
             )
             store = getattr(self, "breakdown_store", None)
-            if store is not None:
+            if store is not None and not getattr(self, "_storage_critical", False):
                 # Recorded before the model runs, so a crash still leaves a
                 # trace. The outcome starts as "incomplete" and is corrected to
                 # the real terminal status by _finish_context_breakdown.
@@ -9600,9 +9607,10 @@ class LeoApp:
             # Database growth is a health signal: size, reclaimable pages and
             # the largest tables are reported before a full disk becomes an
             # outage. Read-only and never raises.
-            from ..maintenance import storage_stats
+            from ..maintenance import budget_status, storage_stats
 
             report["storage"] = await storage_stats()
+            report["storage"].update(budget_status(report["storage"], self.settings.storage))
             # Tool-call counters from the in-memory cache: ``durable`` survives
             # restarts, ``process`` is this process's share since boot. The
             # authoritative durable read is /metrics (fresh SQL, all workers).

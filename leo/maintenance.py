@@ -487,6 +487,29 @@ async def record_storage_sample() -> None:
     clear_storage_stats_cache()
 
 
+def budget_status(stats: dict[str, Any], cfg: Any) -> dict[str, Any]:
+    thresholds = getattr(cfg, "budget_mib", (500, 1024, 2048, 5120))
+    used = stats.get("managed_bytes", stats.get("total_bytes", 0))
+    level = sum(used >= value * 2**20 for value in thresholds)
+    limit = thresholds[-1] * 2**20
+    rate = stats.get("daily_growth_bytes") or 0
+    return {
+        "pressure": ("normal", "watch", "compact", "reclaim", "critical")[level],
+        "budget_bytes": limit,
+        "budget_actions": getattr(cfg, "budget_actions", False),
+        "days_to_budget": 0 if used >= limit else (
+            round((limit - used) / rate, 1) if rate > 0 else None
+        ),
+    }
+
+
+# Keep a valid, explicitly marked JSON preview even for quoted or escaped data.
+# A JSON string character expands to at most six characters when escaped.
+_RESULT_PREVIEW = """CASE WHEN length(result) > ? THEN
+    json_object('compacted', json('true'), 'original_chars', length(result),
+                'preview', substr(result, 1, ?)) ELSE result END"""
+
+
 async def run_retention(settings: Any, *, dry_run: bool = False) -> RetentionReport:
     """Prune old terminal state, cap bulky payloads and reclaim pages.
 
@@ -502,6 +525,22 @@ async def run_retention(settings: Any, *, dry_run: bool = False) -> RetentionRep
     if cfg is None:
         return RetentionReport()
 
+    compact = reclaim_due = False
+    if getattr(cfg, "budget_actions", False):
+        async with db.connection() as conn:
+            stats = await storage_trend(conn, _db_bytes(db.get_db_path()))
+        pressure = budget_status(stats, cfg)["pressure"]
+        compact = pressure in ("compact", "reclaim", "critical")
+        reclaim_due = pressure in ("reclaim", "critical")
+        if compact:
+            cfg = cfg.model_copy(update={
+                "task_days": min(cfg.task_days, 7),
+                "tool_content_days": min(cfg.tool_content_days, 7),
+                "event_days": min(cfg.event_days, 7) if reclaim_due else cfg.event_days,
+                "delivery_days": min(cfg.delivery_days, 3) if reclaim_due else cfg.delivery_days,
+                "failed_delivery_days": min(cfg.failed_delivery_days, 14)
+                if reclaim_due else cfg.failed_delivery_days,
+            })
     event_cutoff = _iso(int(cfg.event_days))
     delivery_cutoff = _iso(int(cfg.delivery_days))
     failed_cutoff = _iso(int(getattr(cfg, "failed_delivery_days", 30)))
@@ -600,19 +639,33 @@ async def run_retention(settings: Any, *, dry_run: bool = False) -> RetentionRep
                 (*LIVE_AGENT_RUN_STATUSES, _iso(agent_run_days)),
             )
 
+        preview_args = (payload_cap, max(0, (payload_cap - 100) // 6))
+        if compact:
+            counts["agent_results"] = await step(
+                conn, "agent_runs",
+                "status IN ('completed','failed','cancelled','succeeded') "
+                "AND finished_at IS NOT NULL AND finished_at < ? AND length(result) > ? "
+                "AND NOT EXISTS (SELECT 1 FROM tasks t WHERE t.id=agent_runs.task_id "
+                "AND t.status NOT IN ('completed','failed','cancelled'))",
+                (_iso(30), payload_cap),
+                set_clause="result=" + _RESULT_PREVIEW, set_params=preview_args,
+            )
+
         # Tasks: keep the identity/audit row, compact the bulky JSON columns.
         # Only terminal rows past the window; a live task keeps everything.
         counts["tasks"] = await step(
             conn, "tasks",
             f"status NOT IN ({_in_clause(LIVE_TASK_STATUSES)}) AND updated_at < ? "
+            "AND NOT EXISTS (SELECT 1 FROM agent_runs r WHERE r.task_id=tasks.id "
+            "AND r.status IN ('running','pending','queued')) "
             "AND (plan != '[]' OR history != '[]' OR checkpoints != '[]' "
             "OR evidence != '[]' OR length(result) > ?)",
             (*LIVE_TASK_STATUSES, task_cutoff, payload_cap),
             set_clause=(
                 "plan='[]', history='[]', checkpoints='[]', evidence='[]', "
-                "result=CASE WHEN result IS NULL THEN NULL ELSE substr(result, 1, ?) END"
+                "result=" + _RESULT_PREVIEW
             ),
-            set_params=(payload_cap,),
+            set_params=preview_args,
         )
 
         # Then the terminal row itself, only when explicitly enabled. A task
@@ -690,7 +743,7 @@ async def run_retention(settings: Any, *, dry_run: bool = False) -> RetentionRep
 
     if dry_run:
         reclaim = ReclaimReport(status="dry-run", message="no changes made")
-    elif getattr(cfg, "vacuum_enabled", False):
+    elif reclaim_due or getattr(cfg, "vacuum_enabled", False):
         reclaim = await reclaim_space()
     else:
         reclaim = ReclaimReport(

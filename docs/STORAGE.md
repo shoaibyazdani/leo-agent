@@ -64,3 +64,33 @@ a separate review to adopt these directives. Keep redundant units stopped.
 
 Pytest retains failed-test directories for one run in the dedicated test
 area. This setting does not sweep shared /tmp or arbitrary workspaces.
+
+## Managing local storage
+
+Run `leo maintenance status` to see the database, WAL, registered artifact sizes and largest tables. Managed bytes include the database, WAL and artifact sizes on record. This estimate excludes backups and unregistered files. Free SQLite pages are reusable space inside the database. They may still count toward file size.
+
+Each successful retention pass records a daily observation. The forecast uses the oldest observation between one hour and seven days ago. With no history or no growth, there is no forecast. WAL checkpoints and large downloads can skew short-term estimates.
+
+### Optional automatic actions
+
+The default budget only reports pressure. To opt into shorter retention windows, set these fields in your configuration under `storage`. Back up first and preview with `leo maintenance retention --dry-run` before enabling scheduled actions. Preview counts are estimates when multiple steps affect the same rows.
+
+```yaml
+storage:
+  budget_actions: true
+  budget_mib: [500, 1024, 2048, 5120]
+  inline_tool_bytes: 16384
+```
+
+Thresholds are cumulative, evaluated at maintenance time. They do not enforce a hard quota.
+
+| MiB | Action |
+| --- | --- |
+| 500 | Show watch status |
+| 1024 | Shorten terminal task and old tool output windows to at most 7 days. Compact oversized finished agent results after 30 days. |
+| 2048 | Shorten unreferenced events to 7 days, successful deliveries to 3 and failed deliveries to 14. Attempt guarded space reclamation, which can briefly lock writers. |
+| 5120 | Show a critical warning. After scheduled maintenance, emit a local alert and pause new per-turn context breakdown records until the next successful check below this threshold. |
+
+Existing shorter windows still apply. These actions never enable conversation, task or agent row deletion. Explicit row deletion settings remain independent. Pending deliveries and recent tool turns retain their existing protections. Compacted previews cannot recover discarded data.
+
+Large chat tool outputs use a compressed, shared SQLite copy and an inline preview. Conversation replay and compaction read full results until retention expires them. Search and raw transcript readers see previews. Existing rows are not migrated.
