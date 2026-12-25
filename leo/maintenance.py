@@ -442,7 +442,9 @@ async def _collect_storage_stats(top: int = 5) -> dict[str, Any]:
             result["largest_tables"] = tables[: max(1, int(top))]
             if tables:
                 sizes = {row["name"]: row["bytes"] for row in tables}
-                result["conversation_bytes"] = sizes.get("messages", 0) + sizes.get("conversations", 0)
+                result["conversation_bytes"] = sum(sizes.get(name, 0) for name in (
+                    "messages", "conversations", "tool_payloads", "tool_payload_links",
+                ))
                 result["operational_bytes"] = sum(sizes.get(name, 0) for name in (
                     "tasks", "events", "event_deliveries", "event_outbox", "agent_runs",
                 ))
@@ -831,7 +833,7 @@ async def _cap_tool_rows(
     rows = await (
         await conn.execute(
             f"SELECT {columns} FROM messages "
-            "WHERE role='tool' AND created_at < ? AND length(content) > ? "
+            "WHERE role='tool' AND created_at < ? AND COALESCE((SELECT chars FROM tool_payload_links WHERE message_id=messages.id), length(content)) > ? "
             f"AND COALESCE(CASE WHEN json_valid(metadata) "
             f"THEN json_extract(metadata,'$.{CAP_MARKER_KEY}') ELSE 0 END, 0) = 0 "
             "AND substr(content, 1, ?) != ? "
@@ -856,12 +858,15 @@ async def _cap_tool_rows(
             metadata = {}
         if not isinstance(metadata, dict):
             metadata = {}
+        link = await (await conn.execute(
+            "SELECT digest, chars FROM tool_payload_links WHERE message_id=?", (row_id,)
+        )).fetchone()
         name = str(metadata.get("name") or metadata.get("tool") or "tool")
         metadata.update({
             CAP_MARKER_KEY: True,
             "tool_name": name,
-            "original_chars": len(content),
-            "content_digest": digest(content),
+            "original_chars": link[1] if link else len(content),
+            "content_digest": link[0][:16] if link else digest(content),
             "capped_at": datetime.now(UTC).isoformat(),
         })
         text = _capped_text(marker, name, content, metadata["content_digest"], cap)

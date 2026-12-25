@@ -338,6 +338,14 @@ CREATE TABLE IF NOT EXISTS messages (
 -- message counts and previews would otherwise scan the whole messages table.
 CREATE INDEX IF NOT EXISTS idx_messages_conversation ON messages(conversation_id, id);
 
+CREATE TABLE IF NOT EXISTS tool_payloads (
+  digest TEXT PRIMARY KEY, data BLOB NOT NULL
+);
+CREATE TABLE IF NOT EXISTS tool_payload_links (
+  message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+  digest TEXT NOT NULL REFERENCES tool_payloads(digest), chars INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_payload_digest ON tool_payload_links(digest);
 CREATE TABLE IF NOT EXISTS agents (
   id TEXT PRIMARY KEY, name TEXT NOT NULL, purpose TEXT NOT NULL,
   capabilities TEXT NOT NULL DEFAULT '[]', tool_permissions TEXT NOT NULL DEFAULT '[]',
@@ -639,6 +647,17 @@ CREATE TABLE IF NOT EXISTS action_policies (
 # getting a chance to wait between statements. Individual, idempotent
 # CREATE ... IF NOT EXISTS statements serialize cleanly via busy_timeout.
 _SCHEMA_STATEMENTS = tuple(s.strip() for s in SCHEMA.split(";") if s.strip())
+
+_SCHEMA_STATEMENTS += (
+    """CREATE TRIGGER IF NOT EXISTS unlink_tool_output AFTER UPDATE OF content ON messages
+WHEN OLD.role='tool' AND OLD.content != NEW.content BEGIN
+  DELETE FROM tool_payload_links WHERE message_id=OLD.id;
+END;""",
+    """CREATE TRIGGER IF NOT EXISTS release_tool_output AFTER DELETE ON tool_payload_links BEGIN
+  DELETE FROM tool_payloads WHERE digest=OLD.digest
+    AND NOT EXISTS (SELECT 1 FROM tool_payload_links WHERE digest=OLD.digest);
+END;""",
+)
 
 # Full-text index over the durable transcript, kept out of ``SCHEMA`` on
 # purpose: trigger bodies contain semicolons and ``SCHEMA`` is split on them.
