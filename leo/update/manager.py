@@ -313,6 +313,8 @@ class UpdateManager:
         after the fast-forward. ``switch_main`` moves a clean checkout from a
         feature branch to ``main`` before the guard runs.
         """
+        if type(snapshot_keep) is not int or not 1 <= snapshot_keep <= 100:
+            return UpdateReport(False, False, "snapshot_keep must be an integer from 1 to 100")
         lock = self._lock()
         try:
             lock.acquire()
@@ -694,7 +696,8 @@ class UpdateManager:
                     {**base, "snapshot": None, "snapshot_error": result.reason},
                 )
             snapshot_path = result.path
-            receipt.update(rollback_name=snapshot_path.name, snapshot_keep=snapshot_keep)
+            receipt.update(rollback_name=snapshot_path.name, snapshot_keep=snapshot_keep,
+                           snapshots_pruned=0, pruned_snapshot_names=[])
             receipt.step(
                 "snapshot", "ok",
                 f"{result.path.name} ({result.size} bytes, rotation deferred)",
@@ -810,8 +813,8 @@ class UpdateManager:
             receipt.step("restart", "skipped", reason, now=now)
             receipt.finish("success", now=now, verified=False)
             if snapshot_path is not None:
-                count = _prune(snapshot_path.parent, snapshot_keep, snapshot_path)
-                receipt.update(snapshots_pruned=count)
+                removed = _prune(snapshot_path.parent, snapshot_keep, snapshot_path)
+                receipt.update(snapshots_pruned=len(removed), pruned_snapshot_names=removed)
             return UpdateReport(
                 True, True,
                 f"Updated {target.label} by {target.behind} commit(s) → "

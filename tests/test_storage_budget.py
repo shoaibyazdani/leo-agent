@@ -69,6 +69,11 @@ async def test_early_output_cap_is_selective_and_replay_safe(tmp_path):
     assert all(r["result"] == big for r in await db.fetchall("SELECT result FROM tasks"))
     report = await maintenance.run_retention(settings)
     assert report.counts["large_task_outputs"] == report.counts["agent_results"] == 1
+    for run in await db.fetchall("SELECT status,result FROM agent_runs"):
+        if run["status"] == "running":
+            assert run["result"] == big
+        else:
+            assert json.loads(run["result"])["compacted"]
     for row in await db.fetchall("SELECT * FROM tasks"):
         assert row["metadata"] == '{"delivery":"ok"}'
         if row["id"] == "done":
@@ -88,3 +93,34 @@ def test_progress_payload_does_not_duplicate_large_details():
     entry = task.history[0]
     assert entry["iteration"] == 2 and entry["details_omitted"]
     assert len(entry["note"]) <= 4096 and "blob" not in entry
+
+
+async def test_early_window_keeps_small_fields_and_live_parent_runs(tmp_path):
+    from leo.events import EventBus
+    from leo.tasks.engine import DurableTaskEngine
+
+    await db.initialize(tmp_path / "small.db")
+    await EventOutbox().ensure_schema()
+    cfg = Settings()
+    cfg.storage.large_output_hours = 24
+    bus = EventBus()
+    await DurableTaskEngine(cfg, bus)._emit("task.progress", "one", note="n" * 20000)
+    assert len((await bus.history("task.progress"))[0].payload["note"]) <= 4096
+    assert await db.fetchone("SELECT 1 FROM sqlite_master WHERE name='idx_delivery_event'")
+    big = json.dumps("x" * 9000)
+    for status in ("running", "completed"):
+        await db.execute(
+            "INSERT INTO tasks(id,objective,status,result,history,evidence,created_at,updated_at) "
+            "VALUES(?, 't', ?, ?, '[1]', '[2]', date('now','-5 days'), date('now','-5 days'))",
+            (status, status, big),
+        )
+        await db.execute(
+            "INSERT INTO agent_runs(id,agent_id,task_id,status,result,started_at,finished_at) "
+            "VALUES(?, 'a', ?, 'completed', ?, date('now','-5 days'),date('now','-4 days'))",
+            (status, status, big),
+        )
+    await maintenance.run_retention(cfg)
+    for row in await db.fetchall("SELECT * FROM tasks"):
+        assert row["history"] == "[1]" and row["evidence"] == "[2]"
+    for row in await db.fetchall("SELECT * FROM agent_runs"):
+        assert (row["result"] == big) == (row["task_id"] == "running")

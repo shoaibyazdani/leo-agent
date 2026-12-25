@@ -137,16 +137,16 @@ def _update(receipt_path, latest_path, receipt_id, step=None, status=None,
 def _rotate_verified(receipt, latest, rid):
     data = _read(receipt) or {}
     if data.get("id") != rid or (_read(latest) or {}).get("id") != rid:
-        return 0
+        return []
     name, keep = data.get("rollback_name"), data.get("snapshot_keep")
-    if not isinstance(name, str) or not isinstance(keep, int):
-        return 0
+    if not isinstance(name, str) or type(keep) is not int or not 1 <= keep <= 100:
+        return []
     directory = Path(receipt).parent.parent / "update-snapshots"
     try:
         return _prune(directory, keep, directory / name)
     except Exception as exc:
         print("Snapshot rotation skipped:", exc, file=sys.stderr)
-        return 0
+        return []
 
 
 def _health(url):
@@ -369,7 +369,8 @@ def main(argv=None):
             _update(receipt, latest, rid, step="verify", status="healthy",
                     detail="confirmed new process healthy after %ss (pid=%s)" % (
                         int(time.monotonic() - started), pid or "?"),
-                    fields={"outcome": "success", "verified": True, "snapshots_pruned": removed,
+                    fields={"outcome": "success", "verified": True, "snapshots_pruned": len(removed),
+                            "pruned_snapshot_names": removed,
                             "finished_at": _now()})
             return 0
 
@@ -441,7 +442,7 @@ if __name__ == "__main__":
 try:
     _rotation_source = Path(__file__).with_name("rotation.py").read_text(encoding="utf-8")
 except OSError:
-    _rotation_source = "from pathlib import Path\ndef _prune(*args): return 0\n"
+    _rotation_source = "from pathlib import Path\ndef _prune(*args): return []\n"
 SUPERVISOR_SCRIPT = SUPERVISOR_SCRIPT.replace('if __name__ == "__main__":', _rotation_source + '\nif __name__ == "__main__":')
 
 

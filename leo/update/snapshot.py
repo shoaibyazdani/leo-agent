@@ -195,7 +195,7 @@ def snapshot_database(
             )
         return SnapshotResult(False, reason=f"snapshot failed: {exc}")
 
-    pruned = 0 if keep is None else _prune(directory, max(1, int(keep)), target)
+    pruned = 0 if keep is None else len(_prune(directory, max(1, int(keep)), target))
     return SnapshotResult(True, path=target, size=size, pruned=pruned)
 
 

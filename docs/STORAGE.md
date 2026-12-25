@@ -109,6 +109,7 @@ Example for a busy installation, with ordinary scheduled retention enabled. Back
 
 ```yaml
 storage:
+  retention_enabled: false
   large_output_hours: 24
   task_payload_chars: 4000
   event_days: 7
@@ -116,6 +117,8 @@ storage:
   failed_delivery_days: 14
   vacuum_enabled: true
 ```
+
+Only after reviewing the preview, set `retention_enabled: true` to schedule the pass. Plan a quiet window for the first event schema initialization after upgrade. Building the delivery lookup index can hold a write lock on a large existing database.
 
 The early pass is off by default (zero hours). At the next pass after the cutoff, it replaces oversized completed-task results and finished agent results with JSON previews. Oversized completed-task history and evidence arrays are cleared individually. This is irreversible. Small fields, routing metadata, active tasks and tasks with live agent runs are preserved by this early pass. Regular task retention still applies separately. Delivery references protect events. Live event payloads remain intact for replay. New task notes are bounded before they fan out to history and events.
 

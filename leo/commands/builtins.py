@@ -3561,6 +3561,7 @@ async def maintenance_command(ctx: CommandContext) -> CommandResult:
                 "delivery_days": cfg.delivery_days,
                 "failed_delivery_days": getattr(cfg, "failed_delivery_days", 30),
                 "task_days": cfg.task_days,
+                "large_output_hours": getattr(cfg, "large_output_hours", 0),
                 "task_retention_days": getattr(cfg, "task_retention_days", 0),
                 "agent_run_days": getattr(cfg, "agent_run_days", 0),
                 "message_days": getattr(cfg, "message_days", 0),
@@ -3589,6 +3590,7 @@ async def maintenance_command(ctx: CommandContext) -> CommandResult:
             f"Database {mib:.1f} MiB"
             + (f" (largest: {largest})" if largest else "")
             + f". Retention: events>{cfg.event_days}d, deliveries>{cfg.delivery_days}d, "
+            f"large output window {getattr(cfg, 'large_output_hours', 0)}h (0 disables), "
             f"terminal tasks>{getattr(cfg, 'task_retention_days', 0)}d, "
             f"agent runs>{getattr(cfg, 'agent_run_days', 0)}d, "
             f"messages>{getattr(cfg, 'message_days', 0)}d, "

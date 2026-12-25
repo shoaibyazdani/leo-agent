@@ -34,12 +34,12 @@ def _managed(path: Path) -> bool:
         return False
 
 
-def _prune(directory: Path, keep: int, current: Path) -> int:
+def _prune(directory: Path, keep: int, current: Path) -> list[str]:
     """Only rotate updater-owned names. Always protect this update's rollback."""
-    if (directory.is_symlink() or current.parent != directory or not _AUTO.fullmatch(current.name)
+    if (current.parent != directory or not _AUTO.fullmatch(current.name)
             or not _managed(current) or _sidecars(current) or keep < 1):
-        return 0
-    removed = 0
+        return []
+    removed = []
     try:
         candidates = []
         for path in directory.iterdir():
@@ -50,17 +50,18 @@ def _prune(directory: Path, keep: int, current: Path) -> int:
                 except ValueError:
                     continue
                 if not _sidecars(path) and _managed(path):
-                    candidates.append((match[1], path.stat().st_mtime_ns, path))
+                    suffix = path.name.split(".")[0].partition("-")[2]
+                    candidates.append((match[1], path.stat().st_mtime_ns, int(suffix or 0), path))
     except OSError:
-        return 0
-    for _, _, stale in sorted(candidates, reverse=True)[keep - 1:]:
+        return []
+    for _, _, _, stale in sorted(candidates, reverse=True)[keep - 1:]:
         try:
             if not _managed(current) or _sidecars(current):
                 break
             if not _sidecars(stale) and _managed(stale):
                 stale.unlink()
                 _log.info("Pruned updater snapshot %s", stale.name)
-                removed += 1
+                removed.append(stale.name)
                 _marker(stale).unlink(missing_ok=True)
         except OSError as exc:
             _log.warning("Could not prune %s: %s", stale, exc)
