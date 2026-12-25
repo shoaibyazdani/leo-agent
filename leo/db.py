@@ -191,6 +191,10 @@ SCHEMA = """
 PRAGMA foreign_keys=ON;
 PRAGMA busy_timeout=5000;
 
+CREATE TABLE IF NOT EXISTS storage_samples (
+  day TEXT PRIMARY KEY, sampled_at INTEGER NOT NULL, managed_bytes INTEGER NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS events (
   id TEXT PRIMARY KEY, topic TEXT NOT NULL, source TEXT NOT NULL,
   payload TEXT NOT NULL, correlation_id TEXT, created_at TEXT NOT NULL

@@ -440,9 +440,49 @@ async def _collect_storage_stats(top: int = 5) -> dict[str, Any]:
             result["auto_vacuum"] = await _pragma_int(conn, "auto_vacuum")
             tables = await _table_sizes(conn)
             result["largest_tables"] = tables[: max(1, int(top))]
+            if tables:
+                sizes = {row["name"]: row["bytes"] for row in tables}
+                result["conversation_bytes"] = sizes.get("messages", 0) + sizes.get("conversations", 0)
+                result["operational_bytes"] = sum(sizes.get(name, 0) for name in (
+                    "tasks", "events", "event_deliveries", "event_outbox", "agent_runs",
+                ))
+            result.update(await storage_trend(conn, main + wal))
     except Exception as exc:  # noqa: BLE001 - health must stay available
         result["error"] = f"{type(exc).__name__}: {exc}"
     return result
+
+
+async def storage_trend(conn: Any, database_bytes: int) -> dict[str, Any]:
+    """Compare managed bytes to the oldest daily observation in the last week."""
+    artifacts = (await (await conn.execute(
+        "SELECT COALESCE(SUM(size), 0) FROM artifacts"
+    )).fetchone())[0]
+    total = database_bytes + artifacts
+    now = int(time.time())
+    samples = await (await conn.execute(
+        "SELECT sampled_at, managed_bytes FROM storage_samples ORDER BY sampled_at DESC"
+    )).fetchall()
+    baseline = next((r for r in reversed(samples) if 3600 <= now - r[0] <= 7 * 86400), None)
+    return {
+        "artifact_bytes": artifacts, "managed_bytes": total,
+        "last_retention_at": samples[0][0] if samples else None,
+        "daily_growth_bytes": round((total - baseline[1]) * 86400 / (now - baseline[0]))
+        if baseline else None,
+    }
+
+
+async def record_storage_sample() -> None:
+    """One observation per UTC day, only after a real maintenance pass."""
+    path = db.get_db_path()
+    async with db.connection() as conn:
+        size = _db_bytes(path)
+        trend = await storage_trend(conn, size)
+        await conn.execute(
+            "INSERT OR REPLACE INTO storage_samples VALUES(date('now'), ?, ?)",
+            (int(time.time()), trend["managed_bytes"]),
+        )
+        await conn.execute("DELETE FROM storage_samples WHERE day < date('now','-7 days')")
+    clear_storage_stats_cache()
 
 
 async def run_retention(settings: Any, *, dry_run: bool = False) -> RetentionReport:
@@ -654,6 +694,12 @@ async def run_retention(settings: Any, *, dry_run: bool = False) -> RetentionRep
         reclaim = ReclaimReport(
             status="disabled", message="storage.vacuum_enabled is false"
         )
+    if not dry_run:
+        try:
+            await record_storage_sample()
+        except (OSError, sqlite3.Error) as exc:
+            import logging
+            logging.getLogger(__name__).warning("Storage sample unavailable: %s", exc)
     reclaimed = page_size * free_pages
     if reclaim.db_bytes_after:
         reclaimed = max(reclaimed, max(0, reclaim.db_bytes_before - reclaim.db_bytes_after))
