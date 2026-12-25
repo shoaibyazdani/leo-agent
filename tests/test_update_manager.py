@@ -612,6 +612,8 @@ def test_supervisor_rolls_back_at_deadline(tmp_path):
     assert final["outcome"] == "failed"
     assert final["rolled_back"] is True
     assert final["verified"] is False
+    assert final["snapshots_pruned"] == 0
+    assert final["pruned_snapshot_names"] == []
     assert any(step["name"] == "rollback" for step in final["steps"])
     assert "STILL DOWN" not in final["steps"][-1]["detail"]
 

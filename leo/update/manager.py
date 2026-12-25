@@ -668,7 +668,10 @@ class UpdateManager:
             "snapshots": inventory_snapshot_dir(home).as_dict(),
         }
         base["space"] = space_data
-        receipt.update(space=space_data)
+        receipt.update(
+            space=space_data, snapshot_keep=snapshot_keep,
+            snapshots_pruned=0, pruned_snapshot_names=[],
+        )
 
         # -- snapshot --------------------------------------------------------
         snapshot_path: Path | None = None

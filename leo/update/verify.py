@@ -384,7 +384,8 @@ def main(argv=None):
                 detail="git reset --hard %s FAILED: %s - the checkout may still be the broken version" % (
                     args.pre_commit[:7], out[:300]),
                 fields={"outcome": "failed", "verified": False,
-                        "rolled_back": False, "finished_at": _now()})
+                        "rolled_back": False, "snapshots_pruned": 0,
+                        "pruned_snapshot_names": [], "finished_at": _now()})
         return 1
 
     problems = []
@@ -428,7 +429,8 @@ def main(argv=None):
     _update(receipt, latest, rid, step="rollback",
             status="failed" if problems else "done", detail=detail,
             fields={"outcome": "failed", "verified": False,
-                    "rolled_back": True, "finished_at": _now()})
+                    "rolled_back": True, "snapshots_pruned": 0,
+                    "pruned_snapshot_names": [], "finished_at": _now()})
     return 0 if not problems else 1
 
 
