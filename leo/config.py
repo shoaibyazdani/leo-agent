@@ -629,6 +629,17 @@ class StorageConfig(BaseModel):
     snapshot_keep: int = Field(default=5, ge=1, le=100)
     snapshot_compress: bool = False
     disk_alerts: bool = False
+    # Watch, compact, reclaim and critical thresholds in MiB.
+    budget_mib: tuple[int, int, int, int] = (500, 1024, 2048, 5120)
+    budget_actions: bool = False
+
+    @field_validator("budget_mib")
+    @classmethod
+    def ordered_budget(cls, values):
+        if values[0] <= 0 or any(a >= b for a, b in zip(values, values[1:])):
+            raise ValueError("storage thresholds must be positive and strictly increasing")
+        return values
+
     retention_enabled: bool = True
     # Daily at 03:30 local (Asia/Karachi by default), after the nightly review.
     # The cron is wall-clock text; ``retention_timezone`` decides which clock.

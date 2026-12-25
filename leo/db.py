@@ -360,6 +360,8 @@ CREATE TABLE IF NOT EXISTS agent_runs (
   metadata TEXT NOT NULL DEFAULT '{}'
 );
 
+CREATE INDEX IF NOT EXISTS idx_runs_task_status ON agent_runs(task_id, status);
+
 CREATE TABLE IF NOT EXISTS skills (
   name TEXT PRIMARY KEY, description TEXT NOT NULL, version TEXT NOT NULL,
   author TEXT, category TEXT, permissions TEXT NOT NULL DEFAULT '[]',
