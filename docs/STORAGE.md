@@ -120,6 +120,14 @@ storage:
 
 Only after reviewing the preview, set `retention_enabled: true` to schedule the pass. Plan a quiet window for the first event schema initialization after upgrade. Building the delivery lookup index can hold a write lock on a large existing database.
 
-The early pass is off by default (zero hours). At the next pass after the cutoff, it replaces oversized completed-task results and finished agent results with JSON previews. Oversized completed-task history and evidence arrays are cleared individually. This is irreversible. Small fields, routing metadata, active tasks and tasks with live agent runs are preserved by this early pass. Regular task retention still applies separately. Delivery references protect events. Live event payloads remain intact for replay. New task notes are bounded before they fan out to history and events.
+The early pass is off by default (zero hours). At the next pass after the cutoff, it replaces oversized completed or failed task results and finished agent results with JSON previews. Oversized history for these tasks and evidence arrays are cleared individually. This is irreversible. Small fields, routing metadata, active tasks and tasks with live agent runs are preserved by this early pass. Regular task retention still applies separately. Delivery references protect events. Live event payloads remain intact for replay. New task notes are bounded before they fan out to history and events.
 
 On a legacy database, the first guarded rebuild after pruning switches to incremental auto-vacuum. Plan a quiet window with space for the rewrite and WAL. Later passes drain incremental vacuum in batches. Free pages alone indicate reusable space, not the amount of old data eligible for cleanup.
+
+### Large scheduled runs
+
+New `tool.called` and `schedule.terminal` events can store a compressed JSON body when smaller. Trace keys remain searchable. Use the event history API or `event_query` to read full payloads. Older raw SQL readers and older binaries cannot expand this format. Upgrade all processes sharing a database together. No historical event rows are rewritten.
+
+For large agent evidence, use the task's evidence column when the result contains `evidence_in_task`. Large shared result maps in new task metadata contain child references. Full agent runs still follow their own retention policy.
+
+With `large_output_hours` enabled, the pass also clears oversized historical orchestrator result caches while retaining child IDs and delivery metadata. Scheduled tasks without all sent receipts are excluded from task payload compaction under this setting. Existing explicit row deletion settings remain independent. Review the dry run before enabling automatic maintenance. Counts for cache and output changes can refer to the same task.

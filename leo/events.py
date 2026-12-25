@@ -11,6 +11,7 @@ import json
 import math
 import re
 import uuid
+import zlib
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 from typing import Any, Awaitable, Callable
@@ -40,6 +41,47 @@ class Event(BaseModel):
     payload: dict[str, Any] = Field(default_factory=dict)
     correlation_id: str | None = None
     created_at: str = Field(default_factory=utcnow)
+
+
+_PACKED_EVENT = "_leo_zlib_v1"
+_EVENT_LIMIT = 64 * 1024 * 1024
+
+
+def _pack_event(event: Event, raw: str) -> str:
+    """Keep trace keys queryable. Compress the large body only when it saves space."""
+    if event.topic not in ("schedule.terminal", "tool.called") or len(raw) < 16384:
+        return raw
+    data = raw.encode()
+    if len(data) > _EVENT_LIMIT:
+        return raw
+    packed = base64.b64encode(zlib.compress(data, 1)).decode("ascii")
+    if len(packed) >= len(data):
+        return raw
+    envelope = json.loads(raw)
+    payload = envelope["payload"]
+    for key in ("result", "schedule_payload", "output"):
+        payload.pop(key, None)
+    envelope[_PACKED_EVENT] = packed
+    encoded = json.dumps(envelope, ensure_ascii=False, separators=(",", ":"))
+    return encoded if len(encoded.encode()) < len(data) else raw
+
+
+def event_json(raw: str) -> str:
+    """Restore only storage envelopes, never a marker inside user-controlled payload."""
+    if _PACKED_EVENT not in raw:
+        return raw
+    envelope = json.loads(raw)
+    packed = envelope.get(_PACKED_EVENT) if isinstance(envelope, dict) else None
+    if not isinstance(packed, str):
+        return raw
+    decoder = zlib.decompressobj()
+    try:
+        data = decoder.decompress(base64.b64decode(packed, validate=True), _EVENT_LIMIT + 1)
+    except (zlib.error, binascii.Error) as exc:
+        raise ValueError("Invalid stored event") from exc
+    if len(data) > _EVENT_LIMIT or not decoder.eof or decoder.unused_data:
+        raise ValueError("Invalid stored event size")
+    return data.decode()
 
 
 class EventPage(BaseModel):
@@ -481,9 +523,10 @@ class EventBus:
     def _serialize(event: Event) -> str:
         """Serialize an event for durable storage, tolerating odd payloads."""
         try:
-            return event.model_dump_json()
+            raw = event.model_dump_json()
         except Exception:  # noqa: BLE001 - unserializable values must not lose the event
-            return json.dumps(event.model_dump(), default=str, ensure_ascii=False)
+            raw = json.dumps(event.model_dump(), default=str, ensure_ascii=False)
+        return _pack_event(event, raw)
 
     @staticmethod
     def _noise_key(event: Event) -> tuple[Any, ...]:
@@ -518,7 +561,7 @@ class EventBus:
         )
         return row is not None
 
-    async def _persist_event(self, event: Event) -> int | None:
+    async def _persist_event(self, event: Event, serialized: str | None = None) -> int | None:
         """Write history, falling back to the outbox on a transient DB failure.
 
         Returns the events.rowid sequence, 0 when the row is not in history, or
@@ -536,7 +579,7 @@ class EventBus:
                     return None
             except Exception:  # noqa: BLE001 - aggregation must never lose an event
                 pass
-        payload = self._serialize(event)
+        payload = serialized or self._serialize(event)
         try:
             await db.execute(
                 "INSERT OR IGNORE INTO events(id,topic,source,payload,correlation_id,created_at) VALUES(?,?,?,?,?,?)",
@@ -563,11 +606,11 @@ class EventBus:
                 )
             return 0
 
-    async def _queue_durable(self, event: Event, seq: int) -> int:
+    async def _queue_durable(self, event: Event, seq: int, serialized: str | None = None) -> int:
         """Queue one durable delivery per matching registered subscription."""
         if not self._persist:
             return 0
-        payload = self._serialize(event)
+        payload = serialized or self._serialize(event)
         try:
             rows = await self._outbox.list_subscriptions(enabled_only=True)
         except Exception as exc:  # noqa: BLE001 - durability is best-effort at emit time
@@ -605,9 +648,12 @@ class EventBus:
         return await self._publish_now(event)
 
     async def _publish_now(self, event: Event) -> Event:
-        seq = await self._persist_event(event)
+        serialized = None
+        if self._persist and event.topic in ("schedule.terminal", "tool.called"):
+            serialized = await asyncio.to_thread(self._serialize, event)
+        seq = await self._persist_event(event, serialized)
         if seq is not None:
-            await self._queue_durable(event, seq)
+            await self._queue_durable(event, seq, serialized)
 
         extra: dict[str, Any] = {"event": event.topic}
         if event.correlation_id is not None:
@@ -676,7 +722,7 @@ class EventBus:
         events: list[Event] = []
         for row in rows:
             try:
-                events.append(Event.model_validate_json(row["payload"]))
+                events.append(Event.model_validate_json(event_json(row["payload"])))
             except Exception as exc:  # noqa: BLE001 - one bad row must not hide the rest
                 self._log.warning(
                     "skipping malformed event history row",
@@ -1087,7 +1133,7 @@ class EventBus:
         events: list[Event] = []
         for row in rows:
             try:
-                events.append(Event.model_validate_json(row["payload"]))
+                events.append(Event.model_validate_json(event_json(row["payload"])))
             except Exception as exc:  # noqa: BLE001 - one bad row must not hide the rest
                 self._log.warning(
                     "skipping malformed event history row",
@@ -1210,7 +1256,7 @@ class EventBus:
         attempts = int(row["attempts"]) + 1
         error: str | None = None
         try:
-            await self._invoke(handler, Event.model_validate_json(row["payload"]))
+            await self._invoke(handler, Event.model_validate_json(event_json(row["payload"])))
         except Exception as exc:  # noqa: BLE001 - failures are durable state, not just logs
             error = f"{type(exc).__name__}: {exc}"
             status = "failed" if attempts >= max_attempts else "pending"

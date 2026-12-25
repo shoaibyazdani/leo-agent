@@ -17,7 +17,7 @@ from typing import Any
 
 from .. import db
 from ..contracts import RiskLevel, ToolSpec, utcnow
-from ..events import Event
+from ..events import Event, event_json
 
 MAX_PAGE_SIZE = 100
 DEFAULT_PAGE_SIZE = 50
@@ -103,7 +103,7 @@ async def event_query(args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, An
             "id": row["id"],
             "topic": row["topic"],
             "source": row["source"],
-            "payload": _json_object(row["payload"]),
+            "payload": _json_object(event_json(row["payload"])),
             "correlation_id": row["correlation_id"],
             "created_at": row["created_at"],
         }

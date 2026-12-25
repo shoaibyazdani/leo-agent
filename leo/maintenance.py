@@ -512,6 +512,20 @@ _RESULT_PREVIEW = """CASE WHEN length(result) > ? THEN
                 'preview', substr(result, 1, ?)) ELSE result END"""
 
 
+# A scheduled result can still be required after a restart. Match the
+# scheduler's receipt test and fail closed for absent or malformed receipts.
+_DELIVERY_SAFE = """ AND CASE WHEN json_valid(metadata) THEN
+    json_extract(metadata,'$.schedule') IS NULL OR (
+        json_type(metadata,'$."task.delivery"')='object'
+        AND EXISTS (SELECT 1 FROM json_each(metadata,'$."task.delivery"'))
+        AND NOT EXISTS (
+            SELECT 1 FROM json_each(metadata,'$."task.delivery"') AS receipt
+            WHERE CASE WHEN receipt.type='object'
+                THEN json_extract(receipt.value,'$.status') IS NOT 'sent' ELSE 1 END
+        )
+    ) END """
+
+
 async def run_retention(settings: Any, *, dry_run: bool = False) -> RetentionReport:
     """Prune old terminal state, cap bulky payloads and reclaim pages.
 
@@ -649,10 +663,11 @@ async def run_retention(settings: Any, *, dry_run: bool = False) -> RetentionRep
             cutoff = _iso(hours / 24)
             counts["large_task_outputs"] = await step(
                 conn, "tasks",
-                "status='completed' AND julianday(updated_at) < julianday(?) AND updated_at >= ? "
+                "status IN ('completed','failed') AND julianday(updated_at) < julianday(?) AND updated_at >= ? "
                 "AND NOT EXISTS (SELECT 1 FROM agent_runs r WHERE r.task_id=tasks.id "
                 "AND r.status IN ('running','pending','queued')) "
-                "AND (length(result)>? OR length(history)>? OR length(evidence)>?)",
+                "AND (length(result)>? OR length(history)>? OR length(evidence)>?)"
+                + _DELIVERY_SAFE,
                 (cutoff, task_cutoff, payload_cap, payload_cap, payload_cap),
                 set_clause=(
                     "result=" + _RESULT_PREVIEW + ", "
@@ -661,6 +676,25 @@ async def run_retention(settings: Any, *, dry_run: bool = False) -> RetentionRep
                     "version=version+1"
                 ),
                 set_params=(*preview_args, payload_cap, payload_cap),
+            )
+            # Only the coordinator's generated result cache is redundant.
+            # Preserve lineage, retry state, schedule configuration and receipts.
+            counts["orchestrator_caches"] = await step(
+                conn, "tasks",
+                "owner_agent='orchestrator' AND status IN ('completed','failed') "
+                "AND julianday(updated_at)<julianday(?) "
+                "AND NOT EXISTS (SELECT 1 FROM agent_runs r WHERE r.task_id=tasks.id "
+                "AND r.status IN ('running','pending','queued')) "
+                "AND CASE WHEN json_valid(metadata) THEN "
+                "json_type(metadata,'$.result_task_ids')='array' "
+                "AND json_type(metadata,'$.shared_state.results')='object' "
+                "AND length(json_extract(metadata,'$.shared_state.results')) > ? END"
+                + _DELIVERY_SAFE,
+                (cutoff, max(16384, payload_cap)),
+                set_clause=(
+                    "metadata=json_set(metadata,'$.shared_state.results',json('{}'),"
+                    "'$.shared_state.results_compacted',json('true')),version=version+1"
+                ),
             )
         if compact or hours:
             agent_days = min(30, hours / 24) if compact and hours else (hours / 24 or 30)
@@ -682,7 +716,8 @@ async def run_retention(settings: Any, *, dry_run: bool = False) -> RetentionRep
             "AND NOT EXISTS (SELECT 1 FROM agent_runs r WHERE r.task_id=tasks.id "
             "AND r.status IN ('running','pending','queued')) "
             "AND (plan != '[]' OR history != '[]' OR checkpoints != '[]' "
-            "OR evidence != '[]' OR length(result) > ?)",
+            "OR evidence != '[]' OR length(result) > ?)"
+            + (_DELIVERY_SAFE if hours else ""),
             (task_cutoff, payload_cap),
             set_clause=(
                 "version=version+1, plan='[]', history='[]', checkpoints='[]', evidence='[]', "

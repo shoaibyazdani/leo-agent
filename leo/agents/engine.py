@@ -74,6 +74,25 @@ def _json(value: Any) -> str:
     return json.dumps(value, default=str, ensure_ascii=False)
 
 
+def _stored_shared(shared: dict[str, Any]) -> dict[str, Any]:
+    """Keep task lineage in durable metadata without copying the full dependency graph."""
+    results = shared.get("results")
+    if not isinstance(results, dict) or len(_json(results)) < 16384:
+        return shared
+    refs = {key: {k: value.get(k) for k in ("task_id", "agent_id", "success")}
+            for key, value in results.items() if isinstance(value, dict)}
+    return {**shared, "results": refs, "results_are_references": True}
+
+
+def _stored_result(result: AgentResult) -> dict[str, Any]:
+    """The task's evidence column is authoritative for large verified results."""
+    data = result.model_dump(mode="json")
+    if len(_json(data.get("evidence"))) >= 16384:
+        data.pop("evidence", None)
+        data["evidence_in_task"] = True
+    return data
+
+
 def _positive_seconds(value: Any) -> float | None:
     """A positive duration, or None for missing/zero/malformed input."""
     if isinstance(value, bool):
@@ -278,7 +297,7 @@ class _DurableTasks:
                 outcome = TaskStatus.FAILED
             else:
                 outcome = TaskStatus.FAILED
-            stored_result = value
+            stored_result = _stored_result(value) if success and isinstance(value, AgentResult) else value
             stored_evidence = [
                 dict(item) if isinstance(item, dict) else {"claim": str(item)} for item in collected
             ]
@@ -804,7 +823,7 @@ class AgentEngine:
         root_task = await self._create_task(
             _json(objective) if batch else str(objective),
             metadata={
-                "correlation_id": correlation_id, "depth": depth, "shared_state": shared,
+                "correlation_id": correlation_id, "depth": depth, "shared_state": _stored_shared(shared),
                 "parallel": parallel, "agent_ids": sorted({r.agent_id or "" for r in request_list}),
                 # Lineage: a nested delegation records the task/agent that
                 # called it, so the task graph is traceable across levels.
@@ -870,12 +889,12 @@ class AgentEngine:
                     result.success = False
                     result.error = result.error or reason
             all_ok = bool(root_results) and all(r.success for r in root_results) and not conflicts
-            result_payload = [r.model_dump(mode="json") for r in root_results]
+            result_payload = [_stored_result(r) if all_ok else r.model_dump(mode="json") for r in root_results]
             await self._update_task(
                 root_task.id,
                 result=result_payload,
                 metadata={
-                    "correlation_id": correlation_id, "depth": depth, "shared_state": shared,
+                    "correlation_id": correlation_id, "depth": depth, "shared_state": _stored_shared(shared),
                     "conflicts": conflicts, "completed": all_ok,
                     "result_task_ids": [r.task_id for r in root_results],
                 },
@@ -1029,7 +1048,10 @@ class AgentEngine:
         payload = known.result if isinstance(known.result, Mapping) else None
         if isinstance(payload, Mapping) and "agent_id" in payload and "success" in payload:
             try:
-                return AgentResult.model_validate(dict(payload))
+                data = dict(payload)
+                if data.pop("evidence_in_task", False):
+                    data["evidence"] = known.evidence
+                return AgentResult.model_validate(data)
             except Exception:  # noqa: BLE001 - fall through to the minimal view
                 pass
         return AgentResult(
@@ -1136,7 +1158,7 @@ class AgentEngine:
             request.objective,
             metadata={
                 "correlation_id": correlation_id, "depth": depth, "parent_task_id": root_task_id,
-                "agent_id": spec.id, "dependencies": request.dependencies, "shared_state": shared,
+                "agent_id": spec.id, "dependencies": request.dependencies, "shared_state": _stored_shared(shared),
                 "label": request.label, "deadline_at": deadline_at,
             },
             owner_agent=spec.id,
@@ -1309,7 +1331,7 @@ class AgentEngine:
             if task_engine is not None and result.success and result.evidence and hasattr(task_engine, "complete"):
                 try:
                     await task_engine.complete(
-                        actual_task_id, result.model_dump(mode="json"), result.evidence,
+                        actual_task_id, _stored_result(result), result.evidence,
                         note="agent result verified",
                     )
                 except Exception as exc:
