@@ -306,8 +306,8 @@ def test_ten_normal_update_cycles_keep_the_latest_rollback(tmp_path):
     managed = sorted(
         path for path in snapshot.snapshot_dir(home).glob("*.db") if snapshot._managed(path)
     )
-    assert len(managed) == 5
-    assert Path(reports[-1].data["snapshot"]) in managed
+    assert managed == [Path(report.data["snapshot"]) for report in reports[-2:]]
+    assert ReceiptStore(home).latest().data["snapshots_pruned"] == 1
     assert ReceiptStore(home).latest().outcome == "success"
 
 

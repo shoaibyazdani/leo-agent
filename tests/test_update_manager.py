@@ -188,7 +188,7 @@ def test_receipt_write_failure_never_raises(home):
 # snapshot
 
 
-def test_snapshot_copies_integrity_checks_and_retains_five(tmp_path, home):
+def test_snapshot_copies_integrity_checks_and_retains_two(tmp_path, home):
     source = _make_db(tmp_path / "leo.db")
     kept: list[Path] = []
     for index in range(7):
@@ -205,8 +205,8 @@ def test_snapshot_copies_integrity_checks_and_retains_five(tmp_path, home):
         connection.close()
 
     remaining = sorted((home / "update-snapshots").glob("*.db"))
-    assert len(remaining) == 5
-    # Newest five survive; the two oldest are pruned.
+    assert remaining == kept[-2:]
+    # The two newest copies survive rotation.
     assert kept[0] not in remaining
     assert kept[1] not in remaining
     assert kept[-1] in remaining
@@ -284,6 +284,7 @@ def test_guard_keeps_other_refusals_and_accepts_fast_forward(root):
 
 def test_apply_dependency_failure_does_not_restart(root, home, tmp_path):
     database = _make_db(tmp_path / "leo.db")
+    previous = [snapshot_database(database, home, f"{i:012x}").path for i in range(2)]
     spawns: list[tuple[list[str], int]] = []
     manager = UpdateManager(_deps(
         root, home, _git_map({
@@ -305,6 +306,7 @@ def test_apply_dependency_failure_does_not_restart(root, home, tmp_path):
     assert report.data["restarted"] is False
     assert spawns == []
     assert "NOT restarted" in report.message
+    assert all(path.exists() for path in previous)
     receipt = ReceiptStore(home).latest()
     assert receipt.outcome == "failed"
     assert receipt.data["deps_ok"] is False
@@ -996,3 +998,21 @@ def test_apply_recovers_a_detached_head(root, home):
 
     assert report.ok is True
     assert ("switch", "main") in calls
+
+
+def test_verifier_rotates_only_its_current_rollback(tmp_path, home):
+    import runpy
+
+    source = _make_db(tmp_path / "db")
+    paths = [snapshot_database(source, home, f"{i:012x}", keep=None,
+                               now=datetime(2026, 1, 1, 0, 0, i, tzinfo=timezone.utc)).path
+             for i in range(4)]
+    store = ReceiptStore(home)
+    receipt = store.create(branch="main", from_commit="a" * 40, to_commit="b" * 40)
+    receipt.update(rollback_name=paths[-1].name, snapshot_keep=2)
+    script = verify.write_supervisor_script(store.directory, receipt.id)
+    rotate = runpy.run_path(str(script))["_rotate_verified"]
+    assert rotate(receipt.path, store.latest_path, "wrong") == 0
+    assert all(p.exists() for p in paths)
+    assert rotate(receipt.path, store.latest_path, receipt.id) == 2
+    assert [p for p in paths if p.exists()] == paths[-2:]

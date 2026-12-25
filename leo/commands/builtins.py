@@ -1436,7 +1436,7 @@ async def _update_apply(
     storage = getattr(_update_settings(ctx), "storage", None)
     report = await asyncio.to_thread(
         _update_manager().apply,
-        snapshot_keep=getattr(storage, "snapshot_keep", 5),
+        snapshot_keep=getattr(storage, "snapshot_keep", 2),
         snapshot_compress=getattr(storage, "snapshot_compress", False),
         no_snapshot=no_snapshot, target_ref=target_ref,
         channel=resolved.channel, offline=offline,

@@ -8,10 +8,12 @@ SHA-256 digest. Budget space for a complete database copy and its gzip archive
 at the same time. A failed snapshot blocks the normal update. The snapshot
 directory needs a filesystem supporting hard links for atomic publication.
 
-The default remains **five uncompressed automatic snapshots**. Compression
-and a shorter rotation window each require an explicit choice. The example
-below enables both. The next successful snapshot will prune older managed
-snapshots beyond the configured count.
+The default is **two uncompressed managed snapshots**. Set
+`storage.snapshot_keep` to override it. The updater defers pruning until
+a successful installation without a restart target or a verified healthy
+restart. A failed update or an unverified restart can leave extra copies
+until the next successful rotation. The current rollback stays protected.
+Pruned filenames are logged and the receipt records the count.
 
 Only timestamped updater files with a matching .leo-owner marker rotate.
 Keep the marker beside its snapshot. Legacy copies and manually replaced

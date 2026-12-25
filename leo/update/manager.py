@@ -39,6 +39,7 @@ from .guard import (
 )
 from .lock import LockHeld, UpdateLock, lock_path
 from .receipt import ReceiptStore, utcnow
+from .rotation import _prune
 from .snapshot import KEEP_DEFAULT, inventory_snapshot_dir, snapshot_database
 from . import space, verify
 
@@ -680,7 +681,7 @@ class UpdateManager:
             stage("snapshot")
             result = snapshot_database(
                 db_path, home, target.head, now=now,
-                keep=snapshot_keep, compress=snapshot_compress,
+                keep=None, compress=snapshot_compress,
             )
             if not result.ok:
                 receipt.step("snapshot", "failed", result.reason, now=now)
@@ -693,9 +694,10 @@ class UpdateManager:
                     {**base, "snapshot": None, "snapshot_error": result.reason},
                 )
             snapshot_path = result.path
+            receipt.update(rollback_name=snapshot_path.name, snapshot_keep=snapshot_keep)
             receipt.step(
                 "snapshot", "ok",
-                f"{result.path.name} ({result.size} bytes, pruned {result.pruned})",
+                f"{result.path.name} ({result.size} bytes, rotation deferred)",
                 now=now,
             )
         base["snapshot"] = str(snapshot_path) if snapshot_path else None
@@ -807,6 +809,9 @@ class UpdateManager:
             reason = "no service units to restart" if not units else "no service manager available"
             receipt.step("restart", "skipped", reason, now=now)
             receipt.finish("success", now=now, verified=False)
+            if snapshot_path is not None:
+                count = _prune(snapshot_path.parent, snapshot_keep, snapshot_path)
+                receipt.update(snapshots_pruned=count)
             return UpdateReport(
                 True, True,
                 f"Updated {target.label} by {target.behind} commit(s) → "
