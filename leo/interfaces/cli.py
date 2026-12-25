@@ -1575,6 +1575,32 @@ def maintenance_restore_snapshot(source: str, destination: str) -> None:
     show({"verified": True, "destination": destination})
 
 
+@maintenance_app.command("payloads")
+def maintenance_payloads() -> None:
+    """Scan operational columns and event topics without printing raw content."""
+    from .. import db
+
+    async def collect():
+        report = {}
+        for table, fields in (
+            ("tasks", ("result", "metadata", "history", "evidence", "checkpoints")),
+            ("agent_runs", ("result", "metadata", "evaluations")),
+        ):
+            columns = ", ".join(
+                f"COALESCE(SUM(length(CAST({field} AS BLOB))),0) AS {field}" for field in fields
+            )
+            report[table] = dict(await db.fetchone(f"SELECT {columns} FROM {table}"))
+        report["largest_event_topics"] = [dict(row) for row in await db.fetchall(
+            "SELECT topic, COUNT(*) AS rows, SUM(length(CAST(payload AS BLOB))) AS bytes, "
+            "MAX(length(CAST(payload AS BLOB))) AS largest_bytes FROM events "
+            "GROUP BY topic ORDER BY bytes DESC LIMIT 15"
+        )]
+        return report
+
+    with _handle_errors("maintenance payloads"):
+        show(run(collect))
+
+
 @maintenance_app.command("status")
 def maintenance_status() -> None:
     """Report retention windows, database size and table sizes (read-only)."""
@@ -1602,6 +1628,7 @@ def maintenance_status() -> None:
                 "delivery_days": cfg.delivery_days,
                 "failed_delivery_days": getattr(cfg, "failed_delivery_days", 30),
                 "task_days": cfg.task_days,
+                "large_output_hours": cfg.large_output_hours,
                 "task_retention_days": getattr(cfg, "task_retention_days", 0),
                 "agent_run_days": getattr(cfg, "agent_run_days", 0),
                 "message_days": getattr(cfg, "message_days", 0),

@@ -60,3 +60,13 @@ async def test_retention_runs_the_pass_and_prints_counts(
     assert '"events": 3' in result.output
     assert '"messages": 1' in result.output
     assert '"reclaimed_bytes": 4096' in result.output
+
+
+async def test_payloads_reports_sizes_without_content(database):
+    await db.execute(
+        "INSERT INTO events(id,topic,source,payload,created_at) VALUES(?,?,?,?,?)",
+        ("one", "task.progress", "test", "private-output", "2026-12-01"),
+    )
+    result = CliRunner().invoke(cli_mod.cli, ["maintenance", "payloads"])
+    assert result.exit_code == 0, result.output
+    assert "task.progress" in result.output and "private-output" not in result.output
