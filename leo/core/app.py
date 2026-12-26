@@ -1362,28 +1362,21 @@ class LeoApp:
         # a normal scheduler job rather than a separate loop.
         await self._register_watcher_job()
         if self._scheduler_task is None or self._scheduler_task.done():
-            # One scheduler per database: take the lease first, so a second
-            # instance does not double-fire the same jobs. A crash leaves the
-            # lease to expire by TTL. Losing the lease must not kill the whole
-            # brain (the API/dashboard and gateway live in this same process),
-            # so the default is to log and run without scheduling; operators
-            # who want the strict single-instance refusal set
-            # automation.require_lease.
+            # A restarted brain can outlive the crashed process's lease.
+            # Keep the API and gateway available while it waits, unless strict.
             try:
                 await self.scheduler.start_lease()
             except SchedulerLeaseHeld as exc:
                 if self.settings.automation.require_lease:
                     raise
                 _LOG.warning(
-                    "scheduler lease held by another process; running without "
-                    "scheduling (gateway, outbox and API stay up)",
+                    "scheduler lease held by another process, retrying in standby",
                     extra={"owner": exc.owner, "expires_at": exc.expires_at},
                 )
-                self._scheduler_task = None
+                loop = self._scheduler_standby()
             else:
-                self._scheduler_task = asyncio.create_task(
-                    self._scheduler_loop(), name="leo-scheduler"
-                )
+                loop = self._scheduler_loop()
+            self._scheduler_task = asyncio.create_task(loop, name="leo-scheduler")
         if self._gateway_task is None or self._gateway_task.done():
             self._gateway_task = asyncio.create_task(self._gateway_loop(), name="leo-gateway-outbox")
         if self._outbox_sweep_task is None or self._outbox_sweep_task.done():
@@ -1495,6 +1488,38 @@ class LeoApp:
             )
         except Exception as exc:  # noqa: BLE001 - a warning is never worth a crash
             _LOG.warning("poll gap notice failed", extra={"channel": channel, "error": str(exc)})
+
+    async def _scheduler_standby(self) -> None:
+        """Wait for ownership in the same task shutdown cancels and awaits."""
+        from .restart_notice import _configured_target
+
+        target = _configured_target(self)
+        if target and not os.getenv("LEO_NO_NOTIFY"):
+            try:
+                async with asyncio.timeout(5):
+                    result = await self.gateway.send(
+                        *target,
+                        "LEO is running without scheduling on this instance. "
+                        "Another process holds the scheduler lease. I will retry "
+                        "automatically. Use /schedule status to check the holder.",
+                        persist_message=False,
+                    )
+                if result.get("success") is False or result.get("delivered") is False:
+                    _LOG.warning("scheduler standby notice not delivered")
+            except Exception:  # A failed notice must not stop recovery.
+                _LOG.warning("scheduler standby notice failed")
+
+        while True:
+            await asyncio.sleep(self.scheduler.lease.heartbeat_interval)
+            try:
+                await self.scheduler.start_lease()
+                break
+            except SchedulerLeaseHeld:
+                continue
+            except Exception as exc:  # Retry transient database failures too.
+                _LOG.warning("scheduler lease retry failed", extra={"error": str(exc)})
+        _LOG.info("scheduler lease acquired after standby")
+        await self._scheduler_loop()
 
     async def _scheduler_loop(self) -> None:
         """Scheduled work, durable dispatch and terminal delivery."""
@@ -4173,11 +4198,13 @@ class LeoApp:
                 payload={
                     "worker": worker,
                     "source": "state-retention",
+                    "catch_up": False,  # One pass covers the whole backlog.
                     "timezone": str(
                         getattr(cfg, "retention_timezone", "Asia/Karachi")
                         or "Asia/Karachi"
                     ),
                 },
+                preserve_due=True,
             )
         except Exception as exc:  # noqa: BLE001 - optional upkeep never blocks boot
             _LOG.warning("state retention could not be registered", extra={"error": str(exc)})

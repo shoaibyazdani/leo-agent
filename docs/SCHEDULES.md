@@ -343,14 +343,20 @@ numeric UTC expiry epoch. Acquisition is a `BEGIN IMMEDIATE` read-then-write,
 so two processes racing for the same lease cannot both win. A stored expiry
 more than an hour in the future is treated as a clock jump and not honoured.
 
-A second scheduler on the same database does not schedule: by default the
-brain (gateway, outbox and API/dashboard) still starts and an explicit warning
-names the holder and the remaining TTL; with `automation.require_lease: true`
-startup is **refused** instead. The holder renews the expiry every TTL/3 while
-it runs (and, at most, once the remaining TTL drops below half) and deletes the
-row on a clean shutdown. A crashed holder stops renewing; after the TTL
-(default 30 s) its lease is stale and the next scheduler start takes it over,
-so a crash never blocks scheduling forever.
+By default a second instance keeps the gateway, outbox and API/dashboard
+running while it waits for the lease. It logs the holder and expiry and sends
+one standby alert to the configured operator when `security.notify` is enabled
+and `LEO_NO_NOTIFY` is unset. With `automation.require_lease: true` it refuses
+to start instead.
+
+The holder renews every TTL/3 and releases the lease on clean shutdown. A
+waiting instance retries every TTL/3 (10 s by default). If the holder crashes,
+its lease expires after the TTL (30 s by default) and a waiting instance can
+start scheduling without a manual restart.
+
+If the enabled state retention schedule was due during downtime and its
+timing is unchanged, the first scheduler tick can queue one cleanup pass.
+It skips the rest of the backlog and returns to the configured timing.
 
 The lease is checked on every tick **and every drain**: a holder that lost its
 lease (a long stall or a frozen process) fires nothing and dispatches or

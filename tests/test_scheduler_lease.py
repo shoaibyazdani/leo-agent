@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
@@ -284,35 +285,93 @@ async def test_lease_row_lives_in_kv(env):
     assert row is not None
 
 
-async def test_app_survives_a_lease_held_elsewhere(env):
-    """A second process's lease must not kill the API/gateway of this one."""
-    import asyncio
+async def test_app_takes_over_after_crashed_holder_expires(env, monkeypatch):
+    from unittest.mock import AsyncMock
 
     from leo.core.app import LeoApp
 
-    # Another process owns the database's scheduler lease. The app uses the
-    # real clock, so the holder must too (the frozen test clock is in 2030,
-    # which the clock-skew guard would rightly treat as a bogus expiry).
-    await SchedulerLease(owner="host-b:2:boot2").acquire()
-
+    holder = _lease(env.clock, "crashed")
+    await holder.acquire()  # No heartbeat after a crash.
     app = LeoApp(env.settings)
+    await app.initialize()
+    app.scheduler.lease = _lease(env.clock, "replacement")
+    monkeypatch.setattr(SchedulerLease, "heartbeat_interval", property(lambda _: 0.01))
+    retried = asyncio.Event()
+    ticking = asyncio.Event()
+    start_lease = app.scheduler.start_lease
+
+    async def acquire():
+        try:
+            await start_lease()
+        except SchedulerLeaseHeld:
+            if app._scheduler_task is not None:
+                retried.set()
+            raise
+
+    async def tick():
+        ticking.set()
+        await asyncio.Future()
+
+    monkeypatch.setattr(app.scheduler, "start_lease", acquire)
+    monkeypatch.setattr(app.scheduler, "tick", tick)
+    notify = env.settings.security.notify
+    notify.enabled, notify.channel, notify.target = True, "telegram", "operator"
+    monkeypatch.delenv("LEO_NO_NOTIFY", raising=False)
+    send = AsyncMock(return_value={"success": False})
+    monkeypatch.setattr(app.gateway, "send", send)
     try:
         await app.start_background(inbound=False)
-        # No scheduler loop, but the gateway/outbox loops (and the API serving
-        # them) are up: losing scheduling must not take the brain down.
-        assert app._scheduler_task is None
+        standby = app._scheduler_task
+        assert standby is not None
         assert app._gateway_task is not None
         assert app._outbox_sweep_task is not None
+        await app.start_background(inbound=False)
+        assert app._scheduler_task is standby
+        await asyncio.wait_for(retried.wait(), timeout=2)
+        assert not ticking.is_set()
+        assert (await holder.status())["held_by_me"]
+
+        env.clock.advance(seconds=31)
+        await asyncio.wait_for(ticking.wait(), timeout=2)
+        assert (await app.scheduler.lease.status())["held_by_me"]
+        send.assert_awaited_once()
+        assert send.await_args.args[:2] == ("telegram", "operator")
     finally:
-        for task in (app._scheduler_task, app._gateway_task,
-                     app._outbox_sweep_task, app._inbound_task,
-                     app._resource_guard_task):
-            if task is not None:
-                task.cancel()
-        await asyncio.gather(
-            *[t for t in (app._scheduler_task, app._gateway_task,
-                          app._outbox_sweep_task, app._inbound_task,
-                          app._resource_guard_task) if t is not None],
-            return_exceptions=True,
-        )
         await app.shutdown()
+    assert await holder.read() is None
+
+
+@pytest.mark.parametrize("strict", [False, True])
+async def test_app_can_stop_while_another_scheduler_owns_the_lease(env, strict, monkeypatch):
+    from leo.core.app import LeoApp
+
+    holder = _lease(env.clock, "active")
+    await holder.acquire()
+    env.settings.automation.require_lease = strict
+    app = LeoApp(env.settings)
+    await app.initialize()
+    app.scheduler.lease = _lease(env.clock, "standby")
+    try:
+        if strict:
+            with pytest.raises(SchedulerLeaseHeld):
+                await app.start_background(inbound=False)
+            assert app._scheduler_task is None
+        else:
+            monkeypatch.setattr(SchedulerLease, "heartbeat_interval", property(lambda _: 0.01))
+            await app.start_background(inbound=False)
+            standby = app._scheduler_task
+            assert standby is not None
+            attempted = asyncio.Event()
+
+            async def busy():
+                attempted.set()
+                raise OSError("database busy")
+
+            monkeypatch.setattr(app.scheduler, "start_lease", busy)
+            await asyncio.wait_for(attempted.wait(), timeout=2)
+            assert not standby.done()
+    finally:
+        await app.shutdown()
+    if not strict:
+        assert standby.cancelled()
+    assert (await holder.status())["held_by_me"]

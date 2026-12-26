@@ -353,9 +353,7 @@ class Scheduler:
     async def start_lease(self) -> Any:
         """Take the scheduler lease or raise :class:`SchedulerLeaseHeld`.
 
-        Called once by the app before the scheduler loop starts; a second
-        instance on the same database is refused with a clear message rather
-        than running in standby.
+        The app retries in standby unless strict startup is configured.
         """
         record = await self.lease.start()
         self._lease_started = True
@@ -392,6 +390,8 @@ class Scheduler:
         objective: str,
         payload: dict[str, Any] | None,
         created_by: str | None = None,
+        *,
+        preserve_due: bool = False,
     ) -> dict[str, Any]:
         if not name or not objective:
             raise ValueError("schedule name and objective are required")
@@ -435,11 +435,14 @@ class Scheduler:
             # creator is the principal removal will compare against.
             await db.execute(
                 """UPDATE schedules SET kind=?,expression=?,payload=?,enabled=1,
-                          next_run_at=?,schedule_type=?,status='active',updated_at=?,
-                          timezone=?
+                          next_run_at=CASE WHEN ? AND enabled=1 AND kind=? AND expression=?
+                              AND timezone IS ? AND julianday(next_run_at)<=julianday(?)
+                              THEN next_run_at ELSE ? END,
+                          schedule_type=?,status='active',updated_at=?,timezone=?
                    WHERE id=?""",
                 (
-                    kind, expression, _dump(stored), next_at.isoformat(), kind,
+                    kind, expression, _dump(stored), preserve_due, kind, expression,
+                    timezone_name, now.isoformat(), next_at.isoformat(), kind,
                     now.isoformat(), timezone_name, schedule_id,
                 ),
             )
@@ -467,15 +470,15 @@ class Scheduler:
         objective: str,
         payload: dict[str, Any] | None = None,
         created_by: str | None = None,
+        *,
+        preserve_due: bool = False,
     ) -> dict[str, Any]:
         """Register a cron-lite job such as ``*/5 * * * *`` or ``@every 60s``."""
-        if every_interval(expression) is not None:
-            return await self._register(
-                name, "interval", expression, objective, payload, created_by
-            )
-        parse_cron(expression)  # validate early
+        kind = "interval" if every_interval(expression) is not None else "cron"
+        if kind == "cron":
+            parse_cron(expression)  # validate early
         return await self._register(
-            name, "cron", expression, objective, payload, created_by
+            name, kind, expression, objective, payload, created_by, preserve_due=preserve_due
         )
 
     async def register(
