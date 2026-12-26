@@ -3103,6 +3103,8 @@ class LeoApp:
             ):
                 # Literal English: a card body is never Markdown-interpreted.
                 extra["plain_text"] = True
+                if card.fold_telegram_edit and getattr(adapter, "supports_expandable_quotes", False):
+                    extra["quote_from"] = len(text) - len(card.body)
             thread_id = card.origin_thread_id
             if (
                 thread_id

@@ -835,6 +835,7 @@ class TelegramAdapter(MessagingAdapter):
     supports_approval_cards = True
     supports_full_text = True
     supports_threaded_text = True
+    supports_expandable_quotes = True
     supports_threaded_media = True
 
     async def send_typing(self, target: str, thread_id: str | None = None) -> None:
@@ -883,7 +884,7 @@ class TelegramAdapter(MessagingAdapter):
         thread_id: str | None = None,
         silent: bool = False,
         plain_text: bool = False,
-
+        quote_from: int | None = None,
     ) -> dict[str, Any]:
         token = credential("TELEGRAM_BOT_TOKEN")
         if not token:
@@ -897,6 +898,7 @@ class TelegramAdapter(MessagingAdapter):
             if plain_text else split_message(str(text), TELEGRAM_MAX_CHARS)
         )
         last: dict[str, Any] = {}
+        sent_chars = 0
         for index, chunk in enumerate(chunks):
             # The keyboard belongs to the message the human reads last, not to a
             # continuation that may arrive before it.
@@ -904,9 +906,11 @@ class TelegramAdapter(MessagingAdapter):
             last = await self._send_one(
                 token, target, chunk, reply_markup=keyboard, silent=silent,
                 plain=plain_text,
+                quote_from=max(0, quote_from - sent_chars) if quote_from is not None else None,
                 reply_to=reply_to if index == 0 else None,
                 thread_id=thread_id,
             )
+            sent_chars += len(chunk)
             if index + 1 < len(chunks):
                 _LOG.info("telegram long message split", extra={
                     "chunks": len(chunks), "part": index + 1})
@@ -1016,6 +1020,7 @@ class TelegramAdapter(MessagingAdapter):
         silent: bool = False,
         reply_to: str | None = None,
         *, plain: bool = False, thread_id: str | None = None,
+        quote_from: int | None = None,
 
     ) -> dict[str, Any]:
         # The token appears in the URL: never echo the URL or httpx's exception text.
@@ -1025,6 +1030,15 @@ class TelegramAdapter(MessagingAdapter):
             payload["message_thread_id"] = str(thread_id)
         if not plain:
             payload["parse_mode"] = TELEGRAM_PARSE_MODE
+        elif quote_from is not None and 0 <= quote_from < len(text):
+            # Explicit entities preserve literal task text. Telegram counts
+            # offsets in UTF-16 code units, including two for most emoji.
+            payload["entities"] = [{
+                "type": "expandable_blockquote",
+                "offset": len(text[:quote_from].encode("utf-16-le")) // 2,
+                "length": len(text[quote_from:].encode("utf-16-le")) // 2,
+            }]
+            payload["link_preview_options"] = {"is_disabled": True}
         if reply_markup:
             payload["reply_markup"] = reply_markup
         if reply_to:
@@ -1036,7 +1050,8 @@ class TelegramAdapter(MessagingAdapter):
             response = await self._http().post(url, json=payload, timeout=self.timeout)
         except httpx.HTTPError as exc:
             raise MessagingError(f"telegram send failed: {type(exc).__name__}") from None
-        if not plain and response.status_code == 400 and _is_entity_error(response):
+        if ("entities" in payload or not plain) and response.status_code == 400 and _is_entity_error(response):
+            payload.pop("entities", None)
             # The text is markdown-ish but not valid Telegram entities (an unclosed
             # `**` or a stray underscore). Plain text keeps the content; a 400 loses
             # the whole message, and a user would rather read raw markers than nothing.

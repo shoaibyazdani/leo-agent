@@ -731,6 +731,10 @@ def schedule_card_text(card: ApprovalCard, *, telegram: bool = False) -> str:
     """Full literal card copy for an answerable channel (never truncated)."""
     lines = [str(card.title or "Schedule approval"), str(card.body or "").rstrip()]
     deadline = str(card.deadline or "").strip()
+    if telegram and card.fold_telegram_edit:
+        return "\n".join(part for part in (
+            card.title, deadline, "Review the details before approving.", card.body,
+        ) if part)
     if telegram and card.is_telegram_removal:
         lines = [card.body]
     if deadline:
@@ -903,6 +907,14 @@ class ApprovalCard(BaseModel):
         )
 
     @property
+    def fold_telegram_edit(self) -> bool:
+        return (
+            self.kind == KIND_SCHEDULE_EDIT and self.origin == "telegram"
+            and not self.is_telegram_removal and not self.jobs
+            and (len(self.body) > 300 or self.body.count("\n") > 5)
+        )
+
+    @property
     def is_telegram_removal(self) -> bool:
         """Display hint only. The resolver always enforces the frozen choices."""
         return (
@@ -957,8 +969,9 @@ def schedule_terminal_text(
     status: str,
     grant_label: str | None = None,
     note: str | None = None,
+    telegram: bool = False,
 ) -> str:
-    """Kind-preserving terminal rewrite: title + full literal body + outcome."""
+    """Keep the outcome visible without reopening long Telegram edits."""
     if (
         card.is_telegram_removal
         and not (grant_label or note or card.jobs)
@@ -975,6 +988,9 @@ def schedule_terminal_text(
     else:
         verdict = config.terminal_deny
     lines = [str(card.title or config.header).strip(), str(card.body or "").rstrip()]
+    if telegram and card.fold_telegram_edit:
+        # The complete proposal remains on the durable row after resolution.
+        lines = [card.title.split("\n", 1)[0]]
     # Chat/TUI copy must not replay a system fallback as if the human spoke it.
     # The card and its projections stay literal for audit.
     reason = _model_deny_reason(card.deny_reason)

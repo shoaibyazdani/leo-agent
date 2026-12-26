@@ -438,7 +438,7 @@ class ApprovalNotifier:
                         stored = await db.fetchone("SELECT * FROM approvals WHERE id=?", (approval_id,))
                         if stored and stored["status"] == "expired":
                             card = card_from_row(stored)
-                            terminal = schedule_terminal_text(card, status="expired")
+                            terminal = schedule_terminal_text(card, status="expired", telegram=True)
                             if self._fits_card(channel, adapter, terminal) and await adapter.edit_message_text(
                                 target, telegram_message, terminal, {"inline_keyboard": []},
                                 plain_text=True, thread_id=thread_id,

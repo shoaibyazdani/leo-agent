@@ -1370,7 +1370,7 @@ class PermissionManagerImpl:
             proposed_at=created,
             deadline=(
                 f"No change if you don’t reply within {format_window(timeout)}."
-                if deletion else deadline_text(kind, timeout)
+                if kind == KIND_SCHEDULE_EDIT and origin == "telegram" else deadline_text(kind, timeout)
             ),
             expires_at=expiry.isoformat(),
             shown_first_run=first_text,

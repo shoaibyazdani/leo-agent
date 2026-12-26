@@ -322,3 +322,25 @@ async def test_incapable_surface_gets_no_schedule_keyboard(monkeypatch) -> None:
         "SELECT shown_at FROM approvals WHERE id=?", (card.approval_id,)
     )
     assert row["shown_at"] is None
+
+
+async def test_rejected_expandable_quote_retries_with_literal_text(monkeypatch):
+    import json
+
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "test-token")
+    seen = []
+
+    def handler(request):
+        seen.append(json.loads(request.content))
+        if len(seen) == 1:
+            return httpx.Response(400, json={"description": "can't parse entities"})
+        return httpx.Response(200, json={"ok": True, "result": {"message_id": 7}})
+
+    header = "🌿 Update instructions?\n"
+    body = "Do **this**.\n" * 40
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        adapter = TelegramAdapter(client=client, require_verification=False)
+        await adapter.send("42", header + body, plain_text=True, quote_from=len(header))
+    assert seen[0]["entities"][0]["offset"] == len(header) + 1
+    assert len(seen) == 2 and "entities" not in seen[1]
+    assert all(p["text"] == header + body and "parse_mode" not in p for p in seen)

@@ -532,7 +532,7 @@ async def _resolve_schedule_tap(
     updated = await permissions.get_schedule_card(approval_id)
     if updated is not None:
         text = schedule_terminal_text(
-            updated, status=resolution.status,
+            updated, status=resolution.status, telegram=channel == 'telegram',
             grant_label=(
                 "Standing allowance recorded" if resolution.grant_id else None
             ),
