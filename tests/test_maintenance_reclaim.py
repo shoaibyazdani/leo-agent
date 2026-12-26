@@ -542,3 +542,35 @@ async def test_retention_schedule_uses_pkt_wall_clock() -> None:
     await app._register_state_retention_schedule()
 
     assert app.scheduler.calls[0]["payload"]["timezone"] == "Asia/Karachi"
+
+
+async def test_restart_keeps_one_missed_retention_run(settings):
+    from leo.schedules.clock import FrozenClock
+    from leo.tasks import DurableTaskEngine, Scheduler
+
+    # 03:30 in Karachi is 22:30 UTC the previous day.
+    clock = FrozenClock(datetime(2026, 12, 24, 22, tzinfo=UTC))
+    events = EventBus()
+    app = LeoApp.__new__(LeoApp)
+    app.settings = settings
+    app.tasks = DurableTaskEngine(settings, events)
+    app.scheduler = Scheduler(app.tasks, settings, events, clock=clock)
+
+    await app._register_state_retention_schedule()
+    assert await app.scheduler.tick() == []
+    clock.advance(seconds=3 * 86400)
+    await app._register_state_retention_schedule()
+    created = await app.scheduler.tick()
+    assert len(created) == 1
+    assert created[0].metadata["scheduled_for"] == "2026-12-24T22:30:00+00:00"
+    assert await app.scheduler.tick() == []
+    row = await app.scheduler.get("state-retention")
+    assert row["next_run_at"] == "2026-12-27T22:30:00+00:00"
+
+    # Changing the cron must not replay an occurrence from the old schedule.
+    clock.advance(seconds=3600)
+    settings.storage.retention_cron = "30 4 * * *"
+    await app._register_state_retention_schedule()
+    assert await app.scheduler.tick() == []
+    row = await app.scheduler.get("state-retention")
+    assert row["next_run_at"] == "2026-12-27T23:30:00+00:00"

@@ -3656,7 +3656,7 @@ async def schedule_command(ctx: CommandContext) -> CommandResult:
         else:
             message = (
                 f"scheduler lease: stale lease from {lease['owner']} "
-                "(reclaimable on the next scheduler start)"
+                "(reclaimable by a waiting scheduler)"
             )
         return _summary(
             ctx,
