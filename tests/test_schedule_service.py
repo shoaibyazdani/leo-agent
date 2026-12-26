@@ -2353,3 +2353,54 @@ async def test_private_telegram_failed_presentation_falls_back_once(env, monkeyp
     assert len(adapter.sent) == 1
     assert adapter.markups == [None]
     assert "Notification only" in adapter.sent[0][1]
+
+
+async def test_long_telegram_edit_keeps_instructions_in_expandable_details(env, monkeypatch):
+    import httpx
+
+    from leo.core import LeoApp
+    from leo.integrations.messaging import TelegramAdapter
+    from leo.security.approval_cards import presenting_cards_via, schedule_terminal_text
+
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "test-token")
+    target = "525083981"
+    await env.service.create(
+        {"name": "Daily check", "schedule": "1h", "prompt": "Water the plants.",
+         "enabled_toolsets": []},
+        actor=target, turn=_asked_turn(principal=target),
+    )
+    prompt = "🌱 Check the plants. " * 40 + "Keep the final instruction."
+    seen = []
+
+    def handler(request):
+        seen.append(json.loads(request.content))
+        return httpx.Response(200, json={"ok": True, "result": {"message_id": 7}})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        adapter = TelegramAdapter(client=client, require_verification=False)
+        app = SimpleNamespace(
+            permissions=env.permissions, gateway=SimpleNamespace(adapters={"telegram": adapter})
+        )
+        with presenting_cards_via(LeoApp._in_process_card_presenter(app, "telegram", target)):
+            out = await env.service.update(
+                name="Daily check", arguments={"prompt": prompt}, actor=target,
+                turn=_telegram_turn(target=target, thread_id=None),
+            )
+
+    assert len(seen) == 1
+    payload = seen[0]
+    entity, = payload["entities"]
+    assert entity["type"] == "expandable_blockquote"
+    raw = payload["text"].encode("utf-16-le")
+    split = entity["offset"] * 2
+    header = raw[:split].decode("utf-16-le")
+    assert "Update instructions?" in header and "minutes" in header and len(header) < 180
+    assert raw[split:].decode("utf-16-le") == out["card"]["body"]
+    assert prompt in out["card"]["body"]
+    assert len(raw[split:]) == entity["length"] * 2
+    assert "parse_mode" not in payload and payload["reply_markup"]["inline_keyboard"]
+    card = await env.permissions.get_schedule_card(out["card"]["approval_id"])
+    assert card.choices == ["once", "always", "deny"]
+    assert prompt in schedule_terminal_text(card, status="expired")
+    terminal = schedule_terminal_text(card, status="expired", telegram=True)
+    assert "expired" in terminal and prompt not in terminal

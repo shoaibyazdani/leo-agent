@@ -573,6 +573,8 @@ def create_api(
             extra: dict[str, Any] = {"reply_markup": keyboard}
             if channel == "telegram":
                 extra["plain_text"] = True
+                if card.fold_telegram_edit and getattr(adapter, "supports_expandable_quotes", False):
+                    extra["quote_from"] = len(text) - len(card.body)
             target = str(admission.get("reply_target") or admission.get("subject") or "")
             try:
                 result = await asyncio.wait_for(

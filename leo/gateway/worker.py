@@ -387,6 +387,7 @@ async def _present_gateway_card(
     await client.approval_ack(admission_id, approval_id)
     presented[approval_id] = {
         "message_id": str(response.get("message_id") or ""),
+        "channel": str(admission.get("channel") or ""),
         "digest": str(row["digest"] or ""),
     }
     return True
@@ -416,7 +417,9 @@ async def _settle_gateway_cards(
                 card = await permissions.wait_for_schedule_card(approval_id)
             except (TimeoutError, asyncio.TimeoutError):
                 continue
-        text = schedule_terminal_text(card, status=str(card.status or ""))
+        text = schedule_terminal_text(
+            card, status=str(card.status or ""), telegram=record.get("channel") == "telegram"
+        )
         try:
             await client.approval_update(
                 admission_id, approval_id, str(card.proposal_digest or record["digest"]), text

@@ -2089,6 +2089,19 @@ class ScheduleService:
             else config_revision
         )
         deletion = proposal.operation == "remove" and proposal.origin == "telegram"
+        title = f"✏️ Change — {display_name(spec.name)}"
+        if proposal.origin == "telegram" and not deletion:
+            # Use field names from the structured diff, never instructions
+            # extracted from prompt text or from an agent-written summary.
+            names = {"prompt": "instructions", "wrap_response": "reply format"}
+            fields = [change.partition(":")[0] for change in changes]
+            labels = [names.get(field, field.replace("_", " ")) for field in fields]
+            summary = ", ".join(labels[:3])
+            if len(labels) == 2:
+                summary = " and ".join(labels)
+            elif len(labels) > 3:
+                summary += f" and {len(labels) - 3} more"
+            title = f"{display_name(spec.name)}\nUpdate {summary}?"
         card = await self.permissions.create_schedule_card(
             kind=KIND_SCHEDULE_EDIT,
             removal=deletion,
@@ -2102,7 +2115,7 @@ class ScheduleService:
                     else None
                 ),
             ),
-            title="Delete schedule" if deletion else f"\u270f\ufe0f Change \u2014 {display_name(spec.name)}",
+            title="Delete schedule" if deletion else title,
             proposal_digest=proposal.digest,
             proposal_id=proposal.id,
             schedule_id=schedule_id,
