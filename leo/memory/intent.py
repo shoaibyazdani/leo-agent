@@ -52,8 +52,8 @@ _REMEMBER = re.compile(
     re.IGNORECASE,
 )
 _CORRECTION = re.compile(
-    r"^(?:no|nope|actually|correction)[,:\s]+"
-    r"(?:it'?s|they'?re|it\s+is|we\s+use|i\s+use|use)?\s*(.+)$",
+    r"^(?:correction[, :]+|(?:no|nope|actually)[,:\s]+"
+    r"(?:it's|they're|it\s+is|we\s+use|i\s+use|use)\s+)(.+)$",
     re.IGNORECASE,
 )
 # "remember when ..." is reminiscing, not a durable write.

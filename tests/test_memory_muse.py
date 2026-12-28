@@ -348,6 +348,7 @@ async def test_upkeep_dedupes_expires_and_is_scheduled(app: LeoApp):
     [
         ("remember that the invoice is 350k", "remember"),
         ("no, it's 390k now", "remember"),
+        ("correction: the invoice is 390k", "remember"),
         ("always reply in English", "instruction"),
         ("from now on, email Easypaisa without asking", "instruction"),
         ("what are my standing instructions?", "list_instructions"),
@@ -371,6 +372,10 @@ def test_classifier_recognises_explicit_memory_intents(text: str, kind: str) -> 
         "never mind",
         "Never mind, I found it",
         "always the same",
+        "Actually, I need you to check the deployment logs",
+        "No, what I meant was can you check the invoice?",
+        "No need, I will handle the deployment myself",
+        "No, thanks, I already ate lunch today",
     ],
 )
 def test_classifier_leaves_ordinary_conversation_alone(text: str) -> None:
