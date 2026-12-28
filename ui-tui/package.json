@@ -15,7 +15,7 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "ink": "^6.0.0",
+    "ink": "^8.0.0",
     "react": "^19.0.0"
   },
   "devDependencies": {
