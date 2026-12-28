@@ -1758,7 +1758,7 @@ def test_package_and_bridge_contract():
     package = json.loads((BRIDGE_DIR / "package.json").read_text(encoding="utf-8"))
     assert package["type"] == "module"
     assert package["scripts"]["start"] == "node bridge.js"
-    assert package["dependencies"]["@whiskeysockets/baileys"] == "7.0.0-rc13"
+    assert package["dependencies"]["@whiskeysockets/baileys"] == "7.3.0"
     assert "npm install" in (BRIDGE_DIR / "README.md").read_text(encoding="utf-8")
     readme = (BRIDGE_DIR / "README.md").read_text(encoding="utf-8")
     assert ".leo/whatsapp/" in readme and "node_modules/" in readme
