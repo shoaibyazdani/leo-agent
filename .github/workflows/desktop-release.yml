@@ -107,7 +107,7 @@ jobs:
         run: node scripts/desktop-release/verify.mjs --platform ${{ matrix.platform }} --arch ${{ matrix.arch }}
 
       - name: Upload private test artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: leo-desktop-${{ matrix.name }}
           if-no-files-found: error

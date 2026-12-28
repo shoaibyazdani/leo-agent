@@ -148,7 +148,7 @@ jobs:
         run: node scripts/desktop-release/verify.mjs --platform ${{ matrix.platform }} --arch ${{ matrix.arch }} --commit "${{ github.sha }}"
 
       - name: Upload unsigned artifacts and verification reports
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: unsigned-${{ matrix.name }}
           if-no-files-found: error

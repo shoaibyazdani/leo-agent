@@ -49,7 +49,7 @@ jobs:
         run: node test/assert-outputs.mjs
       - run: npm test
       - name: Upload renderer artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: renderer-${{ matrix.os }}
           path: leo/interfaces/desktop/assets/app/
