@@ -28,6 +28,6 @@
     "@types/react-dom": "^19.2.4",
     "esbuild": "^0.28.2",
     "tailwindcss": "^4.3.5",
-    "typescript": "^5.9.0"
+    "typescript": "^7.1.2"
   }
 }
