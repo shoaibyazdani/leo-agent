@@ -853,7 +853,16 @@ def normalize_repeat(value: Any, *, kind: ScheduleKind) -> int | None:
                     "invalid_repeat",
                     f"Invalid repeat value {value!r}: use an integer, 'forever', or 'once'.",
                 )
-            normalized = int(text)
+            try:
+                normalized = int(text)
+            except ValueError as exc:
+                # CPython limits decimal string conversions (currently 4300
+                # digits); keep oversized model input inside the grammar's
+                # stable invalid_repeat error contract.
+                raise _error(
+                    "invalid_repeat",
+                    "Invalid repeat value: run limit is too large.",
+                ) from exc
     elif isinstance(value, int):
         normalized = value
     else:

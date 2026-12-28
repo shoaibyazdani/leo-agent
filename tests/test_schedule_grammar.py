@@ -122,6 +122,15 @@ def test_oversized_digit_strings_are_stable_invalid_duration() -> None:
     assert parse_duration(f"{'0' * 100}7m") == 7
 
 
+def test_oversized_repeat_digit_strings_are_stable_invalid_repeat() -> None:
+    """Oversized model-supplied repeat values stay within grammar errors."""
+    huge = "9" * 4301
+    for text in (huge, f"+{huge}", f"-{huge}", f"{'0' * 4301}5"):
+        with pytest.raises(ScheduleGrammarError) as caught:
+            normalize_repeat(text, kind="cron")
+        assert caught.value.code == "invalid_repeat"
+
+
 def test_in_duration_keeps_too_large_wording() -> None:
     """An oversized 'in …' count is too large, not an out-of-range instant."""
     huge = "9" * 4301

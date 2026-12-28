@@ -284,6 +284,7 @@ def test_invalid_timezone_and_repeat_are_stable_rejections(roots) -> None:
     _error(roots, "invalid_timezone", timezone="Mars/Olympus_Mons")
     _error(roots, "invalid_repeat", repeat=0)
     _error(roots, "invalid_repeat", repeat="banana")
+    _error(roots, "invalid_repeat", repeat="9" * 4301)
     once = _create(roots, schedule="in 2h")
     assert once.spec.repeat_limit == 1
 
