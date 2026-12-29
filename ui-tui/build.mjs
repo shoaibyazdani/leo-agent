@@ -100,6 +100,12 @@ const configs = [
     outfile: "dist/agents.mjs",
   },
   {
+    // Backspace text editing, tested without Ink.
+    ...base,
+    entryPoints: ["src/editing.ts"],
+    outfile: "dist/editing.mjs",
+  },
+  {
     // Todo panel step window, tested without Ink.
     ...base,
     entryPoints: ["src/todo.ts"],
