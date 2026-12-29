@@ -1274,13 +1274,31 @@ export function App({
         Math.min(8, Math.max(3, size.rows - 18)),
       )
     : { rows: [] as AgentRollup[], offset: 0 };
+  const overlayWindowHeight = Math.min(8, Math.max(3, size.rows - 18));
+  const completionWindow = windowAround(
+    completions,
+    completionIndex,
+    overlayWindowHeight,
+  );
+  const approvalChoiceWindow = windowAround(
+    pending?.card?.choices ?? [],
+    pending?.selected ?? 0,
+    overlayWindowHeight,
+  );
+  const approvalJobWindow = windowAround(
+    pending?.batchNumbers ?? [],
+    pending?.jobCursor ?? 0,
+    overlayWindowHeight,
+  );
 
   const lastPrompt = lastUserPrompt(rows);
   const todo = useMemo(() => todoLines(todoTask, 5), [todoTask]);
   const reserved =
     8 +
-    (completions.length ? Math.min(8, completions.length) : 0) +
-    (pending ? 10 : 0) +
+    (completions.length
+      ? Math.min(overlayWindowHeight, completions.length)
+      : 0) +
+    (pending ? Math.max(10, overlayWindowHeight + 4) : 0) +
     (sessionPicker ? 12 : 0) +
     (modelPicker ? 12 : 0) +
     (skillsHub ? 12 : 0) +
@@ -2130,7 +2148,8 @@ export function App({
               <Text color={palette.muted}>
                 {tr("ink.approval.jobs.hint")}
               </Text>
-              {(pending.batchNumbers || []).map((number, position) => {
+              {approvalJobWindow.rows.map((number, windowOffset) => {
+                const position = approvalJobWindow.offset + windowOffset;
                 const job = pending.card?.jobs?.[position] || {};
                 const checked = (pending.included || []).includes(number);
                 const pendingJob = isPendingJob(job);
@@ -2158,15 +2177,18 @@ export function App({
               </Text>
             </>
           ) : pending.card?.choices?.length ? (
-            pending.card.choices.map((choice, index) => (
-              <Text
-                key={choice.value}
-                color={index === pending.selected ? palette.primary : undefined}
-                inverse={index === pending.selected}
-              >
-                {index + 1}. {choice.label || choice.value}
-              </Text>
-            ))
+            approvalChoiceWindow.rows.map((choice, windowOffset) => {
+              const index = approvalChoiceWindow.offset + windowOffset;
+              return (
+                <Text
+                  key={choice.value}
+                  color={index === pending.selected ? palette.primary : undefined}
+                  inverse={index === pending.selected}
+                >
+                  {index + 1}. {choice.label || choice.value}
+                </Text>
+              );
+            })
           ) : (
             <Text>
               {tr("ink.approval.hint.command")}
@@ -2183,16 +2205,19 @@ export function App({
 
       {completions.length ? (
         <Box flexDirection="column">
-          {completions.slice(0, 8).map((item, index) => (
-            <Text
-              key={`${item.name}-${index}`}
-              color={index === completionIndex ? palette.primary : undefined}
-              inverse={index === completionIndex}
-            >
-              {completionMode === "slash" ? `/${item.name}` : item.name}{" "}
-              <Text color={palette.muted}>{oneLine(item.description, 80)}</Text>
-            </Text>
-          ))}
+          {completionWindow.rows.map((item, windowOffset) => {
+            const index = completionWindow.offset + windowOffset;
+            return (
+              <Text
+                key={`${item.name}-${index}`}
+                color={index === completionIndex ? palette.primary : undefined}
+                inverse={index === completionIndex}
+              >
+                {completionMode === "slash" ? `/${item.name}` : item.name}{" "}
+                <Text color={palette.muted}>{oneLine(item.description, 80)}</Text>
+              </Text>
+            );
+          })}
         </Box>
       ) : null}
 

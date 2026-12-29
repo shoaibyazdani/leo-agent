@@ -38,3 +38,27 @@ test("pickAt never invents an item", () => {
   assert.equal(pickAt(["a", "b"], 20), "b");
   assert.equal(pickAt([], 0), undefined);
 });
+
+test("completion selection past the first eight rows stays visible and accepted", () => {
+  const completions = Array.from({ length: 12 }, (_, index) => ({
+    name: `command-${index}`,
+  }));
+  const selected = 9;
+  const view = windowAround(completions, selected, 8);
+
+  assert.deepEqual(view.rows, completions.slice(4, 12));
+  assert.equal(view.rows[selected - view.offset], completions[selected]);
+  assert.equal(pickAt(completions, selected), completions[selected]);
+});
+
+test("approval lists keep their selected row visible on a short terminal", () => {
+  const choices = Array.from({ length: 12 }, (_, index) => `choice-${index}`);
+  const jobs = Array.from({ length: 12 }, (_, index) => index + 1);
+  const choiceView = windowAround(choices, 10, 3);
+  const jobView = windowAround(jobs, 8, 3);
+
+  assert.deepEqual(choiceView.rows, ["choice-9", "choice-10", "choice-11"]);
+  assert.deepEqual(jobView.rows, [8, 9, 10]);
+  assert.equal(choiceView.rows[10 - choiceView.offset], choices[10]);
+  assert.equal(jobView.rows[8 - jobView.offset], jobs[8]);
+});
