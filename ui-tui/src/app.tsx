@@ -30,6 +30,7 @@ import { describeApproval, describeToolCall } from "./activity";
 import { makeTranslator } from "./i18n";
 import { checkpointLine, pickCheckpoint } from "./checkpoints";
 import { clarifyReserve, maskSecret } from "./clarify";
+import { removeLastCodePoint } from "./editing";
 import {
   filterSkills,
   isSelectableSkill,
@@ -1069,7 +1070,7 @@ export function App({
         if (key.backspace || key.delete) {
           setPending({
             ...pending,
-            tellText: (pending.tellText || "").slice(0, -1),
+            tellText: removeLastCodePoint(pending.tellText || ""),
           });
           return;
         }
@@ -1349,7 +1350,7 @@ export function App({
         return;
       }
       if (key.backspace || key.delete) {
-        setClarify({ ...clarify, text: clarify.text.slice(0, -1) });
+        setClarify({ ...clarify, text: removeLastCodePoint(clarify.text) });
         return;
       }
       if (chunk && !key.ctrl && !key.meta && !key.tab) {
@@ -1522,7 +1523,7 @@ export function App({
       if (key.backspace || key.delete) {
         setSkillsHub({
           ...skillsHub,
-          filter: skillsHub.filter.slice(0, -1),
+          filter: removeLastCodePoint(skillsHub.filter),
           index: 0,
         });
         return;
@@ -1569,7 +1570,7 @@ export function App({
       if (key.backspace || key.delete) {
         setPluginsHub({
           ...pluginsHub,
-          filter: pluginsHub.filter.slice(0, -1),
+          filter: removeLastCodePoint(pluginsHub.filter),
           index: 0,
         });
         return;
@@ -1606,7 +1607,7 @@ export function App({
       if (key.backspace || key.delete) {
         setAgentsHub({
           ...agentsHub,
-          filter: agentsHub.filter.slice(0, -1),
+          filter: removeLastCodePoint(agentsHub.filter),
           index: 0,
         });
         return;
@@ -1708,7 +1709,7 @@ export function App({
       return;
     }
     if (key.backspace || key.delete) {
-      setInput((value) => value.slice(0, -1));
+      setInput((value) => removeLastCodePoint(value));
       return;
     }
     if (key.ctrl && chunk.toLowerCase() === "u") {
