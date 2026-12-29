@@ -299,6 +299,23 @@ async def test_model_usage_context_and_config_are_read_only(
     assert app.settings.models.default == "mock"
 
 
+async def test_usage_groups_all_recorded_calls_without_limiting_totals(registry, app):
+    for provider, tokens, cost in [("alpha", 1200, 0.125), ("beta", 3, 0.5), ("alpha", 800, 0.125)]:
+        await db.execute(
+            "INSERT INTO model_usage(ts,provider,model,input_tokens,output_tokens,cost) VALUES(?,?,?,?,?,?)",
+            ("2025-01-01T00:00:00Z", provider, "shared", tokens, 10, cost),
+        )
+    usage = await call(registry, app, "/usage --limit 1")
+    assert usage.status is CommandStatus.OK
+    assert "All recorded usage · 3 model calls" in usage.message
+    assert "2,003 in / 30 out" in usage.message
+    assert "$0.75" in usage.message
+    assert "alpha / shared · 2,000 in / 20 out · $0.25" in usage.message
+    assert "beta / shared · 3 in / 10 out · $0.50" in usage.message
+    assert usage.data["calls"] == 3 and len(usage.data["recent"]) == 1
+    assert usage.data["cost"] == 0.75
+
+
 async def test_events_metrics_debug_insights_and_channels(registry, app):
     await call(registry, app, "/status")
     events = await call(registry, app, "/events")

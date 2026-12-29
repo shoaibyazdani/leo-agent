@@ -887,7 +887,24 @@ async def usage_command(ctx: CommandContext) -> CommandResult:
     cost = sum(float(row.get("cost") or 0) for row in report)
     data = {"calls": len(report), "input_tokens": total_in, "output_tokens": total_out, "cost": cost,
             "recent": report[:_token_limit(ctx)]}
-    message = f"{len(report)} model calls; {total_in} in / {total_out} out tokens; cost={cost:.4f}"
+    calls = "call" if len(report) == 1 else "calls"
+    message = (
+        f"All recorded usage · {len(report):,} model {calls}\n"
+        f"Tokens: {total_in:,} in / {total_out:,} out\n"
+        f"Estimated cost: ${cost:,.2f} (assuming USD rates)"
+    )
+    by_model: dict[tuple[str, str], tuple[int, int, float]] = {}
+    for row in report:
+        key = (row.get("provider") or "Unknown provider", row.get("model") or "Unknown model")
+        tokens_in, tokens_out, subtotal = by_model.get(key, (0, 0, 0.0))
+        by_model[key] = (
+            tokens_in + int(row.get("input_tokens") or 0),
+            tokens_out + int(row.get("output_tokens") or 0),
+            subtotal + float(row.get("cost") or 0),
+        )
+    if len(by_model) > 1:
+        for (provider, model), (tokens_in, tokens_out, subtotal) in sorted(by_model.items()):
+            message += f"\n{provider} / {model} · {tokens_in:,} in / {tokens_out:,} out · ${subtotal:,.2f}"
     return _summary(ctx, "usage", message, data)
 
 
