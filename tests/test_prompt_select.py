@@ -226,3 +226,15 @@ def test_long_list_is_windowed_and_wraps(monkeypatch, capsys):
     out = capsys.readouterr().out
     assert "opt-39" in out
     assert "opt-0" not in out.split("Pick:")[-1]
+
+
+def test_selector_strips_format_characters_and_surrogates_preserving_joiners(monkeypatch, capsys):
+    monkeypatch.setattr(prompt, "interactive", lambda: True)
+    monkeypatch.setattr(prompt, "_read_key", iter(["enter"]).__next__)
+    hostile_prompt = "Pick\u202e\u2066\u200b\ufeff\udc9b"
+    hostile_option = "model\u202e-v1\u2066\u200b\ufeff\udc80\u200cok\u200d!"
+    assert prompt.select(hostile_prompt, (hostile_option, "other")) == hostile_option
+    out = capsys.readouterr().out
+    for bad in ("\u202e", "\u2066", "\u200b", "\ufeff", "\udc9b", "\udc80"):
+        assert bad not in out
+    assert "model-v1\u200cok\u200d!" in out
