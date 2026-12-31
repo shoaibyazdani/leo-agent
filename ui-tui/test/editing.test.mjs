@@ -10,6 +10,7 @@ import {
   editComposer,
   hasInkInputEmitter,
   removeLastCodePoint,
+  stepHistory,
 } from "../dist/editing.mjs";
 
 test("backspacing an emoji removes the whole character", () => {
@@ -178,3 +179,39 @@ test("Ink contract: useStdin exposes internal_eventEmitter for Backspace vs Dele
   }
 });
 
+
+
+test("stepHistory preserves single-line and multi-line drafts across up/down", () => {
+  const history = ["first prompt", "second prompt"];
+
+  for (const draft of ["draft not sent", "line one\nline two"]) {
+    const start = { historyIndex: -1, draft: "", text: draft };
+    const up1 = stepHistory(start, history, "up");
+    assert.deepEqual(up1, { historyIndex: 1, draft, text: "second prompt" });
+
+    const up2 = stepHistory(up1, history, "up");
+    assert.deepEqual(up2, { historyIndex: 0, draft, text: "first prompt" });
+
+    // Pressing Up at the oldest entry does not overwrite the saved draft.
+    const up3 = stepHistory(up2, history, "up");
+    assert.deepEqual(up3, { historyIndex: 0, draft, text: "first prompt" });
+
+    const down1 = stepHistory(up3, history, "down");
+    assert.deepEqual(down1, { historyIndex: 1, draft, text: "second prompt" });
+
+    const down2 = stepHistory(down1, history, "down");
+    assert.deepEqual(down2, { historyIndex: -1, draft: "", text: draft });
+    assert.equal(editComposer({ text: down2.text, cursor: 0 }, { replace: down2.text }).cursor, draft.length);
+  }
+});
+
+test("stepHistory returns empty when draft was empty and ignores down when not browsing", () => {
+  const history = ["only prompt"];
+  const start = { historyIndex: -1, draft: "", text: "" };
+  assert.deepEqual(stepHistory(start, history, "down"), start);
+
+  const up = stepHistory(start, history, "up");
+  assert.deepEqual(up, { historyIndex: 0, draft: "", text: "only prompt" });
+  assert.deepEqual(stepHistory(up, history, "down"), start);
+  assert.deepEqual(stepHistory(start, [], "up"), start);
+});

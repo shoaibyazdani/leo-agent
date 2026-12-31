@@ -35,6 +35,7 @@ import {
   createTerminalBackspaceTracker,
   editComposer,
   removeLastCodePoint,
+  stepHistory,
   type TerminalBackspaceTracker,
 } from "./editing";
 import {
@@ -345,6 +346,7 @@ export function App({
   const runId = useRef<string | null>(null);
   const history = useRef<string[]>([]);
   const historyIndex = useRef(-1);
+  const historyDraft = useRef("");
   const lastCtrlC = useRef(0);
   const rowSeq = useRef(0);
   const tr = useMemo(() => makeTranslator(bootstrap.i18n), [bootstrap.i18n]);
@@ -817,6 +819,7 @@ export function App({
     if (!text) return;
     history.current = [...history.current, text].slice(-100);
     historyIndex.current = -1;
+    historyDraft.current = "";
     edit({ replace: "" });
     setCompletions([]);
     setCompletionMode(null);
@@ -1762,12 +1765,18 @@ export function App({
       if (completions.length) {
         setCompletionIndex((index) => Math.max(0, index - 1));
       } else if (history.current.length) {
-        const next =
-          historyIndex.current < 0
-            ? history.current.length - 1
-            : Math.max(0, historyIndex.current - 1);
-        historyIndex.current = next;
-        edit({ replace: history.current[next] });
+        const next = stepHistory(
+          {
+            historyIndex: historyIndex.current,
+            draft: historyDraft.current,
+            text: input,
+          },
+          history.current,
+          "up",
+        );
+        historyIndex.current = next.historyIndex;
+        historyDraft.current = next.draft;
+        edit({ replace: next.text });
       }
       return;
     }
@@ -1777,14 +1786,18 @@ export function App({
           Math.min(completions.length - 1, index + 1),
         );
       } else if (historyIndex.current >= 0) {
-        const next = historyIndex.current + 1;
-        if (next >= history.current.length) {
-          historyIndex.current = -1;
-          edit({ replace: "" });
-        } else {
-          historyIndex.current = next;
-          edit({ replace: history.current[next] });
-        }
+        const next = stepHistory(
+          {
+            historyIndex: historyIndex.current,
+            draft: historyDraft.current,
+            text: input,
+          },
+          history.current,
+          "down",
+        );
+        historyIndex.current = next.historyIndex;
+        historyDraft.current = next.draft;
+        edit({ replace: next.text });
       }
       return;
     }

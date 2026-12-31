@@ -53,6 +53,56 @@ export function editComposer({ text, cursor }: Composer, edit: Edit): Composer {
   return { text: edit === "left" ? text : prefix + after, cursor: prefix.length };
 }
 
+export interface HistoryNavigationState {
+  historyIndex: number;
+  draft: string;
+  text: string;
+}
+
+/**
+ * Step one position up or down through prompt history, preserving any
+ * in-progress draft when entering history browsing and restoring it when
+ * navigating back past the newest entry.
+ */
+export function stepHistory(
+  state: HistoryNavigationState,
+  history: readonly string[],
+  direction: "up" | "down",
+): HistoryNavigationState {
+  if (direction === "up") {
+    if (!history.length) return state;
+    if (state.historyIndex < 0) {
+      const next = history.length - 1;
+      return {
+        historyIndex: next,
+        draft: state.text,
+        text: history[next]!,
+      };
+    }
+    const next = Math.max(0, state.historyIndex - 1);
+    return {
+      historyIndex: next,
+      draft: state.draft,
+      text: history[next]!,
+    };
+  }
+
+  if (state.historyIndex < 0) return state;
+  const next = state.historyIndex + 1;
+  if (next >= history.length) {
+    return {
+      historyIndex: -1,
+      draft: "",
+      text: state.draft,
+    };
+  }
+  return {
+    historyIndex: next,
+    draft: state.draft,
+    text: history[next]!,
+  };
+}
+
 export interface InkInputEmitter {
   prependListener(event: "input", listener: (raw: string) => void): unknown;
   off?(event: "input", listener: (raw: string) => void): unknown;
