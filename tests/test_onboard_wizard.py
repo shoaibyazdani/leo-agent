@@ -820,3 +820,127 @@ def test_write_env_file_drops_export_duplicate_and_keeps_unrelated(tmp_path: Any
     assert "OTHER=first" in text and "OTHER=second" in text
     assert load_env_file(env_file)["OPENROUTER_API_KEY"] == "new-key"
     assert stat.S_IMODE(env_file.stat().st_mode) == 0o600
+
+
+def test_onboard_custom_provider_with_base_url_uses_override_for_catalog_and_config(
+    tmp_path: Any, monkeypatch: Any
+) -> None:
+    seen_urls: list[str] = []
+    catalog_models = ("custom-m0", "custom-m1")
+
+    def fake_fetch(url: str, *a: Any, **k: Any) -> CatalogResult:
+        seen_urls.append(url)
+        return CatalogResult(True, models=catalog_models, detail="unit")
+
+    monkeypatch.setattr("leo.models.catalog.fetch_catalog", fake_fetch)
+    monkeypatch.setattr("leo.onboarding_wizard.probe_provider", _ok_probe)
+    seen_prompts: dict[str, tuple[str, ...]] = {}
+    answers = iter(["custom-m1", "done", "none (use default)", "none"])
+
+    def fake_select(prompt: str, options: tuple[str, ...], default: Any = None, **_: Any) -> str:
+        if prompt.startswith("Setup mode"):
+            return default
+        seen_prompts[prompt] = tuple(options)
+        return next(answers)
+
+    monkeypatch.setattr(cli_mod, "select_option", fake_select)
+    cli_mod._state.clear()
+    config = tmp_path / "leo.yaml"
+    result = CliRunner().invoke(cli_mod.cli, [
+        "onboard", "--provider", "openai-compatible",
+        "--base-url", "https://example.invalid/v1",
+        "--key", FAKE_KEY, "--mode", "quick",
+        "--config", str(config), "--env-file", str(tmp_path / "env"),
+        "--no-service", "--skip-doctor",
+    ])
+    assert result.exit_code == 0, result.output
+    assert seen_urls == ["https://example.invalid/v1"]
+    assert seen_prompts["Default model"] == catalog_models
+    written = yaml.safe_load(config.read_text())["models"]["providers"]["openai-compatible"]
+    assert written["base_url"] == "https://example.invalid/v1"
+    assert written["model"] == "custom-m1"
+
+
+def test_onboard_custom_provider_without_base_url_prompts_for_url(
+    tmp_path: Any, monkeypatch: Any
+) -> None:
+    seen_urls: list[str] = []
+    catalog_models = ("prompted-m0", "prompted-m1")
+
+    def fake_fetch(url: str, *a: Any, **k: Any) -> CatalogResult:
+        seen_urls.append(url)
+        return CatalogResult(True, models=catalog_models, detail="unit")
+
+    monkeypatch.setattr("leo.models.catalog.fetch_catalog", fake_fetch)
+    monkeypatch.setattr("leo.onboarding_wizard.probe_provider", _ok_probe)
+    monkeypatch.setattr(cli_mod.typer, "prompt", lambda *a, **k: "https://custom.invalid/v1")
+    answers = iter(["prompted-m0", "done", "none (use default)", "none"])
+
+    def fake_select(prompt: str, options: tuple[str, ...], default: Any = None, **_: Any) -> str:
+        if prompt.startswith("Setup mode"):
+            return default
+        return next(answers)
+
+    monkeypatch.setattr(cli_mod, "select_option", fake_select)
+    cli_mod._state.clear()
+    config = tmp_path / "leo.yaml"
+    result = CliRunner().invoke(cli_mod.cli, [
+        "onboard", "--provider", "openai-compatible",
+        "--key", FAKE_KEY, "--mode", "quick",
+        "--config", str(config), "--env-file", str(tmp_path / "env"),
+        "--no-service", "--skip-doctor",
+    ])
+    assert result.exit_code == 0, result.output
+    assert seen_urls == ["https://custom.invalid/v1"]
+    written = yaml.safe_load(config.read_text())["models"]["providers"]["openai-compatible"]
+    assert written["base_url"] == "https://custom.invalid/v1"
+
+
+def test_onboard_builtin_provider_with_base_url_override_queries_override(
+    tmp_path: Any, monkeypatch: Any
+) -> None:
+    seen_urls: list[str] = []
+
+    def fake_fetch(url: str, *a: Any, **k: Any) -> CatalogResult:
+        seen_urls.append(url)
+        return CatalogResult(True, models=("m-0",), detail="unit")
+
+    monkeypatch.setattr("leo.models.catalog.fetch_catalog", fake_fetch)
+    monkeypatch.setattr("leo.onboarding_wizard.probe_provider", _ok_probe)
+    answers = iter(["m-0", "done", "none (use default)", "none"])
+
+    def fake_select(prompt: str, options: tuple[str, ...], default: Any = None, **_: Any) -> str:
+        if prompt.startswith("Setup mode"):
+            return default
+        return next(answers)
+
+    monkeypatch.setattr(cli_mod, "select_option", fake_select)
+    cli_mod._state.clear()
+    config = tmp_path / "leo.yaml"
+    result = CliRunner().invoke(cli_mod.cli, [
+        "onboard", "--provider", "openrouter",
+        "--base-url", "https://override.invalid/v1",
+        "--key", FAKE_KEY, "--mode", "quick",
+        "--config", str(config), "--env-file", str(tmp_path / "env"),
+        "--no-service", "--skip-doctor",
+    ])
+    assert result.exit_code == 0, result.output
+    assert seen_urls == ["https://override.invalid/v1"]
+
+
+def test_onboard_yes_custom_provider_without_base_url_fails_early_without_writes(
+    tmp_path: Any,
+) -> None:
+    cli_mod._state.clear()
+    config = tmp_path / "leo.yaml"
+    env_file = tmp_path / "env"
+    result = CliRunner().invoke(cli_mod.cli, [
+        "onboard", "--yes", "--provider", "openai-compatible",
+        "--model", "some-model", "--key", FAKE_KEY,
+        "--config", str(config), "--env-file", str(env_file),
+        "--no-service", "--skip-doctor",
+    ])
+    assert result.exit_code != 0
+    assert "--base-url" in result.output
+    assert not config.exists()
+    assert not env_file.exists()

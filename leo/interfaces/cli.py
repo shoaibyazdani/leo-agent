@@ -413,6 +413,24 @@ def onboard(
     if template is None:
         fail(f"unknown provider preset: {chosen_provider}", code=2)
         return
+    template_base_url = str(template.get("base_url") or "").strip()
+    effective_base_url = (base_url or template_base_url).strip()
+    if "base_url" in template and not template_base_url and not effective_base_url:
+        if yes:
+            fail(
+                f"provider {chosen_provider} requires --base-url (must start with http:// or https://)",
+                code=2,
+            )
+            return
+        while True:
+            entered = typer.prompt("Endpoint base URL (https://...)").strip()
+            if entered.startswith(("http://", "https://")):
+                effective_base_url = entered
+                break
+            console.print("[red]Endpoint base URL must start with http:// or https://[/red]")
+    elif effective_base_url and not effective_base_url.startswith(("http://", "https://")):
+        fail("--base-url must start with http:// or https://", code=2)
+        return
     env_name = key_env or template.get("api_key_env")
     secret = key or (
         os.getenv(env_name) if env_name else None
@@ -435,7 +453,7 @@ def onboard(
             if header_value:
                 headers[header] = header_value
         listed = fetch_catalog(
-            str(template.get("base_url") or ""), api_key=secret,
+            effective_base_url, api_key=secret,
             kind=str(template.get("kind") or "openai-compatible"),
             extra_headers=headers or None,
         )
@@ -491,7 +509,7 @@ def onboard(
         preset=chosen_provider,
         api_key=secret,
         api_key_env=key_env,
-        base_url=base_url,
+        base_url=effective_base_url if (base_url or not template_base_url) else None,
         model=chosen_model,
         fallback_models=chosen_fallbacks,
         fallback_key_envs=list(fallback_key_env),
