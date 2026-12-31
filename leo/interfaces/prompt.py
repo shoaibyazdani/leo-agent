@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import os
 import sys
+import unicodedata
 from collections.abc import Sequence
 
 _MAX_VISIBLE = 12
@@ -181,12 +182,23 @@ def _read_key() -> str:
         termios.tcsetattr(fd, termios.TCSADRAIN, old)
 
 
+_JOINERS = frozenset({"\u200c", "\u200d"})
+
+
 def _printable(text: str) -> str:
-    """Drop C0/C1 control characters so provider text cannot drive the terminal."""
+    """Drop C0/C1 controls, Unicode format characters (except ZWNJ/ZWJ), and lone surrogates.
+
+    U+200C (ZWNJ) and U+200D (ZWJ) are preserved so scripts that use joiners
+    keep rendering readably, matching ``leo/tui/safety.py``.
+    """
     return "".join(
         char
         for char in str(text)
-        if ord(char) >= 0x20 and ord(char) != 0x7F and not 0x80 <= ord(char) <= 0x9F
+        if ord(char) >= 0x20
+        and ord(char) != 0x7F
+        and not 0x80 <= ord(char) <= 0x9F
+        and not (unicodedata.category(char) == "Cf" and char not in _JOINERS)
+        and unicodedata.category(char) != "Cs"
     )
 
 
