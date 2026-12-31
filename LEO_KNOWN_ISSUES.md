@@ -255,14 +255,9 @@ Details and evidence: deep research synthesis.
   fallback and vision slots rather than overwritten. `LEO_OPENCODE_SESSION` is
   minted once and written to the private env file when absent; the header value
   itself is never written to `leo.yaml`.
-- Onboarding menu text is stripped of C0/C1 controls and DEL, but not Unicode
-  format characters: bidi overrides/isolates and zero-width characters in a
-  provider-supplied model id can still reorder or hide menu text. Catalog
-  labels are untrusted display data, not trusted text.
-- The control filter works on code points, so a lone surrogate passes it; on a
-  UTF-8 stdout using `surrogateescape` it re-encodes to the original C1 byte.
-  Malformed provider text can therefore still reach the terminal as a C1
-  control after stripping.
+- Onboarding menu text drops C0/C1 controls, DEL, lone surrogates, and Unicode
+  format characters (`Cf`) while intentionally keeping U+200C (ZWNJ) and U+200D
+  (ZWJ) so scripts that need joiners stay readable (matching `leo/tui/safety.py`).
 - On Windows the selector restores the saved console mode at the start of its
   cleanup, before writing the final erase and choice line: when VT processing
   was not already enabled, those last escape sequences can print literally.
