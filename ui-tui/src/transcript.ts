@@ -8,6 +8,7 @@
  */
 
 import { parseMarkdownMemo, type MarkdownBlock } from "./markdown";
+import { GRAPHEME_SEGMENTER, displayWidth, graphemeWidth } from "./width";
 
 export type RowKind =
   | "user"
@@ -219,13 +220,28 @@ export function rowPrefix(
   return labels[kind] ?? DEFAULT_ROLE_LABELS[kind];
 }
 
+function splitAtWidth(text: string, limit: number): [string, string] {
+  let head = "";
+  let used = 0;
+  let offset = 0;
+  for (const { segment } of GRAPHEME_SEGMENTER.segment(text)) {
+    const width = graphemeWidth(segment);
+    // Always advance by at least one grapheme so a wide glyph at width 1 terminates.
+    if (head && used + width > limit) break;
+    head += segment;
+    used += width;
+    offset += segment.length;
+  }
+  return [head, text.slice(offset)];
+}
+
 /**
  * Greedy word wrap into terminal-width segments.
  *
  * Every returned segment is one painted line, which is what makes scrolling
  * and the scrollbar share the renderer's coordinate space: a 30-line wrapped
- * paragraph is 30 entries, not one un-sliceable row. Code points (not UTF-16
- * units) are counted; an over-long word is split at the limit.
+ * paragraph is 30 entries, not one un-sliceable row. Width is measured in
+ * terminal cells and over-long tokens split on grapheme cluster boundaries.
  */
 export function wrapSegments(text: string, width: number): string[] {
   const limit = Math.max(1, Math.trunc(width) || 1);
@@ -238,27 +254,33 @@ export function wrapSegments(text: string, width: number): string[] {
       continue;
     }
     let current = "";
+    let currentWidth = 0;
     for (const token of paragraph.split(/(\s+)/)) {
       if (!token) continue;
       let rest = token;
-      while ([...rest].length > limit) {
+      let restWidth = displayWidth(rest);
+      while (restWidth > limit) {
         if (current) {
           out.push(current);
           current = "";
+          currentWidth = 0;
         }
-        const chars = [...rest];
-        out.push(chars.slice(0, limit).join(""));
-        rest = chars.slice(limit).join("");
+        const [head, tail] = splitAtWidth(rest, limit);
+        out.push(head);
+        rest = tail;
+        restWidth = displayWidth(rest);
       }
       if (!rest) continue;
-      const length = [...rest].length;
       if (!current) {
         current = rest;
-      } else if ([...current].length + length <= limit) {
+        currentWidth = restWidth;
+      } else if (currentWidth + restWidth <= limit) {
         current += rest;
+        currentWidth += restWidth;
       } else {
         out.push(current);
         current = rest.replace(/^\s+/, "");
+        currentWidth = displayWidth(current);
       }
     }
     if (current) out.push(current);
@@ -368,7 +390,7 @@ export function markdownLineText(
   width: number,
 ): string {
   if (line.block.kind !== "rule") return line.text;
-  const fill = Math.max(0, width - [...line.text].length);
+  const fill = Math.max(0, width - displayWidth(line.text));
   return `${line.text}${"─".repeat(fill)}`;
 }
 

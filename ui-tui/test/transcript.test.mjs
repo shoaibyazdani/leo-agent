@@ -1,5 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import React from "react";
+import { Box, Text, renderToString } from "ink";
 
 import {
   DEFAULT_ROLE_LABELS,
@@ -14,8 +16,10 @@ import {
   toggleTrails,
   trailSummary,
   withTurnSeparators,
+  wrapSegments,
 } from "../dist/transcript.mjs";
 import { sliceLines } from "../dist/scroll.mjs";
+import { displayWidth } from "../dist/welcome.mjs";
 
 const row = (id, kind, text = id) => ({ id, kind, text });
 
@@ -315,4 +319,126 @@ test("wrapped lines keep the role label on the first segment and trails carry te
   assert.ok(wrapped[0].text.startsWith("LEO: "), wrapped[0].text);
   assert.equal(trailSummary({ kind: "thinking", count: 2, collapsed: true }), "▸ thinking · 2");
   assert.equal(trailSummary({ kind: "tool", count: 1, collapsed: true }), "▸ tool call · 1");
+});
+
+function renderFlatLines(lines, width) {
+  const tree = React.createElement(
+    Box,
+    { flexDirection: "column", width },
+    lines.map((line) => {
+      if (line.type === "separator") {
+        return React.createElement(Text, { key: line.id }, "─".repeat(width));
+      }
+      if (line.type === "blank") {
+        return React.createElement(Text, { key: line.id }, " ");
+      }
+      if (line.type === "trailHeader") {
+        return React.createElement(Text, { key: line.id }, trailSummary(line.trail));
+      }
+      const body = line.type === "markdown" ? markdownLineText(line, width) : line.text;
+      return React.createElement(Text, { key: line.id, wrap: "wrap" }, body);
+    }),
+  );
+  const output = renderToString(tree, { columns: width });
+  return output === "" ? [] : output.split("\n");
+}
+
+test("wrapSegments fits CJK and emoji within terminal cell widths", () => {
+  const cjk = "一二三四五六七八九十";
+  const cjkSegments = wrapSegments(cjk, 10);
+  assert.deepEqual(cjkSegments, ["一二三四五", "六七八九十"]);
+  assert.ok(cjkSegments.every((seg) => displayWidth(seg) <= 10));
+
+  for (const width of [9, 10, 12, 20]) {
+    const samples = [
+      "你好世界，这是一个很长的中文句子用于测试终端换行。",
+      "🚀🔥🎉✨🌟💫🎯🎨",
+      "Hello 世界 🚀 test 日本語テスト",
+    ];
+    for (const sample of samples) {
+      const segments = wrapSegments(sample, width);
+      assert.ok(
+        segments.every((seg) => displayWidth(seg) <= width),
+        `segment exceeded width ${width}: ${JSON.stringify(segments)}`,
+      );
+    }
+  }
+});
+
+test("wrapSegments never splits combining-mark, ZWJ, flag, or skin-tone grapheme clusters", () => {
+  const graphemeSegmenter = new Intl.Segmenter(undefined, { granularity: "grapheme" });
+  const cases = [
+    { text: "e\u0301".repeat(12), width: 5, cluster: "e\u0301" },
+    { text: "👨‍👩‍👧‍👦".repeat(6), width: 5, cluster: "👨‍👩‍👧‍👦" },
+    { text: "🇫🇷".repeat(6), width: 5, cluster: "🇫🇷" },
+    { text: "👍🏽".repeat(6), width: 5, cluster: "👍🏽" },
+  ];
+  for (const { text, width, cluster } of cases) {
+    const segments = wrapSegments(text, width);
+    assert.equal(segments.join(""), text);
+    for (const segment of segments) {
+      assert.ok(displayWidth(segment) <= width, `exceeded ${width}: ${JSON.stringify(segment)}`);
+      assert.equal(segment.isWellFormed(), true);
+      const clusters = Array.from(graphemeSegmenter.segment(segment), (entry) => entry.segment);
+      assert.ok(
+        clusters.every((entry) => entry === cluster),
+        `split grapheme in ${JSON.stringify(segment)}`,
+      );
+    }
+  }
+});
+
+test("flattenDisplay budgeted rows match Ink painted rows for CJK and emoji at widths 12, 20, and 40", () => {
+  const entries = [
+    {
+      type: "row",
+      row: row("u1", "user", "一二三四五六七八九十一二三四五六七八九十 🚀✨"),
+    },
+    {
+      type: "row",
+      row: {
+        ...row(
+          "a1",
+          "assistant",
+          "---\n\n日本語の長いテキストと絵文字 👨‍👩‍👧‍👦 🇫🇷 👍🏽 および e\u0301 の折り返しを確認します。",
+        ),
+        done: true,
+      },
+    },
+  ];
+  const wideLabels = { user: "你: ", assistant: "助手: " };
+  for (const width of [12, 20, 40]) {
+    const flat = flattenDisplay(entries, width, wideLabels);
+    const painted = renderFlatLines(flat, width);
+    assert.equal(
+      painted.length,
+      flat.length,
+      `painted ${painted.length} rows != budgeted ${flat.length} at width ${width}`,
+    );
+    const viewport = 4;
+    const maxOffset = Math.max(0, flat.length - viewport);
+    const tailWindow = sliceLines(flat, maxOffset, viewport);
+    const paintedWindow = renderFlatLines(tailWindow, width);
+    assert.equal(paintedWindow.length, tailWindow.length);
+    assert.equal(tailWindow[tailWindow.length - 1].id, flat[flat.length - 1].id);
+  }
+});
+
+test("wrapSegments preserves ASCII wrapping byte-identically", () => {
+  assert.deepEqual(wrapSegments("hello world foo bar", 11), ["hello world", "foo bar"]);
+  assert.deepEqual(wrapSegments("abcdefghijklm", 5), ["abcde", "fghij", "klm"]);
+  assert.deepEqual(wrapSegments("You: hello   world", 10), ["You: hello", "world"]);
+  assert.deepEqual(wrapSegments("a\n\nb", 10), ["a", "", "b"]);
+});
+
+test("markdownLineText measures wide role prefixes by terminal cell width", () => {
+  const leading = flattenDisplay(
+    [{ type: "row", row: { ...row("a1", "assistant", "---\n\nHello"), done: true } }],
+    20,
+    { assistant: "助手: " },
+  );
+  const leadingRule = leading.find((line) => line.type === "markdown" && line.block.kind === "rule");
+  assert.ok(leadingRule);
+  const rendered = markdownLineText(leadingRule, 20);
+  assert.equal(displayWidth(rendered), 20);
 });
