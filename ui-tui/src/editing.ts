@@ -124,7 +124,7 @@ export function editComposerHistory(state: HistoryComposer, action: ComposerActi
     return next === state ? state : { ...next, cursor: next.text.length };
   }
   const edited = editComposer(state, action);
-  if (action === "left" || action === "right") return { ...state, ...edited };
+  if (edited.text === state.text) return { ...state, ...edited };
   return { ...edited, historyIndex: -1, draft: "" };
 }
 

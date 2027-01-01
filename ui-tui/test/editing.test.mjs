@@ -44,6 +44,14 @@ test("cursor movement keeps history browsing; every editing action ends it", () 
   }
 });
 
+test("an edit that changes no text keeps the saved history draft", () => {
+  const history = ["first", "second"];
+  const start = { text: "draft", cursor: 5, historyIndex: -1, draft: "" };
+  const recalled = editComposerHistory(start, { history, direction: "up" });
+  const unchanged = editComposerHistory(recalled, "delete");
+  assert.equal(editComposerHistory(unchanged, { history, direction: "down" }).text, "draft");
+});
+
 test("backspacing an emoji removes the whole character", () => {
   assert.equal(removeLastGrapheme("hi 👋"), "hi ");
   assert.equal(removeLastGrapheme("👋"), "");
