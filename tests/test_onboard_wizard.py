@@ -245,6 +245,49 @@ def test_rerun_preserves_transport_details_on_every_tier(tmp_path: Any) -> None:
         assert entry["extra_headers"] == {"X-Gateway": "unit"}, slot
 
 
+def test_rerun_enables_a_previously_disabled_default_slot(tmp_path: Any) -> None:
+    """Re-running onboard over a disabled slot enables it while keeping transport fields."""
+    config = tmp_path / "leo.yaml"
+    shared = {
+        "kind": "openai-compatible",
+        "base_url": "https://example.invalid/v1",
+        "api_key_env": "OPENROUTER_API_KEY",
+        "context_window": 1_000_000,
+        "cost_per_million_input": 0.5,
+        "cost_per_million_output": 1.5,
+        "timeout_seconds": 42,
+        "extra_headers": {"X-Gateway": "unit"},
+        "enabled": False,
+    }
+    config.write_text(yaml.safe_dump({
+        "models": {
+            "default": "openrouter",
+            "providers": {
+                "openrouter": {**shared, "model": "old"},
+                "openrouter-fallback-1": {**shared, "model": "model-b"},
+                "openrouter-vision": {**shared, "model": "vision-1"},
+                "untouched": {"kind": "openai-compatible", "model": "other", "enabled": False},
+            },
+        },
+    }))
+    result = run_wizard(
+        _answers(
+            mode="advanced", model="model-a",
+            fallback_models=["model-b"], vision_model="vision-1",
+        ),
+        config_path=config, env_file=tmp_path / "env",
+        probe=_ok_probe, service_installer=_installer,
+    )
+    assert result.ok, result.error
+    data = yaml.safe_load(config.read_text())
+    providers = data["models"]["providers"]
+    for slot in (data["models"]["default"], data["models"]["fallback"], data["models"]["vision"]["provider"]):
+        entry = providers[slot]
+        assert entry["enabled"] is True, slot
+        assert entry["timeout_seconds"] == 42, slot
+        assert entry["extra_headers"] == {"X-Gateway": "unit"}, slot
+    assert providers["untouched"]["enabled"] is False
+
 def test_rerun_merges_operator_headers_into_a_preset_that_defines_its_own(
     tmp_path: Any, monkeypatch: Any
 ) -> None:
