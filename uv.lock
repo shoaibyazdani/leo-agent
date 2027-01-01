@@ -414,7 +414,7 @@ wheels = [
 
 [[package]]
 name = "leo-agent-os"
-version = "0.1.3"
+version = "0.1.4"
 source = { editable = "." }
 dependencies = [
     { name = "aiosqlite" },
@@ -461,8 +461,8 @@ requires-dist = [
     { name = "httpx", specifier = ">=0.27" },
     { name = "mss", marker = "(sys_platform == 'darwin' or sys_platform == 'linux' or sys_platform == 'win32') and extra == 'computer'", specifier = ">=9" },
     { name = "openai-codex-cli-bin", marker = "(platform_machine == 'AMD64' or platform_machine == 'arm64' or platform_machine == 'x86_64') and (sys_platform == 'darwin' or sys_platform == 'linux' or sys_platform == 'win32') or platform_machine == 'aarch64' and (sys_platform == 'linux' or sys_platform == 'win32')", specifier = "==0.180.0" },
-    { name = "opentelemetry-api", specifier = ">=1.25,<1.46" },
-    { name = "opentelemetry-sdk", specifier = ">=1.25,<1.46" },
+    { name = "opentelemetry-api", specifier = ">=1.25,<1.47" },
+    { name = "opentelemetry-sdk", specifier = ">=1.25,<1.47" },
     { name = "pillow", marker = "extra == 'computer'", specifier = ">=10" },
     { name = "playwright", marker = "extra == 'browser'", specifier = ">=1.48" },
     { name = "pydantic", specifier = ">=2.9" },
