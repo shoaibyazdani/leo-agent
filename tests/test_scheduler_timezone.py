@@ -80,14 +80,33 @@ def test_a_dst_fold_offers_both_01_30_occurrences() -> None:
     assert nxt == datetime(2026, 11, 1, 6, 30, tzinfo=timezone.utc)
 
 
+def test_a_dst_fold_with_multiple_minutes_picks_earliest_instant() -> None:
+    """Inside the fall-back fold, wall-clock minute order differs from instant order."""
+    # 05:40 UTC = 01:40 EDT on 2026-11-01.
+    first = next_run(
+        "cron",
+        "30,45 1 * * *",
+        datetime(2026, 11, 1, 5, 40, tzinfo=timezone.utc),
+        "America/New_York",
+    )
+    assert first == datetime(2026, 11, 1, 5, 45, tzinfo=timezone.utc)
+
+    second = next_run("cron", "30,45 1 * * *", first, "America/New_York")
+    assert second == datetime(2026, 11, 1, 6, 30, tzinfo=timezone.utc)
+
+    third = next_run("cron", "30,45 1 * * *", second, "America/New_York")
+    assert third == datetime(2026, 11, 1, 6, 45, tzinfo=timezone.utc)
+
+
 def test_a_spring_gap_resolves_to_the_next_real_instant() -> None:
     """02:30 does not exist on 2026-03-08 in New York; nothing is invented."""
     after = datetime(2026, 3, 8, 5, 0, tzinfo=timezone.utc)  # 00:00 EST
     nxt = next_run("cron", "30 2 * * *", after, "America/New_York")
 
     local = nxt.astimezone(NEW_YORK)
-    # Either the job lands at 03:30 ED T-equivalent wall time or the following
-    # day; it must never claim a 02:30 that the clock skipped.
+    # Either the job lands at 03:30 EDT-equivalent wall time or the following
+    # day; it must never jump backward into 01:30 EST or claim a skipped 02:30.
+    assert nxt == datetime(2026, 3, 8, 7, 30, tzinfo=timezone.utc)
     assert local.hour != 2 or local.day != 8
     assert nxt > after
 

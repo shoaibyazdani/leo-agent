@@ -255,19 +255,27 @@ def _next_cron_in_zone(
     after_utc = after if after.tzinfo else after.replace(tzinfo=timezone.utc)
     for _ in range(366 * 4 + 1):
         if day.month in months and _cron_matches_day(day, days, weekdays):
+            best: datetime | None = None
             for hour in ordered_hours:
                 for minute in ordered_minutes:
-                    wall = day.replace(hour=hour, minute=minute)
+                    wall = day.replace(hour=hour, minute=minute, tzinfo=None)
                     # A DST fold makes one wall clock occur twice (01:30 EDT and
-                    # 01:30 EST). Building only fold=0 silently skips the second
-                    # occurrence, so both folds are resolved and the earliest
-                    # instant that is genuinely after ``after`` wins.
-                    for fold in (0, 1):
-                        instant = wall.replace(tzinfo=zone, fold=fold).astimezone(
-                            timezone.utc
-                        )
-                        if instant > after_utc:
-                            return instant
+                    # 01:30 EST). Collect all valid instants on this day so the
+                    # earliest instant strictly after ``after`` wins even when
+                    # multiple minutes match. Only probe fold=1 when fold=0
+                    # round-trips to ``wall`` so spring-forward gaps never jump
+                    # backward into the pre-gap hour.
+                    first = wall.replace(tzinfo=zone, fold=0).astimezone(timezone.utc)
+                    candidates = [first]
+                    if first.astimezone(zone).replace(tzinfo=None) == wall:
+                        second = wall.replace(tzinfo=zone, fold=1).astimezone(timezone.utc)
+                        if second != first:
+                            candidates.append(second)
+                    for instant in candidates:
+                        if instant > after_utc and (best is None or instant < best):
+                            best = instant
+            if best is not None:
+                return best
         day += timedelta(days=1)
     raise ValueError(f"no matching time found for cron expression: {expression!r}")
 
