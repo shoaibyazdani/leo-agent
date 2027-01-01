@@ -416,9 +416,12 @@ def test_whatsapp_undeterminable_adapter_is_reported_unknown_not_failed(
 # --------------------------------------------------------------------------- service scope
 
 
-@pytest.mark.parametrize("restart_count", ["3", "0"])
+@pytest.mark.parametrize(
+    ("restart_count", "restart_label"),
+    [("3", "automatic restarts"), ("0", "automatic restarts"), ("1", "automatic restart")],
+)
 def test_doctor_service_row_finds_a_system_scope_unit(
-    monkeypatch: Any, restart_count: str
+    monkeypatch: Any, restart_count: str, restart_label: str
 ) -> None:
     """An active system unit must not be reported as "no service unit installed"."""
     from leo import service_control
@@ -446,7 +449,7 @@ def test_doctor_service_row_finds_a_system_scope_unit(
     assert result["scope"] == "system"
     assert result["restarts"] == restart_count
     assert "running" in result["detail"]
-    assert f"{restart_count} automatic restarts" in result["detail"]
+    assert f"{restart_count} {restart_label}" in result["detail"]
     assert "no service unit installed" not in result["detail"]
 
 
@@ -466,7 +469,7 @@ def test_doctor_service_passes_when_no_systemd_unit_is_installed(
             name="leo.service",
             running=False,
             detail="inactive",
-            extra={"scope": None},
+            extra={"scope": None, "restarts": "0"},
         ),
     )
     restarts = {"count": 0}

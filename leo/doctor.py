@@ -63,9 +63,10 @@ def _service_status() -> dict[str, Any]:
     else:
         detail = f"{snapshot.name} not running{where} ({snapshot.detail or 'unknown'})"
     restarts = snapshot.extra.get("restarts")
-    if isinstance(restarts, str) and restarts.strip():
+    if not no_service and isinstance(restarts, str) and restarts.strip():
         restarts = restarts.strip()
-        detail += f"; {restarts} automatic restarts"
+        restart_label = "automatic restart" if restarts == "1" else "automatic restarts"
+        detail += f"; {restarts} {restart_label}"
     else:
         restarts = None
     return {
