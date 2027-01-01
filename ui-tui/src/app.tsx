@@ -31,7 +31,7 @@ import { markdownColor, paletteFrom, roleColor } from "./theme";
 import { describeApproval, describeToolCall } from "./activity";
 import { makeTranslator } from "./i18n";
 import { checkpointLine, pickCheckpoint } from "./checkpoints";
-import { clarifyReserve, maskSecret } from "./clarify";
+import { clarifyPanel, clarifyReserve } from "./clarify";
 import {
   createTerminalBackspaceTracker,
   editComposerHistory,
@@ -1281,20 +1281,8 @@ export function App({
         ? tr("ink.model.stage.endpoint")
         : tr("ink.model.stage.effort")
     : "";
-  const clarifyWindow = clarify
-    ? windowAround(clarify.options, clarify.selected, 8)
-    : { rows: [] as string[], offset: 0 };
-  const clarifyHeight = clarifyReserve(
-    clarify
-      ? {
-          question: clarify.question,
-          options: clarifyWindow.rows,
-          text: clarify.secret ? maskSecret(clarify.text) : clarify.text,
-          note: clarify.note,
-        }
-      : null,
-    width,
-  );
+  const panel = clarify ? clarifyPanel(clarify, tr) : null;
+  const clarifyHeight = clarifyReserve(panel, width);
   const skillRows = useMemo(
     () => (skillsHub ? filterSkills(skillsHub.rows, skillsHub.filter) : []),
     [skillsHub],
@@ -1983,48 +1971,33 @@ export function App({
         ) : null}
       </Box>
 
-      {clarify ? (
+      {panel && clarify ? (
         <Box
           borderStyle="round"
           borderColor={palette.warn}
           flexDirection="column"
           paddingX={1}
         >
-          <Text color={palette.warn} bold>
-            {clarify.secret
-              ? tr("ink.clarify.secret_title")
-              : tr("ink.clarify.title")}
-          </Text>
-          <Text wrap="wrap">{oneLine(clarify.question, 1000)}</Text>
-          {clarify.options.length ? (
-            clarifyWindow.rows.map((option, position) => {
-              const index = clarifyWindow.offset + position;
-              return (
-                <Text
-                  key={`${option}-${index}`}
-                  inverse={index === clarify.selected}
-                  color={index === clarify.selected ? palette.primary : undefined}
-                >
-                  {index + 1}. {oneLine(option, 80)}
-                </Text>
-              );
-            })
+          <Text color={palette.warn} bold>{panel.title}</Text>
+          <Text wrap="wrap">{panel.question}</Text>
+          {panel.options.length ? (
+            panel.options.map(({ index, label }) => (
+              <Text
+                key={index}
+                inverse={index === clarify.selected}
+                color={index === clarify.selected ? palette.primary : undefined}
+              >
+                {label}
+              </Text>
+            ))
           ) : (
             <Text>
-              {clarify.secret ? maskSecret(clarify.text) : clarify.text}
+              {panel.answer}
               <Text color={palette.accent}>▌</Text>
             </Text>
           )}
-          {clarify.note ? (
-            <Text color={palette.error}>{clarify.note}</Text>
-          ) : null}
-          <Text color={palette.muted}>
-            {clarify.secret
-              ? tr("ink.clarify.secret_hint")
-              : clarify.options.length
-                ? tr("ink.clarify.options_hint")
-                : tr("ink.clarify.hint")}
-          </Text>
+          {panel.note ? <Text color={palette.error}>{panel.note}</Text> : null}
+          <Text color={palette.muted}>{panel.hint}</Text>
         </Box>
       ) : null}
 
