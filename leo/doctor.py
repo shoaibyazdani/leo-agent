@@ -46,9 +46,14 @@ def _service_status() -> dict[str, Any]:
     snapshot = service_control.status()
     scope = snapshot.as_dict().get("scope")
     where = f" ({scope} scope)" if scope else ""
+    no_service = (
+        snapshot.manager == "none"
+        or (snapshot.manager == "systemd" and scope is None)
+        or (snapshot.manager == "launchd" and snapshot.detail == "not loaded")
+    )
     if snapshot.running:
         detail = f"{snapshot.name} running{where}, pid {snapshot.pid}"
-    elif scope is None:
+    elif no_service:
         detail = (
             f"no unit named {snapshot.name or service_control.DEFAULT_SYSTEMD_UNIT} "
             "found in the system or user manager"
@@ -58,7 +63,7 @@ def _service_status() -> dict[str, Any]:
     else:
         detail = f"{snapshot.name} not running{where} ({snapshot.detail or 'unknown'})"
     return {
-        "ok": snapshot.running,
+        "ok": snapshot.running or no_service,
         "active": snapshot.running,
         "manager": snapshot.manager,
         "scope": scope,

@@ -382,6 +382,162 @@ def test_doctor_service_row_finds_a_system_scope_unit(monkeypatch: Any) -> None:
     assert "no service unit installed" not in result["detail"]
 
 
+def test_doctor_service_passes_when_no_systemd_unit_is_installed(
+    tmp_path: Any, monkeypatch: Any
+) -> None:
+    """#583: an unknown systemd unit (scope=None) passes and --fix does not restart it."""
+    from leo import service_control
+    from leo.doctor import _service_status
+
+    config, _ = _healthy_environment(tmp_path, monkeypatch)
+    monkeypatch.setattr(
+        service_control,
+        "status",
+        lambda *a, **k: service_control.ServiceSnapshot(
+            manager="systemd",
+            name="leo.service",
+            running=False,
+            detail="inactive",
+            extra={"scope": None},
+        ),
+    )
+    restarts = {"count": 0}
+    monkeypatch.setattr(
+        "leo.doctor._restart_service",
+        lambda: (restarts.__setitem__("count", restarts["count"] + 1) or {"ok": True, "detail": "restarted"}),
+    )
+    monkeypatch.setattr(
+        "leo.doctor.probe_provider",
+        lambda *a, **k: ProbeResult(True, "key accepted"),
+    )
+
+    row = _service_status()
+    assert row["ok"] is True
+    assert row["active"] is False
+    assert row["scope"] is None
+    assert "no unit named leo.service found" in row["detail"]
+
+    cli_mod._state.clear()
+    res = CliRunner().invoke(cli_mod.cli, ["doctor", "--config", str(config), "--fix"])
+    assert res.exit_code == 0, res.output
+    assert "PASS service:" in res.output
+    assert "no unit named leo.service found" in res.output
+    assert restarts["count"] == 0
+
+
+def test_doctor_service_passes_when_manager_is_none(tmp_path: Any, monkeypatch: Any) -> None:
+    """#583: manager='none' (e.g. Windows without desktop service) passes without failing doctor."""
+    from leo import service_control
+    from leo.doctor import _service_status
+
+    config, _ = _healthy_environment(tmp_path, monkeypatch)
+    monkeypatch.setattr(
+        service_control,
+        "status",
+        lambda *a, **k: service_control.ServiceSnapshot(
+            manager="none",
+            name="",
+            running=False,
+            detail="no service manager on win32",
+        ),
+    )
+    restarts = {"count": 0}
+    monkeypatch.setattr(
+        "leo.doctor._restart_service",
+        lambda: (restarts.__setitem__("count", restarts["count"] + 1) or {"ok": True, "detail": "restarted"}),
+    )
+    monkeypatch.setattr(
+        "leo.doctor.probe_provider",
+        lambda *a, **k: ProbeResult(True, "key accepted"),
+    )
+
+    row = _service_status()
+    assert row["ok"] is True
+    assert row["active"] is False
+    assert row["manager"] == "none"
+    assert "no service manager on win32" in row["detail"]
+
+    cli_mod._state.clear()
+    res = CliRunner().invoke(cli_mod.cli, ["doctor", "--config", str(config), "--fix"])
+    assert res.exit_code == 0, res.output
+    assert "PASS service:" in res.output
+    assert restarts["count"] == 0
+
+
+def test_doctor_service_still_fails_and_restarts_known_stopped_unit(
+    tmp_path: Any, monkeypatch: Any
+) -> None:
+    """#583: a known systemd unit that is stopped still fails and --fix restarts it."""
+    from leo import service_control
+    from leo.doctor import _service_status
+
+    config, _ = _healthy_environment(tmp_path, monkeypatch)
+    state = {"running": False, "restarts": 0}
+    monkeypatch.setattr(
+        service_control,
+        "status",
+        lambda *a, **k: service_control.ServiceSnapshot(
+            manager="systemd",
+            name="leo.service",
+            running=state["running"],
+            pid=4321 if state["running"] else None,
+            detail="active" if state["running"] else "inactive",
+            extra={"scope": "user"},
+        ),
+    )
+
+    def _restart() -> dict[str, Any]:
+        state["restarts"] += 1
+        state["running"] = True
+        return {"ok": True, "detail": "service restarted"}
+
+    monkeypatch.setattr("leo.doctor._restart_service", _restart)
+    monkeypatch.setattr(
+        "leo.doctor.probe_provider",
+        lambda *a, **k: ProbeResult(True, "key accepted"),
+    )
+
+    stopped = _service_status()
+    assert stopped["ok"] is False
+    assert "not running (user scope)" in stopped["detail"]
+
+    cli_mod._state.clear()
+    res = CliRunner().invoke(cli_mod.cli, ["doctor", "--config", str(config), "--fix"])
+    assert res.exit_code == 0, res.output
+    assert state["restarts"] == 1
+    assert "PASS service:" in res.output and "(fixed)" in res.output
+
+
+def test_doctor_service_distinguishes_launchd_not_loaded_from_loaded_stopped(
+    monkeypatch: Any,
+) -> None:
+    """launchd not-loaded passes (no service installed); loaded-not-running still fails."""
+    from leo import service_control
+    from leo.doctor import _service_status
+
+    monkeypatch.setattr(
+        service_control,
+        "status",
+        lambda *a, **k: service_control.ServiceSnapshot(
+            manager="launchd", name="com.leo.agent", running=False, detail="not loaded",
+        ),
+    )
+    not_loaded = _service_status()
+    assert not_loaded["ok"] is True
+    assert "not loaded" in not_loaded["detail"]
+
+    monkeypatch.setattr(
+        service_control,
+        "status",
+        lambda *a, **k: service_control.ServiceSnapshot(
+            manager="launchd", name="com.leo.agent", running=False, detail="loaded, not running",
+        ),
+    )
+    loaded_stopped = _service_status()
+    assert loaded_stopped["ok"] is False
+    assert "not running" in loaded_stopped["detail"]
+
+
 def _vision_settings(vision: dict[str, Any], providers: dict[str, Any] | None = None) -> Settings:
     return Settings.model_validate({
         "models": {
