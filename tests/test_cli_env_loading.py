@@ -53,3 +53,16 @@ def test_api_lifespan_loads_env_file(tmp_path: Path, monkeypatch) -> None:
                 assert os.environ.get("LEO_TEST_API_ENV") == "loaded_in_api"
 
     asyncio.run(_run())
+
+
+def test_cli_callback_skips_default_env_for_onboard_and_doctor(tmp_path: Path, monkeypatch) -> None:
+    default_env = tmp_path / "default.env"
+    default_env.write_text("OPENROUTER_API_KEY=from_default\n", encoding="utf-8")
+    monkeypatch.setenv("LEO_ENV_FILE", str(default_env))
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+
+    runner = CliRunner()
+    for subcmd in ("onboard", "doctor"):
+        result = runner.invoke(cli, [subcmd, "--help"])
+        assert result.exit_code == 0
+        assert os.environ.get("OPENROUTER_API_KEY") is None
