@@ -91,6 +91,14 @@ async function until(check, message) {
   assert.ok(check(), message);
 }
 
+// Ink can emit a rendered composer frame before its input hook is ready
+// for the next key. Allow the synthetic text input to settle before Enter
+// (including on slower Linux/Node 24 runs) without retrying submissions.
+async function enter(view) {
+  await delay(300);
+  view.stdin.write("\r");
+}
+
 function mount(client) {
   const stdin = new PassThrough();
   stdin.isTTY = true;
@@ -119,7 +127,7 @@ test("Ink App reports clean EOF, releases busy, and preserves a blocked draft ev
     await until(() => view.latest().includes("mock stream active"), "event stream did not start");
     view.stdin.write("first prompt");
     await until(() => view.latest().includes("first prompt"), "prompt did not enter composer");
-    view.stdin.write("\r");
+    await enter(view);
     await until(() => mock.calls.some((call) => call.op === "prompt.submit"), "prompt not submitted");
     await until(() => view.latest().includes("↳ first prompt"), "composer did not become busy");
 
@@ -131,7 +139,7 @@ test("Ink App reports clean EOF, releases busy, and preserves a blocked draft ev
 
     view.stdin.write("second draft");
     await until(() => view.latest().includes("second draft"), "draft not entered");
-    view.stdin.write("\r");
+    await enter(view);
     await until(() => view.latest().includes("restart LEO TUI to submit"), "blocked submit did not explain disconnect");
     assert.equal(mock.calls.filter((call) => call.op === "prompt.submit").length, 1);
     assert.ok(view.latest().includes("second draft"), "blocked draft was discarded");
@@ -154,7 +162,7 @@ for (const [outcome, message] of [
       await until(() => view.latest().includes(message), "disconnect was not visible");
       view.stdin.write("idle draft");
       await until(() => view.latest().includes("idle draft"), "draft not entered");
-      view.stdin.write("\r");
+      await enter(view);
       await until(() => view.latest().includes("restart LEO TUI to submit"), "blocked submit did not explain disconnect");
       assert.equal(mock.calls.filter((call) => call.op === "prompt.submit").length, 0);
       assert.ok(view.latest().includes("idle draft"));
