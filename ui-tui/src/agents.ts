@@ -8,6 +8,9 @@
  * than dropping the row.
  */
 
+import { oneLine } from "./protocol";
+import { GRAPHEME_SEGMENTER } from "./width";
+
 export interface AgentNode {
   id: string;
   task_id?: string;
@@ -135,11 +138,23 @@ export function filterAgents(rows: AgentRollup[], query: string): AgentRollup[] 
   );
 }
 
+function agentLabel(value?: string): string {
+  // Sanitize objective text before measuring: it is arbitrary task input,
+  // not a single-line identifier. oneLine removes CSI and C0 controls.
+  const text = oneLine(value?.replace(/[\u0080-\u009f]/g, " "), Infinity);
+  let prefix = "";
+  let count = 0;
+  for (const { segment } of GRAPHEME_SEGMENTER.segment(text)) {
+    if (count++ === 40) return `${prefix}…`;
+    prefix += segment;
+  }
+  return prefix;
+}
+
 export function agentLine(row: AgentRollup): string {
   const indent = "  ".repeat(Math.max(0, row.depth));
-  const label = row.label
-    ? ` · ${row.label.length > 40 ? `${row.label.slice(0, 40)}…` : row.label}`
-    : "";
+  const objective = agentLabel(row.label);
+  const label = objective ? ` · ${objective}` : "";
   const runs = (row.run_count || 1) > 1 ? ` · ×${row.run_count}` : "";
   const rollup = row.descendants > 0 ? ` · ⧉${row.descendants}` : "";
   const running = row.running > 0 ? ` · ${row.running} running` : "";

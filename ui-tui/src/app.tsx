@@ -2048,7 +2048,7 @@ export function App({
           flexDirection="column"
           paddingX={1}
         >
-          <Text color={palette.primary} bold>
+          <Text color={palette.primary} bold wrap="truncate-end">
             {tr("ink.agents.title")}
             {agentsHub.filter ? ` · ${agentsHub.filter}` : ""}
           </Text>
@@ -2059,6 +2059,7 @@ export function App({
               return (
                 <Text
                   key={row.id}
+                  wrap="truncate-end"
                   inverse={selected}
                   color={selected ? palette.primary : undefined}
                 >
@@ -2073,7 +2074,7 @@ export function App({
                 : tr("ink.agents.empty")}
             </Text>
           )}
-          <Text color={palette.muted}>{tr("ink.agents.hint")}</Text>
+          <Text color={palette.muted} wrap="truncate-end">{tr("ink.agents.hint")}</Text>
         </Box>
       ) : null}
 
