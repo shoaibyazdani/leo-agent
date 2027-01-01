@@ -12,6 +12,17 @@ function nextBoundary(text: string, cursor: number): number {
   return cluster.index + cluster.segment.length;
 }
 
+// A raw paste can carry "\r" or "\r\n", so both count as line breaks here.
+function lineStart(text: string, cursor: number): number {
+  const before = text.slice(0, cursor);
+  return Math.max(before.lastIndexOf("\n"), before.lastIndexOf("\r")) + 1;
+}
+
+function lineEnd(text: string, cursor: number): number {
+  const offset = text.slice(cursor).search(/[\r\n]/);
+  return offset < 0 ? text.length : cursor + offset;
+}
+
 export function removeLastGrapheme(text: string): string {
   return text.slice(0, previousBoundary(text, text.length));
 }
@@ -25,9 +36,13 @@ interface Composer {
 type Edit =
   | "left"
   | "right"
+  | "home"
+  | "end"
   | "backspace"
   | "delete"
   | "deleteWord"
+  | "killToStart"
+  | "killToEnd"
   | { insert: string }
   | { replace: string };
 
@@ -51,15 +66,24 @@ export function editComposer({ text, cursor }: Composer, edit: Edit): Composer {
       return { text, cursor: previousBoundary(text, cursor) };
     case "right":
       return { text, cursor: nextBoundary(text, cursor) };
+    case "home":
+      return { text, cursor: lineStart(text, cursor) };
+    case "end":
+      return { text, cursor: lineEnd(text, cursor) };
     case "backspace":
       return spliceComposer(text, previousBoundary(text, cursor), cursor);
     case "delete":
       return spliceComposer(text, cursor, nextBoundary(text, cursor));
     case "deleteWord": {
+      // No word before the cursor: only spaces are left to delete.
       const start = text.slice(0, cursor).search(/\s*\S+\s*$/);
-      if (start < 0) return { text, cursor };
+      if (start < 0) return spliceComposer(text, 0, cursor);
       return spliceComposer(text, graphemes.segment(text).containing(start)!.index, cursor);
     }
+    case "killToStart":
+      return spliceComposer(text, lineStart(text, cursor), cursor);
+    case "killToEnd":
+      return spliceComposer(text, cursor, lineEnd(text, cursor));
   }
 }
 

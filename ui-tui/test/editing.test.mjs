@@ -34,10 +34,18 @@ test("editing recalled history starts a new draft without losing it", () => {
 
 test("cursor movement keeps history browsing; every editing action ends it", () => {
   const state = { text: "second", cursor: 3, historyIndex: 1, draft: "draft" };
-  for (const action of ["left", "right"]) {
+  for (const action of ["left", "right", "home", "end"]) {
     assert.equal(editComposerHistory(state, action).historyIndex, 1);
   }
-  for (const action of ["backspace", "delete", "deleteWord", { insert: "\n" }, { replace: "/skill" }]) {
+  for (const action of [
+    "backspace",
+    "delete",
+    "deleteWord",
+    "killToStart",
+    "killToEnd",
+    { insert: "\n" },
+    { replace: "/skill" },
+  ]) {
     const edited = editComposerHistory(state, action);
     assert.equal(edited.historyIndex, -1);
     assert.equal(edited.draft, "");
@@ -158,6 +166,66 @@ test("word deletion keeps the suffix and replacements reset the cursor", () => {
   assert.deepEqual(editComposer(mid, "deleteWord"), { text: "one!", cursor: 3 });
   assert.deepEqual(editComposer(mid, { replace: "/help " }), { text: "/help ", cursor: 6 });
   assert.deepEqual(editComposer(mid, { replace: "" }), { text: "", cursor: 0 });
+});
+
+test("word deletion clears a draft that is only spaces", () => {
+  assert.deepEqual(editComposer({ text: "   ", cursor: 3 }, "deleteWord"), { text: "", cursor: 0 });
+  assert.deepEqual(editComposer({ text: "  tail", cursor: 2 }, "deleteWord"), {
+    text: "tail",
+    cursor: 0,
+  });
+  assert.deepEqual(editComposer({ text: "tail", cursor: 0 }, "deleteWord"), {
+    text: "tail",
+    cursor: 0,
+  });
+});
+
+test("line keys move and kill around a mid-line cursor", () => {
+  const mid = { text: "hello world", cursor: 5 };
+  assert.deepEqual(editComposer(mid, "home"), { text: "hello world", cursor: 0 });
+  assert.deepEqual(editComposer(mid, "end"), { text: "hello world", cursor: 11 });
+  assert.deepEqual(editComposer(mid, "killToStart"), { text: " world", cursor: 0 });
+  assert.deepEqual(editComposer(mid, "killToEnd"), { text: "hello", cursor: 5 });
+});
+
+test("line keys stay inside the current line of a multiline draft", () => {
+  const text = "one\ntwo three\nfour";
+  const mid = { text, cursor: "one\ntwo".length };
+  assert.deepEqual(editComposer(mid, "home"), { text, cursor: 4 });
+  assert.deepEqual(editComposer(mid, "end"), { text, cursor: 13 });
+  assert.deepEqual(editComposer(mid, "killToStart"), { text: "one\n three\nfour", cursor: 4 });
+  assert.deepEqual(editComposer(mid, "killToEnd"), { text: "one\ntwo\nfour", cursor: 7 });
+});
+
+test("line keys do nothing at the matching end of a line", () => {
+  const text = "\none\n\ntwo";
+  for (const cursor of [0, 1, 5, 6]) {
+    const start = { text, cursor };
+    assert.deepEqual(editComposer(start, "home"), start);
+    assert.deepEqual(editComposer(start, "killToStart"), start);
+  }
+  for (const cursor of [0, 4, 5, text.length]) {
+    const end = { text, cursor };
+    assert.deepEqual(editComposer(end, "end"), end);
+    assert.deepEqual(editComposer(end, "killToEnd"), end);
+  }
+});
+
+test("line keys treat a pasted carriage return as a line break and never split CRLF", () => {
+  for (const newline of ["\r\n", "\r"]) {
+    const text = `ab${newline}cd`;
+    const second = 2 + newline.length;
+    assert.deepEqual(editComposer({ text, cursor: 1 }, "end"), { text, cursor: 2 });
+    assert.deepEqual(editComposer({ text, cursor: 1 }, "killToEnd"), {
+      text: `a${newline}cd`,
+      cursor: 1,
+    });
+    assert.deepEqual(editComposer({ text, cursor: text.length }, "home"), { text, cursor: second });
+    assert.deepEqual(editComposer({ text, cursor: text.length }, "killToStart"), {
+      text: `ab${newline}`,
+      cursor: second,
+    });
+  }
 });
 
 test("terminal backspace tracker distinguishes DEL from forward delete and disposes cleanly", () => {

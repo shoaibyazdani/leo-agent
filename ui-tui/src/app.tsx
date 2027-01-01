@@ -1809,8 +1809,20 @@ export function App({
       edit(backspaceTracker.current?.resolveDeleteAction(key) ?? "backspace");
       return;
     }
+    if (key.ctrl && chunk.toLowerCase() === "a") {
+      edit("home");
+      return;
+    }
+    if (key.ctrl && chunk.toLowerCase() === "e") {
+      edit("end");
+      return;
+    }
     if (key.ctrl && chunk.toLowerCase() === "u") {
-      edit({ replace: "" });
+      edit("killToStart");
+      return;
+    }
+    if (key.ctrl && chunk.toLowerCase() === "k") {
+      edit("killToEnd");
       return;
     }
     if (key.ctrl && chunk.toLowerCase() === "w") {

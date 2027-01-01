@@ -84,7 +84,9 @@ the HTTP route), session discovery plus protocol-native transcript
 hydration/paging, command catalog, slash and path completion, the launcher
 and `leo --tui`, a seed-derived theme engine (WCAG-checked tokens shared by
 the rich TUI and the Ink frontend), and a minimal Ink screen with transcript,
-composer, completion popup, session switcher overlay (`ctrl+x`), approval
+composer (`ctrl+a`/`ctrl+e` line start/end, `ctrl+u`/`ctrl+k` kill to line
+start/end, `ctrl+w` delete word), completion popup,
+session switcher overlay (`ctrl+x`), approval
 overlay (including explicit per-job
 `include` selection on batched cards and `t` to tell LEO what to do instead
 before denying), turn separators with a sticky `↳` prompt line, collapsible
