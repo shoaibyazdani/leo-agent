@@ -63,6 +63,58 @@ def test_shell_installer_parses_and_installs_then_onboards() -> None:
     assert "iex" not in SHELL_INSTALLER.lower()
 
 
+def test_shell_installer_selects_onboarding_input(tmp_path: Path) -> None:
+    """Run the actual onboarding branch with both terminal probes simulated."""
+    sh = shutil.which("sh")
+    if not sh:
+        return
+    start = SHELL_INSTALLER.index("# The one-line pipe install")
+    onboarding = SHELL_INSTALLER[start:].replace(
+        "[ -t 0 ]", '[ "$LEO_TEST_DIRECT_TTY" = 1 ]'
+    ).replace("/dev/tty", '"$LEO_TEST_TTY"')
+    launcher = tmp_path / "launcher.sh"
+    launcher.write_text(
+        '#!/bin/sh\n'
+        'printf "arg=<%s>\\n" "$@"\n'
+        'IFS= read -r answer\n'
+        'printf "input=<%s>\\n" "$answer"\n',
+        encoding="utf-8",
+        newline="\n",
+    )
+    launcher.chmod(0o700)
+    terminal = tmp_path / "tty"
+    terminal.write_text("controlling terminal\n", encoding="utf-8", newline="\n")
+    for direct, controlling, skip, expected in (
+        ("1", False, "0", "inherited stdin"),
+        ("0", True, "0", "controlling terminal"),
+        ("0", False, "0", None),
+        ("1", False, "1", None),
+        ("0", True, "1", None),
+    ):
+        result = subprocess.run(
+            [sh, "-c", 'launcher="$1"; shift\n' + onboarding,
+             "sh", launcher.as_posix(), "--example", "two words"],
+            env={
+                "LEO_TEST_DIRECT_TTY": direct,
+                "LEO_TEST_TTY": (terminal if controlling else tmp_path / "missing").as_posix(),
+                "LEO_SKIP_ONBOARD": skip,
+            },
+            input=b"inherited stdin\n", capture_output=True, timeout=10,
+        )
+        output = result.stdout.decode("utf-8")
+        assert result.returncode == 0, result.stderr
+        if expected is not None:
+            assert "starting onboarding" in output
+            assert "arg=<onboard>" in output
+            assert "arg=<--example>" in output
+            assert "arg=<two words>" in output
+            assert f"input=<{expected}>" in output
+        else:
+            assert "onboarding skipped" in output
+            assert "arg=<" not in output
+            assert ("no terminal available" in output) == (skip == "0")
+
+
 def test_powershell_installer_installs_and_onboards_without_remote_code() -> None:
     for marker in (
         'Windows_NT', 'pyproject.toml', '-m venv', '-m pip install -e .',

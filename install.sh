@@ -277,19 +277,14 @@ esac
 # The one-line pipe install leaves stdin at EOF once the script is read, so the wizard's
 # prompts would abort. Re-attach the user's keyboard through the controlling
 # terminal; with no terminal at all (CI) skip onboarding instead of hanging.
-if [ -t 0 ]; then
-    tty_in=
-elif [ -r /dev/tty ] && (exec 3</dev/tty) 2>/dev/null; then
-    tty_in=/dev/tty
-else
-    tty_in=
-fi
-
 if [ "${LEO_SKIP_ONBOARD:-0}" = "1" ]; then
     echo "→ onboarding skipped; run: leo onboard"
-elif [ -n "$tty_in" ]; then
+elif [ -t 0 ]; then
     echo "→ starting onboarding"
-    exec "$launcher" onboard "$@" <"$tty_in"
+    exec "$launcher" onboard "$@"
+elif [ -r /dev/tty ] && (exec 3</dev/tty) 2>/dev/null; then
+    echo "→ starting onboarding"
+    exec "$launcher" onboard "$@" </dev/tty
 else
     echo "→ no terminal available; onboarding skipped; run: leo onboard"
 fi
