@@ -17,6 +17,7 @@ import React, {
 import { Box, Text, useApp, useInput, useStdin, useStdout } from "ink";
 
 import { TuiClient } from "./client";
+import { classifySubmit, isSubmitBlocked } from "./submission";
 import {
   allIncluded,
   canConfirmSelection,
@@ -61,6 +62,7 @@ import {
 } from "./agents";
 import { todoLines, todoSummary, type TodoTask } from "./todo";
 import { buildWelcomeLines, shouldShowWelcome } from "./welcome";
+import { displayWidth } from "./width";
 import { moveSelection, pickAt, windowAround, clampIndex } from "./picker";
 import {
   backFrom,
@@ -285,7 +287,19 @@ export function App({
       }
     };
   }, [stdinContext?.internal_eventEmitter]);
-  const [busy, setBusy] = useState(false);
+  const [busy, setBusyState] = useState(false);
+  const busyRef = useRef(false);
+  const submitOwner = useRef<symbol | null>(null);
+  const runId = useRef<string | null>(null);
+  // The ref closes the gap before React renders the optimistic busy state.
+  const setBusy = useCallback((value: boolean) => {
+    busyRef.current = value;
+    if (!value) {
+      submitOwner.current = null;
+      runId.current = null;
+    }
+    setBusyState(value);
+  }, []);
   const [startedAt, setStartedAt] = useState(0);
   const [now, setNow] = useState(Date.now());
   const [status, setStatus] = useState("");
@@ -343,7 +357,6 @@ export function App({
   const toolLabels = useRef(new Map<string, string>());
   const conversationRef = useRef(conversationId);
   conversationRef.current = conversationId;
-  const runId = useRef<string | null>(null);
   const history = useRef<string[]>([]);
   const historyIndex = useRef(-1);
   const historyDraft = useRef("");
@@ -476,6 +489,7 @@ export function App({
       switch (event.op) {
         case "run.started":
           setBusy(true);
+          if (event.run_id) runId.current = event.run_id;
           setStartedAt((value) => value || Date.now());
           break;
         case "message.delta":
@@ -560,7 +574,7 @@ export function App({
         case "run.finished":
           finishStream();
           setBusy(false);
-          runId.current = null;
+          setStatus((current) => current === tr("ink.picker.busy") ? "" : current);
           setClarify(null);
           void refreshTodo();
           break;
@@ -569,7 +583,9 @@ export function App({
             "error",
             oneLine(data.message ?? data.code ?? "turn failed", 300),
           );
-          setBusy(false);
+          // The gateway emits run.finished after a run-scoped error.
+          // Keep that run owned/cancellable until its terminal event.
+          if (!event.run_id) setBusy(false);
           void refreshTodo();
           break;
         case "status":
@@ -597,7 +613,7 @@ export function App({
       }
       if (event.conversation_id) setConversationId(event.conversation_id);
     },
-    [appendStream, finishStream, nextRowId, openApproval, pushRow, refreshTodo, tr],
+    [appendStream, finishStream, nextRowId, openApproval, pushRow, refreshTodo, setBusy, tr],
   );
 
   // Full-screen alternate buffer + SGR mouse reporting: Ink keeps drawing as
@@ -816,7 +832,12 @@ export function App({
 
   const submit = useCallback(async () => {
     const text = input.trim();
-    if (!text) return;
+    const command = classifySubmit(text);
+    if (command.kind === "empty") return;
+    if (isSubmitBlocked(command, busyRef.current)) {
+      setStatus(tr("ink.picker.busy"));
+      return;
+    }
     history.current = [...history.current, text].slice(-100);
     historyIndex.current = -1;
     historyDraft.current = "";
@@ -824,17 +845,17 @@ export function App({
     setCompletions([]);
     setCompletionMode(null);
 
-    if (text === "/quit" || text === "/exit") {
+    if (command.kind === "quit") {
       exit();
       return;
     }
-    if (text === "/clear") {
+    if (command.kind === "clear") {
       setRows([]);
       setPinnedToBottom(true);
       setScrollOffset(0);
       return;
     }
-    if (text === "/new") {
+    if (command.kind === "new") {
       setConversationId(null);
       setRows([]);
       setPinnedToBottom(true);
@@ -842,9 +863,8 @@ export function App({
       setStatus(tr("ink.status.new_conversation"));
       return;
     }
-    const resumeMatch = text.match(/^\/resume(?:\s+(\d+))?$/);
-    if (resumeMatch) {
-      if (!resumeMatch[1]) {
+    if (command.kind === "resume") {
+      if (!command.argument) {
         const lines = sessions
           .slice(0, 10)
           .map((item, index) => `${index + 1}. ${item.preview || item.id}`)
@@ -852,9 +872,9 @@ export function App({
         pushRow("system", lines || tr("ink.resume.none"));
         return;
       }
-      const target = sessions[Number(resumeMatch[1]) - 1];
+      const target = sessions[Number(command.argument) - 1];
       if (!target) {
-        pushRow("system", tr("ink.resume.unknown", { index: resumeMatch[1] }));
+        pushRow("system", tr("ink.resume.unknown", { index: command.argument }));
         return;
       }
       try {
@@ -884,7 +904,7 @@ export function App({
       pushRow("system", lines || tr("ink.checkpoint.none"));
     };
 
-    if (text === "/checkpoints") {
+    if (command.kind === "checkpoints") {
       try {
         showCheckpoints(await fetchCheckpoints());
       } catch (error) {
@@ -893,8 +913,7 @@ export function App({
       return;
     }
 
-    const checkpointSave = text.match(/^\/checkpoint(?:\s+(.*))?$/);
-    if (checkpointSave) {
+    if (command.kind === "checkpoint") {
       if (!conversationId) {
         pushRow("system", tr("ink.checkpoint.no_conversation"));
         return;
@@ -904,7 +923,7 @@ export function App({
           "checkpoint.save",
           {
             conversation_id: conversationId,
-            label: checkpointSave[1] || "",
+            label: command.argument || "",
           },
         );
         pushRow(
@@ -919,15 +938,14 @@ export function App({
       return;
     }
 
-    const rewindMatch = text.match(/^\/(?:rewind|rollback)(?:\s+(\d+))?$/);
-    if (rewindMatch) {
+    if (command.kind === "rewind") {
       try {
         const found = await fetchCheckpoints();
-        if (!rewindMatch[1]) {
+        if (!command.argument) {
           showCheckpoints(found);
           return;
         }
-        const target = pickCheckpoint(found, rewindMatch[1]);
+        const target = pickCheckpoint(found, command.argument);
         if (!target) {
           pushRow("system", tr("ink.checkpoint.list_first"));
           return;
@@ -960,25 +978,27 @@ export function App({
       return;
     }
 
-    if (text === "/skills") {
+    if (command.kind === "skills") {
       await openSkillsHub();
       return;
     }
 
-    if (text === "/plugins") {
+    if (command.kind === "plugins") {
       await openPluginsHub();
       return;
     }
 
-    if (text === "/agents") {
+    if (command.kind === "agents") {
       await openAgentsHub();
       return;
     }
 
+    const owner = Symbol("submit");
+    submitOwner.current = owner;
+    setBusy(true);
     setPinnedToBottom(true);
     setScrollOffset(0);
     pushRow("user", text);
-    setBusy(true);
     setStartedAt(Date.now());
     setStatus("");
     try {
@@ -989,14 +1009,19 @@ export function App({
         message: text,
         conversation_id: conversationId,
       });
+      // A terminal event can arrive before the HTTP response. Do not let
+      // that response replace the ID or clear state owned by a later submit.
+      if (submitOwner.current !== owner) return;
       runId.current = result.run_id;
       if (result.conversation_id) setConversationId(result.conversation_id);
     } catch (error) {
+      if (submitOwner.current !== owner) return;
       pushRow("error", String(error));
-      setBusy(false);
-      runId.current = null;
+      // If run.started already arrived, the gateway accepted this run even
+      // when the HTTP reply was lost. Keep its ID until run.finished.
+      if (!runId.current) setBusy(false);
     }
-  }, [client, conversationId, exit, input, openAgentsHub, openPluginsHub, openSkillsHub, pushRow, resumeSession, sessions, tr]);
+  }, [client, conversationId, exit, input, openAgentsHub, openPluginsHub, openSkillsHub, pushRow, resumeSession, sessions, setBusy, tr]);
 
   const cancel = useCallback(async () => {
     const id = runId.current;
@@ -1010,7 +1035,7 @@ export function App({
   }, [client, tr]);
 
   const handleCtrlC = useCallback(() => {
-    if (busy) {
+    if (busyRef.current) {
       void cancel();
       lastCtrlC.current = Date.now();
       return;
@@ -1021,7 +1046,7 @@ export function App({
     }
     lastCtrlC.current = Date.now();
     setStatus(tr("ink.status.press_again"));
-  }, [busy, cancel, exit, tr]);
+  }, [cancel, exit, tr]);
 
   const answerClarify = useCallback(
     async (value: string) => {
@@ -1841,6 +1866,16 @@ export function App({
       `conv ${shortId}`,
       status || tr("ink.status.hint"),
     ];
+    // Prefer the actionable hint over model/session details if the full
+    // status line would not fit. The busy composer indicator stays visible.
+    if (
+      status === tr("ink.picker.busy") &&
+      (width < 100 || all.reduce((sum, value) => sum + displayWidth(value), 9) > width)
+    ) {
+      return displayWidth(busyText) + 3 + displayWidth(status) <= width
+        ? [busyText, status]
+        : [status];
+    }
     if (width >= 100) return all;
     if (width >= 72) return [all[0], all[1], all[2]];
     if (width >= 48) return [all[0], all[1]];
@@ -2353,7 +2388,7 @@ export function App({
           <Text color={palette.muted}> {tr("ink.composer.placeholder")}</Text>
         ) : null}
       </Box>
-      <Text>
+      <Text wrap={status === tr("ink.picker.busy") ? "truncate-end" : "wrap"}>
         {statusSegments.map((segment, index) => (
           <Text
             key={`${segment}-${index}`}

@@ -34,6 +34,11 @@ const configs = [
     outfile: "dist/approval.mjs",
   },
   {
+    ...base,
+    entryPoints: ["src/submission.ts"],
+    outfile: "dist/submission.mjs",
+  },
+  {
     // Trail grouping is pure layout state, tested without Ink.
     ...base,
     entryPoints: ["src/transcript.ts"],
