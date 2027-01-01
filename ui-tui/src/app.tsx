@@ -34,9 +34,8 @@ import { checkpointLine, pickCheckpoint } from "./checkpoints";
 import { clarifyReserve, maskSecret } from "./clarify";
 import {
   createTerminalBackspaceTracker,
-  editComposer,
+  editComposerHistory,
   removeLastGrapheme,
-  stepHistory,
   type TerminalBackspaceTracker,
 } from "./editing";
 import {
@@ -270,7 +269,9 @@ export function App({
   });
   const width = size.columns;
   const [rows, setRows] = useState<Row[]>(() => feedRows(initialFeed));
-  const [{ text: input, cursor }, edit] = useReducer(editComposer, { text: "", cursor: 0 });
+  const [{ text: input, cursor }, edit] = useReducer(editComposerHistory, {
+    text: "", cursor: 0, historyIndex: -1, draft: "",
+  });
   // Ink 6 reports both terminal Backspace (DEL) and forward Delete (CSI 3~)
   // as key.delete. Feature-detect Ink's private input emitter so a future Ink
   // upgrade that removes it degrades gracefully to backspace instead of
@@ -358,8 +359,6 @@ export function App({
   const conversationRef = useRef(conversationId);
   conversationRef.current = conversationId;
   const history = useRef<string[]>([]);
-  const historyIndex = useRef(-1);
-  const historyDraft = useRef("");
   const lastCtrlC = useRef(0);
   const rowSeq = useRef(0);
   const tr = useMemo(() => makeTranslator(bootstrap.i18n), [bootstrap.i18n]);
@@ -839,8 +838,6 @@ export function App({
       return;
     }
     history.current = [...history.current, text].slice(-100);
-    historyIndex.current = -1;
-    historyDraft.current = "";
     edit({ replace: "" });
     setCompletions([]);
     setCompletionMode(null);
@@ -1790,18 +1787,7 @@ export function App({
       if (completions.length) {
         setCompletionIndex((index) => Math.max(0, index - 1));
       } else if (history.current.length) {
-        const next = stepHistory(
-          {
-            historyIndex: historyIndex.current,
-            draft: historyDraft.current,
-            text: input,
-          },
-          history.current,
-          "up",
-        );
-        historyIndex.current = next.historyIndex;
-        historyDraft.current = next.draft;
-        edit({ replace: next.text });
+        edit({ history: history.current, direction: "up" });
       }
       return;
     }
@@ -1810,19 +1796,8 @@ export function App({
         setCompletionIndex((index) =>
           Math.min(completions.length - 1, index + 1),
         );
-      } else if (historyIndex.current >= 0) {
-        const next = stepHistory(
-          {
-            historyIndex: historyIndex.current,
-            draft: historyDraft.current,
-            text: input,
-          },
-          history.current,
-          "down",
-        );
-        historyIndex.current = next.historyIndex;
-        historyDraft.current = next.draft;
-        edit({ replace: next.text });
+      } else {
+        edit({ history: history.current, direction: "down" });
       }
       return;
     }

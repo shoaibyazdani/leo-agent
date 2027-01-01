@@ -8,10 +8,41 @@ import { render, useInput, useStdin } from "ink";
 import {
   createTerminalBackspaceTracker,
   editComposer,
+  editComposerHistory,
   hasInkInputEmitter,
   removeLastGrapheme,
   stepHistory,
 } from "../dist/editing.mjs";
+
+test("editing recalled history starts a new draft without losing it", () => {
+  const history = ["first", "second"];
+  const start = { text: "original", cursor: 8, historyIndex: -1, draft: "" };
+  const navigate = (state, direction) => editComposerHistory(state, { history, direction });
+  const recalled = navigate(start, "up");
+  const edited = editComposerHistory(recalled, { insert: " edited" });
+  assert.equal(navigate(edited, "down").text, "second edited");
+  const up = navigate(edited, "up");
+  assert.equal(up.text, "second");
+  assert.equal(navigate(up, "down").text, "second edited");
+
+  const cleared = editComposerHistory(recalled, { replace: "" });
+  const retyped = editComposerHistory(cleared, { insert: "new draft" });
+  const newest = navigate(retyped, "up");
+  assert.equal(newest.text, "second");
+  assert.equal(navigate(newest, "down").text, "new draft");
+});
+
+test("cursor movement keeps history browsing; every editing action ends it", () => {
+  const state = { text: "second", cursor: 3, historyIndex: 1, draft: "draft" };
+  for (const action of ["left", "right"]) {
+    assert.equal(editComposerHistory(state, action).historyIndex, 1);
+  }
+  for (const action of ["backspace", "delete", "deleteWord", { insert: "\n" }, { replace: "/skill" }]) {
+    const edited = editComposerHistory(state, action);
+    assert.equal(edited.historyIndex, -1);
+    assert.equal(edited.draft, "");
+  }
+});
 
 test("backspacing an emoji removes the whole character", () => {
   assert.equal(removeLastGrapheme("hi 👋"), "hi ");

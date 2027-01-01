@@ -113,6 +113,21 @@ export function stepHistory(
   };
 }
 
+interface HistoryComposer extends Composer, HistoryNavigationState {}
+
+type ComposerAction = Edit | { history: readonly string[]; direction: "up" | "down" };
+
+/** Editing a recalled prompt makes it the current draft; cursor movement does not. */
+export function editComposerHistory(state: HistoryComposer, action: ComposerAction): HistoryComposer {
+  if (typeof action === "object" && "history" in action) {
+    const next = stepHistory(state, action.history, action.direction);
+    return next === state ? state : { ...next, cursor: next.text.length };
+  }
+  const edited = editComposer(state, action);
+  if (action === "left" || action === "right") return { ...state, ...edited };
+  return { ...edited, historyIndex: -1, draft: "" };
+}
+
 export interface InkInputEmitter {
   prependListener(event: "input", listener: (raw: string) => void): unknown;
   off?(event: "input", listener: (raw: string) => void): unknown;
