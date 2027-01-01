@@ -290,6 +290,8 @@ export function App({
   }, [stdinContext?.internal_eventEmitter]);
   const [busy, setBusyState] = useState(false);
   const busyRef = useRef(false);
+  const [streamDisconnected, setStreamDisconnected] = useState(false);
+  const streamDisconnectedRef = useRef(false);
   const submitOwner = useRef<symbol | null>(null);
   const runId = useRef<string | null>(null);
   // The ref closes the gap before React renders the optimistic busy state.
@@ -632,19 +634,33 @@ export function App({
 
   useEffect(() => {
     const controller = new AbortController();
+    const disconnect = (message: string) => {
+      if (controller.signal.aborted) return;
+      streamDisconnectedRef.current = true;
+      setStreamDisconnected(true);
+      setBusy(false);
+      setStatus("");
+      pushRow("error", message);
+    };
     void (async () => {
       try {
         for await (const event of client.stream(controller.signal)) {
+          if (controller.signal.aborted) return;
+          // If the effect was replaced, an event from its new stream is
+          // evidence that the screen can receive responses again.
+          if (streamDisconnectedRef.current) {
+            streamDisconnectedRef.current = false;
+            setStreamDisconnected(false);
+          }
           handleEvent(event);
         }
+        disconnect(tr("ink.error.stream_eof"));
       } catch (error) {
-        if (!controller.signal.aborted) {
-          pushRow("error", tr("ink.error.stream", { error: String(error) }));
-        }
+        disconnect(tr("ink.error.stream", { error: String(error) }));
       }
     })();
     return () => controller.abort();
-  }, [client, handleEvent, pushRow, tr]);
+  }, [client, handleEvent, pushRow, setBusy, tr]);
 
   useEffect(() => {
     if (!busy) return;
@@ -833,6 +849,10 @@ export function App({
     const text = input.trim();
     const command = classifySubmit(text);
     if (command.kind === "empty") return;
+    if (command.kind === "prompt" && streamDisconnectedRef.current) {
+      setStatus(tr("ink.error.stream_submit"));
+      return;
+    }
     if (isSubmitBlocked(command, busyRef.current)) {
       setStatus(tr("ink.picker.busy"));
       return;
@@ -1831,7 +1851,9 @@ export function App({
   const verb = busy
     ? VERBS[Math.floor((now - startedAt) / 4000) % VERBS.length]
     : "ready";
-  const busyText = busy ? `${face} ${verb} ${elapsed}` : tr("ink.status.ready");
+  const busyText = streamDisconnected
+    ? tr("ink.status.disconnected")
+    : busy ? `${face} ${verb} ${elapsed}` : tr("ink.status.ready");
   const shortId = conversationId ? conversationId.replace(/^conv_/, "").slice(0, 8) : "new";
 
   const statusSegments = useMemo(() => {
