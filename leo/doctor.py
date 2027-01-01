@@ -17,6 +17,7 @@ from typing import Any, Callable
 from urllib.parse import quote
 
 import yaml
+from pydantic import ValidationError
 
 from . import service_control
 from .config import Settings
@@ -78,6 +79,47 @@ def _restart_service() -> dict[str, Any]:
     }
 
 
+_DEPENDENT_CHECKS = (
+    "keys",
+    "provider",
+    "models",
+    "database",
+    "service",
+    "channels",
+    "voice",
+)
+
+
+def resolve_config_path(config_path: str | Path | None = None) -> Path:
+    return Path(config_path or os.getenv("LEO_CONFIG", "leo.yaml")).expanduser().resolve()
+
+
+def format_config_error(exc: BaseException, path: Path) -> str:
+    """Summarize a config load failure without echoing raw YAML or secret values."""
+    prefix = f"invalid config at {path}: {type(exc).__name__}"
+    if isinstance(exc, ValidationError):
+        codes = sorted({str(err.get("type") or "validation_error") for err in exc.errors()})
+        summary = ", ".join(codes[:3])
+        if len(codes) > 3:
+            summary += f", +{len(codes) - 3} more"
+        count = exc.error_count()
+        noun = "error" if count == 1 else "errors"
+        return f"{prefix} ({count} validation {noun}: {summary})" if summary else prefix
+    cause = exc.__cause__
+    if isinstance(cause, yaml.YAMLError):
+        mark = getattr(cause, "problem_mark", None)
+        if mark is not None:
+            return f"{prefix} (invalid YAML at line {mark.line + 1}, column {mark.column + 1})"
+        return f"{prefix} (invalid YAML)"
+    text = str(exc)
+    if text.startswith("Config root must be a mapping:"):
+        return f"{prefix} (config root must be a mapping)"
+    token = text.split(" ", 1)[0]
+    if token.startswith("LEO_") and token.replace("_", "").isalnum():
+        return f"{prefix} (invalid environment override {token})"
+    return prefix
+
+
 @dataclass
 class CheckResult:
     name: str
@@ -85,15 +127,19 @@ class CheckResult:
     detail: str
     fixable: bool = False
     fixed: bool = False
+    skipped: bool = False
 
     def as_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "check": self.name,
             "ok": self.ok,
             "detail": self.detail,
             "fixable": self.fixable,
             "fixed": self.fixed,
         }
+        if self.skipped:
+            payload["skipped"] = True
+        return payload
 
 
 @dataclass
@@ -105,12 +151,12 @@ class _Check:
 
 def _config_check(settings_source: Callable[[], Settings], path: Path) -> _Check:
     def run() -> tuple[bool, str]:
-        if not path.is_file():
+        if not path.exists():
             return False, f"config file not found: {path}"
         try:
             settings_source()
         except (ValueError, OSError) as exc:
-            return False, f"invalid config at {path}: {type(exc).__name__}"
+            return False, format_config_error(exc, path)
         return True, f"config parsed: {path}"
 
     return _Check("config", run)
@@ -419,7 +465,7 @@ def _stt_check(settings: Settings) -> _Check:
 
 
 def run_diagnostics(
-    settings: Settings,
+    settings: Settings | None,
     *,
     config_path: str | Path | None = None,
     env_file: str | Path | None = None,
@@ -431,7 +477,7 @@ def run_diagnostics(
     bridge: Callable[[], bool] | None = None,
 ) -> list[CheckResult]:
     """Run every check once; with ``fix``, retry only safely repaired rows."""
-    path = Path(config_path or os.getenv("LEO_CONFIG", "leo.yaml")).expanduser().resolve()
+    path = resolve_config_path(config_path)
     env = Path(env_file) if env_file else default_env_file()
     env = env.expanduser().resolve()
     # The launcher sources this file; direct `python -m leo... doctor` must see
@@ -439,10 +485,26 @@ def run_diagnostics(
     for name, value in load_env_file(env).items():
         os.environ.setdefault(name, value)
 
+    config_check = _config_check(config_source or (lambda: Settings.load(path)), path)
+    if settings is None:
+        ok, detail = config_check.run()
+        return [
+            CheckResult(config_check.name, ok, detail),
+            *(
+                CheckResult(
+                    name,
+                    False,
+                    "skipped (config could not be loaded)",
+                    skipped=True,
+                )
+                for name in _DEPENDENT_CHECKS
+             ),
+        ]
+
     checker = probe or probe_provider
     status = service or _service_status
     checks = [
-        _config_check(config_source or (lambda: Settings.load(path)), path),
+        config_check,
         _keys_check(settings, env),
         _provider_check(settings, checker),
         _models_check(settings, path),

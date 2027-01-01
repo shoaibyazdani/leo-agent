@@ -442,3 +442,132 @@ def test_doctor_models_check_passes_for_valid_vision_slot(tmp_path: Any) -> None
     ).run()
     assert ok
     assert detail == "default=main, vision=eyes"
+
+
+# --------------------------------------------------------------------------- invalid & missing config via CLI
+
+
+def test_doctor_invalid_yaml_reports_fail_row_skips_dependents_and_redacts_contents(
+    tmp_path: Any, monkeypatch: Any
+) -> None:
+    _clean_env(monkeypatch)
+    bad = tmp_path / "bad.yaml"
+    bad.write_text("models: [unclosed sk-canary-yaml-secret\n  bad: : :\n", encoding="utf-8")
+    cli_mod._state.clear()
+    result = CliRunner().invoke(cli_mod.cli, ["doctor", "--config", str(bad)])
+    assert result.exit_code == 1, result.output
+    assert "Traceback" not in result.output
+    assert f"FAIL config: invalid config at {bad.resolve()}: ValueError" in result.output
+    assert "invalid YAML" in result.output
+    for name in ("keys", "provider", "models", "database", "service", "channels", "voice"):
+        assert f"SKIP {name}: skipped (config could not be loaded)" in result.output
+    assert "0/8 checks passed (7 skipped)" in result.output
+    assert "sk-canary-yaml-secret" not in result.output
+
+
+def test_doctor_invalid_value_and_non_mapping_root_report_fail_without_leaking(
+    tmp_path: Any, monkeypatch: Any
+) -> None:
+    _clean_env(monkeypatch)
+    bad_port = tmp_path / "badtype.yaml"
+    bad_port.write_text("server:\n  port: not-a-number\n", encoding="utf-8")
+    cli_mod._state.clear()
+    port_res = CliRunner().invoke(cli_mod.cli, ["doctor", "--config", str(bad_port)])
+    assert port_res.exit_code == 1, port_res.output
+    assert "Traceback" not in port_res.output
+    assert f"FAIL config: invalid config at {bad_port.resolve()}: ValidationError" in port_res.output
+    assert "int_parsing" in port_res.output
+    assert "not-a-number" not in port_res.output
+    assert "0/8 checks passed (7 skipped)" in port_res.output
+
+    bad_secret = tmp_path / "badsecret.yaml"
+    bad_secret.write_text(
+        "models:\n  providers:\n    or:\n      model: m\n      api_key_env: sk-canary-val-secret\n",
+        encoding="utf-8",
+    )
+    cli_mod._state.clear()
+    secret_res = CliRunner().invoke(cli_mod.cli, ["doctor", "--config", str(bad_secret)])
+    assert secret_res.exit_code == 1, secret_res.output
+    assert "Traceback" not in secret_res.output
+    assert "FAIL config:" in secret_res.output
+    assert "ValidationError" in secret_res.output
+    assert "sk-canary-val-secret" not in secret_res.output
+
+    non_map = tmp_path / "list.yaml"
+    non_map.write_text("- item-a\n- sk-canary-list-secret\n", encoding="utf-8")
+    cli_mod._state.clear()
+    list_res = CliRunner().invoke(cli_mod.cli, ["doctor", "--config", str(non_map)])
+    assert list_res.exit_code == 1, list_res.output
+    assert "Traceback" not in list_res.output
+    assert (
+        f"FAIL config: invalid config at {non_map.resolve()}: "
+        "ValueError (config root must be a mapping)"
+    ) in list_res.output
+    assert "0/8 checks passed (7 skipped)" in list_res.output
+    assert "sk-canary-list-secret" not in list_res.output
+
+
+def test_doctor_fix_with_invalid_config_does_not_create_default_dirs(
+    tmp_path: Any, monkeypatch: Any
+) -> None:
+    _clean_env(monkeypatch)
+    monkeypatch.chdir(tmp_path)
+    bad = tmp_path / "bad.yaml"
+    bad.write_text("server:\n  port: invalid\n", encoding="utf-8")
+    cli_mod._state.clear()
+    result = CliRunner().invoke(cli_mod.cli, ["doctor", "--config", str(bad), "--fix"])
+    assert result.exit_code == 1, result.output
+    assert "FAIL config:" in result.output
+    assert not (tmp_path / ".leo").exists()
+
+
+def test_doctor_missing_config_still_runs_remaining_checks(
+    tmp_path: Any, monkeypatch: Any
+) -> None:
+    _clean_env(monkeypatch)
+    missing = tmp_path / "missing.yaml"
+    monkeypatch.setenv("LEO_ENV_FILE", str(tmp_path / "missing-env"))
+    monkeypatch.setattr("leo.doctor._service_status", lambda: {"ok": False, "detail": "stopped"})
+    monkeypatch.setattr(
+        "leo.doctor.probe_provider",
+        lambda *a, **k: ProbeResult(True, "offline"),
+    )
+    cli_mod._state.clear()
+    result = CliRunner().invoke(cli_mod.cli, ["doctor", "--config", str(missing)])
+    assert result.exit_code == 1, result.output
+    assert f"FAIL config: config file not found: {missing.resolve()}" in result.output
+    assert "SKIP " not in result.output
+    assert re.search(r"^\d+/8 checks passed$", result.output.strip().splitlines()[-1])
+
+
+def test_doctor_security_handles_invalid_config_without_traceback(
+    tmp_path: Any, monkeypatch: Any
+) -> None:
+    _clean_env(monkeypatch)
+    monkeypatch.setenv("LEO_ENV_FILE", str(tmp_path / "missing-env"))
+    bad_yaml = tmp_path / "bad.yaml"
+    bad_yaml.write_text("models: [unclosed sk-canary-sec-secret\n  bad: : :\n", encoding="utf-8")
+    bad_val = tmp_path / "badtype.yaml"
+    bad_val.write_text("server:\n  host: 0.0.0.0\n  port: not-a-number\n", encoding="utf-8")
+
+    for path, expected in ((bad_yaml, "invalid YAML"), (bad_val, "ValidationError")):
+        cli_mod._state.clear()
+        res = CliRunner().invoke(cli_mod.cli, ["doctor", "--security", "--config", str(path)])
+        assert res.exit_code == 1, res.output
+        assert "Traceback" not in res.output
+        assert "PASS " not in res.output
+        assert f"ERROR config: invalid config at {path.resolve()}:" in res.output
+        assert expected in res.output
+        assert "sk-canary-sec-secret" not in res.output
+        assert "not-a-number" not in res.output
+
+    cli_mod._state.clear()
+    json_res = CliRunner().invoke(
+        cli_mod.cli, ["doctor", "--security", "--json", "--config", str(bad_yaml)]
+    )
+    assert json_res.exit_code == 1, json_res.output
+    assert "Traceback" not in json_res.output
+    payload = json.loads(json_res.stdout)
+    assert payload["ok"] is False
+    assert "invalid config at" in payload["error"]
+    assert "sk-canary-sec-secret" not in json_res.output

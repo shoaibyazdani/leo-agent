@@ -244,6 +244,15 @@ def acp() -> None:
     typer.echo(f"served {served} request(s)")
 
 
+def _reraise_config_error(error: BaseException) -> Callable[[], Settings]:
+    """Bind a caught config exception immediately so a deferred check can re-raise it."""
+
+    def _raise() -> Settings:
+        raise error
+
+    return _raise
+
+
 @cli.command()
 def doctor(
     as_json: bool = typer.Option(
@@ -271,6 +280,7 @@ def doctor(
         # a token stored only in the private env file would otherwise be read
         # as unset and reported as a false failure unless the launcher already
         # exported it. apply_env_file never overrides an explicit export.
+        from ..doctor import format_config_error, resolve_config_path
         from ..onboarding_wizard import apply_env_file
 
         # Called unconditionally: with --env-file omitted it resolves the
@@ -278,9 +288,15 @@ def doctor(
         # run_diagnostics does on the health branch. A token stored only in
         # the default file must reach the probes too.
         apply_env_file(env_file)
-        _run_security_probes(
-            Settings.load(config) if config else Settings.load(), as_json=as_json
-        )
+        try:
+            loaded = Settings.load(config) if config else Settings.load()
+        except (ValueError, OSError) as exc:
+            detail = format_config_error(exc, resolve_config_path(config))
+            if as_json:
+                fail(detail, code=1)
+            typer.echo(f"ERROR config: {detail}")
+            raise typer.Exit(1)
+        _run_security_probes(loaded, as_json=as_json)
         return
     if as_json:
         # --json is the unchanged health snapshot, not the eight-row report; it
@@ -296,16 +312,31 @@ def doctor(
         return
     from ..doctor import run_diagnostics
 
-    settings = Settings.load(config) if config else Settings.load()
+    config_source: Callable[[], Settings] | None = None
+    try:
+        settings: Settings | None = (
+            Settings.load(config) if config else Settings.load()
+        )
+    except (ValueError, OSError) as exc:
+        settings = None
+        config_source = _reraise_config_error(exc)
     results = run_diagnostics(
-        settings, config_path=config, env_file=env_file, fix=fix
+        settings,
+        config_path=config,
+        env_file=env_file,
+        fix=fix,
+        config_source=config_source,
     )
     for item in results:
-        status = "PASS" if item.ok else "FAIL"
+        status = "SKIP" if item.skipped else ("PASS" if item.ok else "FAIL")
         marker = " (fixed)" if item.fixed else ""
         typer.echo(f"{status} {item.name}: {item.detail}{marker}")
     passed = sum(1 for item in results if item.ok)
-    typer.echo(f"{passed}/{len(results)} checks passed")
+    skipped = sum(1 for item in results if item.skipped)
+    summary = f"{passed}/{len(results)} checks passed"
+    if skipped:
+        summary += f" ({skipped} skipped)"
+    typer.echo(summary)
     if passed != len(results):
         raise typer.Exit(1)
 
