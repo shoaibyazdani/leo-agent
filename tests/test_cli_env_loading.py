@@ -55,14 +55,46 @@ def test_api_lifespan_loads_env_file(tmp_path: Path, monkeypatch) -> None:
     asyncio.run(_run())
 
 
-def test_cli_callback_skips_default_env_for_onboard_and_doctor(tmp_path: Path, monkeypatch) -> None:
+def test_cli_callback_skips_default_env_for_env_file_subcommands(
+    tmp_path: Path, monkeypatch
+) -> None:
     default_env = tmp_path / "default.env"
     default_env.write_text("OPENROUTER_API_KEY=from_default\n", encoding="utf-8")
     monkeypatch.setenv("LEO_ENV_FILE", str(default_env))
     monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
 
     runner = CliRunner()
-    for subcmd in ("onboard", "doctor"):
+    for subcmd in ("onboard", "doctor", "configure"):
         result = runner.invoke(cli, [subcmd, "--help"])
         assert result.exit_code == 0
         assert os.environ.get("OPENROUTER_API_KEY") is None
+
+
+def test_configure_with_custom_env_file_uses_custom_key(tmp_path: Path, monkeypatch) -> None:
+    default_env = tmp_path / "default.env"
+    default_env.write_text("OPENROUTER_API_KEY=from_default\n", encoding="utf-8")
+    custom_env = tmp_path / "custom.env"
+    custom_env.write_text("OPENROUTER_API_KEY=from_custom\n", encoding="utf-8")
+    cfg = tmp_path / "leo.yaml"
+    cfg.write_text(
+        "providers:\n"
+        "  default:\n"
+        "    name: openrouter\n"
+        "    model: model-a\n"
+        "    api_key_env: OPENROUTER_API_KEY\n",
+        encoding="utf-8",
+    )
+
+    monkeypatch.setenv("LEO_ENV_FILE", str(default_env))
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    monkeypatch.delenv("OPENROUTER_FALLBACK_1_API_KEY", raising=False)
+
+    runner = CliRunner()
+    result = runner.invoke(
+        cli,
+        ["configure", "--fallback", "model-b", "--config", str(cfg), "--env-file", str(custom_env)],
+    )
+    assert result.exit_code == 0, result.output
+    custom_text = custom_env.read_text(encoding="utf-8")
+    assert "OPENROUTER_FALLBACK_1_API_KEY=from_custom" in custom_text
+    assert "from_default" not in custom_text
