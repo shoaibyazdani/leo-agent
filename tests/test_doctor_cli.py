@@ -282,6 +282,67 @@ def test_authentication_rejection_still_fails_the_provider_row(
     assert "authentication rejected" in provider.detail
 
 
+def test_doctor_provider_probe_passes_configured_gateway_headers(
+    tmp_path: Any, monkeypatch: Any
+) -> None:
+    config, env_file = _healthy_environment(tmp_path, monkeypatch)
+    data = yaml.safe_load(config.read_text())
+    data["models"]["providers"]["or"]["extra_headers"] = {"User-Agent": "leo-agent-os/0.1.0"}
+    data["models"]["providers"]["or"]["extra_header_env"] = {
+        "x-opencode-session": "LEO_OPENCODE_SESSION"
+    }
+    config.write_text(yaml.safe_dump(data))
+    monkeypatch.setenv("LEO_OPENCODE_SESSION", "unit-session-id")
+    captured: list[dict[str, Any]] = []
+
+    def fake_probe(*args: Any, **kwargs: Any) -> ProbeResult:
+        captured.append({"args": args, "kwargs": kwargs})
+        return ProbeResult(True, "key accepted")
+
+    results = run_diagnostics(
+        cli_mod.Settings.load(str(config)),
+        config_path=config, env_file=env_file,
+        probe=fake_probe,
+        service=lambda: {"ok": True, "detail": "unit service active"},
+    )
+    provider = next(item for item in results if item.name == "provider")
+    assert provider.ok, provider.detail
+    assert len(captured) == 1
+    assert captured[0]["kwargs"]["extra_headers"] == {
+        "User-Agent": "leo-agent-os/0.1.0",
+        "x-opencode-session": "unit-session-id",
+    }
+
+
+def test_doctor_provider_probe_reports_missing_header_env_by_name(
+    tmp_path: Any, monkeypatch: Any
+) -> None:
+    config, env_file = _healthy_environment(tmp_path, monkeypatch)
+    data = yaml.safe_load(config.read_text())
+    data["models"]["providers"]["or"]["extra_headers"] = {"User-Agent": "leo-agent-os/0.1.0"}
+    data["models"]["providers"]["or"]["extra_header_env"] = {
+        "x-opencode-session": "LEO_OPENCODE_SESSION"
+    }
+    config.write_text(yaml.safe_dump(data))
+    monkeypatch.delenv("LEO_OPENCODE_SESSION", raising=False)
+    called = {"count": 0}
+
+    def fake_probe(*args: Any, **kwargs: Any) -> ProbeResult:
+        called["count"] += 1
+        return ProbeResult(True, "key accepted")
+
+    results = run_diagnostics(
+        cli_mod.Settings.load(str(config)),
+        config_path=config, env_file=env_file,
+        probe=fake_probe,
+        service=lambda: {"ok": True, "detail": "unit service active"},
+    )
+    provider = next(item for item in results if item.name == "provider")
+    assert not provider.ok
+    assert "LEO_OPENCODE_SESSION" in provider.detail
+    assert called["count"] == 0
+
+
 # --------------------------------------------------------------------------- channels
 
 

@@ -243,10 +243,30 @@ def _provider_check(settings: Settings, probe: Callable[..., Any]) -> _Check:
         if provider.kind == "mock" or not provider.base_url:
             return True, f"{name}: offline provider, no live probe required"
         key = os.getenv(provider.api_key_env) if provider.api_key_env else None
-        verdict = probe(
-            provider.base_url, api_key=key, kind=provider.kind,
-            timeout=float(provider.timeout_seconds or 8.0),
-        )
+        extra_headers: dict[str, str] = {
+            str(h): str(v) for h, v in (provider.extra_headers or {}).items()
+        }
+        missing_header_envs: list[str] = []
+        for header, env_name in (provider.extra_header_env or {}).items():
+            var = str(env_name)
+            val = os.getenv(var)
+            if not val:
+                missing_header_envs.append(var)
+            else:
+                extra_headers[str(header)] = val
+        if missing_header_envs:
+            return False, (
+                f"{name}: missing required header env var(s): "
+                f"{', '.join(missing_header_envs)}"
+            )
+        probe_kwargs: dict[str, Any] = {
+            "api_key": key,
+            "kind": provider.kind,
+            "timeout": float(provider.timeout_seconds or 8.0),
+        }
+        if extra_headers:
+            probe_kwargs["extra_headers"] = extra_headers
+        verdict = probe(provider.base_url, **probe_kwargs)
         if _catalog_unavailable(verdict.detail):
             # The model-list endpoint is metadata, not inference. Report it as
             # unavailable and keep the default model: recommending a switch on
