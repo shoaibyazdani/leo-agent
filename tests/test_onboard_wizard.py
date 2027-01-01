@@ -944,3 +944,75 @@ def test_onboard_yes_custom_provider_without_base_url_fails_early_without_writes
     assert "--base-url" in result.output
     assert not config.exists()
     assert not env_file.exists()
+
+
+def test_wizard_rerun_reenables_disabled_default_fallback_and_vision_slots(
+    tmp_path: Any,
+) -> None:
+    """#582: re-running onboard re-enables configured slots while preserving transport and untouched slots."""
+    from leo.config import Settings
+    from leo.doctor import _models_check
+
+    config = tmp_path / "leo.yaml"
+    env_file = tmp_path / "env"
+    config.write_text(
+        yaml.safe_dump({
+            "models": {
+                "default": "openrouter",
+                "providers": {
+                    "openrouter": {
+                        "kind": "openai-compatible",
+                        "model": "old-model",
+                        "enabled": False,
+                        "timeout_seconds": 75,
+                        "extra_headers": {"X-Custom": "keep-me"},
+                    },
+                    "openrouter-fallback-1": {
+                        "kind": "openai-compatible",
+                        "model": "old-fallback",
+                        "enabled": False,
+                        "timeout_seconds": 90,
+                    },
+                    "openrouter-vision": {
+                        "kind": "openai-compatible",
+                        "model": "old-vision",
+                        "enabled": False,
+                    },
+                    "untouched": {
+                        "kind": "mock",
+                        "model": "mock-1",
+                        "enabled": False,
+                    },
+                },
+            }
+        }),
+        encoding="utf-8",
+    )
+
+    result = run_wizard(
+        _answers(
+            mode="advanced",
+            model="model-a",
+            fallback_models=["model-b"],
+            vision_model="model-vision",
+            install_service=False,
+        ),
+        config_path=config,
+        env_file=env_file,
+        probe=_ok_probe,
+        service_installer=_installer,
+    )
+    assert result.ok, result.error
+
+    written = yaml.safe_load(config.read_text(encoding="utf-8"))
+    providers = written["models"]["providers"]
+    for slot in ("openrouter", "openrouter-fallback-1", "openrouter-vision"):
+        assert providers[slot].get("enabled", True) is True, (slot, providers[slot])
+    # Transport settings still preserved; untouched slot stays disabled.
+    assert providers["openrouter"]["timeout_seconds"] == 75
+    assert providers["openrouter"]["extra_headers"]["X-Custom"] == "keep-me"
+    assert providers["openrouter-fallback-1"]["timeout_seconds"] == 90
+    assert providers["untouched"]["enabled"] is False
+
+    ok, detail = _models_check(Settings.load(str(config)), config).run()
+    assert ok, detail

@@ -192,6 +192,8 @@ def _preserve_transport(existing: Any, entry: dict[str, Any]) -> dict[str, Any]:
     """
     if isinstance(existing, dict):
         for field_name, field_value in existing.items():
+            if field_name == "enabled":
+                continue
             current = entry.get(field_name)
             if isinstance(field_value, dict) and isinstance(current, dict):
                 if field_name in ("extra_headers", "extra_header_env"):
