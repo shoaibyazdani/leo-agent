@@ -8,6 +8,7 @@ import re
 import subprocess
 from typing import Any
 
+import pytest
 import yaml
 from typer.testing import CliRunner
 
@@ -415,7 +416,10 @@ def test_whatsapp_undeterminable_adapter_is_reported_unknown_not_failed(
 # --------------------------------------------------------------------------- service scope
 
 
-def test_doctor_service_row_finds_a_system_scope_unit(monkeypatch: Any) -> None:
+@pytest.mark.parametrize("restart_count", ["3", "0"])
+def test_doctor_service_row_finds_a_system_scope_unit(
+    monkeypatch: Any, restart_count: str
+) -> None:
     """An active system unit must not be reported as "no service unit installed"."""
     from leo import service_control
 
@@ -425,7 +429,8 @@ def test_doctor_service_row_finds_a_system_scope_unit(monkeypatch: Any) -> None:
                 return subprocess.CompletedProcess(
                     argv, 0,
                     "LoadState=loaded\nActiveState=active\nMainPID=4321\n"
-                    "FragmentPath=/etc/systemd/system/leo-agent@user.service\n",
+                    "FragmentPath=/etc/systemd/system/leo-agent@user.service\n"
+                    f"NRestarts={restart_count}\n",
                     "",
                 )
             return subprocess.CompletedProcess(argv, 1, "", "unexpected")
@@ -439,7 +444,9 @@ def test_doctor_service_row_finds_a_system_scope_unit(monkeypatch: Any) -> None:
     result = _service_status()
     assert result["ok"] is True
     assert result["scope"] == "system"
+    assert result["restarts"] == restart_count
     assert "running" in result["detail"]
+    assert f"{restart_count} automatic restarts" in result["detail"]
     assert "no service unit installed" not in result["detail"]
 
 
@@ -476,6 +483,8 @@ def test_doctor_service_passes_when_no_systemd_unit_is_installed(
     assert row["ok"] is True
     assert row["active"] is False
     assert row["scope"] is None
+    assert row["restarts"] is None
+    assert "automatic restarts" not in row["detail"]
     assert "no unit named leo.service found" in row["detail"]
 
     cli_mod._state.clear()
