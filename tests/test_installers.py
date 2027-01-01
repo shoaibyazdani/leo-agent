@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import os
 import re
 import shutil
 import subprocess
+import tarfile
 from pathlib import Path
+
+import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 SHELL_INSTALLER = (ROOT / "install.sh").read_text(encoding="utf-8")
@@ -113,6 +117,89 @@ def test_shell_installer_selects_onboarding_input(tmp_path: Path) -> None:
             assert "onboarding skipped" in output
             assert "arg=<" not in output
             assert ("no terminal available" in output) == (skip == "0")
+
+
+@pytest.mark.parametrize("source", ["git", "archive", "archive-symlink", "fresh", "failed-reset"])
+def test_shell_installer_preserves_config_on_update(tmp_path: Path, source: str) -> None:
+    sh = shutil.which("sh")
+    if os.name == "nt" or not sh:
+        pytest.skip("POSIX shell installer")
+    install = tmp_path / "existing install"
+    shipped = tmp_path / "shipped"
+    shipped.mkdir()
+    (shipped / "pyproject.toml").write_text('name = "leo-agent-os"\n', encoding="utf-8")
+    (shipped / "leo.yaml").write_bytes(b"model: default\n")
+    (shipped / "version.txt").write_bytes(b"updated\n")
+    archive = tmp_path / "source.tar.gz"
+    with tarfile.open(archive, "w:gz") as package:
+        package.add(shipped, arcname="leo-main")
+    custom = b"# operator settings\r\nmodel: custom\r\n"
+    if source != "fresh":
+        install.mkdir()
+        shutil.copyfile(shipped / "pyproject.toml", install / "pyproject.toml")
+        config = install / "leo.yaml"
+        if source == "archive-symlink":
+            config.symlink_to("../operator.yaml")
+            config = tmp_path / "operator.yaml"
+        config.write_bytes(custom)
+        config.chmod(0o600)
+        if source in {"git", "failed-reset"}:
+            (install / ".git").mkdir()
+
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    for name, body in {
+        "git": (
+            'case "$3" in\n'
+            '    fetch) exit 0 ;;\n'
+            '    reset) cp "$TEST_SOURCE/leo.yaml" "$TEST_SOURCE/version.txt" "$2/"; '
+            '[ "$TEST_SOURCE_KIND" != failed-reset ] ;;\n'
+            '    *) exit 1 ;;\n'
+            'esac\n'
+        ),
+        "curl": 'for out do :; done\ncp "$TEST_ARCHIVE" "$out"\n',
+        "sleep": 'exit 0\n',
+        "uv": (
+            'if [ "$1" = venv ]; then\n'
+            '    mkdir -p .venv/bin\n'
+            '    printf "#!/bin/sh\\nexit 0\\n" > .venv/bin/python\n'
+            '    chmod +x .venv/bin/python\n'
+            'fi\n'
+        ),
+    }.items():
+        stub = tools / name
+        stub.write_text("#!/bin/sh\nset -eu\n" + body, encoding="utf-8")
+        stub.chmod(0o700)
+    installer = tmp_path / "install.sh"
+    installer.write_text(SHELL_INSTALLER, encoding="utf-8")
+    result = subprocess.run(
+        [sh, str(installer)],
+        env={
+            "HOME": str(tmp_path),
+            "PATH": f"{tools}{os.pathsep}{os.environ['PATH']}",
+            "LEO_INSTALL_DIR": str(install),
+            "LEO_SKIP_ONBOARD": "1",
+            "TEST_SOURCE": str(shipped),
+            "TEST_SOURCE_KIND": source,
+            "TEST_ARCHIVE": str(archive),
+        },
+        capture_output=True, text=True, timeout=15,
+    )
+    if source == "failed-reset":
+        assert result.returncode != 0
+        assert "could not reset" in result.stderr
+    else:
+        assert result.returncode == 0, result.stderr
+        assert "onboarding skipped" in result.stdout
+    assert (install / "version.txt").read_bytes() == b"updated\n"
+    expected = b"model: default\n" if source == "fresh" else custom
+    assert (install / "leo.yaml").read_bytes() == expected
+    if source != "fresh":
+        assert (install / "leo.yaml").stat().st_mode & 0o777 == 0o600
+    if source == "archive-symlink":
+        assert (install / "leo.yaml").readlink() == Path("../operator.yaml")
+        assert (tmp_path / "operator.yaml").read_bytes() == custom
+    assert not list(install.glob(".leo-config.*"))
 
 
 def test_powershell_installer_installs_and_onboards_without_remote_code() -> None:

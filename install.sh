@@ -146,6 +146,26 @@ ensure_uv() {
     return 0
 }
 
+refresh_preserving_config() (
+    config=$1/leo.yaml
+    shift
+    if [ -f "$config" ] || [ -L "$config" ]; then
+        backup=$(mktemp -d "${config%/*}/.leo-config.XXXXXXXX") || exit 1
+        # Move the original aside so an archive copy cannot write through a config symlink.
+        trap '
+            if [ -e "$backup/leo.yaml" ] || [ -L "$backup/leo.yaml" ]; then
+                if [ -d "$config" ] || ! mv -f "$backup/leo.yaml" "$config"; then
+                    die "could not restore $config; the original is at $backup/leo.yaml."
+                fi
+            fi
+            rmdir "$backup"
+        ' 0
+        trap 'exit 1' HUP INT TERM
+        mv "$config" "$backup/leo.yaml" || exit 1
+    fi
+    "$@"
+)
+
 refresh_checkout() {
     dir=$1
     if [ -d "$dir/.git" ]; then
@@ -154,7 +174,8 @@ refresh_checkout() {
         git -C "$dir" fetch --quiet origin main || die "could not fetch origin/main for $dir."
         # Never install stale tracked code. Untracked operator state (.leo/data)
         # is left in place; only tracked files move to origin/main.
-        git -C "$dir" reset --hard origin/main || die "could not reset $dir to origin/main."
+        refresh_preserving_config "$dir" git -C "$dir" reset --hard origin/main ||
+            die "could not reset $dir to origin/main."
     else
         echo "→ existing LEO install at $dir is not a git checkout; refreshing from the source archive"
         need tar || die "tar is required to unpack the LEO source archive."
@@ -169,7 +190,8 @@ refresh_checkout() {
             fi
         done
         [ -n "$src" ] || die "the downloaded archive did not contain the LEO checkout."
-        cp -R "$src"/. "$dir"/
+        refresh_preserving_config "$dir" cp -R "$src"/. "$dir"/ ||
+            die "could not refresh $dir from the source archive."
         rm -rf "$tmp"
     fi
 }
