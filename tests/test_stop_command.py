@@ -315,3 +315,137 @@ async def test_a_streaming_turn_observes_a_stop_request(app) -> None:
     assert row is not None and "Stopped" in row["content"]
     assert all(info["status"] != "running" for info in app._runs.values())
     assert await db.fetchone("SELECT requested_at FROM turn_cancels LIMIT 1") is None
+
+
+class _LifecycleReplayRouter:
+    """Contract oracle: simulate a provider latching onto an unscoped receipt.
+
+    It deliberately needs the new replay boundary before it executes a later
+    task. This tests actual model-request construction and tool execution, not
+    the behavior of any particular live model.
+    """
+
+    def __init__(self) -> None:
+        self.requests = []
+        self.last_stream_provider = "fake"
+        self.last_stream_content = ""
+        self.last_stream_tool_calls = []
+        self.last_stream_usage = Usage()
+
+    async def complete(self, request) -> ModelResponse:
+        if request.task_category != "conversation":
+            return ModelResponse(content="", model="fake", provider="fake")
+        self.requests.append([(m.role, m.content) for m in request.messages])
+        messages = request.messages
+        last_user = max(i for i, m in enumerate(messages) if m.role == "user")
+        previous = messages[:last_user]
+        had_lifecycle = any(m.role == "user" and m.content in ("/stop", "/cancel", "/restart", "/reboot")
+                            for m in previous)
+        boundary = any(m.role == "system" and "TURN BOUNDARY:" in m.content for m in messages)
+        receipt = any(m.role == "assistant" and "[Historical lifecycle command receipt" in m.content
+                      for m in previous)
+        if had_lifecycle and not (boundary and receipt):
+            return ModelResponse(content="Stopped; nothing ran.", model="fake", provider="fake")
+        if any(m.role == "tool" and "42" in m.content for m in messages[last_user + 1:]):
+            return ModelResponse(content="The answer is 42.", model="fake", provider="fake")
+        return ModelResponse(
+            content="", model="fake", provider="fake",
+            tool_calls=[{"id": f"call_{len(self.requests)}", "name": "calculator",
+                         "arguments": {"expression": "21*2"}}],
+        )
+
+    async def stream(self, request):
+        response = await self.complete(request)
+        self.last_stream_content = response.content
+        self.last_stream_tool_calls = response.tool_calls
+        self.last_stream_usage = response.usage
+        if response.content:
+            yield response.content
+
+
+@pytest.mark.parametrize("command", ["/stop", "/cancel", "/restart", "/reboot"])
+@pytest.mark.parametrize("streaming", [False, True])
+async def test_new_task_after_lifecycle_receipt_executes_fresh_tools(
+    app, monkeypatch: pytest.MonkeyPatch, command: str, streaming: bool,
+) -> None:
+    from leo.commands import builtins
+
+    # Run the real slash-dispatch and persistence paths, but never restart a
+    # process. A synthetic boot marker substitutes for the post-restart process.
+    spawned = []
+    monkeypatch.setattr(builtins, "_restart_targets", lambda: (["synthetic-leo"], "test"))
+    monkeypatch.setattr(builtins, "_can_restart_on", lambda: (True, "test"))
+    monkeypatch.setattr(builtins, "_spawn_restart", lambda units, delay: spawned.append(units) or True)
+    # Keep the short receipt in the explicit replay for this contract test;
+    # the system rule also protects summarized contexts, tested separately.
+    from dataclasses import replace
+
+    app.compaction.config = replace(app.compaction.config, enabled=False)
+    monkeypatch.setattr(app, "_context_budget", lambda *args, **kwargs: 100_000)
+    router = _LifecycleReplayRouter()
+    app.router = router
+    conversation_id = "conv-lifecycle-replay"
+
+    async def ask(text):
+        if not streaming:
+            return await app.ask(text, channel="cli", conversation_id=conversation_id)
+        events = [event async for event in app.ask_stream(text, channel="dashboard", conversation_id=conversation_id)]
+        return next(event for event in events if event["type"] == "message.finished")
+
+    task = "What is 21 times 2?"
+    first = await ask(task)
+    assert first["status"] == "completed"
+    assert [r["name"] for r in first["tool_results"]] == ["calculator"]
+    before_calls = len(router.requests)
+    slash = await ask(command)
+    assert slash["provider"] == "slash"
+    assert len(router.requests) == before_calls, "slash dispatch does not invoke the model"
+    assert await db.fetchone("SELECT 1 FROM turn_cancels WHERE conversation_id=?", (conversation_id,)) is None
+    if command in ("/restart", "/reboot"):
+        assert spawned == [["synthetic-leo"]]
+        app._boot_info = {"started_at": utcnow(), "pid": 1234, "default_model": "mock-1"}
+    else:
+        assert not spawned
+    rows = await db.fetchall(
+        "SELECT id, role, content, metadata FROM messages WHERE conversation_id=? ORDER BY id", (conversation_id,),
+    )
+    previous = [dict(r) for r in rows]
+    assert any(r["role"] == "user" and r["content"] == command for r in previous)
+    assert not any("[Historical lifecycle command receipt" in r["content"] for r in previous)
+    second = await ask(task)
+    assert second["status"] == "completed"
+    assert second["content"] == "The answer is 42."
+    assert [r["name"] for r in second["tool_results"]] == ["calculator"]
+    request = router.requests[before_calls]
+    assert [content for role, content in request if role == "user"][-1] == task
+    assert any(role == "assistant" and "[Historical lifecycle command receipt" in content for role, content in request)
+    assert any(role == "system" and "TURN BOUNDARY:" in content for role, content in request)
+    assert [dict(r) for r in (await db.fetchall(
+        "SELECT id, role, content, metadata FROM messages WHERE conversation_id=? ORDER BY id", (conversation_id,),
+    ))[:len(previous)]] == previous, "replay annotation must not rewrite durable history"
+    assert await db.fetchone("SELECT 1 FROM turn_cancels WHERE conversation_id=?", (conversation_id,)) is None
+    assert spawned == ([["synthetic-leo"]] if command in ("/restart", "/reboot") else [])
+
+
+async def test_lifecycle_replay_annotation_requires_trusted_slash_result(app) -> None:
+    import json
+
+    plain = "Stopped (ordinary assistant text)."
+    rows = [
+        {"id": 1, "role": "assistant", "content": plain, "metadata": "{}"},
+        {"id": 2, "role": "user", "content": "/stop", "metadata": json.dumps({"slash": True, "role_kind": "command"})},
+        {"id": 3, "role": "assistant", "content": "Stop requested.", "metadata": json.dumps({
+            "slash": True, "role_kind": "result", "command": "stop",
+        })},
+        {"id": 4, "role": "assistant", "content": "Other command result", "metadata": json.dumps({
+            "slash": True, "role_kind": "result", "command": "help",
+        })},
+    ]
+    messages, ids = app._rows_to_messages_with_ids(rows)
+    assert ids == [1, 2, 3, 4]
+    assert messages[0].content == plain
+    assert messages[1].content == "/stop"
+    assert messages[2].content.startswith("Stop requested.")
+    assert "[Historical lifecycle command receipt" in messages[2].content
+    assert messages[3].content == "Other command result"
+    assert rows[2]["content"] == "Stop requested."

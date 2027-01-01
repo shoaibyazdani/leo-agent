@@ -90,7 +90,12 @@ class ContextOptimizer:
         self.protect_tail_tokens = max(0, int(protect_tail_tokens))
 
     def deduplicate(self, messages: list[ChatMessage]) -> list[ChatMessage]:
-        """Drop exact duplicate messages, preserving first occurrence and order.
+        """Drop exact duplicates without collapsing distinct user turns.
+
+        An adjacent duplicate user message is still redundant, but identical
+        text after an intervening message is a new instruction. Keeping only
+        its first occurrence would erase a repeated request after /stop or
+        /restart from the current model input.
 
         Tool groups are atomic. Two turns may make the *identical* tool call
         (same id, arguments and narration); collapsing those assistant turns
@@ -126,6 +131,7 @@ class ContextOptimizer:
         ordinals = self._tool_call_ordinals(messages)
 
         seen: set[str] = set()
+        previous_signature: str | None = None
         result: list[ChatMessage] = []
         for index, message in enumerate(messages):
             signature_data: dict[str, Any] = {
@@ -147,7 +153,12 @@ class ContextOptimizer:
             signature = json.dumps(
                 signature_data, sort_keys=True, ensure_ascii=False, default=str
             )
-            if signature in seen:
+            duplicate = (
+                signature == previous_signature if message.role == "user"
+                else signature in seen
+            )
+            previous_signature = signature
+            if duplicate:
                 continue
             seen.add(signature)
             result.append(message.model_copy(deep=True))

@@ -679,6 +679,24 @@ def test_naive_expires_at_does_not_crash_context_optimization():
     assert [memory.content for memory in selected] == ["fresh"]
 
 
+def test_context_dedup_keeps_repeated_user_tasks_in_distinct_turns() -> None:
+    from leo.models.context import ContextOptimizer
+
+    messages = [
+        ChatMessage(role="user", content="Do the task"),
+        ChatMessage(role="user", content="Do the task"),  # adjacent duplicate
+        ChatMessage(role="assistant", content="Earlier result"),
+        ChatMessage(role="user", content="/stop"),
+        ChatMessage(role="assistant", content="Stop requested."),
+        ChatMessage(role="system", content="Current turn rules"),
+        ChatMessage(role="user", content="Do the task"),
+    ]
+    result = ContextOptimizer(compact=False).deduplicate(messages)
+    assert [m.content for m in result] == [m.content for i, m in enumerate(messages) if i != 1]
+    assert result[-1].content == "Do the task"
+    assert len(messages) == 7  # caller's transcript is not changed
+
+
 def test_dedup_keeps_identical_tool_groups_across_turns():
     """An identical tool call in a later turn is a distinct provider group."""
     from leo.models.context import ContextOptimizer

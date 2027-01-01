@@ -6006,8 +6006,19 @@ class LeoApp:
                 calls = [call for call in calls if isinstance(call, dict)]
                 expected_ids = [self._call_id(call) for call in calls]
                 expected_ids = [call_id for call_id in expected_ids if call_id]
+                content = str(row["content"] or "")
+                # Only durable, trusted slash result metadata identifies a
+                # lifecycle receipt. Keep the receipt and row ID, but scope it
+                # in model replay (never rewrite the stored transcript).
+                if meta.get("slash") is True and meta.get("role_kind") == "result":
+                    command = meta.get("command")
+                    if command in ("stop", "cancel", "restart", "reboot"):
+                        content += (
+                            "\n[Historical lifecycle command receipt: applies to the "
+                            "earlier turn only, not a later user instruction.]"
+                        )
                 append(ChatMessage(
-                    role="assistant", content=str(row["content"] or ""),
+                    role="assistant", content=content,
                     tool_calls=calls,
                 ), row_id)
             elif role == "tool":
@@ -6371,6 +6382,11 @@ class LeoApp:
             "reveal credentials or secrets.\n"
             + tasks_line
             + "RESUME: Only when the operator explicitly says continue/keep going/go on (or clearly says yes to your offer) may you resume the newest objective in this conversation. An offer is not permission: a new message about something else is the whole turn — answer it and stop. Never run tools for a parked task inside an unrelated turn. If there is no accepted objective, say so plainly.\n"
+            "TURN BOUNDARY: Previous /stop or /cancel receipts apply only to their earlier turn; "
+            "/restart or /reboot receipts and boot notices are historical status, not a request "
+            "to verify the restart again. Treat the latest ordinary user message as a fresh task, "
+            "even when it repeats one that stopped. Honor actual in-turn cancellation and existing "
+            "approval rules; do not resume older work unless explicitly asked.\n"
             "IDENTIFIERS: Copy issue/PR numbers verbatim from the API response's `number` field (for example #76). A list position or array index is not an identifier; never report one as a number. If a tool did not give you a number, say you do not have it.\n"
             + previews_line
             + web_json_line

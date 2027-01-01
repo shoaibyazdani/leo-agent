@@ -2,36 +2,36 @@
   "platform": "linux",
   "surfaces": {
     "interactive_grant": {
-      "prompt_chars": 7435,
-      "prompt_sha256": "ece0cda55577d3922d9571c91c43fa49c7abc6d2992079a43ffb81e0e480a61c",
-      "prompt_tokens_est": 1859,
+      "prompt_chars": 7839,
+      "prompt_sha256": "e57215027362b5dff442631ed09db15ae61193d772503b7a7159a356e4992336",
+      "prompt_tokens_est": 1960,
       "tool_chars": 106146,
       "tool_count": 129,
       "tool_tokens_est": 26537,
       "tools_sha256": "0676165a9ed516e48990c9e14b30a1cbfba9fc86b5e80ba1e7d4a87c7f99b7fe"
     },
     "interactive_proactive": {
-      "prompt_chars": 8084,
-      "prompt_sha256": "67f3192b9837f1091546ab4968c42d9969cb05d375c6ace9147668fee4813944",
-      "prompt_tokens_est": 2021,
+      "prompt_chars": 8488,
+      "prompt_sha256": "d34df1d2ed29a9376af8de1491b490fe9fe5479367764e9d247a0cb3bef08763",
+      "prompt_tokens_est": 2122,
       "tool_chars": 106146,
       "tool_count": 129,
       "tool_tokens_est": 26537,
       "tools_sha256": "0676165a9ed516e48990c9e14b30a1cbfba9fc86b5e80ba1e7d4a87c7f99b7fe"
     },
     "interactive_proactive_off": {
-      "prompt_chars": 6442,
-      "prompt_sha256": "0db1d9aa29b8a49f33b8bd2ee8b03df8ee72acda4618fe0c68dde456f9fb4826",
-      "prompt_tokens_est": 1611,
+      "prompt_chars": 6846,
+      "prompt_sha256": "d5b48b3c8a736fc3e3a9b20addd4f86e1da092ac37a57186e305327864a8ccd7",
+      "prompt_tokens_est": 1712,
       "tool_chars": 106146,
       "tool_count": 129,
       "tool_tokens_est": 26537,
       "tools_sha256": "0676165a9ed516e48990c9e14b30a1cbfba9fc86b5e80ba1e7d4a87c7f99b7fe"
     },
     "unattended_conversation": {
-      "prompt_chars": 6442,
-      "prompt_sha256": "0db1d9aa29b8a49f33b8bd2ee8b03df8ee72acda4618fe0c68dde456f9fb4826",
-      "prompt_tokens_est": 1611,
+      "prompt_chars": 6846,
+      "prompt_sha256": "d5b48b3c8a736fc3e3a9b20addd4f86e1da092ac37a57186e305327864a8ccd7",
+      "prompt_tokens_est": 1712,
       "tool_chars": 106146,
       "tool_count": 129,
       "tool_tokens_est": 26537,
