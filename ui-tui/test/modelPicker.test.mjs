@@ -93,11 +93,34 @@ test("back walks the stages and closes at provider", () => {
     stage: "provider",
     index: 0,
   });
-  const effort = backFrom({ stage: "effort", index: 1, provider: "opencode-go" }, catalog);
-  assert.equal(effort.stage, "endpoint");
-  assert.equal(effort.group, "opencode");
+  const effort = backFrom({ stage: "effort", index: 1, provider: "opencode-zen" }, catalog);
+  assert.deepEqual(effort, { stage: "endpoint", index: 1, group: "opencode" });
   const lone = backFrom({ stage: "effort", index: 1, provider: "openai" }, catalog);
-  assert.equal(lone.stage, "provider");
+  assert.deepEqual(lone, { stage: "provider", index: 1 });
+  // Unknown provider/group falls back to 0.
+  assert.deepEqual(backFrom({ stage: "effort", index: 1, provider: "missing" }, catalog), {
+    stage: "provider",
+    index: 0,
+  });
+  assert.deepEqual(backFrom({ stage: "endpoint", index: 1, group: "missing" }, catalog), {
+    stage: "provider",
+    index: 0,
+  });
+});
+
+test("entering a grouped row preselects the active member when present", () => {
+  const onSecond = { ...catalog, current: "opencode-zen" };
+  assert.deepEqual(enterProvider(onSecond, providerRows(onSecond)[0]), {
+    stage: "endpoint",
+    index: 1,
+    group: "opencode",
+  });
+  const onOther = { ...catalog, current: "openai" };
+  assert.deepEqual(enterProvider(onOther, providerRows(onOther)[0]), {
+    stage: "endpoint",
+    index: 0,
+    group: "opencode",
+  });
 });
 
 test("configured flag marks unconfigured providers, endpoints, and all-unconfigured groups", () => {
