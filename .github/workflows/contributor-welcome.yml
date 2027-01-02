@@ -52,6 +52,58 @@ jobs:
               return response.data;
             });
 
+            const MILESTONES = new Set([5, 10, 25, 50, 100]);
+            const isMilestone = (n) => MILESTONES.has(n) || (n > 100 && n % 50 === 0);
+            const ordinal = (n) => {
+              const s = ['th', 'st', 'nd', 'rd'];
+              const v = n % 100;
+              return n + (s[(v - 20) % 10] || s[v] || s[0]);
+            };
+            const buildCommentBody = ({ isWelcome, mergedCount, author, repoUrl, marker }) => {
+              const returningLines = [
+                `That is your ${ordinal(mergedCount)} merged PR in LEO. Thank you for coming back!`,
+                `Merged again. This is merged PR number ${mergedCount} — appreciated.`,
+                `Another one in. ${mergedCount} merged PRs now. Thanks for sticking with LEO.`,
+              ];
+              if (isWelcome) {
+                return [
+                  marker,
+                  `Thanks for your first pull request to LEO, @${author}!`,
+                  '',
+                  'What happens next:',
+                  '- A maintainer reviews the change and CI runs the test suite.',
+                  '- For first-time contributors, GitHub holds the workflow run until a maintainer approves it, so checks may sit waiting for a bit. That is normal and nothing is wrong with your PR.',
+                  '- If anything needs adjusting, it will be noted in the review.',
+                  '',
+                  `If LEO is useful to you, starring the repo (${repoUrl}) helps other people find it. That is completely optional: it is not needed for review or merge. Once this PR is merged, you will appear in the contributors list automatically.`,
+                ].join('\n');
+              }
+              if (mergedCount <= 1) {
+                return [
+                  marker,
+                  `Merged. Thank you, @${author}!`,
+                  '',
+                  'You are now in the contributors list for LEO.',
+                  '',
+                  `If you enjoyed contributing, a star on the repo (${repoUrl}) or sharing it with someone who might find LEO useful helps the project grow. Entirely optional, and thanks again either way.`,
+                ].join('\n');
+              }
+              if (isMilestone(mergedCount)) {
+                return [
+                  marker,
+                  `Milestone: that is your ${ordinal(mergedCount)} merged PR in LEO, @${author}! Thank you for your continued contributions.`,
+                  '',
+                  'You will be credited with this PR in the next release notes.',
+                ].join('\n');
+              }
+              return [
+                marker,
+                returningLines[mergedCount % returningLines.length],
+                '',
+                'You will be credited with this PR in the next release notes.',
+              ].join('\n');
+            };
+
             // Per-author merged-at timestamps, filled lazily below so
             // several PRs from one author in a scan page the list once.
             const mergedAtByAuthor = new Map();
@@ -120,44 +172,7 @@ jobs:
                 mergedCount = Math.max(1, mergedAtByAuthor.get(author)
                   .filter((t) => t <= thisMerge).length);
               }
-              const ordinal = (n) => {
-                const s = ['th', 'st', 'nd', 'rd'];
-                const v = n % 100;
-                return n + (s[(v - 20) % 10] || s[v] || s[0]);
-              };
-              const returningLines = [
-                `That is your ${ordinal(mergedCount)} merged PR in LEO. Thank you for coming back, @${author}!`,
-                `Merged again. This is merged PR number ${mergedCount} from you, @${author} — appreciated.`,
-                `Another one in. ${mergedCount} merged PRs from you now, @${author}. Thanks for sticking with LEO.`,
-              ];
-
-              const body = isWelcome
-                ? [
-                    marker,
-                    `Thanks for your first pull request to LEO, @${author}!`,
-                    '',
-                    'What happens next:',
-                    '- A maintainer reviews the change and CI runs the test suite.',
-                    '- For first-time contributors, GitHub holds the workflow run until a maintainer approves it, so checks may sit waiting for a bit. That is normal and nothing is wrong with your PR.',
-                    '- If anything needs adjusting, it will be noted in the review.',
-                    '',
-                    `If LEO is useful to you, starring the repo (${repoUrl}) helps other people find it. That is completely optional: it is not needed for review or merge. Once this PR is merged, you will appear in the contributors list automatically.`,
-                  ].join('\n')
-                : mergedCount <= 1
-                  ? [
-                      marker,
-                      `Merged. Thank you, @${author}!`,
-                      '',
-                      'You are now in the contributors list for LEO.',
-                      '',
-                      `If you enjoyed contributing, a star on the repo (${repoUrl}) or sharing it with someone who might find LEO useful helps the project grow. Entirely optional, and thanks again either way.`,
-                    ].join('\n')
-                  : [
-                      marker,
-                      returningLines[mergedCount % returningLines.length],
-                      '',
-                      'You will be credited with this PR in the next release notes.',
-                    ].join('\n');
+              const body = buildCommentBody({ isWelcome, mergedCount, author, repoUrl, marker });
 
               await github.rest.issues.createComment({
                 owner: context.repo.owner,
