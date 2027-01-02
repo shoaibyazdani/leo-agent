@@ -23,6 +23,31 @@ function lineEnd(text: string, cursor: number): number {
   return offset < 0 ? text.length : cursor + offset;
 }
 
+function graphemeOffsets(text: string): number[] {
+  const offsets = [...graphemes.segment(text)].map((s) => s.index);
+  offsets.push(text.length);
+  return offsets;
+}
+
+/** Move cursor one line up or down by grapheme column, or return null on an edge line. */
+export function moveVertical({ text, cursor }: Composer, direction: "up" | "down"): number | null {
+  const start = lineStart(text, cursor);
+  const end = lineEnd(text, cursor);
+  const col = [...graphemes.segment(text.slice(start, cursor))].length;
+  if (direction === "up") {
+    if (start === 0) return null;
+    const prevEnd = start >= 2 && text[start - 2] === "\r" && text[start - 1] === "\n" ? start - 2 : start - 1;
+    const prevStart = lineStart(text, prevEnd);
+    const offsets = graphemeOffsets(text.slice(prevStart, prevEnd));
+    return prevStart + offsets[Math.min(col, offsets.length - 1)]!;
+  }
+  if (end === text.length) return null;
+  const nextStart = text[end] === "\r" && text[end + 1] === "\n" ? end + 2 : end + 1;
+  const nextEnd = lineEnd(text, nextStart);
+  const offsets = graphemeOffsets(text.slice(nextStart, nextEnd));
+  return nextStart + offsets[Math.min(col, offsets.length - 1)]!;
+}
+
 export function removeLastGrapheme(text: string): string {
   return text.slice(0, previousBoundary(text, text.length));
 }
@@ -144,6 +169,8 @@ type ComposerAction = Edit | { history: readonly string[]; direction: "up" | "do
 /** Editing a recalled prompt makes it the current draft; cursor movement does not. */
 export function editComposerHistory(state: HistoryComposer, action: ComposerAction): HistoryComposer {
   if (typeof action === "object" && "history" in action) {
+    const moved = moveVertical(state, action.direction);
+    if (moved !== null) return { ...state, cursor: moved };
     const next = stepHistory(state, action.history, action.direction);
     return next === state ? state : { ...next, cursor: next.text.length };
   }

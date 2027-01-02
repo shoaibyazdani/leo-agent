@@ -10,9 +10,45 @@ import {
   editComposer,
   editComposerHistory,
   hasInkInputEmitter,
+  moveVertical,
   removeLastGrapheme,
   stepHistory,
 } from "../dist/editing.mjs";
+
+test("moveVertical steps across multiline drafts by grapheme column and signals history at edges", () => {
+  // Single line falls straight through to history.
+  assert.equal(moveVertical({ text: "one", cursor: 2 }, "up"), null);
+  assert.equal(moveVertical({ text: "one", cursor: 2 }, "down"), null);
+
+  // 3-line draft with CRLF and shorter middle line clamps cleanly.
+  const text = "first line\r\nhi\r\nthird line";
+  assert.equal(moveVertical({ text, cursor: 6 }, "up"), null);
+  const toMiddle = moveVertical({ text, cursor: 6 }, "down");
+  assert.equal(toMiddle, 14); // end of "hi"
+  const toThird = moveVertical({ text, cursor: toMiddle }, "down");
+  assert.equal(toThird, 18); // "th" of "third line"
+  assert.equal(moveVertical({ text, cursor: toThird }, "down"), null);
+  assert.equal(moveVertical({ text, cursor: toThird }, "up"), 14);
+
+  // Grapheme clusters (emoji + combining accent) are counted as one column and never split.
+  const emoji = "a\u{1F600}b\ne\u0301xy";
+  const downFromB = moveVertical({ text: emoji, cursor: 3 }, "down"); // after emoji (col 2)
+  assert.equal(emoji.slice(downFromB), "y");
+  const upFromY = moveVertical({ text: emoji, cursor: downFromB }, "up");
+  assert.equal(emoji.slice(upFromY), "b\ne\u0301xy");
+
+  // editComposerHistory navigates within a recalled multiline entry without dropping history state.
+  const history = ["line1\nline2"];
+  const recalled = editComposerHistory(
+    { text: "", cursor: 0, historyIndex: -1, draft: "" },
+    { history, direction: "up" },
+  );
+  assert.equal(recalled.historyIndex, 0);
+  const movedUp = editComposerHistory(recalled, { history, direction: "up" });
+  assert.equal(movedUp.text, "line1\nline2");
+  assert.equal(movedUp.historyIndex, 0);
+  assert.equal(movedUp.cursor, 5);
+});
 
 test("editing recalled history starts a new draft without losing it", () => {
   const history = ["first", "second"];
