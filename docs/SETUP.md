@@ -260,6 +260,15 @@ models:
       capabilities: [text, streaming, tools, structured, usage, vision]
 ```
 
+Set `base_url` to the provider's API root, not a full operation URL. An
+explicit numeric version path component, such as `/v1`, `/v1beta/openai`,
+or `/api/paas/v4`, is preserved. Older host-root or custom gateway
+configurations without a version keep the usual `/v1` default. The known
+bare-root OpenAI-compatible presets for Perplexity and the legacy GitHub
+Models endpoint use their unversioned operation paths; endpoint availability
+depends on the provider. The model catalog and chat adapters use the same
+root, without changing an existing saved configuration.
+
 When `ANTHROPIC_BASE_URL` names LEO's OpenCode Go inference gateway
 (`https://opencode.ai/inference/go/anthropic`) and `ANTHROPIC_AUTH_TOKEN` is
 set, LEO automatically registers an `opencode-go` provider using those values,

@@ -23,6 +23,7 @@ import httpx
 from ..config import ModelProviderConfig
 from ..contracts import ModelRequest, ModelResponse, StreamChunk, Usage, new_id
 from ..logging import get_logger
+from .endpoints import provider_endpoint
 from .reasoning import (
     ANTHROPIC_EFFORT_WIRE,
     ANTHROPIC_WIRE_EFFORTS,
@@ -958,7 +959,7 @@ class BaseHTTPProvider:
         )
         if not config.base_url:
             raise ModelError(f"provider {self.name!r} has no configured base_url")
-        self._url = config.base_url.rstrip("/") + self.path
+        self._url = provider_endpoint(config.base_url, self.path, self.style)
 
     def __repr__(self) -> str:
         return f"{type(self).__name__}(name={self.name!r}, model={self.model!r})"

@@ -19,6 +19,8 @@ from typing import Any, Callable, Iterable, Sequence
 
 import httpx
 
+from .endpoints import provider_endpoint
+
 # Long retry schedule for non-interactive callers that explicitly opt in.
 # The fifth wait keeps the ceiling rather than growing forever.
 RATE_LIMIT_BACKOFF = (30.0, 60.0, 120.0, 240.0, 240.0)
@@ -57,10 +59,7 @@ class ProbeResult:
 
 
 def _catalog_url(base_url: str, kind: str) -> str:
-    root = base_url.strip().rstrip("/")
-    if kind == "anthropic-compatible" and not root.endswith("/v1"):
-        return f"{root}/v1/models"
-    return f"{root}/models"
+    return provider_endpoint(base_url, "/v1/models", kind)
 
 
 def _auth_headers(kind: str, api_key: str | None, extra: dict[str, str] | None) -> dict[str, str]:
