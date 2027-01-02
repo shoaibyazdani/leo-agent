@@ -77,11 +77,12 @@ def test_configure_with_custom_env_file_uses_custom_key(tmp_path: Path, monkeypa
     custom_env.write_text("OPENROUTER_API_KEY=from_custom\n", encoding="utf-8")
     cfg = tmp_path / "leo.yaml"
     cfg.write_text(
-        "providers:\n"
-        "  default:\n"
-        "    name: openrouter\n"
-        "    model: model-a\n"
-        "    api_key_env: OPENROUTER_API_KEY\n",
+        "models:\n"
+        "  default: default\n"
+        "  providers:\n"
+        "    default:\n"
+        "      model: model-a\n"
+        "      api_key_env: OPENROUTER_API_KEY\n",
         encoding="utf-8",
     )
 
