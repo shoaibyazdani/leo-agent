@@ -317,6 +317,8 @@ export function App({
     null,
   );
   const [pending, setPending] = useState<PendingApproval | null>(null);
+  const approvalSendingRef = useRef<string | null>(null);
+  const clarifySendingRef = useRef<string | null>(null);
   const [clarify, setClarify] = useState<{
     requestId: string;
     question: string;
@@ -1068,19 +1070,23 @@ export function App({
   const answerClarify = useCallback(
     async (value: string) => {
       const current = clarify;
-      if (!current || current.sending) return;
-      setClarify({ ...current, sending: true, note: undefined });
+      if (!current || current.sending || clarifySendingRef.current === current.requestId) return;
+      const id = current.requestId;
+      clarifySendingRef.current = id;
+      setClarify((active) => (active?.requestId === id ? { ...active, sending: true, note: undefined } : active));
       try {
         await client.rpc("clarify.respond", {
-          request_id: current.requestId,
+          request_id: id,
           answer: value,
         });
-        setClarify(null);
+        setClarify((active) => (active?.requestId === id ? null : active));
       } catch (error) {
         // A failed answer is normally a stale request (turn gone, request
         // cancelled); keeping the overlay open would leave no way out.
-        setClarify(null);
+        setClarify((active) => (active?.requestId === id ? null : active));
         pushRow("error", String(error));
+      } finally {
+        if (clarifySendingRef.current === id) clarifySendingRef.current = null;
       }
     },
     [clarify, client, pushRow],
@@ -1093,9 +1099,10 @@ export function App({
       action?: string,
       include?: number[],
     ) => {
-      if (!pending) return;
+      if (!pending || pending.sending || approvalSendingRef.current === pending.approvalId) return;
+      const id = pending.approvalId;
       const params: Record<string, unknown> = {
-        approval_id: pending.approvalId,
+        approval_id: id,
       };
       if (card?.proposal_digest && decision.choice) {
         params.choice = decision.choice;
@@ -1105,11 +1112,19 @@ export function App({
         params.approved = Boolean(decision.approved);
         params.confirm_action = action;
       }
+      approvalSendingRef.current = id;
+      setPending((active) => (active?.approvalId === id ? { ...active, sending: true, note: undefined } : active));
       try {
         await client.rpc("approval.resolve", params);
-        setPending(null);
+        setPending((active) => (active?.approvalId === id ? null : active));
       } catch (error) {
-        setPending({ ...pending, note: String(error) });
+        setPending((active) =>
+          active?.approvalId === id
+            ? { ...active, sending: false, note: String(error) }
+            : active,
+        );
+      } finally {
+        if (approvalSendingRef.current === id) approvalSendingRef.current = null;
       }
     },
     [client, pending],
@@ -1141,7 +1156,7 @@ export function App({
       }
 
       if (pending.stage === "tell") {
-        if (pending.sending) return;
+        if (pending.sending || approvalSendingRef.current === pending.approvalId) return;
         if (key.backspace || key.delete) {
           setPending({
             ...pending,
@@ -1155,24 +1170,30 @@ export function App({
             setPending({ ...pending, note: tr("ink.approval.tell.empty") });
             return;
           }
+          const id = pending.approvalId;
+          approvalSendingRef.current = id;
           void (async () => {
-            setPending({ ...pending, sending: true, note: undefined });
+            setPending((current) =>
+              current?.approvalId === id ? { ...current, sending: true, note: undefined } : current,
+            );
             try {
               await client.rpc("approval.tell", {
-                approval_id: pending.approvalId,
+                approval_id: id,
                 instruction,
                 conversation_id: conversationId,
                 confirm_action: pending.action,
                 confirm_proposal_digest: card?.proposal_digest,
               });
-              setPending(null);
+              setPending((current) => (current?.approvalId === id ? null : current));
               setStatus(tr("ink.approval.tell.sent"));
             } catch (error) {
               setPending((current) =>
-                current
+                current?.approvalId === id
                   ? { ...current, sending: false, note: String(error) }
                   : current,
               );
+            } finally {
+              if (approvalSendingRef.current === id) approvalSendingRef.current = null;
             }
           })();
           return;
