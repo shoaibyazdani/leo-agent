@@ -19,12 +19,13 @@ from typing import Any, Callable, Iterable, Sequence
 
 import httpx
 
-# Retry a 429 five times before giving up. The first four waits follow the
-# documented schedule; the fifth keeps the ceiling rather than growing forever.
+# Long retry schedule for non-interactive callers that explicitly opt in.
+# The fifth wait keeps the ceiling rather than growing forever.
 RATE_LIMIT_BACKOFF = (30.0, 60.0, 120.0, 240.0, 240.0)
 # Probe paths are interactive; one short pause is enough to ride out a blip
 # without stalling a wizard or a doctor run for minutes.
 PROBE_RATE_LIMIT_BACKOFF = (2.0,)
+RATE_LIMIT_DETAIL = "provider rate limited after retries; retry shortly"
 MAX_MODELS = 1_000
 
 
@@ -113,8 +114,8 @@ def fetch_catalog(
 ) -> CatalogResult:
     """GET the provider's model list. ``client`` allows offline tests.
 
-    ``backoff`` overrides the retry schedule; interactive callers pass a short
-    one so a rate-limited provider cannot stall a prompt (see ``probe_provider``).
+    The short interactive retry schedule is the default. Background callers
+    can explicitly pass ``RATE_LIMIT_BACKOFF`` for longer retries.
     """
     url = base_url.strip()
     if not url.startswith(("http://", "https://")):
@@ -122,7 +123,7 @@ def fetch_catalog(
     endpoint = _catalog_url(url, kind)
     headers = _auth_headers(kind, api_key, extra_headers)
     pause = sleep or time.sleep
-    delays = tuple(RATE_LIMIT_BACKOFF if backoff is None else backoff)
+    delays = tuple(PROBE_RATE_LIMIT_BACKOFF if backoff is None else backoff)
     owns_client = client is None
     http = client or httpx.Client(timeout=timeout)
     try:
@@ -138,7 +139,7 @@ def fetch_catalog(
                 if attempt < len(delays):
                     pause(delays[attempt])
                     continue
-                return CatalogResult(False, detail="provider rate limited after retries")
+                return CatalogResult(False, detail=RATE_LIMIT_DETAIL)
             if status == 401 or status == 403:
                 return CatalogResult(
                     False, detail=f"authentication rejected (HTTP {status})", supported=True
@@ -157,7 +158,7 @@ def fetch_catalog(
                 True, models=models,
                 detail=f"live catalog: {len(models)} model(s)" if models else "live catalog is empty",
             )
-        return CatalogResult(False, detail="provider rate limited after retries")
+        return CatalogResult(False, detail=RATE_LIMIT_DETAIL)
     finally:
         if owns_client and hasattr(http, "close"):
             http.close()

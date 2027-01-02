@@ -6,6 +6,8 @@ import asyncio
 import json
 import os
 from contextlib import ExitStack, contextmanager
+from functools import partial
+from time import sleep as _sleep
 from typing import Any, Callable, Iterator
 
 import typer
@@ -168,6 +170,12 @@ def fail(message: str, code: int = 1, **details: Any) -> None:
     payload.update(details)
     show(payload)
     raise typer.Exit(code)
+
+
+def _catalog_retry_pause(seconds: float) -> None:
+    # Keep progress separate from the machine-readable command result.
+    typer.echo("Provider rate limited; retrying shortly.", err=True)
+    _sleep(seconds)
 
 
 @contextmanager
@@ -390,7 +398,7 @@ def onboard(
     ),
 ) -> None:
     """Set up a provider, models, channels and a boot service, then run doctor."""
-    from ..models.catalog import fetch_catalog
+    from ..models.catalog import RATE_LIMIT_DETAIL, fetch_catalog
     from ..onboarding_wizard import (
         WizardAnswers,
         apply_env_file,
@@ -487,7 +495,10 @@ def onboard(
             effective_base_url, api_key=secret,
             kind=str(template.get("kind") or "openai-compatible"),
             extra_headers=headers or None,
+            sleep=_catalog_retry_pause,
         )
+        if not listed.ok and listed.detail == RATE_LIMIT_DETAIL:
+            fail(f"onboarding failed: {listed.detail}")
         if listed.ok and listed.models:
             # The whole catalog is offered (the selector windows long lists);
             # slicing it here silently hid every model after the first 20.
@@ -560,7 +571,7 @@ def onboard(
         answers,
         config_path=config,
         env_file=env_path,
-        catalog=fetch_catalog,
+        catalog=partial(fetch_catalog, sleep=_catalog_retry_pause),
     )
     if not result.ok:
         fail(f"onboarding failed: {result.error}")
@@ -1316,6 +1327,7 @@ def model_list(
             item.base_url, api_key=key, kind=item.kind,
             timeout=float(item.timeout_seconds or 8.0),
             extra_headers=dict(item.extra_headers or {}),
+            sleep=_catalog_retry_pause,
         )
         if catalog.ok and catalog.models:
             models = list(catalog.models)
