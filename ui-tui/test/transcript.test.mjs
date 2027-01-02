@@ -595,6 +595,20 @@ test("flattenDisplay keeps a tab-indented line inside the width", () => {
   assert.ok(texts.some((text) => text.includes("indented")), JSON.stringify(texts));
 });
 
+test("wrapSegments and flattenDisplay keep indent attached to overlong tokens", () => {
+  assert.deepEqual(wrapSegments("\t" + "x".repeat(25), 20), [
+    "        " + "x".repeat(12),
+    "x".repeat(13),
+  ]);
+  const lines = flattenDisplay(
+    [{ type: "row", row: { ...row("c1", "assistant", "```\n    " + "a".repeat(25) + "\n```"), done: true } }],
+    20,
+  );
+  const code = lines.filter((line) => line.type === "code" || line.type === "markdown").map((line) => line.text);
+  assert.ok(code.length >= 2, JSON.stringify(lines));
+  assert.ok(code.every((text) => text.trim().length > 0), JSON.stringify(code));
+});
+
 test("markdownLineText measures wide role prefixes by terminal cell width", () => {
   const leading = flattenDisplay(
     [{ type: "row", row: { ...row("a1", "assistant", "---\n\nHello"), done: true } }],
