@@ -46,6 +46,8 @@ const bootstrap = {
       "ink.error.stream": "stream disconnected: {error}",
       "ink.error.stream_eof": "stream disconnected: event stream ended; restart LEO TUI to continue",
       "ink.error.stream_submit": "event stream disconnected; restart LEO TUI to submit",
+      "ink.approval.title": "{title}",
+      "ink.clarify.question": "{question}",
     },
   },
 };
@@ -186,4 +188,102 @@ test("Ink App does not report a deliberate abort when the stream effect is repla
   }
   assert.equal(second.signal()?.aborted, true);
   assert.ok(!view.output().includes("stream disconnected:"), "unmount was reported as disconnect");
+});
+
+test("Ink App guards approval double-submit and preserves newer approval/clarify overlays", async () => {
+  const queue = [];
+  let wake = null;
+  const push = (event) => {
+    queue.push(event);
+    if (wake) {
+      const done = wake;
+      wake = null;
+      done();
+    }
+  };
+  const end = deferred();
+  const resolveA = deferred();
+  const clarifyA = deferred();
+  const calls = [];
+  const client = {
+    async *stream(currentSignal) {
+      let seq = 1;
+      yield { protocol: "1", seq: seq++, op: "status", data: { message: "overlay ready" } };
+      while (!currentSignal.aborted) {
+        if (queue.length) {
+          yield { protocol: "1", seq: seq++, ...queue.shift() };
+          continue;
+        }
+        const stop = await Promise.race([
+          end.promise,
+          new Promise((done) => {
+            wake = () => done("event");
+            currentSignal.addEventListener("abort", () => done("abort"), { once: true });
+          }),
+        ]);
+        if (stop !== "event") return;
+      }
+    },
+    async rpc(op, params) {
+      calls.push({ op, params });
+      if (op === "approval.list") {
+        return {
+          cards: [
+            { approval_id: "a1", action: "run A", risk: "low", title: "Approval A", proposal_digest: "d1", choices: [{ value: "approve", label: "Approve" }] },
+            { approval_id: "a2", action: "run B", risk: "low", title: "Approval B", proposal_digest: "d2", choices: [{ value: "approve", label: "Approve" }] },
+          ],
+          approvals: [
+            { id: "a1", action: "run A" },
+            { id: "a2", action: "run B" },
+          ],
+        };
+      }
+      if (op === "approval.resolve" && params.approval_id === "a1") return resolveA.promise;
+      if (op === "clarify.respond" && params.request_id === "c1") return clarifyA.promise;
+      return {};
+    },
+  };
+
+  const view = mount(client);
+  try {
+    await until(() => view.latest().includes("overlay ready"), "stream did not start");
+
+    // 1. Approval A opened, Enter pressed twice -> exactly 1 approval.resolve RPC.
+    push({ op: "approval.request", data: { approval_id: "a1" } });
+    await until(() => view.latest().includes("Approval A"), "Approval A not shown");
+    await enter(view);
+    await delay(20);
+    view.stdin.write("\r");
+    await delay(100);
+    assert.equal(
+      calls.filter((c) => c.op === "approval.resolve").length,
+      1,
+      `calls=${JSON.stringify(calls)} frame=${JSON.stringify(view.latest().slice(-200))}`,
+    );
+
+    // 2. Approval B arrives before A resolves; resolving A leaves B visible.
+    push({ op: "approval.request", data: { approval_id: "a2" } });
+    await until(() => view.latest().includes("Approval B"), "Approval B not shown");
+    resolveA.resolve({});
+    await delay(50);
+    assert.ok(view.latest().includes("Approval B"), "late approval A cleared approval B");
+
+    // Clear approval B by pressing Esc so clarify can take input.
+    view.stdin.write("\x1b");
+    await until(() => !view.latest().includes("Approval B"), "Approval B did not close");
+
+    // 3. Clarify A submitted, Clarify B arrives before A resolves; resolving A leaves B visible.
+    push({ op: "clarify.request", data: { request_id: "c1", question: "Question A?", options: ["Yes"] } });
+    await until(() => view.latest().includes("Question A?"), "Clarify A not shown");
+    await enter(view);
+    await until(() => calls.some((c) => c.op === "clarify.respond" && c.params.request_id === "c1"), "Clarify A RPC not sent");
+    push({ op: "clarify.request", data: { request_id: "c2", question: "Question B?", options: ["No"] } });
+    await until(() => view.latest().includes("Question B?"), "Clarify B not shown");
+    clarifyA.resolve({});
+    await delay(50);
+    assert.ok(view.latest().includes("Question B?"), "late clarify A cleared clarify B");
+  } finally {
+    end.resolve("done");
+    view.instance.unmount();
+  }
 });
