@@ -298,7 +298,13 @@ export function wrapSegments(text: string, width: number): string[] {
       let rest = token;
       let restWidth = displayWidth(rest);
       while (restWidth > limit) {
-        if (current) {
+        if (current && !current.trim() && rest.trim()) {
+          // Keep the indent with the text it indents instead of leaving it on a line of its own.
+          rest = current + rest;
+          restWidth = currentWidth + restWidth;
+          current = "";
+          currentWidth = 0;
+        } else if (current) {
           out.push(current);
           current = "";
           currentWidth = 0;
