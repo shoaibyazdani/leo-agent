@@ -1794,7 +1794,7 @@ export function App({
     if (key.upArrow) {
       if (completions.length) {
         setCompletionIndex((index) => Math.max(0, index - 1));
-      } else if (history.current.length) {
+      } else {
         edit({ history: history.current, direction: "up" });
       }
       return;
