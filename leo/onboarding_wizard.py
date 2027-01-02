@@ -22,7 +22,7 @@ from typing import Any, Callable
 import yaml
 
 from .config import Settings
-from .models.catalog import ProbeResult, probe_provider
+from .models.catalog import RATE_LIMIT_DETAIL, ProbeResult, probe_provider
 from .models.presets import PRESETS, build_provider_entry
 
 _ENV_NAME = re.compile(r"^[A-Z][A-Z0-9_]{1,63}$")
@@ -362,6 +362,8 @@ def run_wizard(
                 extra_headers=extra_headers or None,
             )
             models = tuple(getattr(listed, "models", listed) or ())
+            if not models and not answers.model and getattr(listed, "detail", "") == RATE_LIMIT_DETAIL:
+                raise ValueError(RATE_LIMIT_DETAIL)
         if not models and not answers.model:
             raise ValueError(
                 "no model id available: pass --model or choose a provider with a live catalog"
