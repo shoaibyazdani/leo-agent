@@ -1077,3 +1077,47 @@ def test_rerun_handles_a_hand_edited_allowlist(
         assert result.ok, result.error
         data = yaml.safe_load(config.read_text())
         assert data["channels"]["policies"][channel]["allow"] == expected
+
+
+@pytest.mark.parametrize("bad_env", ["my_key", "M", "_KEY"])
+def test_onboard_rejects_invalid_primary_key_env_before_writing_or_probing(
+    tmp_path: Any, bad_env: str
+) -> None:
+    config = tmp_path / "leo.yaml"
+    env_file = tmp_path / "env"
+    original_config = "providers:\n  default: {}\n"
+    original_env = "EXISTING_KEY=keep\n"
+    config.write_text(original_config)
+    env_file.write_text(original_env)
+    probed: list[str] = []
+
+    def _fail_probe(*args: Any, **kwargs: Any) -> ProbeResult:
+        probed.append("called")
+        return _ok_probe(*args, **kwargs)
+
+    result = run_wizard(
+        _answers(api_key_env=bad_env),
+        config_path=config,
+        env_file=env_file,
+        probe=_fail_probe,
+        service_installer=_installer,
+    )
+    assert not result.ok
+    assert "api_key_env" in result.error
+    assert probed == []
+    assert config.read_text() == original_config
+    assert env_file.read_text() == original_env
+
+
+def test_onboard_accepts_valid_custom_primary_key_env(tmp_path: Any) -> None:
+    config = tmp_path / "leo.yaml"
+    env_file = tmp_path / "env"
+    result = run_wizard(
+        _answers(api_key_env="CUSTOM_KEY"),
+        config_path=config,
+        env_file=env_file,
+        probe=_ok_probe,
+        service_installer=_installer,
+    )
+    assert result.ok, result.error
+    assert load_env_file(env_file)["CUSTOM_KEY"] == FAKE_KEY

@@ -303,6 +303,11 @@ def run_wizard(
         env_target = Path(env_file) if env_file else default_env_file()
         result.env_file = str(env_target)
         env_name = answers.api_key_env or template.get("api_key_env")
+        if env_name and not _ENV_NAME.match(env_name):
+            raise ValueError(
+                f"invalid api_key_env {env_name!r}: must be an environment-variable NAME "
+                "matching ^[A-Z][A-Z0-9_]{1,63}$ (e.g. CUSTOM_KEY)"
+            )
         if answers.api_key is not None and not str(answers.api_key).strip():
             raise ValueError("API key must not be empty")
         if (
