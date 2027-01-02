@@ -111,7 +111,8 @@ export function enterProvider(
   row: ModelRow,
 ): ModelPickerState {
   if (row.members.length > 1) {
-    return { stage: "endpoint", index: 0, group: row.key };
+    const index = row.members.indexOf(catalog.current);
+    return { stage: "endpoint", index: index < 0 ? 0 : index, group: row.key };
   }
   return {
     stage: "effort",
@@ -139,20 +140,20 @@ export function backFrom(
   state: ModelPickerState,
   catalog: ModelCatalog,
 ): ModelPickerState | null {
+  const rows = catalog.rows || [];
   if (state.stage === "effort") {
-    const grouped = (catalog.rows || []).some(
-      (row) => row.members.length > 1 && row.members.includes(state.provider || ""),
-    );
-    if (grouped) {
-      const group = (catalog.rows || []).find((row) =>
-        row.members.includes(state.provider || ""),
-      );
-      return { stage: "endpoint", index: 0, group: group?.key };
+    const provider = state.provider || "";
+    const group = rows.find((row) => row.members.length > 1 && row.members.includes(provider));
+    if (group) {
+      const index = group.members.indexOf(provider);
+      return { stage: "endpoint", index: index < 0 ? 0 : index, group: group.key };
     }
-    return { stage: "provider", index: 0 };
+    const index = rows.findIndex((row) => row.members.includes(provider));
+    return { stage: "provider", index: index < 0 ? 0 : index };
   }
   if (state.stage === "endpoint") {
-    return { stage: "provider", index: 0 };
+    const index = rows.findIndex((row) => row.key === state.group);
+    return { stage: "provider", index: index < 0 ? 0 : index };
   }
   return null;
 }
