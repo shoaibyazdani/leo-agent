@@ -1,4 +1,4 @@
-# LEO installer — Windows (PowerShell 5.1+).
+﻿# LEO installer — Windows (PowerShell 5.1+).
 #
 #   irm <raw install.ps1 URL> | iex
 #
@@ -106,20 +106,49 @@ function Install-RepoFromArchive {
     return $InstallDir
 }
 
+function Invoke-PreservingConfig([string]$Directory, [scriptblock]$Action) {
+    $config = Join-Path $Directory 'leo.yaml'
+    $backup = $null
+    $saved = $false
+    if (Test-Path -LiteralPath $config) {
+        $backup = Join-Path $env:TEMP ('leo-config-' + [guid]::NewGuid().ToString('N'))
+        New-Item -ItemType Directory -Force -Path $backup | Out-Null
+        Move-Item -LiteralPath $config -Destination (Join-Path $backup 'leo.yaml') -Force
+        $saved = $true
+    }
+    try {
+        & $Action
+    } finally {
+        if ($saved) {
+            if (Test-Path -LiteralPath $config) {
+                Remove-Item -LiteralPath $config -Force -Recurse
+            }
+            Move-Item -LiteralPath (Join-Path $backup 'leo.yaml') -Destination $config -Force
+        }
+        if ($backup -and (Test-Path -LiteralPath $backup)) {
+            Remove-Item -LiteralPath $backup -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
 function Update-LeoCheckout([string]$Directory) {
     # An install directory is not a dev checkout: bring it to main before
-    # installing. Untracked operator state (.leo\data) is left in place.
+    # installing. Untracked operator state (.leo\data) and leo.yaml are preserved.
     if (Test-Path (Join-Path $Directory '.git')) {
         $git = Get-Command git -ErrorAction SilentlyContinue
         if (-not $git) { throw "git is required to update the existing checkout at $Directory" }
         Write-Host "-> updating existing LEO checkout at $Directory"
         & $git.Source -C $Directory fetch --quiet origin main
         if ($LASTEXITCODE -ne 0) { throw "could not fetch origin/main for $Directory" }
-        & $git.Source -C $Directory reset --hard origin/main
-        if ($LASTEXITCODE -ne 0) { throw "could not reset $Directory to origin/main" }
+        Invoke-PreservingConfig $Directory {
+            & $git.Source -C $Directory reset --hard origin/main
+            if ($LASTEXITCODE -ne 0) { throw "could not reset $Directory to origin/main" }
+        }
     } else {
         Write-Host "-> existing LEO install at $Directory is not a git checkout; refreshing from the source archive"
-        Install-RepoFromArchive | Out-Null
+        Invoke-PreservingConfig $Directory {
+            Install-RepoFromArchive | Out-Null
+        }
     }
 }
 

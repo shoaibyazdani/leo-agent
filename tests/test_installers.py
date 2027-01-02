@@ -265,3 +265,72 @@ def test_readme_documents_both_one_command_installers() -> None:
     assert "leo.yaml" in section and "0600" in section
     assert "uv" in section and "SHA-256" in section
     assert not LEGACY.search(section)
+
+
+@pytest.mark.parametrize("kind", ["git", "failed-reset", "archive", "failed-archive", "fresh"])
+def test_powershell_installer_preserves_config_on_update(tmp_path: Path, kind: str) -> None:
+    pwsh = shutil.which("pwsh") or shutil.which("powershell")
+    if os.name != "nt" and not pwsh:
+        pytest.skip("PowerShell not available")
+    if not pwsh:
+        pytest.skip("PowerShell not available")
+
+    install = tmp_path / "existing install"
+    install.mkdir()
+    shipped = tmp_path / "shipped"
+    shipped.mkdir()
+    (shipped / "pyproject.toml").write_bytes(b'name = "leo-agent-os"\n')
+    (shipped / "leo.yaml").write_bytes(b"model: default\n")
+    (shipped / "version.txt").write_bytes(b"updated\n")
+
+    custom = b"# operator settings\r\nmodel: custom\r\n"
+    if kind != "fresh":
+        (install / "leo.yaml").write_bytes(custom)
+    temp_root = tmp_path / "temp"
+    temp_root.mkdir()
+    script_path = ROOT / "install.ps1"
+
+    harness = tmp_path / "harness.ps1"
+    harness.write_text(
+        f"""
+$ErrorActionPreference = 'Stop'
+$env:TEMP = '{temp_root}'
+$InstallDir = '{install}'
+$ast = [System.Management.Automation.Language.Parser]::ParseFile('{script_path}', [ref]$null, [ref]$null)
+$funcs = $ast.FindAll({{ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -in @('Invoke-PreservingConfig', 'Update-LeoCheckout') }}, $false)
+foreach ($f in $funcs) {{ Invoke-Expression $f.Extent.Text }}
+$kind = '{kind}'
+$shipped = '{shipped}'
+function Install-RepoFromArchive {{
+    Copy-Item (Join-Path $shipped '*') $InstallDir -Force
+    if ($kind -eq 'failed-archive') {{ throw 'archive failed' }}
+    return $InstallDir
+}}
+$failed = $false
+try {{
+    if ($kind -in @('archive', 'failed-archive', 'fresh')) {{
+        Update-LeoCheckout $InstallDir
+    }} else {{
+        Invoke-PreservingConfig $InstallDir {{
+            Copy-Item (Join-Path $shipped '*') $InstallDir -Force
+            if ($kind -eq 'failed-reset') {{ throw 'reset failed' }}
+        }}
+    }}
+}} catch {{
+    $failed = $true
+}}
+if ($kind -in @('failed-reset', 'failed-archive') -and -not $failed) {{ throw 'expected failure' }}
+if ($kind -notin @('failed-reset', 'failed-archive') -and $failed) {{ throw 'unexpected failure' }}
+""",
+        encoding="utf-8",
+    )
+    run = subprocess.run(
+        [pwsh, "-NoProfile", "-NonInteractive", "-File", str(harness)],
+        capture_output=True, text=True,
+    )
+    assert run.returncode == 0, run.stderr + run.stdout
+    expected = (shipped / "leo.yaml").read_bytes() if kind == "fresh" else custom
+    assert (install / "leo.yaml").read_bytes() == expected
+    if kind in {"archive", "git", "fresh"}:
+        assert (install / "version.txt").read_bytes() == b"updated\n"
+    assert list(temp_root.glob("leo-config-*")) == []
