@@ -199,6 +199,9 @@ export interface InlineSpan {
   bold?: boolean;
   italic?: boolean;
   code?: boolean;
+  strike?: boolean;
+  /** A link: the run paints underlined, and the address follows it in parentheses. */
+  link?: boolean;
 }
 
 export type FlatLine =
@@ -358,6 +361,8 @@ function listLineText(line: string): string {
 const BOLD = 1;
 const ITALIC = 2;
 const CODE = 4;
+const STRIKE = 8;
+const LINK = 16;
 
 /** A word character for the boundary rule: a letter, a digit or an underscore. */
 const WORD_CHAR = /[\p{L}\p{N}_]/u;
@@ -374,12 +379,56 @@ interface InlineRule {
 
 const INLINE_RULES: InlineRule[] = [
   { pattern: /^`([^`]+)`/, style: CODE, wordStart: false },
+  // An autolink paints its address alone. A bracketed link is read by matchLink, because its
+  // address can hold balanced parentheses.
+  {
+    pattern: /^<((?:https?:\/\/|mailto:)[^>\s]+|[^<>\s@]+@[^<>\s@]+\.[^<>\s@]+)>/,
+    style: LINK,
+    wordStart: false,
+  },
+  { pattern: /^~~(?=\S)([\s\S]*?\S)~~/, style: STRIKE, wordStart: false },
   { pattern: /^\*\*\*(?=\S)([\s\S]*?\S)\*\*\*/, style: BOLD | ITALIC, wordStart: false },
   { pattern: /^\*\*(?=\S)([\s\S]*?\S)\*\*/, style: BOLD, wordStart: false },
   { pattern: /^__(?=\S)([\s\S]*?\S)__(?!\w)/, style: BOLD, wordStart: true },
   { pattern: /^\*(?=\S)([\s\S]*?\S)\*/, style: ITALIC, wordStart: false },
   { pattern: /^_(?=\S)([\s\S]*?\S)_(?!\w)/, style: ITALIC, wordStart: true },
 ];
+
+interface LinkMatch {
+  label: string;
+  address: string;
+  /** Characters consumed from the start of the line. */
+  length: number;
+}
+
+/**
+ * Read a Markdown link at the start of the text: a label in brackets, then an address in
+ * parentheses.
+ *
+ * The address may hold balanced parentheses, as a Wikipedia address does, and may be followed by a
+ * title in quotes. A terminal cannot show a title, so it is dropped and the address is kept.
+ */
+function matchLink(text: string): LinkMatch | null {
+  if (!text.startsWith("[")) return null;
+  const labelEnd = text.indexOf("]");
+  if (labelEnd < 1 || text[labelEnd + 1] !== "(") return null;
+  const label = text.slice(1, labelEnd);
+  let depth = 0;
+  let index = labelEnd + 1;
+  for (; index < text.length; index += 1) {
+    const ch = text[index];
+    if (ch === "(") depth += 1;
+    else if (ch === ")") {
+      depth -= 1;
+      if (depth === 0) break;
+    }
+  }
+  if (depth !== 0) return null;
+  const inside = text.slice(labelEnd + 2, index).trim();
+  const address = inside.split(/\s+/)[0] ?? "";
+  if (!address) return null;
+  return { label, address, length: index + 1 };
+}
 
 /**
  * Split a line into the text a person reads and the style of each character.
@@ -400,6 +449,16 @@ function parseInline(line: string, base = 0): { plain: string; styles: InlineSty
   while (index < line.length) {
     const rest = line.slice(index);
     const atWordStart = index === 0 || !WORD_CHAR.test(line[index - 1]);
+    const link = matchLink(rest);
+    if (link) {
+      const inner = parseInline(link.label, base | LINK);
+      plain += inner.plain;
+      styles.push(...inner.styles);
+      // The address stays visible unless the label already is the address.
+      if (link.address !== link.label) push(` (${link.address})`, base | LINK);
+      index += link.length;
+      continue;
+    }
     let matched = false;
     for (const rule of INLINE_RULES) {
       if (rule.wordStart && !atWordStart) continue;
@@ -407,6 +466,8 @@ function parseInline(line: string, base = 0): { plain: string; styles: InlineSty
       if (!hit) continue;
       if (rule.style === CODE) {
         push(hit[1], base | CODE);
+      } else if (rule.style === LINK) {
+        push(hit[1], base | LINK);
       } else {
         // Nested emphasis keeps both styles, as in **bold *italic* end**.
         const inner = parseInline(hit[1], base | rule.style);
@@ -446,6 +507,8 @@ function segmentSpans(
     ...(run.style & BOLD ? { bold: true } : {}),
     ...(run.style & ITALIC ? { italic: true } : {}),
     ...(run.style & CODE ? { code: true } : {}),
+    ...(run.style & STRIKE ? { strike: true } : {}),
+    ...(run.style & LINK ? { link: true } : {}),
   }));
 }
 

@@ -529,6 +529,134 @@ test("flattenDisplay keeps underscores in identifiers, paths and URLs", () => {
   assert.ok(spans.some((span) => span.italic && span.text === "italic"), JSON.stringify(spans));
 });
 
+test("flattenDisplay paints a link's text and keeps the address visible", () => {
+  const lines = flattenDisplay(
+    [
+      {
+        type: "row",
+        row: {
+          ...row("l1", "assistant", "see [the docs](https://example.com/docs) for more"),
+          done: true,
+        },
+      },
+    ],
+    80,
+  );
+  const md = lines.filter((line) => line.type === "markdown");
+  assert.equal(
+    md.map((line) => line.text).join(""),
+    "LEO: see the docs (https://example.com/docs) for more",
+  );
+  const spans = md.flatMap((line) => line.spans ?? []);
+  const linkRun = spans.find((span) => span.link);
+  assert.ok(linkRun, JSON.stringify(spans));
+  assert.ok(linkRun.text.includes("the docs"), JSON.stringify(spans));
+  assert.ok(linkRun.text.includes("(https://example.com/docs)"), JSON.stringify(spans));
+});
+
+test("flattenDisplay paints a link whose address holds parentheses", () => {
+  const lines = flattenDisplay(
+    [
+      {
+        type: "row",
+        row: {
+          ...row("l5", "assistant", "read [article](https://en.wikipedia.org/wiki/Foo_(bar)) now"),
+          done: true,
+        },
+      },
+    ],
+    120,
+  );
+  const text = lines.filter((line) => line.type === "markdown").map((line) => line.text).join("");
+  assert.equal(text, "LEO: read article (https://en.wikipedia.org/wiki/Foo_(bar)) now");
+  assert.ok(!text.endsWith(")) "), text);
+});
+
+test("flattenDisplay drops a link title and paints an email autolink", () => {
+  const titled = flattenDisplay(
+    [{ type: "row", row: { ...row("l6", "assistant", "see [docs](https://example.com \"Docs\") too"), done: true } }],
+    120,
+  );
+  assert.equal(
+    titled.filter((line) => line.type === "markdown").map((line) => line.text).join(""),
+    "LEO: see docs (https://example.com) too",
+  );
+
+  const email = flattenDisplay(
+    [{ type: "row", row: { ...row("l7", "assistant", "mail <name@example.com> today"), done: true } }],
+    120,
+  );
+  const md = email.filter((line) => line.type === "markdown");
+  assert.equal(md.map((line) => line.text).join(""), "LEO: mail name@example.com today");
+  assert.ok(md.flatMap((line) => line.spans ?? []).some((span) => span.link && span.text === "name@example.com"));
+});
+
+test("flattenDisplay paints an autolink once and does not repeat an address label", () => {
+  const auto = flattenDisplay(
+    [{ type: "row", row: { ...row("l2", "assistant", "open <https://example.com/x> now"), done: true } }],
+    80,
+  );
+  assert.equal(
+    auto.filter((line) => line.type === "markdown").map((line) => line.text).join(""),
+    "LEO: open https://example.com/x now",
+  );
+
+  const same = flattenDisplay(
+    [
+      {
+        type: "row",
+        row: { ...row("l3", "assistant", "[https://example.com](https://example.com)"), done: true },
+      },
+    ],
+    80,
+  );
+  assert.equal(
+    same.filter((line) => line.type === "markdown").map((line) => line.text).join(""),
+    "LEO: https://example.com",
+  );
+});
+
+test("flattenDisplay keeps a long link inside a narrow width", () => {
+  const text = "read [a long document title here](https://example.com/a/very/long/path) next";
+  for (const width of [20, 30]) {
+    const lines = flattenDisplay(
+      [{ type: "row", row: { ...row("l4", "assistant", text), done: true } }],
+      width,
+    );
+    const md = lines.filter((line) => line.type === "markdown");
+    assert.ok(md.every((line) => displayWidth(line.text) <= width), JSON.stringify(md.map((l) => l.text)));
+    assert.ok(!md.some((line) => line.text.includes("](")), JSON.stringify(md.map((l) => l.text)));
+    for (const line of md) {
+      if (!line.spans) continue;
+      assert.equal(line.spans.map((span) => span.text).join(""), line.text);
+    }
+  }
+});
+
+test("flattenDisplay paints strikethrough without its markers", () => {
+  const lines = flattenDisplay(
+    [{ type: "row", row: { ...row("s1", "assistant", "the ~~old~~ value"), done: true } }],
+    80,
+  );
+  const md = lines.filter((line) => line.type === "markdown");
+  assert.equal(md.map((line) => line.text).join(""), "LEO: the old value");
+  const spans = md.flatMap((line) => line.spans ?? []);
+  assert.ok(spans.some((span) => span.strike && span.text === "old"), JSON.stringify(spans));
+});
+
+test("flattenDisplay keeps link and strike markers literal inside code", () => {
+  const lines = flattenDisplay(
+    [{ type: "row", row: { ...row("s2", "assistant", "`[a](b)` and `~~c~~`"), done: true } }],
+    80,
+  );
+  const md = lines.filter((line) => line.type === "markdown");
+  assert.equal(md.map((line) => line.text).join(""), "LEO: [a](b) and ~~c~~");
+  const spans = md.flatMap((line) => line.spans ?? []);
+  const codeRuns = spans.filter((span) => span.code);
+  assert.deepEqual(codeRuns.map((span) => span.text), ["[a](b)", "~~c~~"]);
+  assert.ok(codeRuns.every((span) => !span.link && !span.strike), JSON.stringify(spans));
+});
+
 test("flattenDisplay keeps nested emphasis styled", () => {
   const lines = flattenDisplay(
     [{ type: "row", row: { ...row("n1", "assistant", "**bold *italic* end** and ***both***"), done: true } }],

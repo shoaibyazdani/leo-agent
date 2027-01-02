@@ -1985,7 +1985,11 @@ export function App({
                           key={`${line.id}-s${spanIndex}`}
                           bold={span.bold}
                           italic={span.italic}
-                          color={span.code ? palette.accent : undefined}
+                          underline={span.link}
+                          strikethrough={span.strike}
+                          color={
+                            span.code || span.link ? palette.accent : undefined
+                          }
                         >
                           {span.text}
                         </Text>
