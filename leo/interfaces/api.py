@@ -223,6 +223,9 @@ def _disable_inbound() -> bool:
 @asynccontextmanager
 async def lifespan(fastapi_app: FastAPI):
     global _app
+    from ..onboarding_wizard import apply_env_file
+
+    apply_env_file()
     _app = LeoApp()
     # A brain running beside a gateway must not poll the same bot token.
     inbound_enabled = not _disable_inbound()

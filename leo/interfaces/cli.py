@@ -1882,6 +1882,10 @@ def _root(
         False, "--tui", help="Launch the full-screen TUI (falls back to the rich REPL)"),
 ) -> None:
     """Bare invocation: open the terminal chat, or print help when piped."""
+    if ctx.invoked_subcommand not in ("onboard", "doctor", "configure"):
+        from ..onboarding_wizard import apply_env_file
+
+        apply_env_file()
     if ctx.invoked_subcommand is not None:
         return
     if tui:
